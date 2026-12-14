@@ -1000,6 +1000,66 @@ void disk_env_vars_and_prefault() {
     std::filesystem::remove_all(std::filesystem::path(dir), ec);
 }
 
+// Single active conversation (no conversation switch / eviction) survives clean teardown via ~Conversations()
+// into DiskConversationStore, preserving both full assistant reply continuation and prompt-boundary fallback (#705).
+void disk_active_conversation_survives_unload() {
+    const std::string dir1 = disk_test_dir("active_tip");
+    std::vector<int32_t> conv = text(611, 5000);
+    {
+        CacheOptions o = options(64, 4);
+        o.disk_dir = dir1;
+        o.disk_mib = 128;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+
+        Chat c(o);
+        check(c.ask(conv, /*reply=*/12) == 0, "active persistence: turn 1 from 0");
+        conv.insert(conv.end(), {71001, 71002, 71003});
+        check(c.ask(conv, /*reply=*/10) == 5012, "active persistence: turn 2 continues at 5012");
+        check(c.kept.parked() == 0, "single active conversation never parked or evicted");
+    }
+    const std::string dir1_b = disk_test_dir("active_tip_b");
+    std::error_code ec;
+    std::filesystem::copy(std::filesystem::path(dir1), std::filesystem::path(dir1_b),
+                          std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing,
+                          ec);
+    check(!ec, "copied persisted active directory for prompt-boundary reopen check");
+    // Reopen 1: normal follow-up reuses the ENTIRE conversation including assistant reply!
+    {
+        CacheOptions o = options(0, 0);
+        o.disk_dir = dir1;
+        o.disk_mib = 128;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+
+        Chat reopened(o);
+        check(reopened.kept.disk_stats().files >= 1, "reopened recovered active conversation from disk");
+        std::vector<int32_t> follow = conv + text(612, 20);
+        check(reopened.ask(follow, 4) == (int64_t) conv.size(),
+              "reopened resumes at full assistant turn end without re-prefill");
+    }
+    // Reopen 2: prompt-boundary fallback on Session 1's snapshot (e.g. client stripped <think> after prompt end)
+    // still hits 5014 (< 5025).
+    {
+        CacheOptions o = options(0, 0);
+        o.disk_dir = dir1_b;
+        o.disk_mib = 128;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+
+        Chat reopened(o);
+        std::vector<int32_t> stripped(conv.begin(), conv.begin() + 5015);
+        stripped.insert(stripped.end(), {88801, 88802, 88803});
+        check(reopened.ask(stripped, 2) == 5014,
+              "reopened falls back to prompt-boundary checkpoint when suffix diverges after prompt");
+    }
+    std::filesystem::remove_all(std::filesystem::path(dir1), ec);
+    std::filesystem::remove_all(std::filesystem::path(dir1_b), ec);
+}
+
 }  // namespace
 #endif
 
@@ -15952,6 +16012,7 @@ int main() {
     disk_restore_failure_rereads_from_start();
     disk_ram_eviction_and_reopen();
     disk_env_vars_and_prefault();
+    disk_active_conversation_survives_unload();
     flush_to_disk_store_and_bound_batch_slot_cases();
     flush_to_disk_store_review_regressions();
 #endif

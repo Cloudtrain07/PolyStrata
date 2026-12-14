@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -5919,7 +5920,15 @@ private:
     void shutdown_disk_tier() {
 #if STRATA_POLY_HAVE_DISK_STORE
         if (disk_ && disk_->enabled()) {
-            // Persist any parked RAM slots before shutting down so conversations survive clean restart.
+            // Persist the active conversation (`cur_`) up to its full end or latest checkpoint (#705)
+            // before persisting parked RAM slots so single-session workflows survive clean model unload.
+            if (std::uncaught_exceptions() == 0 && !cur().seq.empty()) {
+                try {
+                    (void) flush_bound_to_disk_store_locked(cur().seq, cur().prompt, &cur());
+                } catch (...) {
+                    // Best-effort during teardown: never throw out of destructor.
+                }
+            }
             for (size_t i = 0; i < slots_.size(); ++i) {
                 if (i == cur_ || slots_[i].seq.empty()) continue;
                 spill_slot_to_disk_async(slots_[i], i);
