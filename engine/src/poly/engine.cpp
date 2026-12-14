@@ -3541,6 +3541,26 @@ void Engine::cover(int64_t end) {
     }
 }
 
+size_t Engine::kv_unmapped_bytes(int64_t rows) {
+    const auto size = [rows](const Kv& k) { return (size_t) ((rows + k.per - 1) / k.per) * k.bytes; };
+    size_t more = 0;
+    for (const Kv& k : kv_) {
+#ifdef STRATA_VMM_EQUAL_PIECES
+        // what vmm_map() maps: with equal pieces, whole pieces
+        const size_t piece = pool_on_ ? pg_
+                             : !vmm_equal_pieces()
+                                 ? grain_
+                                 : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, size(k),
+                                             (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
+        const size_t want = std::min(up_to(size(k), piece), k.reserved);
+#else
+        const size_t want = std::min(up_to(size(k), pool_on_ ? pg_ : grain_), k.reserved);
+#endif
+        if (want > k.mapped) more += want - k.mapped;   // trim_card_kv() leaves a piece it cuts through
+    }
+    return more;
+}
+
 void Engine::cover_rows(int64_t end) {
     if (opt_.basinkv_pool_mib != 0 && !in_step_ && !map_only_ && end > pos_ && bound_ >= 0) {
         // Paged BasinKV: prefill, solo decode and row loads promise their cold blocks before writing any.
@@ -3560,21 +3580,7 @@ void Engine::cover_rows(int64_t end) {
     if (opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident) return;
     const int64_t rows = kv_rows_for(end);
     const auto size = [rows](const Kv& k) { return (size_t) ((rows + k.per - 1) / k.per) * k.bytes; };
-    size_t more = 0;
-    for (const Kv& k : kv_) {
-#ifdef STRATA_VMM_EQUAL_PIECES
-        // what vmm_map() below maps: with equal pieces, whole pieces
-        const size_t piece = pool_on_ ? pg_
-                             : !vmm_equal_pieces()
-                                 ? grain_
-                                 : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, size(k),
-                                             (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
-        const size_t want = std::min(up_to(size(k), piece), k.reserved);
-#else
-        const size_t want = std::min(up_to(size(k), pool_on_ ? pg_ : grain_), k.reserved);
-#endif
-        if (want > k.mapped) more += want - k.mapped;   // trim_card_kv() leaves a piece it cuts through
-    }
+    const size_t more = kv_unmapped_bytes(rows);
     if (more > 0 && !ensure_vram_for_kv(more, /*allow_reclaim=*/true)) {
         char why[256];
         std::snprintf(why, sizeof why,
@@ -3714,6 +3720,40 @@ bool Engine::promote_kv() {
     ck(cudaDeviceSynchronize(), "promoting the attention cache");
     const int was_resident = opt_.kv_resident, was_cache = opt_.kv_block_cache;
     opt_.kv_resident = opt_.kv_block_cache = 0;
+    // A conversation's next read takes the prompt's buffers back (take_prompt()) once its cache is whole, and by then only
+    // the expert cache can make room for them.  Where the whole cache and those buffers cannot both fit with every expert
+    // out of VRAM, the cache stays cut and the read goes through the ring.  That is decided here, before the layout
+    // changes: the attempt below empties the expert cache, drops the recordings and clears the block cache before it finds
+    // out, and a cache that just fits leaves the read no VRAM for its buffers, with the cache whole and nothing to cut it
+    // again, so that every request after it fails as that one did.
+    if (pos_ > 0) {
+        const size_t grain = pool_on_ ? pg_ : grain_;
+        const size_t more = kv_unmapped_bytes(kv_rows_for(pos_));
+        // all that take_prompt() may map: a read with checkpoints in it asks for every row's buffers
+        const size_t all = prompt_lends_ ? up_to(prompt_bytes_, grain) : 0, have = prompt_lent_ ? 0 : prompt_map_.mapped;
+        const size_t bufs = (all > have ? all - have : 0) + (work_lent_ ? up_to(work_bytes_, grain) : 0);
+        const VramBudgetConfig cfg = vram_budget_config();
+        const VramBudgetSnapshot snap = query_vram_snapshot(more + bufs, /*force=*/true);
+        const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
+        // (ensure_vram_for_kv()'s floor; with a pool, its unmapped pieces count and the bound is the loosest)
+        const uint64_t floor = pool_on_ ? 0 : std::min<uint64_t>(dec.effective_margin_bytes, uint64_t(64) << 20);
+        uint64_t free_b = snap.cuda_free_bytes;
+        if (!cfg.ignore_dxgi_budget && snap.dxgi_valid)   // Windows: what the budget leaves (evaluate_vram_budget()'s usage)
+            free_b = std::min(free_b, vram_saturating_sub(snap.dxgi_budget_bytes,
+                                                          vram_saturating_sub(snap.dxgi_usage_bytes,
+                                                                              snap.pending_dxgi_reclaim_bytes)));
+        const uint64_t room = vram_saturating_add(vram_saturating_add(free_b, pool_on_ ? vpool_bytes() : 0),
+                                                  exp_ ? arena_.mapped : 0);
+        if (room < vram_saturating_add(vram_saturating_add(more, bufs), floor)) {
+            opt_.kv_resident = was_resident;
+            opt_.kv_block_cache = was_cache;
+            std::fprintf(stderr, "strata-poly: the whole attention cache (%zu MiB more) and the prompt's buffers (%zu MiB) do "
+                                 "not fit the %zu MiB that are free with the expert cache's %zu MiB; the attention cache "
+                                 "stays cut\n",
+                         more >> 20, bufs >> 20, (size_t) (free_b >> 20), arena_.mapped >> 20);
+            return false;
+        }
+    }
     kv_demoted_ = false;
     kv_promoting_ = true;
     try {

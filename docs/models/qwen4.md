@@ -529,7 +529,8 @@ matters most; use this where every selected block must be exact. The quality los
   tokens/s and 61.0 tokens/s. The gather's staging rows are VRAM the expert cache lends the read and gives back when it ends (CUDA, and HIP on a card with 32-lane warps; SYCL and wave64 cards keep the per-token gather).
 
 - The cut is made once, when a prompt ends: a long decode keeps the ring and cache it started with, and a conversation that
-  continues with a large new prompt maps the cache whole again first (a context that does not fit VRAM is the case above).
+  continues with a large new prompt maps the cache whole again first (a context that does not fit VRAM is the case above). If the
+  whole cache plus the prompt buffers would not fit in VRAM, it stays cut and reads on through the ring.
 - The pinned RAM rows are allocated for the whole `--max-context` at load.
 - The attention layers of the cut cache run in the CUDA graph only for steps of up to 32 rows.
 - One card: with a layer split over several cards the cut acts on the first card only.
