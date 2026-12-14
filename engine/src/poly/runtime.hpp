@@ -166,9 +166,19 @@ inline void ck(cudaError_t e, const char* what) {
     if (e == cudaSuccess) return;
     const char* err = cudaGetErrorString(e);
     cudaGetLastError();
-    const std::string msg = std::string(what) + ": " + (err ? err : "unknown error");
-    if (is_fatal_gpu_error_text(err)) throw FatalGpuError(msg);
-    throw std::runtime_error(msg);
+    if (is_fatal_gpu_error_text(err)) {
+        int dev = -1;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+            (void) cudaGetLastError();
+            dev = -1;
+        }
+#endif
+        const std::string tag =
+            dev >= 0 ? (std::string(what) + " (device " + std::to_string(dev) + ")") : std::string(what);
+        throw FatalGpuError(tag + ": " + (err ? err : "unknown error"));
+    }
+    throw std::runtime_error(std::string(what) + ": " + (err ? err : "unknown error"));
 }
 
 // 2D row copy avoiding cross-VMM-piece hipMemcpy2D (ROCm/clr#301, #554): 1D hipMemcpy succeeds across hipMemMap
