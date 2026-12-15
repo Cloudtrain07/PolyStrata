@@ -452,6 +452,45 @@ Qwen4::~Qwen4() {
     if (kv_stream_) cudaStreamDestroy(cs(kv_stream_));
 }
 
+PleTableStats Qwen4::ple_table_stats() const {
+    if (ple_reader_ && ple_reader_->is_open()) {
+        const auto s = ple_reader_->snapshot();
+        return {true, s.requests, s.cache_hits, s.reads, s.bytes, s.wait_us / 1000.0};
+    }
+    return Engine::ple_table_stats();
+}
+
+HostKvCacheStats Qwen4::host_kv_cache_stats() {
+    HostKvCacheStats out = Engine::host_kv_cache_stats();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (hk_scratch_.counters != nullptr) {
+        try {
+            struct RestoreDev {
+                int prev = -1;
+                bool active = false;
+                ~RestoreDev() {
+                    if (active && prev >= 0) (void) cudaSetDevice(prev);
+                }
+            } rd;
+            if (split_) {
+                if (cudaGetDevice(&rd.prev) == cudaSuccess) rd.active = true;
+                (void) cudaSetDevice(device_);
+            }
+            if (st_) cudaStreamSynchronize(cs(st_));
+            unsigned long long missed = 0, bypassed = 0, calls = 0;
+            q4_hk_totals(hk_scratch_, &missed, &bypassed, &calls);
+            out.active = true;
+            out.calls += calls;
+            out.missed += missed;
+            out.bypassed += bypassed;
+            out.selected_max = std::max(out.selected_max, qsa_sel_cap_ / 4);
+        } catch (...) {
+        }
+    }
+#endif
+    return out;
+}
+
 void Qwen4::check_draft_block() {
     if (blocks_[(size_t) n_layer_].gdn)
         throw std::runtime_error("the Qwen4 draft block is not a full-attention/QSA layer; --no-draft loads the model without it");
