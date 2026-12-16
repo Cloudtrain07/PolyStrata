@@ -1679,15 +1679,16 @@ struct Session {
                 if (lookup_aimd && look && aimd_win > most && tb_max_win > most && engine.can_burst_window()) {
                     const int64_t ctx_room = engine.max_context() - draft_pos;
                     const int64_t tok_room = std::max<int64_t>(most, (max_new - r.produced) + 1);
-                    const int burst_want = (int) std::min<int64_t>({(int64_t) aimd_win, ctx_room, tok_room, (int64_t) tb_max_win});
+                    const int burst_want = strata::poly::clamp_burst_want(
+                        most, aimd_win, engine.max_burst_window(), ctx_room, tok_room, (int64_t) tb_max_win);
                     if (burst_want > most) {
                         const int b_off_raw = repeats.propose(burst_want - 1, w + 1);
                         const int b_off = (grammar && grammar->active() && b_off_raw > 0)
                                               ? grammar->prune_drafts(w + 1, b_off_raw)
                                               : b_off_raw;
                         const int b_match = repeats.last_match();
-                        if (b_off >= most && b_match >= kCopyMatch) {
-                            const int bt = 1 + b_off;
+                        const int bt = std::min(1 + b_off, engine.max_burst_window());
+                        if (b_off >= most && bt > most && b_match >= kCopyMatch) {
                             w[0] = t;
                             prefetched_draft = false;
                             engine.clear_fused_draft();
@@ -1770,17 +1771,20 @@ struct Session {
                         eff_burst_win > most && tb_max_win > most && engine.can_burst_window()) {
                         const int64_t ctx_room = engine.max_context() - draft_pos;
                         const int64_t tok_room = std::max<int64_t>(most, (max_new - r.produced) + 1);
-                        const int burst_want = (int) std::min<int64_t>({(int64_t) eff_burst_win, (int64_t) (sam_k + 1), ctx_room, tok_room, (int64_t) tb_max_win});
+                        const int burst_want = strata::poly::clamp_burst_want(
+                            most, eff_burst_win, engine.max_burst_window(), ctx_room, tok_room,
+                            (int64_t) std::min<int>(sam_k + 1, tb_max_win));
                         // Quantize RO-verify burst size to tile-aligned buckets ({12, 15, 31, 63} on Metal wide-M RO,
                         // {12, 15} otherwise) so graph capture never thrashes across intermediate lengths.
                         const int allowed = grammar && grammar->active()
                                                 ? 1 + grammar->prune_drafts(sam_buf.data(), burst_want - 1)
                                                 : burst_want;
 #if defined(STRATA_GPU_METAL)
-                        const int bt = allowed >= 63 ? 63 : (allowed >= 31 ? 31 : (allowed >= 15 ? 15 : (allowed >= 12 ? 12 : 0)));
+                        const int raw_bt = allowed >= 63 ? 63 : (allowed >= 31 ? 31 : (allowed >= 15 ? 15 : (allowed >= 12 ? 12 : 0)));
 #else
-                        const int bt = allowed >= 15 ? 15 : (allowed >= 12 ? 12 : 0);
+                        const int raw_bt = allowed >= 15 ? 15 : (allowed >= 12 ? 12 : 0);
 #endif
+                        const int bt = std::min(raw_bt, engine.max_burst_window());
                         if (bt > most) {
                             w[0] = t;
                             std::copy(sam_buf.data(), sam_buf.data() + (bt - 1), w + 1);

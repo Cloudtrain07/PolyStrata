@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace strata::poly {
 
@@ -57,6 +58,17 @@ inline int burst_window_cap(int opt_window, int rows, bool all_cached, size_t re
         return std::max(opt_window, ro_lim);
     }
     return opt_window;
+}
+
+/// Clamp a candidate burst verification window against the engine's LIVE max_burst_window() and context/token room.
+/// Returns 0 when live burst capacity no longer exceeds the ordinary decode window `most`, so callers fall back
+/// to normal window/tree decode instead of throwing "burst_window: t out of range" (#719).
+inline int clamp_burst_want(int most, int aimd_win, int live_max_burst, int64_t ctx_room, int64_t tok_room,
+                            int64_t proposed_cap = std::numeric_limits<int64_t>::max()) noexcept {
+    if (most < 1 || aimd_win <= most || live_max_burst <= most) return 0;
+    const int64_t cap =
+        std::min<int64_t>({(int64_t) aimd_win, (int64_t) live_max_burst, proposed_cap, ctx_room, tok_room});
+    return cap > (int64_t) most ? (int) cap : 0;
 }
 
 class WideCap {
