@@ -189,6 +189,7 @@ from serve.server_parts.vision_shm import (
     read_sve1_single_header,
     shm_available,
     shm_enabled,
+    sweep_orphan_linux_shm,
     write_mixed_temporary,
 )
 from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file split)
@@ -7487,6 +7488,8 @@ class Vision:
         self.reader = words[2] if len(words) > 2 else None
         self.caps = set(words[3:])
         self.supports_shm = ("shm=1" in self.caps) and shm_enabled() and shm_available()
+        if self.supports_shm:
+            sweep_orphan_linux_shm()
 
     #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is
     #: judged: the pipe's end does not come, the process's end is what counts.
@@ -7578,6 +7581,71 @@ class Vision:
             self.spawn, self.fallback, self.on_cpu = self.gpu_spawn, self.cpu_spawn, False
             self.cpu_note = None
 
+    _SHM_ERR_MARKERS = (
+        "shm_open(",
+        "OpenFileMappingW(",
+        "MapViewOfFile(",
+        "fstat(",
+        "mmap(",
+        "embeddings shm",
+        "shared memory",
+    )
+
+    def _evict_dead_shm_locked(self, keys: list[str] | tuple[str, ...]) -> list[str]:
+        """Caller must hold self.lock. Evict any cached VisionShmEntry whose backing SHM
+        segment no longer exists (for example after an external /dev/shm unlink)."""
+        evicted: list[str] = []
+        for k in keys:
+            item = self.cache.get(k)
+            if item is None:
+                continue
+            obj = item[0]
+            if isinstance(obj, VisionShmEntry) and hasattr(obj, "is_alive") and not obj.is_alive():
+                self.cache.pop(k, None)
+                obj.mark_evicted()
+                evicted.append(getattr(obj, "name", k))
+        if evicted:
+            print(f"[strata] vision: evicted {len(evicted)} stale SHM cache "
+                  f"entr{'y' if len(evicted) == 1 else 'ies'} ({', '.join(evicted[:4])}); re-encoding",
+                  flush=True)
+        return evicted
+
+    def invalidate_shm(self, entries=(), err_text: str = "") -> list[str]:
+        """Evict dead or error-referenced VisionShmEntry cache entries (and dead _in_shm) so
+        subsequent requests re-encode instead of repeating ENOENT failures."""
+        err_lower = (err_text or "").lower()
+        is_shm_err = any(m.lower() in err_lower for m in self._SHM_ERR_MARKERS)
+        targets = list(entries or ())
+        target_names = {getattr(e, "name", "") for e in targets if getattr(e, "name", "")}
+        any_target_named = any(n in err_text for n in target_names)
+        evicted: list[str] = []
+        with self.lock:
+            for k, (obj, _toks) in list(self.cache.items()):
+                if not isinstance(obj, VisionShmEntry):
+                    continue
+                name = getattr(obj, "name", "")
+                named_in_err = bool(name and name in err_text)
+                alive = obj.is_alive() if hasattr(obj, "is_alive") else True
+                if (not alive) or named_in_err or (is_shm_err and name in target_names and not any_target_named):
+                    self.cache.pop(k, None)
+                    obj.mark_evicted()
+                    evicted.append(name or k)
+            in_shm = getattr(self, "_in_shm", None)
+            if in_shm is not None:
+                in_name = getattr(in_shm, "name", "")
+                in_alive = in_shm.is_alive() if hasattr(in_shm, "is_alive") else True
+                if (not in_alive) or (in_name and in_name in err_text):
+                    self._in_shm = None
+                    try:
+                        in_shm.close()
+                    except OSError:
+                        pass
+        if evicted:
+            print(f"[strata] vision: invalidated {len(evicted)} missing SHM cache "
+                  f"entr{'y' if len(evicted) == 1 else 'ies'} ({', '.join(evicted[:4])}) after engine error",
+                  flush=True)
+        return evicted
+
     def all_cached(self, sources: list) -> bool:
         """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader has to run."""
         try:
@@ -7589,6 +7657,7 @@ class Vision:
                 keys.append(hashlib.sha256(data).hexdigest()[:32])
             with self.lock:
                 self._ensure_dir()
+                self._evict_dead_shm_locked(keys)
                 return all(k in self.cache for k in keys)
         except (ValueError, OSError):
             return False                                # encode() says what is wrong with it
@@ -7610,6 +7679,7 @@ class Vision:
             return None
         with self.lock:
             self._ensure_dir()
+            self._evict_dead_shm_locked(keys)
             if not all(k in self.cache for k in keys):
                 return None
             out: list[tuple[Path | VisionShmEntry, int]] = []
@@ -7623,6 +7693,13 @@ class Vision:
 
     def restart(self):
         """Start the encoder again after an unload (or if it died); the cache of encoded images is kept."""
+        in_shm = getattr(self, "_in_shm", None)
+        self._in_shm = None
+        if in_shm is not None:
+            try:
+                in_shm.close()
+            except OSError:
+                pass
         if self.proc is not None:
             try:
                 self.proc.kill()
@@ -7925,6 +8002,7 @@ class Vision:
                 mc.move_to_end(key16)
                 return hit
             self._ensure_dir()
+            self._evict_dead_shm_locked((key32,))
             cached = self.cache.get(key32)
             if cached is not None:
                 return self._record_meta_locked(key16, cached[0], cached[1])
@@ -7955,6 +8033,7 @@ class Vision:
         When `held_shm` and `held_temps` are supplied, retains SHM / stages `.sve` under `self.lock`."""
         with self.lock:
             self._ensure_dir()
+            self._evict_dead_shm_locked((key32,))
             if key32 in self.cache:
                 self.cache[key32] = self.cache.pop(key32)
                 obj, toks = self.cache[key32]
@@ -7994,6 +8073,7 @@ class Vision:
             if self._ensure_dir() and self.alive():
                 self.restart()              # #5755: that reader's cwd is the removed folder, so the file written below is
                                             # invisible to it and every picture would fail until the server is restarted
+            self._evict_dead_shm_locked((key,))
             if key in self.cache:
                 self.cache[key] = self.cache.pop(key)                  # most recently used last
                 out_obj, tokens = self.cache[key]
@@ -8009,9 +8089,13 @@ class Vision:
                 raise ValueError("the picture reader is not running")
             if getattr(self, "supports_shm", False) and shm_enabled() and shm_available():
                 in_shm = getattr(self, "_in_shm", None)
-                if in_shm is None or in_shm.capacity < len(data):
+                in_shm_dead = (in_shm is not None and hasattr(in_shm, "is_alive") and not in_shm.is_alive())
+                if in_shm is None or in_shm.capacity < len(data) or in_shm_dead:
                     if in_shm is not None:
-                        in_shm.close()
+                        try:
+                            in_shm.close()
+                        except OSError:
+                            pass
                         self._in_shm = None
                     cap = max(len(data), 1 << 20)
                     cap = (cap + 65535) & ~65535
@@ -8038,6 +8122,24 @@ class Vision:
                     self.stopped = True
                     raise ValueError(str(e)) from None
                 if not line.startswith("OK"):
+                    if in_shm is not None:
+                        line_lower = line.lower()
+                        in_name = getattr(in_shm, "name", "")
+                        in_dead = hasattr(in_shm, "is_alive") and not in_shm.is_alive()
+                        in_err = (
+                            bool(in_name and in_name in line)
+                            or not line.startswith("ERR")
+                            or any(
+                                m in line_lower
+                                for m in ("shm_open", "openfilemappingw", "mapviewoffile", "in_shm", "input shm")
+                            )
+                        )
+                        if in_dead or in_err:
+                            self._in_shm = None
+                            try:
+                                in_shm.close()
+                            except OSError:
+                                pass
                     raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                         "the vision encoder stopped"))
                 parts = line.split()
@@ -8102,7 +8204,10 @@ class Vision:
         in_shm = getattr(self, "_in_shm", None)
         self._in_shm = None
         if in_shm is not None:
-            in_shm.close()
+            try:
+                in_shm.close()
+            except OSError:
+                pass
         proc, self.proc = self.proc, None
         if proc is None:
             self.stopped = True
@@ -13116,7 +13221,9 @@ class Service:
                             tmp = self.vision.dir / f"{k16}-req-{uuid.uuid4().hex[:12]}.sve"
                             try:
                                 write_mixed_temporary(tmp, [p])
-                            except BaseException:
+                            except BaseException as e:
+                                if isinstance(e, OSError) and hasattr(self.vision, "invalidate_shm"):
+                                    self.vision.invalidate_shm([p], err_text=str(e))
                                 try:
                                     tmp.unlink(missing_ok=True)
                                 except OSError:
@@ -13160,7 +13267,14 @@ class Service:
                 write_mixed_temporary(combined, [p for p, _ in encoded])
             else:
                 write_temporary(combined, [p for p, _ in encoded])
-        except BaseException:
+        except BaseException as e:
+            if (isinstance(e, OSError)
+                    and any(isinstance(p, VisionShmEntry) for p, _ in encoded)
+                    and hasattr(self.vision, "invalidate_shm")):
+                self.vision.invalidate_shm(
+                    [p for p, _ in encoded if isinstance(p, VisionShmEntry)],
+                    err_text=str(e),
+                )
             try:
                 combined.unlink(missing_ok=True)
             except OSError:
@@ -15750,6 +15864,11 @@ class Service:
                                 image_cache_miss = True
                             else:
                                 finish = "error"
+                                if self.vision is not None and hasattr(self.vision, "invalidate_shm"):
+                                    if isinstance(emb, VisionShmRef):
+                                        self.vision.invalidate_shm(emb.entries, err_text=str(e))
+                                    elif isinstance(emb, VisionMixedRef) and emb.shm_entries:
+                                        self.vision.invalidate_shm(emb.shm_entries, err_text=str(e))
                                 print(f"[strata] the engine reported an error: {e}", flush=True)
                                 raise
                         except GeneratorExit:               # the client went away: an engine that never acknowledges
@@ -19342,6 +19461,8 @@ def start_model(cfg: dict, tok, lazy: bool = False):
             print('[strata] images: on a layer split the expert cache cannot make room for the image encoder (the '
                   'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                   "encoder's GPU, or the first picture may not get it", flush=True)
+        if shm_enabled() and shm_available():
+            sweep_orphan_linux_shm()
         vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
                         env=vision_env(cfg, env), lazy=lazy)
     print("model unloaded; the first request loads it ..." if lazy else
