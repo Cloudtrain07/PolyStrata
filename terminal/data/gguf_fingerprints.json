@@ -799,6 +799,27 @@
    ]
   }
  },
+ "qwen3next/Q6_K": {
+  "engine": "strata-poly",
+  "archs": [
+   "qwen3next"
+  ],
+  "files": [
+   "Qwen3-Next-80B-A3B-Instruct-Q6_K-00001-of-00002.gguf",
+   "Qwen3-Next-80B-A3B-Instruct-Q6_K-00002-of-00002.gguf"
+  ],
+  "repo": "lmstudio-community/Qwen3-Next-80B-A3B-Instruct-GGUF",
+  "pins": {
+   "Qwen3-Next-80B-A3B-Instruct-Q6_K-00001-of-00002.gguf": [
+    39816541344,
+    "f9ce334d7a393c9e1be4070cb34b6b3c4d2ea425fcb53fad197437e3242e0cd2"
+   ],
+   "Qwen3-Next-80B-A3B-Instruct-Q6_K-00002-of-00002.gguf": [
+    25711922144,
+    "468cdc7af83eddf39864ef8687c9296a6394390cac49bcd2493da8d64c9dbdec"
+   ]
+  }
+ },
  "lfm25/UD-Q4_K_XL": {
   "engine": "strata-poly",
   "archs": [

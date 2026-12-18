@@ -150,6 +150,11 @@ FALLBACK_FAMILIES = {
                  "tag": "dsv4-", "engine": "poly", "vision": False, "experimental": True,
                  "models": {"UD-IQ2_XXS": {"about": "2-bit i-quant experts (Unsloth Dynamic), 3-bit and MXFP4 where "
                                                     "they write", "download_gb": 90.9, "ram_gb": 72, "arena_gb": 83.9}}},
+    "qwen3next": {"title": "Qwen3-Next 80B-A3B", "about": "Linux, one NVIDIA card (run on 16 GB), ~71 GB of RAM beside "
+                                                          "it; a 66 GB download, no images",
+                  "tag": "qwen3next-80b", "engine": "poly", "vision": False, "experimental": True,
+                  "models": {"Q6_K": {"about": "the whole model at 6 bits, in the two files of a split GGUF",
+                                      "download_gb": 65.53, "ram_gb": 71, "arena_gb": 63.4}}},
     "lfm25": {"title": "LFM2.5-24B-A2B", "about": "on the strata-poly engine: one NVIDIA card, Linux or Windows; a "
                                                    "15 GB file, ~20 GB of RAM beside an 8 GB card; four other sizes "
                                                    "too, no images",

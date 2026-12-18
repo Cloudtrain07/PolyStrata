@@ -154,6 +154,7 @@ HF_REVISIONS = {
     "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF": "5ad37d0645bfce69cab202c1077fad1243e25bed",            # 2026-12-08 (2026-12-07 MTP update; GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
     "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF": "e7d39139c8de44ba535ae9b10c56bfa34870f160",  # 2026-12-11 (GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
     "RadixArk/Qwen4-35B-A3B-Dflash2": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
+    "lmstudio-community/Qwen3-Next-80B-A3B-Instruct-GGUF": "2dd69eccf76af19553d07170e3b5eea4951e3de6",  # 2026-12-18 (the two Q6_K shards the qwen3next port runs on)
 }
 
 
@@ -874,6 +875,29 @@ FAMILIES = {
                             (49890588800, "65a113df6d4469f16db6882b6919e153c464c3c78c833f5e1b41a33803cdbd52"),
                             "DeepSeek-V4-Flash-0731-UD-IQ2_XXS-00003-of-00003.gguf":
                             (40964890464, "a69102ddfaf4a84426e11fdb66716654f4260dc3a1de3ade9fd50e006b8691d3")}},
+    # Qwen3-Next 80B-A3B-Instruct (llama.cpp's qwen3next) on strata-poly: 48 layers of 2,048 - 36 of them the gated
+    # delta net, 12 full attention with 16 query heads and 2 key-value heads of 256 - every layer routing 10 of 512
+    # experts of 512 plus a shared expert of the same width, and no draft block.  The routed experts are 96.8% of the
+    # file (63.4 GB of its 65.5 GB, from the two shards' tensor table), so they stay in the file and the card holds
+    # what it has room for; "arena_gb" is those bytes.  The numbers beside them come from runs of this file on an
+    # RTX 4080 SUPER 16 GB with 64 GB of RAM by the first port of this architecture (December 2026):
+    # "vram_beside_gb" with the expert cache capped to nothing, the same at a 4K and a 32K context, and "row_bytes"
+    # from 2K against 30K tokens (the runs spread 29,000 to 35,000); capping the RAM-resident experts was tried
+    # there and taken out again, 27 tokens/s at a 16 GiB cap against 105 uncapped, the medians of five runs each
+    # with the two settings taken in turn.  This port's acceptance run re-measures them; nothing was checked on
+    # another PC.
+    "qwen3next": {"title": "Qwen3-Next 80B-A3B", "by": "Qwen; quantized by lmstudio-community",
+                  "about": "Linux, one NVIDIA card (run on 16 GB), ~71 GB of RAM beside it; a 66 GB download, no images",
+                  "engine": "poly", "tag": "qwen3next-80b", "name": "qwen3-next-80b-a3b",
+                  "hf": hf("lmstudio-community/Qwen3-Next-80B-A3B-Instruct-GGUF"),
+                  "file": "Qwen3-Next-80B-A3B-Instruct-{q}-0000{i}-of-00002.gguf", "shards": 2,
+                  "experimental": True, "vision": False, "row_bytes": 32000,
+                  "models": {"Q6_K": {"about": "the whole model at 6 bits, in the two files of a split GGUF",
+                                      "download_gb": 65.53, "ram_gb": 71, "arena_gb": 63.4, "vram_beside_gb": 3.0}},
+                  "sha256": {"Qwen3-Next-80B-A3B-Instruct-Q6_K-00001-of-00002.gguf":
+                             (39816541344, "f9ce334d7a393c9e1be4070cb34b6b3c4d2ea425fcb53fad197437e3242e0cd2"),
+                             "Qwen3-Next-80B-A3B-Instruct-Q6_K-00002-of-00002.gguf":
+                             (25711922144, "468cdc7af83eddf39864ef8687c9296a6394390cac49bcd2493da8d64c9dbdec")}},
     # The models strata-poly also runs, each from one GGUF (docs/BACKENDS.md): "engine": "poly" gives them
     # poly_setup's steps.  "models": the family's own sizes, as MODELS has them for the others: Unsloth calls a
     # quantization the same for every model, so two families' sizes share a name.  A size's "arena_gb" (its routed
@@ -4715,7 +4739,7 @@ def sha256_matches(s: Path, size: int, sha: str) -> bool:
 # code by; the families not listed are qwen35moe
 POLY_GGUF_ARCHS = {"glm": ("glm5-next", "glm5next"), "deepseek": ("deepseek4",), "lfm25": ("lfm2moe",),
                    "gemma4": ("gemma4",), "flint": ("flint",), "kolibri": ("kolibri1",), "clover": ("clover_moe",),
-                   "inkling": ("inkling2_loop", "inkling2")}
+                   "inkling": ("inkling2_loop", "inkling2"), "qwen3next": ("qwen3next",)}
 
 
 def gguf_arch(s: Path) -> str:
@@ -11498,7 +11522,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         warn(f"{title} on AMD cards on Windows: EXPERIMENTAL.  Setup compiles the HIP engine here (AMD's ROCm "
              "wheels), which has run Tiel Coder on an RX 9070 XT and Qwen3.6, Ornith, Tiel Coder and Gemma 4 on an "
              "RX 5700 XT, and nothing else yet; the log says where it stops if it does")
-    elif hip and family in ("glm", "deepseek", "flint", "kolibri", "clover"):   # the engine runs on AMD, these not yet
+    elif hip and family in ("glm", "deepseek", "flint", "kolibri", "clover", "qwen3next"):   # the engine runs on AMD, these not yet
         warn(f"{title} on the AMD card has not been tried: the engine runs there, this model was not")
     if cuda_tk == 12:
         warn(f"{title}'s engine with CUDA 12 is compiled here (the ready-made one is CUDA 13)" +
