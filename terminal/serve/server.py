@@ -6553,50 +6553,12 @@ class Vision:
                 return self.cache[key]
             if self.proc is None or self.proc.stdin is None:           # an elastic encoder not started yet, or one that was unloaded
                 raise ValueError("the picture reader is not running")
+            out_obj: Path | VisionShmEntry | None = None
             if getattr(self, "supports_shm", False) and shm_enabled() and shm_available():
-                in_shm = getattr(self, "_in_shm", None)
-                if in_shm is None or in_shm.capacity < len(data):
-                    if in_shm is not None:
-                        in_shm.close()
-                        self._in_shm = None
-                    cap = max(len(data), 1 << 20)
-                    cap = (cap + 65535) & ~65535
-                    in_name = next_shm_name("sv_in")
-                    self.proc.stdin.write(f"INSHM {in_name} {cap}\n")
-                    self.proc.stdin.flush()
-                    try:
-                        in_line = self._readline(VISION_ENCODE_S, "the image could not be staged").strip()
-                    except RuntimeError as e:
-                        self.stopped = True
-                        raise ValueError(str(e)) from None
-                    if not in_line.startswith("OK"):
-                        raise ValueError("the image could not be staged: " + (in_line[4:] if in_line.startswith("ERR") else
-                                                                              "the vision encoder stopped"))
-                    in_shm = VisionShmIn(in_name, cap)
-                    self._in_shm = in_shm
-                in_shm.write(data)
-                out_name = next_shm_name("sv")
-                self.proc.stdin.write(f"ENCS shm:{in_shm.name}:{len(data)} shm:{out_name}\n")
-                self.proc.stdin.flush()
-                try:
-                    line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
-                except RuntimeError as e:
-                    self.stopped = True
-                    raise ValueError(str(e)) from None
-                if not line.startswith("OK"):
-                    raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
-                                                                        "the vision encoder stopped"))
-                parts = line.split()
-                tokens = int(parts[1])
-                nbytes = int(parts[5])
-                entry = VisionShmEntry(out_name, nbytes, key[:16], tokens)
-                try:
-                    self.proc.stdin.write(f"REL {out_name}\n")
-                    self.proc.stdin.flush()
-                except (OSError, ValueError):
-                    pass
-                out_obj: Path | VisionShmEntry = entry
-            else:
+                got = self._encode_shm(data, key)          # None: /dev/shm is full, the file below instead
+                if got is not None:
+                    out_obj, tokens = got
+            if out_obj is None:
                 img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
                 img.write_bytes(data)
                 try:
@@ -6629,6 +6591,64 @@ class Vision:
                     else:
                         evicted_obj.unlink(missing_ok=True)
             return self.cache[key]
+
+    def _encode_shm(self, data: bytes, key: str) -> tuple[VisionShmEntry, int] | None:
+        """encode() through shared memory (ENCS).  None when /dev/shm has no room (Docker gives a container 64 MB):
+        the reader then said so instead of dying of SIGBUS, shared memory stays off for this reader and the caller
+        encodes the picture through a file."""
+        in_shm = getattr(self, "_in_shm", None)
+        if in_shm is None or in_shm.capacity < len(data):
+            if in_shm is not None:
+                in_shm.close()
+                self._in_shm = None
+            cap = max(len(data), 1 << 20)
+            cap = (cap + 65535) & ~65535
+            in_name = next_shm_name("sv_in")
+            self.proc.stdin.write(f"INSHM {in_name} {cap}\n")
+            self.proc.stdin.flush()
+            try:
+                in_line = self._readline(VISION_ENCODE_S, "the image could not be staged").strip()
+            except RuntimeError as e:
+                self.stopped = True
+                raise ValueError(str(e)) from None
+            if in_line.startswith("ERR") and "/dev/shm" in in_line:
+                return self._shm_full(in_line)
+            if not in_line.startswith("OK"):
+                raise ValueError("the image could not be staged: " + (in_line[4:] if in_line.startswith("ERR") else
+                                                                      "the vision encoder stopped"))
+            in_shm = VisionShmIn(in_name, cap)
+            self._in_shm = in_shm
+        in_shm.write(data)
+        out_name = next_shm_name("sv")
+        self.proc.stdin.write(f"ENCS shm:{in_shm.name}:{len(data)} shm:{out_name}\n")
+        self.proc.stdin.flush()
+        try:
+            line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
+        except RuntimeError as e:
+            self.stopped = True
+            raise ValueError(str(e)) from None
+        if line.startswith("ERR") and "/dev/shm" in line:
+            return self._shm_full(line)
+        if not line.startswith("OK"):
+            raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                "the vision encoder stopped"))
+        parts = line.split()
+        tokens = int(parts[1])
+        nbytes = int(parts[5])
+        entry = VisionShmEntry(out_name, nbytes, key[:16], tokens)
+        try:
+            self.proc.stdin.write(f"REL {out_name}\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            pass
+        return entry, tokens
+
+    def _shm_full(self, line: str) -> None:
+        """The reader found /dev/shm full: shared memory off until it starts again, one line in the log."""
+        self.supports_shm = False
+        print(f"[strata] images: {line[4:]}; the pictures go through files from now on (a container needs a larger "
+              "/dev/shm for shared memory, for example docker run --shm-size=1g)", flush=True)
+        return None
 
     def warn_if_over_limit(self, tokens: int) -> None:
         """I7: one picture that became more than 4 times the limit is logged with the numbers, so the next report has them (the reader's own
