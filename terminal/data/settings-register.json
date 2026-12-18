@@ -58608,6 +58608,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_GEMV_ROWSP",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/basic.cpp",
+     "line": 79,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:547"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL: =0 the BF16/F32 products of 2 to 8 tokens without the kernel that takes 1 or 2 outputs and all the tokens a work-group (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_GEMV_SG",
    "backends": [
     "sycl"
@@ -59586,6 +59616,36 @@
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "strata-poly on SYCL, Qwen4: columns a sub-group of a prompt's delta-net recurrence (4; 2 or 8; 0 = one, the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_Q4_GDN_RS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/qwen4_gdn.cpp",
+     "line": 672,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:536"
+   ],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: =0 the four-column prompt delta-net recurrence sums each column with warp_sum() (the same bits)",
    "retire_after": "",
    "retired_in": ""
   },

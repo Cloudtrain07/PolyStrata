@@ -492,7 +492,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (257)
+## Switches that go back to earlier behaviour (259)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -722,6 +722,7 @@ version made it the default.
 | `STRATA_SYCL_GDN_CHUNK` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_GDN_PREFILL_REG_QK` | on / off | Intel Arc | v0.2.16 | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_GEMV_PICK` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
+| `STRATA_SYCL_GEMV_ROWSP` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_GEMV_SG` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_GRAPHS` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_IQ4_LOOKUP` | number | Intel Arc | v0.2.16 | - |
@@ -739,6 +740,7 @@ version made it the default.
 | `STRATA_SYCL_Q4_ATTN_VAHEAD` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_Q4_DEFER_GR` | on / off | NVIDIA and AMD | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_Q4_GDN_COLS` | number | Intel Arc | - | [INTEL.md](INTEL.md) |
+| `STRATA_SYCL_Q4_GDN_RS` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_Q4_GR_NO_XN` | on / off | NVIDIA and AMD | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_Q4_IDX_BATCH` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_Q4_SPLIT_VIEW` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |

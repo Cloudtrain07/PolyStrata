@@ -472,16 +472,25 @@ speed followed how much of the table the page cache kept: on the B390 the same 4
 tokens/s mapped and at 1,120 to 1,175 read directly, with the same logits. `--ple-mmap` or `STRATA_PLE_DIRECT=0` maps
 it.
 
-**Speed.** Arc B390 (Core Ultra X7 358H, 64 GB), Linux, 2026-12-11: `tools/bench/bench_vs_llama.py` with 3 rounds of
-the 4K and 32K cells, 256 tokens out at temperature 0 and 0.7, `--lookup 0`, with the draft block
-(the default) and with `--no-draft`. Medians of 12 answers at 4K and 6 at 32K, with the lowest and highest:
+**Speed.** Arc B390 (Core Ultra X7 358H, 64 GB), Linux, 2026-12-18, UD-Q4_K_XL: `tools/bench/bench_vs_llama.py`
+with 4 rounds of the 4K and 32K cells (two server runs of 2 rounds, between runs of other builds), 256 tokens out
+at temperature 0 and 0.7, with the draft block (the default), with `--no-draft` and with the DFlash2 drafter.
+Medians of 16 answers at 4K and 8 at 32K, with the lowest and highest:
 
 | Setting | Prompt | Prompt tokens/s | First token | Answer tokens/s |
 | --- | --- | --- | --- | --- |
-| Default | 4K | 1,005 (985 to 1,011) | 4.05 s | 37.0 (35.2 to 41.6) |
-| Default | 32K | 804 (785 to 822) | 39.9 s | 36.5 (35.2 to 39.7) |
-| `--no-draft` | 4K | 1,012 (1,007 to 1,015) | 4.02 s | 28.0 (27.8 to 28.3) |
-| `--no-draft` | 32K | 814 (798 to 826) | 39.4 s | 27.4 (27.3 to 27.4) |
+| Default | 4K | 1,103 (1,096 to 1,107) | 3.68 s | 38.0 (35.0 to 41.2) |
+| Default | 32K | 877 (830 to 895) | 36.6 s | 37.4 (36.8 to 37.9) |
+| `--no-draft` | 4K | 1,110 (1,105 to 1,118) | 3.66 s | 28.2 (23.0 to 28.8) |
+| `--no-draft` | 32K | 883 (861 to 901) | 36.4 s | 27.3 (26.7 to 27.6) |
+| `--draft-model Qwen4-35B-A3B-Dflash2` | 4K | 1,094 (841 to 1,099) | 3.72 s | 40.8 (30.7 to 46.3) |
+| `--draft-model Qwen4-35B-A3B-Dflash2` | 32K | 881 (862 to 900) | 36.4 s | 37.8 (33.9 to 39.3) |
+
+Measured earlier, on 2026-12-11 (the build of that day, 3 rounds, `--lookup 0`, medians of 12 answers at 4K and 6
+at 32K), with two opt-ins and against llama.cpp:
+
+| Setting | Prompt | Prompt tokens/s | First token | Answer tokens/s |
+| --- | --- | --- | --- | --- |
 | `--no-draft STRATA_SYCL_Q4_GDN_CHUNK=1 STRATA_SYCL_Q4_PATTN=1` | 4K | 1,233 (1,226 to 1,242) | 3.30 s | 28.0 (27.8 to 28.2) |
 | `--no-draft STRATA_SYCL_Q4_GDN_CHUNK=1 STRATA_SYCL_Q4_PATTN=1` | 32K | 1,017 (931 to 1,039) | 31.5 s | 27.4 (26.2 to 27.5) |
 | llama.cpp b12887, SYCL FP16, same day, 1 round | 4K | 654 | 6.22 s | 25.6 |
@@ -533,6 +542,7 @@ the bits.
 | Switch | Default | Effect |
 | --- | --- | --- |
 | `STRATA_SYCL_Q4_GDN_COLS` | 4 | Columns a sub-group of a prompt's delta-net recurrence (2, 4 or 8); `0` one column |
+| `STRATA_SYCL_Q4_GDN_RS` | On | `=0`: the four-column delta-net recurrence sums each column on its own, not four at once |
 | `STRATA_SYCL_Q4_ATTN_VAHEAD` | On | `=0`: a prompt's QSA attention loads each value as it adds it, not 8 ahead |
 | `STRATA_SYCL_Q4_DEFER_GR` | On | `=0`: a prompt layer writes its residual at once, not in the next layer's read |
 | `STRATA_SYCL_Q4_GR_NO_XN` | On | `=0`: a prompt's HC norm writes its normalized rows, not only their scale |
@@ -543,6 +553,7 @@ the bits.
 | `STRATA_SYCL_Q4_SPLIT_VIEW` | On | `=0`: a prompt's delta-net layers copy the two parts of their projection apart before reading them |
 | `STRATA_SYCL_Q4_IDX_BATCH` | On | `=0`: a prompt's QSA indexer scores one token and block at a time, not 8 tokens at once |
 | `STRATA_SYCL_GEMV_PICK` | On | `=0`: the BF16 and F32 products of several tokens on the work-group kernel, and of one token with fewer than 256 outputs too |
+| `STRATA_SYCL_GEMV_ROWSP` | On | `=0`: the BF16 and F32 products of 2 to 8 tokens without the kernel that takes 1 or 2 outputs and all of the tokens a work-group |
 | `STRATA_SYCL_MMVQ_SPLIT` | On | `=0`: a guess window's dense products keep all of its tokens in one work-group |
 | `STRATA_SYCL_DF2_ATTN_PAIR` | On | `=0`: the DFlash2 drafter's attention loads its keys once for each group of 4 heads, not once for 8 |
 | `STRATA_POLY_DF2_BATCH_TC` | On | `=0`: the DFlash2 drafter's products for a prompt on the vector units, not the XMX engines (other guesses, the same text) |
