@@ -493,6 +493,28 @@ At temperature 0 the answers were the same tokens with and without the draft blo
 probabilities of every token (256 tokens out of a 4K prompt in UD-Q4_K_XL, UD-IQ4_XS and UD-Q2_K_XL, and of a 32K
 prompt in UD-Q4_K_XL).
 
+**Fastest: all the opt-ins.** The same machine and script on 2026-12-18, UD-Q4_K_XL, with
+`STRATA_SYCL_Q4_IDX_XMX=1 STRATA_SYCL_Q4_DEC_TILE=1 STRATA_SYCL_Q4_PATTN=1 STRATA_SYCL_Q4_GDN_CHUNK=1 STRATA_SYCL_MOE_HALF=1`,
+on a build that also has the prompt and decode kernels of
+[#847](https://github.com/simplexai-labs/PolyStrata/pull/847). 4 rounds of the 4K and 32K cells (two server runs of 2
+rounds, between runs of other builds), 256 tokens out at temperature 0 and 0.7. Medians of 16 answers at 4K and 8 at
+32K, with the lowest and highest:
+
+| Setting | Prompt | Prompt tokens/s | First token | Answer tokens/s |
+| --- | --- | --- | --- | --- |
+| Default draft block | 4K | 1,309 (1,298 to 1,316) | 3.10 s | 39.1 (37.1 to 40.5) |
+| Default draft block | 32K | 1,202 (1,119 to 1,232) | 26.7 s | 37.6 (35.4 to 38.1) |
+| `--no-draft` | 4K | 1,319 (1,313 to 1,328) | 3.08 s | 28.4 (28.0 to 29.0) |
+| `--no-draft` | 32K | 1,209 (1,175 to 1,244) | 26.5 s | 27.3 (26.7 to 28.0) |
+| `--draft-model Qwen4-35B-A3B-Dflash2` | 4K | 1,298 (1,290 to 1,303) | 3.13 s | 41.6 (29.3 to 45.0) |
+| `--draft-model Qwen4-35B-A3B-Dflash2` | 32K | 1,210 (1,128 to 1,240) | 26.5 s | 39.4 (37.4 to 40.7) |
+
+In the same runs, main without switches read the 4K prompt at 1,039 tokens/s and the 32K prompt at 834 (`--no-draft`),
+and answered at the same speeds within their spread. The opt-ins change the bits. Against llama.cpp's logits on the
+CPU (4K and 32K, 512 tokens), the most likely token agreed in 484 to 497 of 512 with `STRATA_SYCL_Q4_IDX_XMX=1`,
+`STRATA_SYCL_Q4_DEC_TILE=1` or both, and in 491 and 493 without. `STRATA_SYCL_Q4_GDN_CHUNK=1 STRATA_SYCL_Q4_PATTN=1`
+is in the accuracy table below; `STRATA_SYCL_MOE_HALF=1` was not measured against llama.cpp.
+
 **With the DFlash2 drafter.** The same machine and script on 2026-12-15, UD-Q4_K_XL, 4 rounds for each setting (two
 server runs of 2 rounds, each running the draft block, then `--no-draft`, then DFlash2). Medians of 8 answers at 4K and 4 at 32K, with the lowest and
 highest. "Guesses kept" counts every answer of the row together.
@@ -527,7 +549,7 @@ error.
 
 With every default switch below at `=0`, the 4,096-token test with UD-Q4_K_XL gave the same logits bytes as the default.
 
-**Switches.** The default ones give the same logits bits with `=0` as without, for checking. The two opt-ins change
+**Switches.** The default ones give the same logits bits with `=0` as without, for checking. The opt-ins change
 the bits.
 
 | Switch | Default | Effect |
@@ -549,6 +571,8 @@ the bits.
 | `STRATA_SYCL_Q4_GDN_CHUNK` | Off | `=1`: a prompt's delta-net layers in chunks |
 | `STRATA_SYCL_Q4_PATTN` | Off | `=1`: a prompt's QSA attention on FP16 XMX products |
 | `STRATA_SYCL_MOE_HALF` | Off | `=1`: the experts' down products write halves |
+| `STRATA_SYCL_Q4_IDX_XMX` | Off | `=1`: a prompt's QSA indexer scores on FP16 XMX products of hi and lo halves |
+| `STRATA_SYCL_Q4_DEC_TILE` | Off | `=1`: the QSA attention of up to 16 decode rows on FP16 XMX products, a row a work-group (guesses keep the text of no guesses) |
 
 **Not run.** The speed of the other Qwen4 files, DFlash2 with the other Qwen4 files, other Intel GPUs, Windows, and
 oneAPI 2026.1.

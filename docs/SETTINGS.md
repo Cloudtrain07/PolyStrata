@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (474)
+## Switches you can turn on (476)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -465,7 +465,9 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SYCL_BMG_EXPERT_WINDOW` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_GEMM_STAGE` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_MOE_HALF` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_SYCL_Q4_DEC_TILE` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_Q4_GDN_CHUNK` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_SYCL_Q4_IDX_XMX` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_Q4_PATTN` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_TAIL_RENORM` | on / off | NVIDIA and AMD | [BACKENDS.md](BACKENDS.md) |
 | `STRATA_TEST_BELL_SLEEP_US` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
