@@ -625,6 +625,7 @@ key, MCP and program keys are not editable there.
 | `sampling` | the model card | Defaults for requests that leave sampling fields out, for example `{"temperature": 1.0, "top_p": 0.95, "top_k": 20}`. |
 | `aliases` | none | Extra model names listed in `/v1/models`, like llama-server's `--alias`. Any other name is still served. |
 | `fit_max_tokens` | `true` | A request whose `max_tokens` runs past the context gets it shortened to the room left. `false` (or `--no-fit-max-tokens`) returns 400 instead, as 0.1.45-poly.10 and earlier did by default. A prompt that leaves less than 1,024 tokens (a quarter of a context under about 4K) is always refused. |
+| `min_answer_tokens` | `0` | Optional answer headroom in tokens (`--min-answer-tokens N`). When `> 0`, requests that omit `max_tokens` or have an overshooting `max_tokens` shortened by `fit_max_tokens` return 400 if fewer than `N` tokens remain (so IDE clients can compact before the hard limit); explicit `max_tokens` values that already fit are still allowed. `0` keeps the built-in 1,024-token floor (or 1/4 of a small context). |
 | `engine_silence_s` | `300` | Ends the engine after this many seconds without a line during a request (`0` = wait forever). While a prompt is read, each chunk may take three times the previous one's time. |
 | `parallel` | `1` | Up to N requests decoded together in batch slots ([BATCHING.md](BATCHING.md)). |
 | `api_monitor` | off | Records requests for `/api-monitor`. |
