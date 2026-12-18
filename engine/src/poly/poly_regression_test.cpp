@@ -320,7 +320,8 @@ void write_synthetic_inkling2(const fs::path& model_path, bool mixed_odd_quant =
     m.write(model_path);
 }
 
-void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k = 16) {
+void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k = 16,
+                                 bool omit_vocab_meta = false, bool pad_4d = false) {
     constexpr uint32_t kLayers = 2, kEmbd = 256, kVocab = 64, kHc = 4, kHcLr = 64, kHcDim = kHc * kEmbd;
     constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 64, kFfSh = 64;
     constexpr uint32_t kHead = 16, kKv = 2, kDim = 256, kRot = 64;
@@ -332,7 +333,7 @@ void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k 
     m.add_str("general.architecture", "qwen4exp");
     m.add_u32("qwen4exp.block_count", kLayers);
     m.add_u32("qwen4exp.embedding_length", kEmbd);
-    m.add_u32("qwen4exp.vocab_size", kVocab);
+    if (!omit_vocab_meta) m.add_u32("qwen4exp.vocab_size", kVocab);
     m.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
     m.add_u32("qwen4exp.expert_count", kExp);
     m.add_u32("qwen4exp.expert_used_count", kUsed);
@@ -404,7 +405,7 @@ void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k 
         m.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {kEmbd, 2 * kFfExp, kExp}, ++seed);
         m.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFfExp, kEmbd, kExp}, ++seed);
     }
-    m.write(model_path);
+    m.write(model_path, pad_4d);
 }
 
 // Synthetic Qwen4 with s_dim == 128 and merged attn_qkv_gate + ssm_beta_alpha to exercise q4_gdn_decode_fused(_seqs),
@@ -5927,6 +5928,115 @@ int main() {
                        "poly: grow_cache() lazily starts swaps after full eviction (cached_ == 0) into partial cache");
             }
         }
+    }
+
+    // 22. #841: normalize trailing singleton dimensions (e.g. [cols, rows, 1, 1] -> [cols, rows]) emitted by recent
+    //     llama.cpp llama-quantize builds across Inkling-2-Mini, Qwen4 (incl. omitted vocab_size), and --ple-gguf.
+    {
+        using strata::TensorInfo;
+        auto check_norm = [](std::vector<uint64_t> in, const std::vector<uint64_t>& want) {
+            TensorInfo t;
+            t.name = "t";
+            t.shape = std::move(in);
+            return normalize_tensor_shape(t).shape == want;
+        };
+        expect(check_norm({256}, {256}) && check_norm({256, 1, 1, 1}, {256}) &&
+                   check_norm({256, 64, 1, 1}, {256, 64}) && check_norm({256, 512, 8, 1}, {256, 512, 8}) &&
+                   check_norm({1, 1, 1, 1}, {1}) && check_norm({256, 0, 1, 1}, {256, 0}),
+               "#841: normalize_tensor_shape trims trailing singleton dimensions without collapsing 1D or zero dims");
+
+        const fs::path ink_2d = tmp.path / "ink_2d_841.gguf";
+        const fs::path ink_4d = tmp.path / "ink_4d_841.gguf";
+        write_synthetic_inkling2_nonzero_iq3s(ink_2d, false);
+        write_synthetic_inkling2_nonzero_iq3s(ink_4d, true);
+
+        const fs::path q4_novocab_2d = tmp.path / "qwen4_novocab_2d_841.gguf";
+        const fs::path q4_novocab_4d = tmp.path / "qwen4_novocab_4d_841.gguf";
+        write_synthetic_qwen4_nvfp4(q4_novocab_2d, 16, true, false);
+        write_synthetic_qwen4_nvfp4(q4_novocab_4d, 16, true, true);
+
+        bool ink_4d_ok = false;
+        bool q4_4d_ok = false;
+        bool ple_4d_ok = false;
+        try {
+            strata::GgufFile raw_ink(ink_4d.string());
+            Shards sh_ink(ink_4d.string());
+            const TensorInfo* te_raw = raw_ink.find("token_embd.weight");
+            const TensorInfo* te_sh1 = sh_ink.find("token_embd.weight");
+            const TensorInfo* te_sh2 = sh_ink.find("token_embd.weight");
+            bool shapes_ok = te_raw && te_raw->shape.size() == 4 && te_sh1 && te_sh1 == te_sh2 &&
+                             te_sh1->shape == std::vector<uint64_t>({256, 64});
+            if (shapes_ok) {
+                auto run_model = [&](const fs::path& p) {
+                    Options o;
+                    o.model = p.string();
+                    o.max_context = 64;
+                    o.prompt_batch = 64;
+                    o.graphs = false;
+                    o.draft = false;
+                    o.threads = 2;
+                    o.kv_format = default_kv;
+                    auto eng = Engine::open(o);
+                    const int32_t tok = 5;
+                    eng->eval(&tok, 1, true);
+                    const float* lg = eng->logits();
+                    return std::vector<float>(lg, lg + eng->n_vocab());
+                };
+                const std::vector<float> lg_2d = run_model(ink_2d);
+                const std::vector<float> lg_4d = run_model(ink_4d);
+                ink_4d_ok = !lg_2d.empty() && lg_2d == lg_4d && cudaGetLastError() == cudaSuccess;
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #841 inkling2 4D test threw: %s\n", e.what());
+        }
+        expect(ink_4d_ok, "#841: 4D-padded Inkling-2 GGUF loads and matches 2D logits bit-exact");
+
+        try {
+            strata::GgufFile raw_q4(q4_novocab_4d.string());
+            Shards sh_q4(q4_novocab_4d.string());
+            const TensorInfo* te_raw = raw_q4.find("token_embd.weight");
+            const TensorInfo* te_sh = sh_q4.find("token_embd.weight");
+            if (te_raw && te_raw->shape.size() == 4 && te_sh && te_sh->shape == std::vector<uint64_t>({256, 64})) {
+                auto run_q4 = [&](const fs::path& p) {
+                    Options o;
+                    o.model = p.string();
+                    o.max_context = 64;
+                    o.prompt_batch = 32;
+                    o.graphs = false;
+                    o.draft = false;
+                    o.kv_grow = false;
+                    o.kv_format = KvFmt::kFp16;
+                    auto eng = Engine::open(o);
+                    const int32_t tok = 7;
+                    eng->eval(&tok, 1, true);
+                    const float* lg = eng->logits();
+                    return std::vector<float>(lg, lg + eng->n_vocab());
+                };
+                const std::vector<float> lg_2d = run_q4(q4_novocab_2d);
+                const std::vector<float> lg_4d = run_q4(q4_novocab_4d);
+                q4_4d_ok = !lg_2d.empty() && lg_2d == lg_4d && cudaGetLastError() == cudaSuccess;
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #841 qwen4 4D no-vocab test threw: %s\n", e.what());
+        }
+        expect(q4_4d_ok, "#841: 4D-padded Qwen4 GGUF without vocab_size loads and matches 2D logits bit-exact");
+
+        try {
+            const fs::path ple_4d_path = tmp.path / "ple_4d_841.gguf";
+            GgufBuilder pg;
+            pg.add_f32_tensor("per_layer_token_embd.weight", {256, 16}, 0.25f);
+            pg.write(ple_4d_path, true);
+            strata::GgufFile ple_gg(ple_4d_path.string());
+            const TensorInfo* raw_pt = ple_gg.find("per_layer_token_embd.weight");
+            if (raw_pt && raw_pt->shape.size() == 4) {
+                const TensorInfo norm_pt = normalize_tensor_shape(*raw_pt);
+                ple_4d_ok = norm_pt.shape == std::vector<uint64_t>({256, 16}) &&
+                            Shards::tensor_payload(ple_gg, norm_pt) == size_t(256) * 16 * sizeof(float);
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #841 external PLE 4D test threw: %s\n", e.what());
+        }
+        expect(ple_4d_ok, "#841: normalize_tensor_shape trims 4D external PLE tensor and preserves payload size");
     }
 
     std::printf("%d checks, %d failed\n", checks, failed);

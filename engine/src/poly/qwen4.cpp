@@ -505,12 +505,16 @@ void Qwen4::load_geometry() {
         // 150M-row table instead of paging a full map.  A reader that cannot open the file falls back to the map.
         // With --ple-gguf PATH (opt-in), per_layer_token_embd.weight is taken from that GGUF instead of gg_.
         const TensorInfo* pt = nullptr;
+        TensorInfo pt_ple{};
         const uint8_t* table_bytes = nullptr;
         size_t payload = 0;
         if (!opt_.ple_gguf.empty()) {
             ple_gg_ = std::make_unique<strata::GgufFile>(opt_.ple_gguf);
             ple_gg_bytes_ = (size_t) ple_gg_->file_size();
-            pt = ple_gg_->find("per_layer_token_embd.weight");
+            if (const TensorInfo* raw_pt = ple_gg_->find("per_layer_token_embd.weight")) {
+                pt_ple = normalize_tensor_shape(*raw_pt);
+                pt = &pt_ple;
+            }
             need(pt != nullptr && pt->shape.size() == 2 && (int) pt->shape[0] == ple_head_dim_,
                  "missing or bad per_layer_token_embd.weight in --ple-gguf");
             table_bytes = ple_gg_->tensor_data(*pt);
