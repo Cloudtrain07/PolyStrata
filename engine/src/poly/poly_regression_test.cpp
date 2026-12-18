@@ -6360,6 +6360,201 @@ int main() {
         }
     }
 
+    // 24. #869: Qwen4 all_cached() router_rows_to_host() skips D2H rl_ -> h_rl_ copy, so host-routed MTP
+    //     fallback in draft_step() (!mega_graph_) and draft_rows_of() (--batch-mtp) must copy rl_/xn_ before moe().
+    {
+        constexpr uint32_t kTrunk = 1, kNextn = 1, kAll = kTrunk + kNextn;
+        constexpr uint32_t kEmbd = 256, kVocab = 256, kHc = 4, kHcDim = kHc * kEmbd, kHcLr = 64;
+        constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 64, kFfSh = 64;
+        constexpr uint32_t kHead = 2, kKv = 1, kDim = 64;
+
+        const fs::path q4_869_path = tmp.path / "qwen4_mtp_router_869.gguf";
+        {
+            GgufBuilder m;
+            m.add_str("general.architecture", "qwen4exp");
+            m.add_u32("qwen4exp.block_count", kAll);
+            m.add_u32("qwen4exp.nextn_predict_layers", kNextn);
+            m.add_u32("qwen4exp.embedding_length", kEmbd);
+            m.add_u32("qwen4exp.vocab_size", kVocab);
+            m.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+            m.add_u32("qwen4exp.hyper_connection.count", kHc);
+            m.add_u32("qwen4exp.hyper_connection.low_rank", kHcLr);
+            m.add_u32("qwen4exp.expert_count", kExp);
+            m.add_u32("qwen4exp.expert_used_count", kUsed);
+            m.add_u32("qwen4exp.expert_feed_forward_length", kFfExp);
+            m.add_u32("qwen4exp.expert_shared_feed_forward_length", kFfSh);
+            m.add_u32("qwen4exp.attention.head_count", kHead);
+            m.add_u32("qwen4exp.attention.head_count_kv", kKv);
+            m.add_u32("qwen4exp.attention.key_length", kDim);
+            m.add_u32("qwen4exp.attention.value_length", kDim);
+            m.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+            m.add_u32("qwen4exp.ssm.conv_kernel", 4u);
+            m.add_u32("qwen4exp.ssm.state_size", 32u);
+            m.add_u32("qwen4exp.ssm.group_count", 1u);
+            m.add_u32("qwen4exp.ssm.time_step_rank", 1u);
+            m.add_u32("qwen4exp.ssm.inner_size", 32u);
+            m.add_u32_arr("qwen4exp.attention.recurrent_layers", {0u, 0u});
+            m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 0u});
+
+            std::vector<float> emb((size_t) kVocab * kEmbd, 0.25f);
+            for (uint32_t tok = 0; tok < kVocab; ++tok)
+                for (uint32_t i = 0; i < kEmbd; ++i)
+                    emb[(size_t) tok * kEmbd + i] = 0.25f + 0.02f * (float) ((tok + i) % 7u);
+            m.add_f32_tensor_data("token_embd.weight", {kEmbd, kVocab}, emb);
+
+            // Distinct pseudo-random output rows so experts {0, 1} vs {2, 3} produce different top-1 tokens and probs.
+            std::vector<float> out_w((size_t) kVocab * kEmbd, 0.0f);
+            uint32_t os = 869777u;
+            for (size_t i = 0; i < out_w.size(); ++i) {
+                os = os * 1664525u + 1013904223u;
+                out_w[i] = ((float) ((int) (os >> 24) - 128)) / 256.0f;
+            }
+            m.add_f32_tensor_data("output.weight", {kEmbd, kVocab}, out_w);
+
+            auto add_gr = [&](const std::string& prefix, bool need_inject) {
+                m.add_f32_tensor(prefix + "_norm.weight", {kHcDim}, 1.0f);
+                m.add_f32_tensor(prefix + "_down.weight", {kHcDim, kHcLr}, 0.0f);
+                m.add_f32_tensor(prefix + "_up.weight", {kHcLr, kHcDim}, 0.0f);
+                if (need_inject) m.add_f32_tensor(prefix + "_inject.weight", {kHcDim, kHc}, 0.0f);
+            };
+            add_gr("output_hc", false);
+
+            uint32_t seed = 86900u;
+            for (uint32_t il = 0; il < kAll; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                add_gr(p + "hc_attn", true);
+                add_gr(p + "hc_ffn", true);
+                m.add_q8_0_tensor(p + "attn_q.weight", {kEmbd, 2u * kHead * kDim}, ++seed);
+                m.add_q8_0_tensor(p + "attn_k.weight", {kEmbd, kKv * kDim}, ++seed);
+                m.add_q8_0_tensor(p + "attn_v.weight", {kEmbd, kKv * kDim}, ++seed);
+                m.add_f32_tensor(p + "attn_q_norm.weight", {kDim}, 1.0f);
+                m.add_f32_tensor(p + "attn_k_norm.weight", {kDim}, 1.0f);
+                m.add_q8_0_tensor(p + "attn_output.weight", {kHead * kDim, kEmbd}, ++seed);
+
+                // Trunk (blk.0) strongly prefers experts {0, 1}; MTP (blk.1) strongly prefers experts {2, 3}.
+                std::vector<float> gate((size_t) kExp * kEmbd, 0.0f);
+                for (uint32_t e = 0; e < kExp; ++e) {
+                    const float val = (il == 0) ? ((e < 2u) ? 1.5f : -1.5f) : ((e < 2u) ? -2.0f : 2.0f);
+                    std::fill(gate.begin() + (ptrdiff_t) e * kEmbd,
+                              gate.begin() + (ptrdiff_t) (e + 1u) * kEmbd, val);
+                }
+                m.add_f32_tensor_data(p + "ffn_gate_inp.weight", {kEmbd, kExp}, gate);
+                m.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {kEmbd}, 0.0f);
+                m.add_q8_0_tensor(p + "ffn_gate_shexp.weight", {kEmbd, kFfSh});
+                m.add_q8_0_tensor(p + "ffn_up_shexp.weight", {kEmbd, kFfSh});
+                m.add_q8_0_tensor(p + "ffn_down_shexp.weight", {kFfSh, kEmbd});
+                if (il == 0) {
+                    m.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {kEmbd, 2u * kFfExp, kExp}, ++seed);
+                    m.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFfExp, kEmbd, kExp}, ++seed);
+                } else {
+                    // Distinct seeded Q8_0 routed experts (zero shared expert + small eh_proj) so selecting
+                    // {2, 3} vs stale {0, 1} produces unmistakably different MTP hidden states and top-1 tokens.
+                    m.add_q8_0_tensor("blk.1.ffn_gate_up_exps.weight", {kEmbd, 2u * kFfExp, kExp}, 869101u);
+                    m.add_q8_0_tensor("blk.1.ffn_down_exps.weight", {kFfExp, kEmbd, kExp}, 869202u);
+                }
+            }
+            const std::string mp = "blk." + std::to_string(kTrunk) + ".";
+            std::vector<float> eh((size_t) kEmbd * (2u * kEmbd), 0.0f);
+            for (uint32_t i = 0; i < kEmbd; ++i) eh[(size_t) i * (2u * kEmbd) + i] = 0.01f;
+            m.add_f32_tensor_data(mp + "nextn.eh_proj.weight", {2u * kEmbd, kEmbd}, eh);
+            m.add_f32_tensor(mp + "nextn.enorm.weight", {kEmbd}, 1.0f);
+            m.add_f32_tensor(mp + "nextn.hnorm.weight", {kHcDim}, 1.0f);
+            add_gr(mp + "nextn.hc_head", false);
+            m.write(q4_869_path);
+        }
+
+        const std::vector<int32_t> pr_a = {3, 7, 11, 15};
+        const std::vector<int32_t> pr_b = {5, 9, 13, 17};
+        auto run_solo = [&](const char* mega_val, const std::vector<int32_t>& pr, bool& cached_ok,
+                            std::vector<float>& trunk_logits, int32_t& t0, float& p0, int32_t& t1, float& p1) {
+            ScopedEnv e_mega("STRATA_POLY_MEGA_GRAPH", mega_val);
+            Options o;
+            o.model = q4_869_path.string();
+            o.max_context = 64;
+            o.prompt_batch = 32;
+            o.graphs = false;
+            o.kv_grow = false;
+            o.draft = true;
+            auto eng = Engine::open(o);
+            cached_ok = eng->total_experts() > 0 && eng->cached_experts() >= eng->total_experts();
+            eng->eval(pr.data(), (int) pr.size(), true);
+            const float* lg = eng->logits();
+            trunk_logits.assign(lg, lg + eng->n_vocab());
+            const int32_t next = most_likely(lg, eng->n_vocab());
+            t0 = eng->draft(next, 0, &p0);
+            t1 = eng->draft(t0, 1, &p1);
+        };
+
+        bool cached_card_a = false, cached_host_a = false;
+        bool cached_card_b = false, cached_host_b = false;
+        std::vector<float> lg_card_a, lg_host_a, lg_card_b, lg_host_b;
+        int32_t t0_card_a = -1, t1_card_a = -1, t0_host_a = -1, t1_host_a = -1;
+        int32_t t0_card_b = -1, t1_card_b = -1, t0_host_b = -1, t1_host_b = -1;
+        float p0_card_a = 0.f, p1_card_a = 0.f, p0_host_a = 0.f, p1_host_a = 0.f;
+        float p0_card_b = 0.f, p1_card_b = 0.f, p0_host_b = 0.f, p1_host_b = 0.f;
+        bool solo_ok = false, batch_ok = false, trunk_ok = false;
+        try {
+            run_solo("1", pr_a, cached_card_a, lg_card_a, t0_card_a, p0_card_a, t1_card_a, p1_card_a);
+            run_solo("0", pr_a, cached_host_a, lg_host_a, t0_host_a, p0_host_a, t1_host_a, p1_host_a);
+            run_solo("1", pr_b, cached_card_b, lg_card_b, t0_card_b, p0_card_b, t1_card_b, p1_card_b);
+            run_solo("0", pr_b, cached_host_b, lg_host_b, t0_host_b, p0_host_b, t1_host_b, p1_host_b);
+            solo_ok = cached_card_a && cached_host_a && cached_card_b && cached_host_b &&
+                      t0_host_a == t0_card_a && t1_host_a == t1_card_a &&
+                      t0_host_b == t0_card_b && t1_host_b == t1_card_b &&
+                      std::fabs(p0_host_a - p0_card_a) < 1e-3f && std::fabs(p1_host_a - p1_card_a) < 1e-3f &&
+                      std::fabs(p0_host_b - p0_card_b) < 1e-3f && std::fabs(p1_host_b - p1_card_b) < 1e-3f;
+            if (!solo_ok) {
+                std::fprintf(stderr,
+                             "  #869 solo mismatch: cached=(%d,%d,%d,%d) a=(card %d/%.5f,%d/%.5f host %d/%.5f,%d/%.5f) "
+                             "b=(card %d/%.5f,%d/%.5f host %d/%.5f,%d/%.5f)\n",
+                             (int) cached_card_a, (int) cached_host_a, (int) cached_card_b, (int) cached_host_b,
+                             t0_card_a, p0_card_a, t1_card_a, p1_card_a, t0_host_a, p0_host_a, t1_host_a, p1_host_a,
+                             t0_card_b, p0_card_b, t1_card_b, p1_card_b, t0_host_b, p0_host_b, t1_host_b, p1_host_b);
+            }
+            trunk_ok = !lg_card_a.empty() && lg_card_a == lg_host_a && !lg_card_b.empty() && lg_card_b == lg_host_b &&
+                       cudaGetLastError() == cudaSuccess;
+
+            ScopedEnv e_mega("STRATA_POLY_MEGA_GRAPH", "0");
+            Options ob;
+            ob.model = q4_869_path.string();
+            ob.max_context = 64;
+            ob.prompt_batch = 32;
+            ob.graphs = false;
+            ob.kv_grow = false;
+            ob.draft = true;
+            ob.batch = 2;
+            ob.batch_mtp = true;
+            auto eng_b = Engine::open(ob);
+            eng_b->bind(0);
+            eng_b->eval(pr_a.data(), (int) pr_a.size(), true);
+            const int32_t next_a = most_likely(eng_b->logits(), eng_b->n_vocab());
+            eng_b->copy_seq(0, 1);
+
+            eng_b->bind(0);
+            eng_b->reset();
+            eng_b->eval(pr_b.data(), (int) pr_b.size(), true);
+            const int32_t next_b = most_likely(eng_b->logits(), eng_b->n_vocab());
+            eng_b->copy_seq(0, 2);
+
+            const int seqs[2] = {1, 2};
+            const int32_t feed[2] = {next_a, next_b};
+            int32_t g[2] = {-1, -1};
+            eng_b->draft_many(seqs, feed, 2, g);
+            batch_ok = eng_b->total_experts() > 0 && eng_b->cached_experts() >= eng_b->total_experts() &&
+                       g[0] == t0_card_a && g[1] == t0_card_b &&
+                       cudaGetLastError() == cudaSuccess;
+            if (!batch_ok) {
+                std::fprintf(stderr, "  #869 batch mismatch: cached=%d/%d got=(%d,%d) want=(%d,%d)\n",
+                             eng_b->cached_experts(), eng_b->total_experts(), g[0], g[1], t0_card_a, t0_card_b);
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #869 test threw: %s\n", e.what());
+        }
+        expect(solo_ok, "#869: all_cached() host-routed Qwen4 draft() matches GPU card-routed draft()");
+        expect(batch_ok, "#869: all_cached() host-routed Qwen4 draft_many() matches GPU card-routed draft()");
+        expect(trunk_ok, "#869: trunk decode logits match bit-exact across STRATA_POLY_MEGA_GRAPH=0 and 1");
+    }
+
     std::printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }
