@@ -105,6 +105,7 @@ inline WddmCliffStepDecision evaluate_wddm_cliff_step(const WddmCliffStepInput& 
 
 struct WddmCliffRollbackInput {
     bool dxgi_ok = false;
+    bool budget_collapsed = false;
     bool cliff_recovered = false;
     uint64_t peak_dxgi_budget = 0;
     uint64_t dxgi_budget = 0;
@@ -133,9 +134,10 @@ inline WddmCliffRollbackDecision evaluate_wddm_cliff_rollback(const WddmCliffRol
     out.cliff_recovered = in.cliff_recovered;
     out.next_cliff_cap = in.current_cliff_cap;
     const bool budget_rebounded =
-        (in.peak_dxgi_budget <= in.cliff_drop_bytes) || (in.dxgi_budget > in.peak_dxgi_budget - in.cliff_drop_bytes);
-    if (!out.cliff_recovered && in.dxgi_ok && budget_rebounded && in.cuda_free >= in.target_cap_margin &&
-        fits(in.dxgi_budget, in.dxgi_usage, in.target_cap_margin)) {
+        in.budget_collapsed &&
+        ((in.peak_dxgi_budget <= in.cliff_drop_bytes) || (in.dxgi_budget > in.peak_dxgi_budget - in.cliff_drop_bytes));
+    if (in.budget_collapsed && !out.cliff_recovered && in.dxgi_ok && budget_rebounded &&
+        in.cuda_free >= in.target_cap_margin && fits(in.dxgi_budget, in.dxgi_usage, in.target_cap_margin)) {
         out.cliff_recovered = true;
         out.learned_cliff_cap = true;
         out.next_cliff_cap =
@@ -144,12 +146,25 @@ inline WddmCliffRollbackDecision evaluate_wddm_cliff_rollback(const WddmCliffRol
     const bool ok_raw = !in.dxgi_ok || fits(in.dxgi_budget, in.dxgi_usage, in.margin_bytes);
     const bool ok_cap = !in.dxgi_ok || out.next_cliff_cap == 0 ||
                         fits(out.next_cliff_cap, in.dxgi_usage, in.target_cap_margin);
-    if (out.cliff_recovered) {
+    if (in.budget_collapsed && out.cliff_recovered) {
         out.should_stop = in.cuda_free >= in.target_cap_margin && ok_raw && ok_cap;
     } else {
         out.should_stop = in.cuda_free >= in.margin_bytes && ok_raw && ok_cap;
     }
     return out;
+}
+
+// Updates the active WDDM cliff cap and pairs cliff_peak_budget with it: only records peak_budget when
+// establishing the first cap or tightening to a lower cap (prev_cap == 0 || new_cap < prev_cap) so a
+// tighter cap learned during a transient external-app dip clears once raw DXGI budget rebounds.
+inline void record_wddm_cliff_cap(uint64_t& cliff_cap, uint64_t& cliff_peak_budget, uint64_t candidate_cap,
+                                  uint64_t peak_budget) noexcept {
+    const uint64_t prev_cap = cliff_cap;
+    const uint64_t new_cap = (prev_cap == 0) ? candidate_cap : std::min<uint64_t>(prev_cap, candidate_cap);
+    cliff_cap = new_cap;
+    if (prev_cap == 0 || new_cap < prev_cap) {
+        cliff_peak_budget = peak_budget;
+    }
 }
 
 // Clears a learned wddm_cliff_cap once raw DXGI budget expands at least recover_jump_bytes above the

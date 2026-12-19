@@ -2971,7 +2971,7 @@ size_t Engine::vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece
 
         const uint64_t cliff_u = dxgi_u2;
         const uint64_t collapsed_b = dxgi_b2;
-        bool cliff_recovered = !budget_collapsed;
+        bool cliff_recovered = false;
         const size_t target_cap_margin = budget_collapsed ? cliff_margin : margin_bytes;
         while (m.mapped > start_mapped && !m.pieces.empty()) {
             const size_t before_unmap = m.mapped;
@@ -2990,6 +2990,7 @@ size_t Engine::vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece
             }
             WddmCliffRollbackInput rb_in{};
             rb_in.dxgi_ok = ok_n;
+            rb_in.budget_collapsed = budget_collapsed;
             rb_in.cliff_recovered = cliff_recovered;
             rb_in.peak_dxgi_budget = peak_dxgi_b;
             rb_in.dxgi_budget = bn;
@@ -3002,9 +3003,7 @@ size_t Engine::vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece
             const WddmCliffRollbackDecision rb = evaluate_wddm_cliff_rollback(rb_in);
             cliff_recovered = rb.cliff_recovered;
             if (rb.learned_cliff_cap) {
-                wddm_cliff_cap_ = rb.next_cliff_cap;
-                wddm_cliff_peak_b_ =
-                    (wddm_cliff_peak_b_ == 0) ? peak_dxgi_b : std::max<uint64_t>(wddm_cliff_peak_b_, peak_dxgi_b);
+                record_wddm_cliff_cap(wddm_cliff_cap_, wddm_cliff_peak_b_, rb.next_cliff_cap, peak_dxgi_b);
             }
             if (rb.should_stop) {
                 break;
@@ -10463,10 +10462,7 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
                     if (raw_ok0 &&
                         strata::platform::gpu_local_memory_budget(luid_, raw_b, raw_u, why) &&
                         raw_b >= raw_b0 + kRecoverJump) {
-                        wddm_cliff_cap_ =
-                            (wddm_cliff_cap_ == 0) ? raw_u : std::min<uint64_t>(wddm_cliff_cap_, raw_u);
-                        wddm_cliff_peak_b_ =
-                            (wddm_cliff_peak_b_ == 0) ? raw_b : std::max<uint64_t>(wddm_cliff_peak_b_, raw_b);
+                        record_wddm_cliff_cap(wddm_cliff_cap_, wddm_cliff_peak_b_, raw_u, raw_b);
                         raw_b0 = raw_b;
                     }
                     const VramBudgetSnapshot snap_now = query_vram_snapshot(0, /*force=*/true);

@@ -1215,6 +1215,7 @@ void test_wddm_cliff_step_and_recovery_818_849() {
 
         WddmCliffRollbackInput rb1{};
         rb1.dxgi_ok = true;
+        rb1.budget_collapsed = d.budget_collapsed;
         rb1.peak_dxgi_budget = 7131 * MiB;
         rb1.dxgi_budget = 3688 * MiB;
         rb1.dxgi_usage = 5372 * MiB;
@@ -1283,6 +1284,7 @@ void test_wddm_cliff_step_and_recovery_818_849() {
 
         WddmCliffRollbackInput rb{};
         rb.dxgi_ok = true;
+        rb.budget_collapsed = d.budget_collapsed;
         rb.peak_dxgi_budget = 11227 * MiB;
         rb.dxgi_budget = 7200 * MiB;
         rb.dxgi_usage = 6680 * MiB;
@@ -1296,7 +1298,104 @@ void test_wddm_cliff_step_and_recovery_818_849() {
         CHECK(r.next_cliff_cap == 0);
     }
 
-    // 6. Cliff cap recovery and uint64_t overflow safety.
+    // 6. !budget_collapsed && over_margin rollback never learns a cliff cap even when cliff_recovered is false,
+    //    and requires full margin_bytes (not target_cap_margin) before stopping.
+    {
+        WddmCliffRollbackInput rb{};
+        rb.dxgi_ok = true;
+        rb.budget_collapsed = false;
+        rb.cliff_recovered = false;
+        rb.peak_dxgi_budget = 20521 * MiB;
+        rb.dxgi_budget = 20521 * MiB;
+        rb.dxgi_usage = 20100 * MiB;  // 421 MiB free: >= target_cap_margin (256 MiB), < margin_bytes (1280 MiB)
+        rb.cuda_free = 421 * MiB;
+        rb.margin_bytes = 1280 * MiB;
+        rb.target_cap_margin = 256 * MiB;
+        const WddmCliffRollbackDecision r1 = evaluate_wddm_cliff_rollback(rb);
+        CHECK(!r1.learned_cliff_cap);
+        CHECK(!r1.cliff_recovered);
+        CHECK(r1.next_cliff_cap == 0);
+        CHECK(!r1.should_stop);
+
+        // Once full margin_bytes is restored, rollback stops cleanly without learning a cliff cap.
+        rb.dxgi_usage = 19200 * MiB;
+        rb.cuda_free = 1321 * MiB;
+        const WddmCliffRollbackDecision r2 = evaluate_wddm_cliff_rollback(rb);
+        CHECK(!r2.learned_cliff_cap);
+        CHECK(!r2.cliff_recovered);
+        CHECK(r2.next_cliff_cap == 0);
+        CHECK(r2.should_stop);
+    }
+
+    // 7. Tighter second cliff cap learned at a lower external-app budget pairs cliff_peak_budget with the
+    //    active cap so it clears cleanly once raw DXGI budget rebounds back to the original full budget.
+    {
+        uint64_t cliff_cap = 0;
+        uint64_t cliff_peak_b = 0;
+
+        // First cliff at full 11227 MiB budget learns 8000 MiB cap paired with 11227 MiB peak.
+        record_wddm_cliff_cap(cliff_cap, cliff_peak_b, 8000 * MiB, 11227 * MiB);
+        CHECK(cliff_cap == 8000 * MiB);
+        CHECK(cliff_peak_b == 11227 * MiB);
+        CHECK(!should_clear_wddm_cliff_cap(true, 11227 * MiB, cliff_cap, cliff_peak_b));
+
+        // External app dips DXGI budget to 7736 MiB and a second cliff tightens cap to 5500 MiB:
+        // peak must update to 7736 MiB (not stay pinned at 11227 MiB via std::max).
+        record_wddm_cliff_cap(cliff_cap, cliff_peak_b, 5500 * MiB, 7736 * MiB);
+        CHECK(cliff_cap == 5500 * MiB);
+        CHECK(cliff_peak_b == 7736 * MiB);
+        CHECK(!should_clear_wddm_cliff_cap(true, 7736 * MiB, cliff_cap, cliff_peak_b));
+
+        // A looser candidate cap does not replace either the active tighter cap or its paired peak.
+        record_wddm_cliff_cap(cliff_cap, cliff_peak_b, 6000 * MiB, 9000 * MiB);
+        CHECK(cliff_cap == 5500 * MiB);
+        CHECK(cliff_peak_b == 7736 * MiB);
+
+        // Once the external app exits and raw DXGI budget rebounds to 11227 MiB, the 5500 MiB cap clears.
+        CHECK(should_clear_wddm_cliff_cap(true, 11227 * MiB, cliff_cap, cliff_peak_b));
+    }
+
+    // 7b. #906a: RTX 3080 12 GB display GPU routine DWM trim with healthy margin re-baselines cleanly.
+    {
+        WddmCliffStepInput in{};
+        in.dxgi_ok = true;
+        in.peak_dxgi_budget = 11323 * MiB;
+        in.dxgi_budget = 10777 * MiB;
+        in.dxgi_usage = 8268 * MiB;
+        in.cuda_free = 3055 * MiB;
+        in.margin_bytes = 1040 * MiB;
+        const WddmCliffStepDecision d = evaluate_wddm_cliff_step(in);
+        CHECK(!d.budget_collapsed);
+        CHECK(!d.over_margin);
+        CHECK(d.next_peak_dxgi_budget == 10777 * MiB);
+    }
+
+    // 7c. #906b: RTX 5060 8 GB display GPU non-breach trim re-baselines cleanly, while a real follow-on
+    //     8 GB cliff at the same usage still triggers rollback and preserves the re-baselined peak.
+    {
+        WddmCliffStepInput dip{};
+        dip.dxgi_ok = true;
+        dip.peak_dxgi_budget = 7127 * MiB;
+        dip.dxgi_budget = 6558 * MiB;
+        dip.dxgi_usage = 4790 * MiB;
+        dip.cuda_free = 2337 * MiB;
+        dip.margin_bytes = 820 * MiB;
+        const WddmCliffStepDecision d1 = evaluate_wddm_cliff_step(dip);
+        CHECK(!d1.budget_collapsed);
+        CHECK(!d1.over_margin);
+        CHECK(d1.next_peak_dxgi_budget == 6558 * MiB);
+
+        WddmCliffStepInput cliff = dip;
+        cliff.peak_dxgi_budget = d1.next_peak_dxgi_budget;
+        cliff.dxgi_budget = 4600 * MiB;
+        cliff.cuda_free = 128 * MiB;
+        const WddmCliffStepDecision d2 = evaluate_wddm_cliff_step(cliff);
+        CHECK(d2.budget_collapsed);
+        CHECK(d2.over_margin);
+        CHECK(d2.next_peak_dxgi_budget == 6558 * MiB);
+    }
+
+    // 8. Cliff cap recovery and uint64_t overflow safety.
     {
         const uint64_t umax = std::numeric_limits<uint64_t>::max();
         CHECK(!should_clear_wddm_cliff_cap(true, 7131 * MiB, 5372 * MiB, 7131 * MiB));
@@ -1321,6 +1420,7 @@ void test_wddm_cliff_step_and_recovery_818_849() {
 
         WddmCliffRollbackInput ov_rb{};
         ov_rb.dxgi_ok = true;
+        ov_rb.budget_collapsed = true;
         ov_rb.peak_dxgi_budget = umax;
         ov_rb.dxgi_budget = umax - 1;
         ov_rb.dxgi_usage = umax;
@@ -1363,9 +1463,6 @@ int main() {
     test_wddm_8gb_secondary_request_floor_guard();
     test_wait_with_periodic_kick();
     test_wddm_shared_guard_and_linux_uma_cap();
-    }
-}
-
     test_wddm_cliff_step_and_recovery_818_849();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
