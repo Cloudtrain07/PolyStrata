@@ -62,6 +62,105 @@ inline WddmRuntimeMargins compute_wddm_runtime_margins(const WddmRuntimeMarginIn
     return {base_keep_mib, keep_mib, shrink_mib};
 }
 
+struct WddmCliffStepInput {
+    bool dxgi_ok = false;
+    uint64_t peak_dxgi_budget = 0;
+    uint64_t dxgi_budget = 0;
+    uint64_t dxgi_usage = 0;
+    uint64_t cuda_free = 0;
+    uint64_t margin_bytes = 0;
+    uint64_t cliff_drop_bytes = uint64_t(256) << 20;
+};
+
+struct WddmCliffStepDecision {
+    bool budget_collapsed = false;
+    bool over_margin = false;
+    uint64_t next_peak_dxgi_budget = 0;
+};
+
+// Evaluates one mapped piece under Windows WDDM. A DXGI budget drop of at least cliff_drop_bytes only triggers
+// cliff rollback when margin is also breached (either cuda_free < margin_bytes or DXGI usage+margin > budget).
+// A non-fatal external budget dip with healthy margin remaining re-baselines peak_dxgi_budget to the new budget.
+inline WddmCliffStepDecision evaluate_wddm_cliff_step(const WddmCliffStepInput& in) noexcept {
+    WddmCliffStepDecision out{};
+    const bool over_cuda = in.cuda_free < in.margin_bytes;
+    const bool over_dxgi =
+        in.dxgi_ok && (in.dxgi_usage > in.dxgi_budget || (in.dxgi_budget - in.dxgi_usage) < in.margin_bytes);
+    out.over_margin = over_cuda || over_dxgi;
+    const bool budget_dropped =
+        in.dxgi_ok && in.peak_dxgi_budget >= in.cliff_drop_bytes &&
+        in.dxgi_budget <= (in.peak_dxgi_budget - in.cliff_drop_bytes);
+    if (budget_dropped && out.over_margin) {
+        out.budget_collapsed = true;
+        out.next_peak_dxgi_budget = in.peak_dxgi_budget;
+    } else if (budget_dropped && !out.over_margin) {
+        out.next_peak_dxgi_budget = in.dxgi_budget;
+    } else if (in.dxgi_ok && in.dxgi_budget > in.peak_dxgi_budget) {
+        out.next_peak_dxgi_budget = in.dxgi_budget;
+    } else {
+        out.next_peak_dxgi_budget = in.peak_dxgi_budget;
+    }
+    return out;
+}
+
+struct WddmCliffRollbackInput {
+    bool dxgi_ok = false;
+    bool cliff_recovered = false;
+    uint64_t peak_dxgi_budget = 0;
+    uint64_t dxgi_budget = 0;
+    uint64_t dxgi_usage = 0;
+    uint64_t cuda_free = 0;
+    uint64_t margin_bytes = 0;
+    uint64_t target_cap_margin = 0;
+    uint64_t current_cliff_cap = 0;
+    uint64_t cliff_drop_bytes = uint64_t(256) << 20;
+};
+
+struct WddmCliffRollbackDecision {
+    bool cliff_recovered = false;
+    bool learned_cliff_cap = false;
+    uint64_t next_cliff_cap = 0;
+    bool should_stop = false;
+};
+
+// Evaluates one unmap step while backing off from a WDDM VRAM cliff or margin breach.
+// Uses overflow-safe subtraction (limit >= usage && (limit - usage) >= margin).
+inline WddmCliffRollbackDecision evaluate_wddm_cliff_rollback(const WddmCliffRollbackInput& in) noexcept {
+    const auto fits = [](uint64_t limit, uint64_t usage, uint64_t margin) noexcept {
+        return limit >= usage && (limit - usage) >= margin;
+    };
+    WddmCliffRollbackDecision out{};
+    out.cliff_recovered = in.cliff_recovered;
+    out.next_cliff_cap = in.current_cliff_cap;
+    const bool budget_rebounded =
+        (in.peak_dxgi_budget <= in.cliff_drop_bytes) || (in.dxgi_budget > in.peak_dxgi_budget - in.cliff_drop_bytes);
+    if (!out.cliff_recovered && in.dxgi_ok && budget_rebounded && in.cuda_free >= in.target_cap_margin &&
+        fits(in.dxgi_budget, in.dxgi_usage, in.target_cap_margin)) {
+        out.cliff_recovered = true;
+        out.learned_cliff_cap = true;
+        out.next_cliff_cap =
+            (in.current_cliff_cap == 0) ? in.dxgi_usage : std::min<uint64_t>(in.current_cliff_cap, in.dxgi_usage);
+    }
+    const bool ok_raw = !in.dxgi_ok || fits(in.dxgi_budget, in.dxgi_usage, in.margin_bytes);
+    const bool ok_cap = !in.dxgi_ok || out.next_cliff_cap == 0 ||
+                        fits(out.next_cliff_cap, in.dxgi_usage, in.target_cap_margin);
+    if (out.cliff_recovered) {
+        out.should_stop = in.cuda_free >= in.target_cap_margin && ok_raw && ok_cap;
+    } else {
+        out.should_stop = in.cuda_free >= in.margin_bytes && ok_raw && ok_cap;
+    }
+    return out;
+}
+
+// Clears a learned wddm_cliff_cap once raw DXGI budget expands at least recover_jump_bytes above the
+// pre-collapse peak budget (e.g. after a transient external app such as UE5 exits).
+inline bool should_clear_wddm_cliff_cap(bool dxgi_ok, uint64_t raw_dxgi_budget, uint64_t cliff_cap,
+                                        uint64_t cliff_peak_budget,
+                                        uint64_t recover_jump_bytes = uint64_t(256) << 20) noexcept {
+    return dxgi_ok && cliff_cap > 0 && cliff_peak_budget > 0 && raw_dxgi_budget > cliff_peak_budget &&
+           (raw_dxgi_budget - cliff_peak_budget) >= recover_jump_bytes;
+}
+
 enum class KickTick {
     Continue,
     Done,

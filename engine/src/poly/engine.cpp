@@ -2444,7 +2444,13 @@ VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool for
             luid_, snap.dxgi_budget_bytes, snap.dxgi_usage_bytes, why);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
         if (snap.dxgi_valid && !vram_physical_ && wddm_cliff_cap_ > 0) {
-            snap.dxgi_budget_bytes = std::min<uint64_t>(snap.dxgi_budget_bytes, wddm_cliff_cap_);
+            if (should_clear_wddm_cliff_cap(snap.dxgi_valid, snap.dxgi_budget_bytes, wddm_cliff_cap_,
+                                            wddm_cliff_peak_b_)) {
+                wddm_cliff_cap_ = 0;
+                wddm_cliff_peak_b_ = 0;
+            } else {
+                snap.dxgi_budget_bytes = std::min<uint64_t>(snap.dxgi_budget_bytes, wddm_cliff_cap_);
+            }
         }
 #endif
     }
@@ -2862,7 +2868,10 @@ size_t Engine::wddm_clamp_free_bytes(size_t free_b) const {
         uint64_t dxgi_b = 0, dxgi_u = 0;
         std::string why;
         if (strata::platform::gpu_local_memory_budget(luid_, dxgi_b, dxgi_u, why) && dxgi_b > 0) {
-            if (wddm_cliff_cap_ > 0) dxgi_b = std::min<uint64_t>(dxgi_b, wddm_cliff_cap_);
+            if (wddm_cliff_cap_ > 0 &&
+                !should_clear_wddm_cliff_cap(true, dxgi_b, wddm_cliff_cap_, wddm_cliff_peak_b_)) {
+                dxgi_b = std::min<uint64_t>(dxgi_b, wddm_cliff_cap_);
+            }
             const size_t dxgi_free =
                 dxgi_b > dxgi_u ? (size_t) std::min<uint64_t>(dxgi_b - dxgi_u, (uint64_t) SIZE_MAX) : 0;
             free_b = std::min(free_b, dxgi_free);
@@ -2911,6 +2920,11 @@ size_t Engine::vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece
             peak_dxgi_b = std::max(peak_dxgi_b, dxgi_b);
             const uint64_t raw_room = dxgi_b > dxgi_u ? dxgi_b - dxgi_u : 0;
             if (std::min<uint64_t>(cf, raw_room) < (uint64_t) n + (uint64_t) margin_bytes) break;
+            if (wddm_cliff_cap_ > 0 &&
+                should_clear_wddm_cliff_cap(true, dxgi_b, wddm_cliff_cap_, wddm_cliff_peak_b_)) {
+                wddm_cliff_cap_ = 0;
+                wddm_cliff_peak_b_ = 0;
+            }
             if (wddm_cliff_cap_ > 0) {
                 const uint64_t cap_room = wddm_cliff_cap_ > dxgi_u ? wddm_cliff_cap_ - dxgi_u : 0;
                 if (cap_room < (uint64_t) n + (uint64_t) cliff_margin) break;
@@ -2941,10 +2955,18 @@ size_t Engine::vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece
             (void) cudaGetLastError();
             break;
         }
-        const bool budget_collapsed =
-            dxgi_ok2 && peak_dxgi_b >= kCliffDropBytes && (dxgi_b2 + kCliffDropBytes <= peak_dxgi_b);
-        const bool over_margin =
-            (cf2 < margin_bytes) || (dxgi_ok2 && (dxgi_u2 + (uint64_t) margin_bytes > dxgi_b2));
+        WddmCliffStepInput step_in{};
+        step_in.dxgi_ok = dxgi_ok2;
+        step_in.peak_dxgi_budget = peak_dxgi_b;
+        step_in.dxgi_budget = dxgi_b2;
+        step_in.dxgi_usage = dxgi_u2;
+        step_in.cuda_free = cf2;
+        step_in.margin_bytes = margin_bytes;
+        step_in.cliff_drop_bytes = kCliffDropBytes;
+        const WddmCliffStepDecision step_dec = evaluate_wddm_cliff_step(step_in);
+        peak_dxgi_b = step_dec.next_peak_dxgi_budget;
+        const bool budget_collapsed = step_dec.budget_collapsed;
+        const bool over_margin = step_dec.over_margin;
         if (!budget_collapsed && !over_margin) continue;
 
         const uint64_t cliff_u = dxgi_u2;
@@ -2966,24 +2988,36 @@ size_t Engine::vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece
                 (void) cudaGetLastError();
                 break;
             }
-            if (!cliff_recovered && ok_n && bn + kCliffDropBytes > peak_dxgi_b && cfn >= target_cap_margin &&
-                un + (uint64_t) target_cap_margin <= bn) {
-                cliff_recovered = true;
-                wddm_cliff_cap_ = (wddm_cliff_cap_ == 0) ? un : std::min<uint64_t>(wddm_cliff_cap_, un);
+            WddmCliffRollbackInput rb_in{};
+            rb_in.dxgi_ok = ok_n;
+            rb_in.cliff_recovered = cliff_recovered;
+            rb_in.peak_dxgi_budget = peak_dxgi_b;
+            rb_in.dxgi_budget = bn;
+            rb_in.dxgi_usage = un;
+            rb_in.cuda_free = cfn;
+            rb_in.margin_bytes = margin_bytes;
+            rb_in.target_cap_margin = target_cap_margin;
+            rb_in.current_cliff_cap = wddm_cliff_cap_;
+            rb_in.cliff_drop_bytes = kCliffDropBytes;
+            const WddmCliffRollbackDecision rb = evaluate_wddm_cliff_rollback(rb_in);
+            cliff_recovered = rb.cliff_recovered;
+            if (rb.learned_cliff_cap) {
+                wddm_cliff_cap_ = rb.next_cliff_cap;
+                wddm_cliff_peak_b_ =
+                    (wddm_cliff_peak_b_ == 0) ? peak_dxgi_b : std::max<uint64_t>(wddm_cliff_peak_b_, peak_dxgi_b);
             }
-            const bool ok_raw = !ok_n || (un + (uint64_t) margin_bytes <= bn);
-            const bool ok_cap = !ok_n || wddm_cliff_cap_ == 0 || (un + (uint64_t) target_cap_margin <= wddm_cliff_cap_);
-            if (cliff_recovered && cfn >= target_cap_margin && ok_raw && ok_cap) {
+            if (rb.should_stop) {
                 break;
             }
         }
         if (budget_collapsed) {
+            const size_t applied_margin = cliff_recovered ? target_cap_margin : margin_bytes;
             std::fprintf(stderr,
                          "strata-poly: WDDM VRAM cliff at %llu MiB (budget %llu -> %llu MiB); "
                          "cap=%llu MiB, arena=%zu MiB (margin=%zu MiB)\n",
                          (unsigned long long) (cliff_u >> 20), (unsigned long long) (peak_dxgi_b >> 20),
                          (unsigned long long) (collapsed_b >> 20), (unsigned long long) (wddm_cliff_cap_ >> 20),
-                         m.mapped >> 20, target_cap_margin >> 20);
+                         m.mapped >> 20, applied_margin >> 20);
         }
         break;
     }
@@ -9867,6 +9901,7 @@ void Engine::resize_card_cache(int mib) {
                             reserve_mib_ = new_reserve_mib;
                             if (changed) {
                                 wddm_cliff_cap_ = 0;
+                                wddm_cliff_peak_b_ = 0;
                                 vram_limiter_.reset();
                             }
                             refresh_pool_budget();
@@ -9896,6 +9931,7 @@ void Engine::resize_card_cache(int mib) {
                         reserve_mib_ = new_reserve_mib;
                         if (changed) {
                             wddm_cliff_cap_ = 0;
+                            wddm_cliff_peak_b_ = 0;
                             vram_limiter_.reset();
                         }
                         refresh_pool_budget();
@@ -9913,6 +9949,7 @@ void Engine::resize_card_cache(int mib) {
                         opt_.vram_reserve_mib = asked_mib;
                         reserve_mib_ = new_reserve_mib;
                         wddm_cliff_cap_ = 0;
+                        wddm_cliff_peak_b_ = 0;
                         vram_limiter_.reset();
                         if (vmm_ || slab_experts_enabled()) {
                             size_t extra_room = avail - effective_reserve;
@@ -10115,6 +10152,7 @@ void Engine::resize_card_cache(int mib) {
         }
     }
     wddm_cliff_cap_ = 0;
+    wddm_cliff_peak_b_ = 0;
 #if defined(STRATA_GPU_METAL)
     metal_cache_bytes_ = 0;
 #endif
@@ -10427,6 +10465,8 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
                         raw_b >= raw_b0 + kRecoverJump) {
                         wddm_cliff_cap_ =
                             (wddm_cliff_cap_ == 0) ? raw_u : std::min<uint64_t>(wddm_cliff_cap_, raw_u);
+                        wddm_cliff_peak_b_ =
+                            (wddm_cliff_peak_b_ == 0) ? raw_b : std::max<uint64_t>(wddm_cliff_peak_b_, raw_b);
                         raw_b0 = raw_b;
                     }
                     const VramBudgetSnapshot snap_now = query_vram_snapshot(0, /*force=*/true);
