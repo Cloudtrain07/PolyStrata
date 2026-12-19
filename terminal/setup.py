@@ -12017,6 +12017,11 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
             done.pop("mtp", None)
         if family == "inkling" and "reasoning_effort" not in done:
             done["reasoning_effort"] = inkling_default_effort(model)
+        if family == "qwen3next" and "reasoning_effort" not in done:
+            # this Instruct model's template has no thinking switch, and the server's JSON tool-format reader
+            # starts a thinking request in the reasoning state: named no effort, the whole answer reaches the
+            # app as "reasoning_content" with "content" empty (measured 2026-12-19, run-19ba08fc4)
+            done["reasoning_effort"] = "none"
         parallel = int(done.get("parallel") or 1)
         if family == "inkling" and "--draft-model" in done.get("args", []) and (
                 parallel >= 2 or done.get("layer_split") or "--layer-split" in done.get("args", [])
