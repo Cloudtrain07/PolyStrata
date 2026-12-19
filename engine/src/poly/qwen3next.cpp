@@ -37,8 +37,8 @@ Dev Qwen3Next::ba_half(int il, const char* name, int64_t n_out, bool alpha_half)
         throw std::runtime_error("unsupported model: the value heads do not divide into the key heads");
     const int64_t per_head = n_out / k_heads_;   // the value heads one key head covers: Qwen3-Next's, 2
     const size_t col = (size_t) (n_in / bv) * (size_t) bb, bytes = col * (size_t) n_out;
-    // Engine:: on the arena: Qwen35's dense_ is a bool (the dense-file flag) and hides it in this scope
-    const Dev d{Engine::dense_ ? Engine::dense_ + dense_at_ : nullptr, t->type, (int) n_in, (int) n_out};
+    Dev d{Engine::dense_ ? Engine::dense_ + dense_at_ : nullptr, t->type, (int) n_in, (int) n_out};
+    d.scale = global_scale(*t);
     dense_at_ += pad(bytes) + kTail;
     if (!Engine::dense_) return d;
     if (dense_at_ > dense_bytes_) throw std::logic_error("the dense arena is too small for " + blk(il, name));
@@ -50,6 +50,9 @@ Dev Qwen3Next::ba_half(int il, const char* name, int64_t n_out, bool alpha_half)
     }
     h2d(d.p, q.data(), bytes);
     if (d.type != kTypeF32 && d.type != kTypeBF16) mats_.push_back(d);   // lin()'s, as upload()'s (alloc() frees them)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (dense_tc_) dense_tc_->note((int) d.type, (int) d.n_in, (int) d.n_out);
+#endif
     return d;
 }
 

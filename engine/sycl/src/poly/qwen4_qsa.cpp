@@ -805,9 +805,19 @@ bool dec_tile_on() {
 // 16 rows of Q's hi and lo, made once (a host call; graphs record only the convert into it)
 uint16_t* dec_q16_buf(void* stream, int n_head) {
     static uint16_t* buf = nullptr;
-    if (!buf) {
-        buf = sycl::malloc_device<uint16_t>((size_t) 16 * n_head * 256 * 2, q(stream).q);
+    static size_t cap = 0;
+    const size_t need = (size_t) 16 * n_head * 256 * 2;
+    if (need > cap) {
+        sycl::queue& qq = q(stream).q;
+        if (buf) {
+            qq.wait();
+            sycl::free(buf, qq);
+            buf = nullptr;
+            cap = 0;
+        }
+        buf = sycl::malloc_device<uint16_t>(need, qq);
         if (!buf) throw std::runtime_error("q4_qsa_attend: out of device memory");
+        cap = need;
     }
     return buf;
 }

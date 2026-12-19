@@ -234,6 +234,7 @@ class ContextOverflow(unittest.TestCase):
         self.assertEqual(model_settings({"min_answer_tokens": 4096})["min_answer_tokens"], 4096)
         self.assertEqual(model_settings({"min_answer_tokens": 4096}, {"min_answer_tokens": 2048})["min_answer_tokens"], 2048)
         self.assertEqual(model_settings({"min_answer_tokens": 4096}, {"min_answer_tokens": 0})["min_answer_tokens"], 0)
+        self.assertEqual(model_settings({"min_answer_tokens": 4096}, {"min_answer_tokens": None})["min_answer_tokens"], 4096)
         for bad in (-1, True, "abc"):
             with self.assertRaises(ValueError):
                 model_settings({"min_answer_tokens": bad})

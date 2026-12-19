@@ -19478,7 +19478,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
     radix_on = effective_radix_prefix(sp_cfg)
     if sp_dir and sp_mib <= 0:
         raise ValueError('"shared_prefix_dir" requires "shared_prefix_mib" > 0')
-    if "min_answer_tokens" in over:
+    if over.get("min_answer_tokens") is not None:
         min_answer = over["min_answer_tokens"]
     else:
         raw_mat = cfg.get("min_answer_tokens")

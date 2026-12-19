@@ -348,7 +348,8 @@ class TestVisionLifecycleAndPrepare(unittest.TestCase):
                 v.max_size = None
                 v.max_tokens = 0
                 v.supports_shm = True
-                v._in_shm = None if full_at == "INSHM" else mock.MagicMock(capacity=1 << 20, name="/sv_in_x")
+                in_shm = None if full_at == "INSHM" else mock.MagicMock(capacity=1 << 20, name="/sv_in_x")
+                v._in_shm = in_shm
                 full = "ERR /dev/shm has no room for 9 MiB (No space left on device)"
                 v.proc = _Proc([full, "OK 4 2 2 1", "OK 6 3 2 1"])
                 v._ensure_dir = lambda: False
@@ -363,6 +364,9 @@ class TestVisionLifecycleAndPrepare(unittest.TestCase):
                 self.assertEqual(out.suffix, ".sve")
                 self.assertEqual((tokens, tokens2), (4, 6))
                 self.assertFalse(v.supports_shm)
+                self.assertIsNone(v._in_shm)
+                if in_shm is not None:
+                    in_shm.close.assert_called_once()
                 self.assertEqual(v.proc.sent, [full_at, "ENC", "ENC"])
                 self.assertIn("--shm-size", log.getvalue())
                 self.assertEqual(log.getvalue().count("/dev/shm has no room"), 1)
