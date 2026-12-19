@@ -9,6 +9,9 @@
 // column is a wrong answer rather than an error, so poly_qwen3next_ba_test checks these indices against the graph.
 #include "qwen3next.hpp"
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include "dense_tc.hpp"
+#endif
 #include "gguf_types.hpp"
 #include "runtime.hpp"
 
