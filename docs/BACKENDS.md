@@ -70,9 +70,11 @@ and the comparison with llama.cpp are in [inkling.md](models/inkling.md).
 
 ### Qwen3-Next 80B-A3B (one card)
 
-`python setup.py --family qwen3next` installs lmstudio-community's Q6_K, the one size offered and the file the
-numbers here come from: two shards, 65.5 GB, `general.architecture` `qwen3next`, the layout llama.cpp runs. The
-engine reads both shards in place.
+`python setup.py --family qwen3next` installs lmstudio-community's files, which come in three sizes. Q6_K
+(two shards, 65.5 GB) is the default and the file most of the numbers here come from. Q4_K_M (one file, 48.5 GB)
+is the size setup takes on a PC with too little RAM for the 6-bit one, and its own runs are measured below. Q8_0
+(three shards, 84.8 GB) has run on no machine yet and setup installs it only when you name it. All three are
+`general.architecture` `qwen3next`, the layout llama.cpp runs, and the engine reads the shards in place.
 
 The model has 48 layers of 2,048 hidden values: 36 of them carry the last tokens in gated-delta-net state instead
 of attention, and 12 read the whole context with 16 query heads and 2 key-value heads of 256 each. Every layer
@@ -95,7 +97,19 @@ loading in 47.8 seconds on a warm file cache. For acceptance, the fifteen greedy
 three times each with the experts frozen, were compared with the llama.cpp reference recorded on this PC in
 December 2026: eleven agree token for token, and the other four (the special-token prompts, where the first port
 diverged the same way) differ at the same positions. All forty-five runs match the first port's answers token for
-token. Not run yet: AMD cards, a Mac, Windows, several cards at once, and a same-day comparison with llama.cpp.
+token.
+
+The same PC measured Q4_K_M: its routed experts are 46.8 GB at 4.84 bits a weight (77% Q4_K, 23% Q6_K promoted,
+from `strata_inspect` on the downloaded file), the card held 6,430 of the 24,576 experts where the 6-bit file held
+4,398, three 256-token greedy answers ran at 55.9 to 56.9 tokens a second, and the model loaded in 7 to 21
+seconds. Its acceptance is against llama.cpp's own greedy dumps of that same file: fourteen of the fifteen
+prompts agree token for token in all three runs, and the remaining one splits on the first token, whose two
+front-runners sit 0.26 logits apart in llama.cpp's own numbers. At this size the engine's known non-determinism
+reaches long answers: three 256-token runs differed at two positions where the 6-bit runs were byte-identical,
+which is why acceptance compares six-token runs repeated three times. The numbers setup shows for Q8_0 are
+arithmetic from its published file sizes, not a run: on this card setup's check wants about 76 GB of RAM for it
+and says its experts would be read from the SSD. Not run yet: AMD cards, a Mac, Windows, several cards at once,
+a same-day comparison with llama.cpp, and any run of Q8_0 at all.
 
 ## Install
 
