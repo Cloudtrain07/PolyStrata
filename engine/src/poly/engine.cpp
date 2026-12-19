@@ -766,15 +766,13 @@ void read_cached(const std::vector<std::pair<const uint8_t*, size_t>>& spans, co
 // first, with 24 GiB of RAM free, left that load at 37 s).  Spans under 1 MiB and spans outside the model's files are
 // left to the faults; elsewhere the kernel's read-ahead already serves a mapping's faults in large reads.
 #if !defined(STRATA_GPU_METAL)
+#ifdef _WIN32
 // On Windows; STRATA_READ_AHEAD=0 disables all read-ahead, =1 forces it on, unset/auto uses load-time read-ahead
 // and adaptive RAM-aware prefill read-ahead (#866).
 WinReadAheadMode win_read_ahead_mode() {
-#ifdef _WIN32
     return parse_win_read_ahead_mode(std::getenv("STRATA_READ_AHEAD"));
-#else
-    return WinReadAheadMode::Off;
-#endif
 }
+#endif
 
 bool read_ahead_on() {
 #ifdef _WIN32
@@ -1564,11 +1562,11 @@ size_t ram_available_phys() {
 #endif
 }
 
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
 // Conservative lower bound on this process's file-backed (shared/mapped) working set on Windows.
 // GlobalMemoryStatusEx().ullAvailPhys already counts Standby file-cache pages outside our working set;
 // adding our own file-backed working set gives total physical RAM currently able to hold mapped model pages.
 uint64_t win_process_mapped_ws_bytes() {
-#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     pmc.cb = sizeof(pmc);
     if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
@@ -1577,10 +1575,8 @@ uint64_t win_process_mapped_ws_bytes() {
     const uint64_t ws = (uint64_t) pmc.WorkingSetSize;
     const uint64_t priv = (uint64_t) pmc.PrivateUsage;
     return ws > priv ? (ws - priv) : 0;
-#else
-    return 0;
-#endif
 }
+#endif
 
 }  // namespace
 
