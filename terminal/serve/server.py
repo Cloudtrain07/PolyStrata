@@ -4494,6 +4494,10 @@ class StrataEngine:
                 try:
                     reused = int(line.split()[1])
                     self.reused = reused
+                    if reused > 0 and prompt_len > 0:
+                        clamped = min(reused, prompt_len)
+                        if self.progress is None or clamped > self.progress[0]:
+                            self.progress = (clamped, prompt_len)
                     if live is not None:
                         if live.get("initial_reused") is None:
                             live["initial_reused"] = reused
@@ -4524,7 +4528,10 @@ class StrataEngine:
             elif line.startswith("YIELDED "):            # the read gave way (BYIELD): <slot> <tokens read>
                 f = line.split()
                 if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
-                    self._yielded = (int(f[1]), int(f[2]))
+                    yielded_read = int(f[2])
+                    self._yielded = (int(f[1]), yielded_read)
+                    if live is not None and live.get("state") == "reading":
+                        live["prompt_read"] = max(int(live.get("prompt_read") or 0), yielded_read)
             elif line.startswith("ERR"):
                 self._ctl_erred = True                   # #1059: the engine refused it and is idle: no DONE follows
                 self._raise_if_fatal_gpu(line)
@@ -5975,7 +5982,7 @@ class StrataEngine:
         phase = "none"            # solo -> (admit -> slot [-> paused -> admit...]) ; "done" once the engine has finished with this request
         stop_sent = False
         admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
-        yields, solo_again, refused = 0, 0, 0
+        yields, solo_again, refused, slot_read_so_far = 0, 0, 0, 0
         solo_miss_retried_at = -1
         bgen_miss_retried_at = -1
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
@@ -6032,6 +6039,7 @@ class StrataEngine:
                     solo_from = len(out)
                     # Reset only while holding self.ctl so concurrent arrivals cannot clobber an active prefill.
                     self.progress, self.progress_ms, self.reused = None, 0, 0
+                    self.prefill_tok_s_mean = None
                     self._send_gen("GEN", left, f"{leg_keys()}{pf}", prompt, embeddings=embeddings,
                                    payload_bytes=prompt_bytes)
                     if deadline is not None:
@@ -6282,22 +6290,36 @@ class StrataEngine:
                                 lines_q, sq = self.lines, self.slot_q   # (a slot is claimed below, on this engine)
                                 active_decode, paused_slots, waiters = self._decode_permit_state()
                     if self._yielded is not None:           # it gave way: the others waiting then go first
-                        if slot is not None and slot < len(self.slot_live) and isinstance(self.slot_live[slot], dict):
-                            cur_live = self.slot_live[slot]
-                            if cur_live.get("initial_reused") is not None:
-                                initial_reused = cur_live["initial_reused"]
-                            if cur_live.get("first_token") is None:
-                                cur_live["state"] = "paused"
-                            cur_live["prompt_read"] = max(int(cur_live.get("prompt_read") or 0), int(self._yielded[1]))
+                        yielded_read = min(orig_len, max(0, int(self._yielded[1])))
+                        slot_read_so_far = max(slot_read_so_far, yielded_read)
                         if solo_live is not None and solo_live.get("initial_reused") is not None:
                             initial_reused = solo_live["initial_reused"]
                         if initial_reused is None and isinstance(self.last, dict):
                             reused_done = self.last.get("reused")
                             if isinstance(reused_done, int) and not isinstance(reused_done, bool):
                                 initial_reused = max(0, min(reused_done, orig_len))
-                                if slot is not None and slot < len(self.slot_live) and isinstance(self.slot_live[slot], dict):
-                                    self.slot_live[slot]["initial_reused"] = initial_reused
-                                    self.slot_live[slot]["prompt_reused"] = initial_reused
+                        if slot is not None and slot < len(self.slot_live):
+                            cur_live = self.slot_live[slot]
+                            if isinstance(cur_live, dict):
+                                if cur_live.get("initial_reused") is not None:
+                                    initial_reused = cur_live["initial_reused"]
+                                elif initial_reused is not None:
+                                    cur_live["initial_reused"] = initial_reused
+                                    cur_live["prompt_reused"] = initial_reused
+                                if cur_live.get("first_token") is None:
+                                    cur_live["state"] = "paused"
+                                cur_live["prompt_read"] = max(int(cur_live.get("prompt_read") or 0), slot_read_so_far)
+                            else:
+                                # upstream #10158: solo GEN yielded into `slot` before slot_live[slot] existed; seed it
+                                # with slot_read_so_far so monitors and BGEN re-entry keep the read progress.
+                                self.slot_live[slot] = {
+                                    "slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
+                                    "state": "paused", "prefill_started": True,
+                                    "prompt_tokens": orig_len, "prompt_total": orig_len,
+                                    "prompt_read": slot_read_so_far, "prompt_reused": initial_reused or 0,
+                                    "initial_reused": initial_reused, "generated": len(out),
+                                    "started": began, "first_token": first_at,
+                                }
                         yielded_at = int(self._yielded[1])
                         self.slot_held[slot] = list(prompt[:yielded_at])
                         if not embeddings and yielded_at > 0:
@@ -6309,6 +6331,7 @@ class StrataEngine:
                                 active_decode.discard(slot)
                                 has_decode_permit = False
                                 self.slot_cv.notify_all()
+                        self.progress, self.progress_ms = None, 0
                         self.ctl.release()
                         holding = False
                         with self.slot_cv:
@@ -6337,6 +6360,7 @@ class StrataEngine:
                                 has_decode_permit = True
                         if not has_decode_permit:
                             if holding:
+                                self.progress, self.progress_ms = None, 0
                                 self.ctl.release()
                                 holding = False
                             if self.gen != born:
@@ -6345,9 +6369,9 @@ class StrataEngine:
                                 if live_slots[slot] is None:
                                     live_slots[slot] = {
                                         "slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
-                                        "state": "paused", "prefill_started": False,
+                                        "state": "paused", "prefill_started": slot_read_so_far > 0,
                                         "prompt_tokens": orig_len, "prompt_total": orig_len,
-                                        "prompt_read": 0, "prompt_reused": initial_reused or 0,
+                                        "prompt_read": min(orig_len, slot_read_so_far), "prompt_reused": initial_reused or 0,
                                         "initial_reused": initial_reused,
                                         "generated": len(out), "started": began, "first_token": first_at,
                                     }
@@ -6412,7 +6436,7 @@ class StrataEngine:
                             "state": "decoding" if first_at is not None else "reading",
                             "prefill_started": True,
                             "prompt_tokens": orig_len, "prompt_total": orig_len,
-                            "prompt_read": prev_read, "prompt_reused": initial_reused or 0,
+                            "prompt_read": max(prev_read, min(orig_len, slot_read_so_far)), "prompt_reused": initial_reused or 0,
                             "initial_reused": initial_reused, "generated": len(out),
                             "started": began, "first_token": first_at}
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
@@ -6424,6 +6448,7 @@ class StrataEngine:
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     # Reset only while holding self.ctl (and before coalesce wait) so /metrics never sees stale progress.
                     self.progress, self.progress_ms, self.reused = None, 0, 0
+                    self.prefill_tok_s_mean = None
                     with self.slot_cv:
                         co_ok_slots = self.__dict__.setdefault("slot_co_ok", set())
                         co_ok_ts = self.__dict__.setdefault("slot_co_ok_ts", {})
@@ -6596,7 +6621,7 @@ class StrataEngine:
                         backoff_s = min(4.0 * scale, 0.5 * scale * (2 ** min(refused - 1, 3)))
                         self._park_slot(slot, delay_s=backoff_s)
                         has_decode_permit = False
-                        slot = None
+                        slot, slot_read_so_far = None, 0
                         with self.slot_cv:
                             has_free = self.pick_slot(prompt) is not None
                         if not has_free and holding:
@@ -6632,6 +6657,7 @@ class StrataEngine:
                         if not embeddings:
                             self._record_recent_seq(prompt, orig_len, born=born)
                     break
+                self.progress, self.progress_ms = None, 0
                 self.ctl.release()
                 holding = False
                 if not cont:
@@ -6812,7 +6838,7 @@ class StrataEngine:
                                 self.slot_claims.discard(slot)
                                 paused_slots.discard(slot)
                                 self.slot_cv.notify_all()
-                            slot, gen0 = None, None
+                            slot, gen0, slot_read_so_far = None, None, 0
                             if reused0 is None:
                                 reused0 = (self.last or {}).get("reused")
                             prompt, left = list(ids) + out, int(max_new) - len(out)
@@ -6886,6 +6912,7 @@ class StrataEngine:
             if earlier_reads and isinstance(self.last, dict):
                 self.last = prefill_leg_stats(earlier_reads, self.last, len(ids))
             if holding:
+                self.progress, self.progress_ms = None, 0
                 self.ctl.release()
             if admit_wait:
                 with self.slot_cv:
