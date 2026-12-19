@@ -87,6 +87,19 @@ class ParserNoParameterClosers(unittest.TestCase):
         ev = self._run(cut, step=100000, stream_tools=False, recover=True, reason="length")
         self.assertEqual([e.call for e in ev if e.kind == "tool_call"], [])
 
+    def test_literal_call_end_before_trailing_prose_is_not_split(self):
+        # An incomplete call containing literal `</tool_call>` followed by prose must NOT execute early.
+        bad = "<tool_call><function=edit><parameter=oldString>incomplete </tool_call> prose</par"
+        ev = self._run(bad, step=100000, stream_tools=False, recover=True)
+        self.assertEqual([e.call for e in ev if e.kind == "tool_call"], [])
+        self.assertEqual("".join(e.text for e in ev if e.kind == "content"), bad)
+
+    def test_literal_call_end_inside_value_uses_final_closer(self):
+        text = "<tool_call><function=edit><parameter=oldString>literal </tool_call> prose</tool_call>"
+        ev = self._run(text, step=100000, stream_tools=False, recover=True)
+        calls = [e.call for e in ev if e.kind == "tool_call"]
+        self.assertEqual([(c.name, c.arguments) for c in calls], [("edit", {"oldString": "literal </tool_call> prose"})])
+
 
 if __name__ == "__main__":
     unittest.main()

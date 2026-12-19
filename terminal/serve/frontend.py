@@ -1615,9 +1615,16 @@ def param_end(text: str, final: bool = False, name: str | None = None, hold: boo
                 break
             k = fa if ca < 0 or (0 <= fa < ca) else ca
             if len(_QUOTED_OPEN.findall(text, 0, k)) <= text.count(FUNC_END, 0, k):
-                verdict = _close_verdict(text[k:], True) if hold else "end"
-                if verdict == "end":
-                    return k
+                after = text[k:]
+                m = _CLOSE_SEQ_RE.match(after)
+                if m:
+                    rest = after[m.end():].lstrip()
+                    if not rest or rest.startswith(CALL_START):
+                        return k
+                elif after.startswith(FUNC_END):
+                    rest = after[len(FUNC_END):].lstrip()
+                    if not rest or rest.startswith((CALL_START, FUNC_START)):
+                        return k
             pos = k + 1
     return -1
 
