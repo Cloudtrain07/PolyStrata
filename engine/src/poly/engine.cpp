@@ -10,6 +10,7 @@
 #include "q4k_quant.hpp"
 #include "sampler.hpp"
 #include "stage_copy.hpp"
+#include "temp_mmap_buf.hpp"
 #include "win_direct_io.hpp"
 #include "vram_kv_fallback.hpp"
 #include "vram_physical.hpp"
@@ -8253,8 +8254,8 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
             // not started yet
             const size_t in_row = bytes / (size_t) n_out;
             const size_t rows = std::max<size_t>(1, std::min<size_t>(4096, (size_t) n_out));
-            std::vector<uint8_t> q(out);
-            std::vector<float> f(rows * (size_t) n_in);
+            TempMmapBuf<uint8_t> q(out);
+            TempMmapBuf<float> f(rows * (size_t) n_in);
             const uint8_t* src = (const uint8_t*) home(*t).data(*t);
             Workers pool(std::max(1u, std::thread::hardware_concurrency() / 2));
             for (size_t r0 = 0; r0 < (size_t) n_out; r0 += rows) {
@@ -8354,7 +8355,7 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
         return d;
     }
 
-    std::vector<float> f(count);
+    TempMmapBuf<float> f(count);
     if (t->type == kTypeF32) std::memcpy(f.data(), home(*t).data(*t), bytes);
     else if (type_converts(t->type)) type_to_floats(t->type, home(*t).data(*t), f.data(), (int64_t) count);
     else throw std::runtime_error(t->name + " is " + shape_of(*t) + ", a type this engine cannot read");
@@ -8371,7 +8372,7 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
 #endif
         return d;
     }
-    std::vector<uint16_t> h(count);
+    TempMmapBuf<uint16_t> h(count);
     for (size_t i = 0; i < count; ++i) h[i] = bf16_of(f[i]);
     h2d(d.p, h.data(), out);
 #if defined(__linux__) && defined(STRATA_USE_HIP)
