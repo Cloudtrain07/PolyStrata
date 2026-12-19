@@ -10778,6 +10778,46 @@ void Qwen4::restore_extra_only(const uint8_t* src, int64_t pos) {
         pool->truncate_all((int32_t) pos, st_);
         return;
     }
+    {   // [fix] invalidate residual rows at/above the restored position: rows beyond
+        // `pos` still hold the previous conversation's KV (reset() does not clear them) and
+        // attention can route into that stale content. Clear q4 / quantized-8 rows and the
+        // QSA indexer keys. VMM-safe: stepwise, stopping at the first unmapped stretch.
+        const int kv_stride = n_kv_ * head_dim_;
+        const int nb = kv_stride / 32;
+        const size_t q4_row = (size_t) nb * sizeof(block_q4_0);
+        for (const CacheSlot& S : slots_) {
+            const Block& B = blocks_[(size_t) S.il];
+            if (S.k_q4) {
+                for (int64_t r = pos; r < opt_.max_context; ) {
+                    const int64_t m = std::min<int64_t>(opt_.max_context - r, 256);
+                    if (cudaMemsetAsync((uint8_t*) S.k_q4 + (size_t) r * q4_row, 0, (size_t) m * q4_row, cs(st_)) != cudaSuccess)
+                        break;
+                    cudaMemsetAsync((uint8_t*) S.v_q4 + (size_t) r * q4_row, 0, (size_t) m * q4_row, cs(st_));
+                    cudaMemsetAsync((uint8_t*) S.k_codes + (size_t) r * kv_stride, 0, (size_t) m * kv_stride, cs(st_));
+                    cudaMemsetAsync((uint8_t*) S.v_codes + (size_t) r * kv_stride, 0, (size_t) m * kv_stride, cs(st_));
+                    cudaMemsetAsync((uint8_t*) S.k_scales + (size_t) r * nb * sizeof(uint16_t), 0, (size_t) m * nb * sizeof(uint16_t), cs(st_));
+                    cudaMemsetAsync((uint8_t*) S.v_scales + (size_t) r * nb * sizeof(uint16_t), 0, (size_t) m * nb * sizeof(uint16_t), cs(st_));
+                    r += m;
+                }
+                cudaGetLastError();
+                ck(cudaStreamSynchronize(cs(st_)), "clear stale rows sync");
+            }
+            if (S.idx_pool && B.idx_block > 0) {
+                const size_t qsa_blocks = (size_t) ((opt_.max_context + B.idx_block - 1) / B.idx_block);
+                const int64_t first_stale = (pos + B.idx_block - 1) / B.idx_block;
+                if (first_stale < (int64_t) qsa_blocks) {
+                    for (int64_t b = first_stale; b < (int64_t) qsa_blocks; ) {
+                        const int64_t n = std::min<int64_t>((int64_t) qsa_blocks - b, 512);
+                        if (cudaMemsetAsync((void*) (S.idx_pool + (size_t) b * (size_t) idx_dim_), 0,
+                                            (size_t) n * (size_t) idx_dim_ * sizeof(float), cs(st_)) != cudaSuccess)
+                            break;
+                        b += n;
+                    }
+                    cudaGetLastError();
+                }
+            }
+        }
+    }
     sync_hot_ring(pos);
 }
 
@@ -11189,11 +11229,13 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
                 std::memcpy((uint8_t*) B.h_k_q4 + at, src + sk, bytes); src += all;
                 std::memcpy((uint8_t*) B.h_v_q4 + at, src + sk, bytes); src += all;
             } else {
-                ck(cudaMemcpy((uint8_t*) B.k_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows k_q4");
+                ck(cudaMemcpyAsync((uint8_t*) B.k_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice, cs(st_)),
+                   "load rows k_q4");
                 dequant_q4_to_q8(B.k_q4 + (size_t) first * nb, B.k_codes + (size_t) first * kv_stride,
                                  B.k_scales + (size_t) first * nb, kv_stride, (int) n, st_);
                 src += all;
-                ck(cudaMemcpy((uint8_t*) B.v_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows v_q4");
+                ck(cudaMemcpyAsync((uint8_t*) B.v_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice, cs(st_)),
+                   "load rows v_q4");
                 dequant_q4_to_q8(B.v_q4 + (size_t) first * nb, B.v_codes + (size_t) first * kv_stride,
                                  B.v_scales + (size_t) first * nb, kv_stride, (int) n, st_);
                 src += all;
