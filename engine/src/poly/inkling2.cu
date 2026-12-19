@@ -4801,9 +4801,10 @@ int flash_ptx() {
 
 bool flash_lean() {   // ink_flash_kernel's LEAN on sm_80 (A100 class) only: the card it was faster on
     static std::atomic<int> cache[64] = {};   // 0: unqueried, 1: false, 2: true
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
-        (void) cudaGetLastError();
+    int dev = -1;
+    const cudaError_t derr = cudaGetDevice(&dev);
+    if (derr != cudaSuccess || dev < 0) {
+        if (derr != cudaSuccess) (void) cudaGetLastError();
         return false;
     }
     if (dev < 64) {
@@ -4964,8 +4965,11 @@ bool ink_attend_batch_rows(const InkAttn& a, void* stream, int tokens) {
         // whose whitepapers give the same dense FP16 TFLOPS with FP32 accumulation as with FP16
         static std::atomic<int> hacc_cache[64] = {};   // 0: unqueried, 1: false, 2: true
         bool hacc = true;
-        int hdev = 0;
-        if (cudaGetDevice(&hdev) == cudaSuccess && hdev >= 0 && hdev < 64) {
+        int hdev = -1;
+        const cudaError_t hderr = cudaGetDevice(&hdev);
+        if (hderr != cudaSuccess || hdev < 0) {
+            if (hderr != cudaSuccess) (void) cudaGetLastError();
+        } else if (hdev < 64) {
             int hc = hacc_cache[hdev].load(std::memory_order_relaxed);
             if (hc == 0) {
                 int major = 0, minor = 0;
@@ -4978,10 +4982,8 @@ bool ink_attend_batch_rows(const InkAttn& a, void* stream, int tokens) {
             }
             hacc = (hc == 2);
         } else {
-            (void) cudaGetLastError();
             int major = 0, minor = 0;
-            if (hdev >= 0 &&
-                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, hdev) == cudaSuccess &&
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, hdev) == cudaSuccess &&
                 cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, hdev) == cudaSuccess) {
                 hacc = !((major == 8 && minor == 0) || major == 9 || major == 10);
             } else {

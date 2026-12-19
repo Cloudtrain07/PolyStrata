@@ -203,17 +203,18 @@ std::atomic<int> g_gr_fast_override{-1};
 
 int q4_device_sm_count() {
     static std::atomic<int> mp_cache[64] = {};   // 0: unqueried, -1: unavailable, >0: SM count
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
-        (void) cudaGetLastError();
+    int dev = -1;
+    const cudaError_t derr = cudaGetDevice(&dev);
+    if (derr != cudaSuccess || dev < 0) {
+        if (derr != cudaSuccess) (void) cudaGetLastError();
         return 0;
     }
     if (dev < 64) {
         int val = mp_cache[dev].load(std::memory_order_relaxed);
         if (val == 0) {
             int attr = 0;
-            if (cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && attr > 0) {
-                val = attr;
+            if (cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess) {
+                val = attr > 0 ? attr : -1;
             } else {
                 (void) cudaGetLastError();
                 val = -1;
@@ -233,9 +234,10 @@ int q4_device_sm_count() {
 bool q4_device_sm80() {
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
     static std::atomic<int> sm80_cache[64] = {};   // 0: unqueried, 1: <SM80, 2: SM80+
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
-        (void) cudaGetLastError();
+    int dev = -1;
+    const cudaError_t derr = cudaGetDevice(&dev);
+    if (derr != cudaSuccess || dev < 0) {
+        if (derr != cudaSuccess) (void) cudaGetLastError();
         return false;
     }
     if (dev < 64) {
@@ -264,17 +266,19 @@ bool q4_device_sm80() {
 /// Per-device SM80+ capability cache for compiled CUDA kernels on mixed-GPU splits (#713).
 template <typename KernelFn>
 bool q4_kernel_sm80(std::atomic<int> (&cache)[64], KernelFn fn) {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
-        (void) cudaGetLastError();
+    int dev = -1;
+    const cudaError_t derr = cudaGetDevice(&dev);
+    if (derr != cudaSuccess || dev < 0) {
+        if (derr != cudaSuccess) (void) cudaGetLastError();
         return false;
     }
     auto query = [&]() -> bool {
         cudaFuncAttributes attr{};
-        const bool ok = cudaFuncGetAttributes(&attr, fn) == cudaSuccess &&
-                        (attr.binaryVersion >= 80 || attr.ptxVersion >= 80);
-        if (!ok) (void) cudaGetLastError();
-        return ok;
+        if (cudaFuncGetAttributes(&attr, fn) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return attr.binaryVersion >= 80 || attr.ptxVersion >= 80;
     };
     if (dev < 64) {
         int c = cache[dev].load(std::memory_order_relaxed);
