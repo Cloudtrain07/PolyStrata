@@ -460,10 +460,10 @@ PleTableStats Qwen4::ple_table_stats() const {
     return Engine::ple_table_stats();
 }
 
-HostKvCacheStats Qwen4::host_kv_cache_stats() {
-    HostKvCacheStats out = Engine::host_kv_cache_stats();
+HostKvCacheStats Qwen4::host_kv_cache_stats(bool allow_sync) {
+    HostKvCacheStats out = Engine::host_kv_cache_stats(allow_sync);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (hk_scratch_.counters != nullptr) {
+    if (allow_sync && hk_scratch_.counters != nullptr) {
         try {
             struct RestoreDev {
                 int prev = -1;

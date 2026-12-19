@@ -931,8 +931,8 @@ public:
     virtual PleTableStats ple_table_stats() const {
         return next_ ? next_->ple_table_stats() : PleTableStats{};
     }
-    virtual HostKvCacheStats host_kv_cache_stats() {
-        return next_ ? next_->host_kv_cache_stats() : HostKvCacheStats{};
+    virtual HostKvCacheStats host_kv_cache_stats(bool allow_sync = true) {
+        return next_ ? next_->host_kv_cache_stats(allow_sync) : HostKvCacheStats{};
     }
     /// Between requests, and once after the load: of the experts the card has, the pages of the half used most
     /// lately leave this process's working set (after the load only under Options::ram_experts_mib), and so do the

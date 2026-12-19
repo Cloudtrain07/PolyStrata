@@ -240,8 +240,8 @@ std::string format_reader_metrics_tail(const strata::poly::PleTableStats& ple,
     return tail;
 }
 
-std::string reader_metrics_tail(Engine& engine) {
-    return format_reader_metrics_tail(engine.ple_table_stats(), engine.host_kv_cache_stats());
+std::string reader_metrics_tail(Engine& engine, bool allow_sync = true) {
+    return format_reader_metrics_tail(engine.ple_table_stats(), engine.host_kv_cache_stats(allow_sync));
 }
 
 int64_t unix_ms_now() {
@@ -3955,7 +3955,8 @@ int serve(Session& ss) {
             emit_ttrace_stats("request_done", unix_ms_now(), sl.prompt_ms + dec_ms, cur, sl.trace_start_st, extra);
         }
         std::printf("BDONE %zu %lld %s %.1f%s\n", b, sl.produced, fin ? fin : "length", dec_ms,
-                    (strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc) + reader_metrics_tail(engine)).c_str());
+                    (strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc) +
+                     reader_metrics_tail(engine, /*allow_sync=*/false)).c_str());
     };
     // A token for every slot that writes: BT <slot> <token> each, and BDONE <slot> <produced> <finish> <ms> for a
     // slot that ends with it.  False when the engine failed, which leaves it in no known state.
@@ -7697,7 +7698,7 @@ int serve(Session& ss) {
         std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld 0 0 0.0 %lld 0%s\n", (long long) r.produced, n,
                     r.prompt_ms, r.decode_ms, r.finish, (long long) r.guessed_right, (long long) r.guessed,
                     (long long) r.resume, hits, hits + misses, (long long) r.read,
-                    reader_metrics_tail(engine).c_str());
+                    reader_metrics_tail(engine, /*allow_sync=*/true).c_str());
         std::fflush(stdout);
         engine.trim();
         maybe_emit_cache();

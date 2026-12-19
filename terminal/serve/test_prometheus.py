@@ -230,6 +230,46 @@ class ReaderMetrics(unittest.TestCase):
         self.assertIn("strata:ple_table_rows_asked_total 800000", prom)
         self.assertIn("strata:host_kv_block_cache_calls_total 5200", prom)
 
+    def test_nonblocking_bdone_ple_only_without_host_kv_metrics(self):
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "ok", max_context=4096)
+        eng.last = {"decode_ms": 10.0, "prompt_ms": 5.0}
+        eng.reader_metrics = {}
+
+        # Non-blocking BDONE emits PLE counters without host-KV GPU readback.
+        StrataEngine._apply_bdone(
+            eng,
+            "BDONE 0 12 stop 250.0 read=3.0 drafts=4:2 ple_rows=1000 ple_hits=800 "
+            "ple_reads=200 ple_bytes=655360 ple_wait_ms=12.5".split(),
+        )
+        self.assertEqual(eng.reader_metrics["ple_table"]["rows_asked"], 1000)
+        self.assertNotIn("host_kv_block_cache", eng.reader_metrics)
+
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="m")
+        metrics_json = svc.metrics()
+        self.assertIn("ple_table", metrics_json["engine"])
+        self.assertNotIn("host_kv_block_cache", metrics_json["engine"])
+        text = render(metrics_json, Latencies().snapshot())
+        self.assertIn("strata:ple_table_rows_asked_total", text)
+        self.assertNotIn("strata:host_kv_block_cache_", text)
+        self.assertIn("strata:ple_table_rows_asked_total 1000", svc.prometheus())
+        self.assertNotIn("strata:host_kv_block_cache_", svc.prometheus())
+
+        # A subsequent DONE syncs host-KV stats; a following PLE-only BDONE preserves them.
+        StrataEngine._parse_done(
+            eng,
+            "DONE 10 20 100.0 200.0 stop 0 0 5 18 20 0 0 0.0 15 0 "
+            "ple_rows=1100 ple_hits=880 ple_reads=220 ple_bytes=720896 ple_wait_ms=14.0 "
+            "hk_calls=40 hk_missed=120 hk_bypassed=2 hk_sel_max=256",
+        )
+        StrataEngine._apply_bdone(
+            eng,
+            "BDONE 1 8 length 120.0 ple_rows=1200 ple_hits=950 ple_reads=250 ple_bytes=819200 ple_wait_ms=15.5".split(),
+        )
+        self.assertEqual(eng.reader_metrics["ple_table"]["rows_asked"], 1200)
+        self.assertEqual(eng.reader_metrics["host_kv_block_cache"]["calls"], 40)
+        self.assertEqual(eng.reader_metrics["host_kv_block_cache"]["missed"], 120)
+
     def test_absent_reader_metrics_emit_no_extra_samples(self):
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, "ok", max_context=4096), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
