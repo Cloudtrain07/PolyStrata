@@ -1651,6 +1651,7 @@ protected:
     void prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const;
     void prefetch_layer_cold_experts(int il) const;
     std::vector<std::pair<const uint8_t*, size_t>> win_cold_expert_spans(int target_il) const;
+    bool win_prefill_read_ahead_on() const;
     void win_release_cold_layer_pages(int il) const;
     int wddm_prefill_kick_ms() const noexcept;
     void refresh_wddm_prefill_kick_env() noexcept;
@@ -3645,7 +3646,9 @@ protected:
     /// (ram_keep()). On Windows a soft budget lets the mapped pages outside this set go first.
     std::vector<uint8_t> kept_;
     size_t outside_bytes_ = 0;   ///< the routed experts the card does not have, after load()
+    const Engine* split_root_ = nullptr;   ///< stage 0 root for cross-stage host RAM accounting in --layer-split
     bool soft_mmap_ = false;   ///< Windows budget for mapped hot experts. The cold tail can leave the working set.
+    bool win_cold_pass_warmed_ = false;   ///< true after a full Windows prefill pass warmed all cold layers into Standby
     bool mapped_expert(int il, size_t e) const;
     bool stage_expert_uncached(int il, size_t e) const noexcept;
     void trim_mapped_experts(bool hot, uint64_t target_free);

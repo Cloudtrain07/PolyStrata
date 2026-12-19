@@ -12,6 +12,7 @@
 #include "stage_copy.hpp"
 #include "temp_mmap_buf.hpp"
 #include "win_direct_io.hpp"
+#include "win_read_ahead.hpp"
 #include "vram_kv_fallback.hpp"
 #include "vram_physical.hpp"
 #include "wddm_runtime_floor.hpp"
@@ -765,14 +766,19 @@ void read_cached(const std::vector<std::pair<const uint8_t*, size_t>>& spans, co
 // first, with 24 GiB of RAM free, left that load at 37 s).  Spans under 1 MiB and spans outside the model's files are
 // left to the faults; elsewhere the kernel's read-ahead already serves a mapping's faults in large reads.
 #if !defined(STRATA_GPU_METAL)
-// On Windows; STRATA_READ_AHEAD=0 leaves the expert cache's uploads to the faults, as before.
+// On Windows; STRATA_READ_AHEAD=0 disables all read-ahead, =1 forces it on, unset/auto uses load-time read-ahead
+// and adaptive RAM-aware prefill read-ahead (#866).
+WinReadAheadMode win_read_ahead_mode() {
+#ifdef _WIN32
+    return parse_win_read_ahead_mode(std::getenv("STRATA_READ_AHEAD"));
+#else
+    return WinReadAheadMode::Off;
+#endif
+}
+
 bool read_ahead_on() {
 #ifdef _WIN32
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_READ_AHEAD");
-        return !(v && !std::strcmp(v, "0"));
-    }();
-    return on;
+    return should_win_load_read_ahead(win_read_ahead_mode());
 #else
     return false;
 #endif
@@ -1555,6 +1561,24 @@ size_t ram_available_phys() {
     return (size_t) st.ullAvailPhys;
 #else
     return ram_available();
+#endif
+}
+
+// Conservative lower bound on this process's file-backed (shared/mapped) working set on Windows.
+// GlobalMemoryStatusEx().ullAvailPhys already counts Standby file-cache pages outside our working set;
+// adding our own file-backed working set gives total physical RAM currently able to hold mapped model pages.
+uint64_t win_process_mapped_ws_bytes() {
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof(pmc);
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+        return 0;
+    }
+    const uint64_t ws = (uint64_t) pmc.WorkingSetSize;
+    const uint64_t priv = (uint64_t) pmc.PrivateUsage;
+    return ws > priv ? (ws - priv) : 0;
+#else
+    return 0;
 #endif
 }
 
@@ -8136,6 +8160,7 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     }
     ck(cudaSetDevice(device_at(0, devices)), "cudaSetDevice");
     for (Engine* e = first.get(); e; e = e->next_.get()) {
+        e->split_root_ = first.get();
         OnCard here(e->device_, e->split_);
         e->on_loaded();
     }
@@ -17187,6 +17212,7 @@ void Engine::set_host_reclaim_hook(HostReclaimHook hook) {
 }
 
 void Engine::note_host_ram_ok() {
+    if (host_pages_dropped_) win_cold_pass_warmed_ = false;
     host_pages_dropped_ = false;
     host_dropped_.clear();
     if (next_) next_->note_host_ram_ok();
@@ -22044,6 +22070,39 @@ std::vector<std::pair<const uint8_t*, size_t>> Engine::win_cold_expert_spans(int
     (void) target_il;
 #endif
     return spans;
+}
+
+bool Engine::win_prefill_read_ahead_on() const {
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    WinPrefillReadAheadInput in{};
+    in.mode = win_read_ahead_mode();
+    in.all_cached = all_cached();
+    in.pool_uncached = pool_uncached_;
+    in.stage_uncached = stage_uncached_;
+    in.soft_mmap = soft_mmap_;
+    in.cold_pass_warmed = win_cold_pass_warmed_;
+    const Engine* root = split_root_ ? split_root_ : this;
+    bool all_mappers_done = true;
+    bool any_pages_dropped = false;
+    uint64_t total_outside = 0;
+    for (const Engine* e = root; e; e = e->next_.get()) {
+        if (!e->mapper_done_.load(std::memory_order_acquire)) all_mappers_done = false;
+        if (e->host_pages_dropped_) any_pages_dropped = true;
+        const uint64_t ob = (uint64_t) e->outside_bytes_;
+        total_outside = (std::numeric_limits<uint64_t>::max() - total_outside < ob)
+                            ? std::numeric_limits<uint64_t>::max()
+                            : (total_outside + ob);
+    }
+    in.mapper_done = all_mappers_done;
+    in.host_pages_dropped = any_pages_dropped;
+    in.total_outside_bytes = total_outside;
+    in.avail_phys_bytes = (uint64_t) ram_available_phys();
+    in.mapped_ws_bytes = win_process_mapped_ws_bytes();
+    in.headroom_bytes = std::max<uint64_t>(uint64_t(4) << 30, host_min_free_bytes_);
+    return should_win_prefill_read_ahead(in);
+#else
+    return false;
+#endif
 }
 
 void Engine::win_release_cold_layer_pages(int il) const {
@@ -28165,7 +28224,8 @@ void Engine::run(const int32_t* tokens, int n) {
     // cold experts per layer: overlap sequential read_ahead() of layer il+1 with periodic cudaEventQuery WDDM
     // kicks while waiting, and release finished layer's cold working set pages just like Engine::read().
     const bool win_run_ahead =
-        !in_read_ && n >= 256 && mmq_ && !all_cached() && read_ahead_on() && gg_ != nullptr && !pool_uncached_;
+        !in_read_ && n >= 256 && mmq_ && gg_ != nullptr && win_prefill_read_ahead_on();
+    const bool win_run_release = !in_read_ && n >= 256 && mmq_ && soft_mmap_ && !all_cached();
     struct WinRunAhead {
         std::mutex m;
         std::condition_variable cv;
@@ -28320,11 +28380,14 @@ void Engine::run(const int32_t* tokens, int n) {
         }
         tail(il, n, (size_t) n - 1);
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-        if (win_run_ahead && il < n_layer_ && L.moe && batched(L, n)) {
+        if (win_run_release && il < n_layer_ && L.moe && batched(L, n)) {
             win_release_cold_layer_pages(il);
         }
 #endif
     }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (win_run_ahead && !host_pages_dropped_) win_cold_pass_warmed_ = true;
+#endif
     if (pending.active) {
         defer_finish(pending);
         apply_deferred(pending.prev_il, pending.prev_pass, hi_ - 1, h_cpu_def_[pending.slot], pending.rows);
@@ -32665,8 +32728,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // random faults across 16 threads). Overlap sequential 8 MiB ReadFile warm-up (read_ahead_cancellable()) of
     // layer il+1 behind layer il's multi-pack GPU compute with periodic cudaEventQuery WDDM kicks while waiting,
     // then VirtualUnlock layer il's non-kept cold pages back to Windows Standby RAM so working set stays bounded.
-    const bool win_layer_ahead =
-        (n_packs >= 2) && !all_cached() && read_ahead_on() && gg_ != nullptr && !pool_uncached_;
+    const bool win_layer_ahead = (n_packs >= 2) && gg_ != nullptr && win_prefill_read_ahead_on();
+    const bool win_layer_release = (n_packs >= 2) && soft_mmap_ && !all_cached();
     struct WinLayerAhead {
         std::mutex m;
         std::condition_variable cv;
@@ -33200,11 +33263,14 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 if (!last || p + 2 < n_packs) fetch(p + 2 < n_packs ? p + 2 : p % 2);
             }
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-            if (win_layer_ahead && il < n_layer_ && layers_[(size_t) il].moe) {
+            if (win_layer_release && il < n_layer_ && layers_[(size_t) il].moe) {
                 win_release_cold_layer_pages(il);
             }
 #endif
         }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        if (win_layer_ahead && !host_pages_dropped_) win_cold_pass_warmed_ = true;
+#endif
         if (host && !uma_res) ck(cudaStreamSynchronize(cs(rs_)), "read");
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
         sync_st("read");
