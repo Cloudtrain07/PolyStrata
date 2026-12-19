@@ -2770,6 +2770,14 @@ public:
         return any_ok;
     }
 
+    /// Mark that shutdown flushing has already been handled (e.g. by `serve()`'s bounded
+    /// `flush_caches()` or an error teardown) so `~Conversations()` skips its best-effort
+    /// active-conversation disk flush.
+    void mark_shutdown_flushed(bool skip = true) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        skip_shutdown_active_flush_ = skip;
+    }
+
 #if STRATA_POLY_HAVE_DISK_STORE
     bool disk_enabled() const {
         std::lock_guard<std::recursive_mutex> lk(m_);
@@ -5922,7 +5930,13 @@ private:
         if (disk_ && disk_->enabled()) {
             // Persist the active conversation (`cur_`) up to its full end or latest checkpoint (#705)
             // before persisting parked RAM slots so single-session workflows survive clean model unload.
-            if (std::uncaught_exceptions() == 0 && !cur().seq.empty()) {
+            // Skip when shutdown was already flushed / exited via an error path, when unwinding an
+            // exception, or when a non-zero batch sequence is currently bound on `e_`.
+            bool slot0_bound = true;
+            if constexpr (requires(const E& e) { e.bound(); }) {
+                slot0_bound = (e_.bound() == 0);
+            }
+            if (!skip_shutdown_active_flush_ && slot0_bound && std::uncaught_exceptions() == 0 && !cur().seq.empty()) {
                 try {
                     (void) flush_bound_to_disk_store_locked(cur().seq, cur().prompt, &cur());
                 } catch (...) {
@@ -6512,6 +6526,11 @@ private:
     bool flush_bound_to_disk_store_locked(const std::vector<int32_t>& tokens, int64_t prompt_tokens,
                                           const Slot* opt_slot) {
         if (!disk_ || !disk_->enabled()) return false;
+        if (opt_slot != nullptr) {
+            if constexpr (requires(const E& e) { e.bound(); }) {
+                if (e_.bound() != 0) return false;
+            }
+        }
         const size_t rb = e_.row_bytes(), sb = e_.state_bytes();
         if (rb == 0 || sb == 0) return false;
         const int64_t n = (int64_t) tokens.size();
@@ -6851,6 +6870,7 @@ private:
     bool cur_fresh_ = false;                // true only when the latest resume() created a fresh cur_ slot
     bool ephemeral_guard_ = false;          // true during resume(..., /*ephemeral=*/true)
     bool ephemeral_refused_ = false;        // set when ephemeral_guard_ refuses an eviction/drop/spill
+    bool skip_shutdown_active_flush_ = false; // true after bounded serve() flush or error teardown
     uint64_t clock_ = 0;
     uint64_t next_lineage_ = 0;
     size_t evictions_ = 0;

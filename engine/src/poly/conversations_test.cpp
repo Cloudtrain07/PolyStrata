@@ -1060,6 +1060,153 @@ void disk_active_conversation_survives_unload() {
     std::filesystem::remove_all(std::filesystem::path(dir1_b), ec);
 }
 
+// Verify ~Conversations() destructor safety guards (#705):
+// (a) mark_shutdown_flushed() skips redundant/error-exit cur_ flush in ~Conversations();
+// (b) a non-zero bound batch slot (e.bound() != 0) prevents ~Conversations() and flush_to_disk()
+//     from flushing cur_ against the wrong VRAM slot;
+// (c) with bound() == 0 and mark_shutdown_flushed() unset, active persistence still succeeds.
+void disk_shutdown_active_flush_guards() {
+    struct BoundFake : Fake {
+        int bound_slot = 0;
+        int bound() const { return bound_slot; }
+        int64_t pos() const { return at; }
+    };
+    std::error_code ec;
+
+    // (a) mark_shutdown_flushed() skips cur_ flush in ~Conversations().
+    {
+        const std::string dir = disk_test_dir("shutdown_skip_flag");
+        std::vector<int32_t> conv = text(615, 5000);
+        int64_t state_before = 0, rows_before = 0;
+        int64_t state_after = 0, rows_after = 0;
+        {
+            CacheOptions o = options(64, 4);
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+
+            BoundFake e;
+            {
+                Conversations<BoundFake> kept(e, o);
+                const int64_t at = kept.resume(conv);
+                check(at == 0, "shutdown guard (a): fresh resume at 0");
+                e.eval(conv.data(), (int64_t) conv.size());
+                kept.read(conv.data(), (int64_t) conv.size());
+                kept.prompt_was((int64_t) conv.size());
+                kept.mark_shutdown_flushed();
+                state_before = e.save_state_calls;
+                rows_before = e.save_rows_calls;
+            }
+            state_after = e.save_state_calls;
+            rows_after = e.save_rows_calls;
+        }
+        check(state_after == state_before && rows_after == rows_before,
+              "shutdown guard (a): mark_shutdown_flushed() skipped engine saves in ~Conversations()");
+        {
+            CacheOptions o = options(0, 0);
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+
+            Chat reopened(o);
+            check(reopened.kept.disk_stats().files == 0,
+                  "shutdown guard (a): no disk file written when mark_shutdown_flushed() is set");
+        }
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+
+    // (b) non-zero bound batch slot (bound() != 0) blocks both flush_to_disk() and ~Conversations() cur_ flush.
+    {
+        const std::string dir = disk_test_dir("shutdown_wrong_slot");
+        std::vector<int32_t> conv = text(616, 5000);
+        int64_t state_before = 0, rows_before = 0;
+        int64_t state_after = 0, rows_after = 0;
+        {
+            CacheOptions o = options(64, 4);
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+
+            BoundFake e;
+            {
+                Conversations<BoundFake> kept(e, o);
+                const int64_t at = kept.resume(conv);
+                check(at == 0, "shutdown guard (b): fresh resume at 0");
+                e.eval(conv.data(), (int64_t) conv.size());
+                kept.read(conv.data(), (int64_t) conv.size());
+                kept.prompt_was((int64_t) conv.size());
+                e.bound_slot = 1;
+                state_before = e.save_state_calls;
+                rows_before = e.save_rows_calls;
+                const auto fr = kept.flush_to_disk(1000, /*skip_current=*/false, /*drain_disk_tier=*/true);
+                check(fr.flushed == 0, "shutdown guard (b): flush_to_disk() refuses cur_ while batch slot 1 is bound");
+                check(e.save_state_calls == state_before && e.save_rows_calls == rows_before,
+                      "shutdown guard (b): flush_to_disk() did not read VRAM from batch slot 1");
+            }
+            state_after = e.save_state_calls;
+            rows_after = e.save_rows_calls;
+        }
+        check(state_after == state_before && rows_after == rows_before,
+              "shutdown guard (b): ~Conversations() skipped engine saves while batch slot 1 was bound");
+        {
+            CacheOptions o = options(0, 0);
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+
+            Chat reopened(o);
+            check(reopened.kept.disk_stats().files == 0,
+                  "shutdown guard (b): no disk file written while non-zero batch slot was bound");
+        }
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+
+    // (c) positive control: BoundFake with bound() == 0 and no skip flag persists cur_ cleanly on unload.
+    {
+        const std::string dir = disk_test_dir("shutdown_slot0_ok");
+        std::vector<int32_t> conv = text(617, 5000);
+        {
+            CacheOptions o = options(64, 4);
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+
+            BoundFake e;
+            Conversations<BoundFake> kept(e, o);
+            check(kept.resume(conv) == 0, "shutdown guard (c): fresh resume at 0");
+            e.eval(conv.data(), (int64_t) conv.size());
+            kept.read(conv.data(), (int64_t) conv.size());
+            kept.prompt_was((int64_t) conv.size());
+        }
+        {
+            CacheOptions o = options(0, 0);
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+
+            Chat reopened(o);
+            check(reopened.kept.disk_stats().files >= 1,
+                  "shutdown guard (c): slot 0 active conversation persisted on clean unload");
+            std::vector<int32_t> follow = conv + text(618, 20);
+            check(reopened.ask(follow, 4) == (int64_t) conv.size(),
+                  "shutdown guard (c): reopened resumes at full active end");
+        }
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+}
+
 }  // namespace
 #endif
 
@@ -16013,6 +16160,7 @@ int main() {
     disk_ram_eviction_and_reopen();
     disk_env_vars_and_prefault();
     disk_active_conversation_survives_unload();
+    disk_shutdown_active_flush_guards();
     flush_to_disk_store_and_bound_batch_slot_cases();
     flush_to_disk_store_review_regressions();
 #endif

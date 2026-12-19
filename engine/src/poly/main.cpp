@@ -3723,6 +3723,13 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
 
 int serve(Session& ss) {
     Engine& engine = ss.engine;
+    // On any exit from serve() — clean QUIT (which runs bounded flush_caches(2500) below),
+    // error `return 1` (where std::uncaught_exceptions() == 0), or exception — skip the
+    // unbounded active-conversation fallback flush in ~Conversations().
+    struct ShutdownFlushGuard {
+        Conversations<Engine>& kept;
+        ~ShutdownFlushGuard() { kept.mark_shutdown_flushed(); }
+    } shutdown_flush_guard{ss.kept};
     std::vector<Slot> slots((size_t) engine.sequences() - 1);
     if (!ss.pinned.empty()) {
         // A file that cannot be used is named and the engine starts without it: the first request that brings the
@@ -9704,6 +9711,7 @@ int main(int argc, char** argv) {
             }
             rc = once(ss, ids, pictures, image_pad, max_new, s, top_probs, cli_grammar.get());
         }
+        if (rc != 0) ss.kept.mark_shutdown_flushed();
         engine.save_profile();
         // with the catch below and on_terminate(), every way out the engine takes itself leaves a last line: a log
         // that stops without one is of a process that crashed or that something else ended (#195)
