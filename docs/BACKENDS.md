@@ -86,9 +86,16 @@ net's beta and alpha come as one fused projection (`ssm_ba`), which the engine s
 llama.cpp's graph reads, and its value heads find their key head by groups of two rather than by the tiling
 Qwen3.6 uses. The file names no rotary sections, which for a text-only model means every rotary pair turns by the
 position. The card numbers beside the family in setup are from runs of this file on an RTX 4080 SUPER 16 GB with
-64 GB of RAM by the first port of this architecture (December 2026); this port's acceptance run re-measures them.
-Not run yet: AMD cards, a Mac, Windows, several cards at once, and a same-day comparison with llama.cpp; the
-measured speeds land here with the acceptance run.
+64 GB of RAM by the first port of this architecture (December 2026).
+
+The port onto today's main measured this PC (an RTX 4080 SUPER 16 GB with 61 GB of RAM, CUDA 13.2.51, December
+2026): three 256-token greedy answers at 43.1 to 43.5 tokens a second, the same 46-token prompt prefilled at 41.6
+to 44.9, and the whole model loaded in 61 to 95 seconds (median 74 over 45 runs), with the server's engine
+loading in 47.8 seconds on a warm file cache. For acceptance, the fifteen greedy prompts of the first port, run
+three times each with the experts frozen, were compared with the llama.cpp reference recorded on this PC in
+December 2026: eleven agree token for token, and the other four (the special-token prompts, where the first port
+diverged the same way) differ at the same positions. All forty-five runs match the first port's answers token for
+token. Not run yet: AMD cards, a Mac, Windows, several cards at once, and a same-day comparison with llama.cpp.
 
 ## Install
 

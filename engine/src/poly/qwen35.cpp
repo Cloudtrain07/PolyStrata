@@ -542,7 +542,10 @@ void Qwen35::assign_scratch() {
 #endif
         })) {
         std::fprintf(stderr, "strata-poly: STRATA_GDN_MMA: %s\n",
-                     gdn_mma_.enabled() ? "prefill through chunked GDN MMA; decode and snapshots unchanged"
+                     gdn_mma_.enabled() ? (gdn_map_ == GdnHeadMap::modulo
+                             ? "prefill through chunked GDN MMA; decode and snapshots unchanged"
+                             : "unchanged: this architecture pairs its value heads another way, and the core's "
+                               "tensor-core prefill pairs the modulo only (gdn_head_map.hpp)")
 #ifdef STRATA_POLY_GDN_MMA
                                         : "unchanged (unsupported shape, architecture or shared memory)"
 #else

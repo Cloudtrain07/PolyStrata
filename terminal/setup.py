@@ -884,14 +884,15 @@ FAMILIES = {
     # "vram_beside_gb" with the expert cache capped to nothing, the same at a 4K and a 32K context, and "row_bytes"
     # from 2K against 30K tokens (the runs spread 29,000 to 35,000); capping the RAM-resident experts was tried
     # there and taken out again, 27 tokens/s at a 16 GiB cap against 105 uncapped, the medians of five runs each
-    # with the two settings taken in turn.  This port's acceptance run re-measures them; nothing was checked on
-    # another PC.
+    # with the two settings taken in turn.  This port's acceptance run measured end-to-end speeds (docs/BACKENDS.md)
+    # rather than these sizing numbers; nothing was checked on another PC.  "ran_on_gb" is 16: this port ran this file on a 16 GB RTX 4080 SUPER through its whole
+    # acceptance battery and an end-to-end setup-and-serve run (2026-12-18, qwen3next-notas/run-19ba08fc4/).
     "qwen3next": {"title": "Qwen3-Next 80B-A3B", "by": "Qwen; quantized by lmstudio-community",
                   "about": "Linux, one NVIDIA card (run on 16 GB), ~71 GB of RAM beside it; a 66 GB download, no images",
                   "engine": "poly", "tag": "qwen3next-80b", "name": "qwen3-next-80b-a3b",
                   "hf": hf("lmstudio-community/Qwen3-Next-80B-A3B-Instruct-GGUF"),
                   "file": "Qwen3-Next-80B-A3B-Instruct-{q}-0000{i}-of-00002.gguf", "shards": 2,
-                  "experimental": True, "vision": False, "row_bytes": 32000,
+                  "experimental": True, "vision": False, "row_bytes": 32000, "ran_on_gb": 16,
                   "models": {"Q6_K": {"about": "the whole model at 6 bits, in the two files of a split GGUF",
                                       "download_gb": 65.53, "ram_gb": 71, "arena_gb": 63.4, "vram_beside_gb": 3.0}},
                   "sha256": {"Qwen3-Next-80B-A3B-Instruct-Q6_K-00001-of-00002.gguf":
