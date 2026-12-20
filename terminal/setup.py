@@ -3499,10 +3499,37 @@ def find_nvcc(below=None):
     return best
 
 
+def vcvars_has_windows_sdk(vcvars, toolset=None) -> bool:
+    """True when `vcvars` (with its selected toolset) puts the Windows SDK tools (rc.exe and mt.exe) on PATH.
+    #899: Visual Studio 2026 (version 18) can be installed with C++ Build Tools but without a Windows 10/11 SDK,
+    leaving CMake/Ninja failing obscurely on missing rc.exe / mt.exe."""
+    if not WIN:
+        return True
+    if vcvars is None:
+        return False
+    ts = vcvars_toolset(vcvars) if toolset is None else toolset
+    cmd = f'call "{vcvars}"{ts} >nul 2>&1 && where rc.exe >nul 2>&1 && where mt.exe >nul 2>&1'
+    try:
+        done = subprocess.run(["cmd", "/c", cmd], capture_output=True, timeout=60)
+        return done.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def fail_missing_windows_sdk(vcvars):
+    """Fail fast with actionable instructions when a Visual Studio install lacks the Windows 10/11 SDK (#899)."""
+    fail(f"Visual Studio C++ tools were found ({vcvars}), but no Windows 10/11 SDK (rc.exe / mt.exe) is installed",
+         "open Visual Studio Installer -> Modify -> Individual components -> install 'Windows 11 SDK' "
+         "(or 'Windows 10 SDK'), or point STRATA_VCVARS at a Visual Studio install that has it, then run setup again; "
+         "a ready-made engine needs no compiler: `strata update` fetches it")
+
+
 def find_vcvars(cuda_v=None):
     """Visual Studio's vcvars64.bat.  #985: CUDA 13.0-13.2 accept Visual Studio 2019 and 2022 only, so a newer one
     (2026 = version 18) is taken only with CUDA 13.3 or newer (`cuda_v`, the toolkit's (major, minor)), or when it
-    has the 2022 compiler in it.
+    has the 2022 compiler in it.  #899: among matching installs (newest first via vswhere -all -sort), prefer one
+    whose environment provides the Windows SDK (rc.exe / mt.exe), falling back to an older VS install if the newest
+    lacks it.
 
     The version range is CUDA's requirement alone, so a caller with no CUDA (`cuda_v is None`) asks vswhere for no
     range at all: the CPU image encoder is built by MSVC, which is happy with any version (tools/hip/build_windows.bat
@@ -3517,24 +3544,43 @@ def find_vcvars(cuda_v=None):
     if not vswhere.exists():
         return None
 
-    def newest(*versions):
-        p = out([str(vswhere), "-latest", "-products", "*", *versions, "-requires",
-                 "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"]).strip()
-        v = Path(p) / "VC/Auxiliary/Build/vcvars64.bat" if p else None
-        return v if v and v.exists() else None
+    def candidates(*versions):
+        raw = out([str(vswhere), "-all", "-sort", "-products", "*", *versions, "-requires",
+                   "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"])
+        found = []
+        for line in raw.splitlines():
+            p = line.strip()
+            if not p:
+                continue
+            v = Path(p) / "VC/Auxiliary/Build/vcvars64.bat"
+            if v.exists() and v not in found:
+                found.append(v)
+        return found
+
+    def pick_with_sdk(cands):
+        for v in cands:
+            if vcvars_has_windows_sdk(v):
+                return v
+        return None
 
     if cuda_v is None:
-        return newest()
+        cands = candidates()
+        return pick_with_sdk(cands) or (cands[0] if cands else None)
     # A Visual Studio the toolkit does not accept, installed next to one it does, must not be picked ("unsupported
     # Microsoft Visual Studio version").  A newer one alone will do when it has the 2022 compiler in it (the v143
     # toolset), which vcvars_toolset() asks it for.
     upper = "19.0" if tuple(cuda_v) >= (13, 3) else "18.0"
-    v = newest("-version", f"[17.0,{upper})")      # 17 = Visual Studio 2022: the sources are C++20, and nvcc silently drops -std=c++20 under 2019 (#3566)
-    if v is None:
-        v = newest()
-        if v is not None and not vcvars_toolset(v):
-            return None
-    return v
+    primary = candidates("-version", f"[17.0,{upper})")      # 17 = Visual Studio 2022: the sources are C++20, and nvcc silently drops -std=c++20 under 2019 (#3566)
+    good = pick_with_sdk(primary)
+    if good is not None:
+        return good
+    extra = [v for v in candidates() if v not in primary and vcvars_toolset(v)]
+    good = pick_with_sdk(extra)
+    if good is not None:
+        return good
+    if primary:
+        return primary[0]
+    return extra[0] if extra else None
 
 
 def vcvars_toolset(vcvars) -> str:
@@ -8101,6 +8147,8 @@ def install_build_tools(gpu, yes):
     # gpu["need_cuda"]: another engine's own floor (strata-poly, which is another prompt path: build_engine_poly)
     need_cuda = need12 if old else gpu.get("need_cuda") or ((13, 0) if max(archs) >= 120 else (12, 0))
     vcvars = find_vcvars(cuda_v) if WIN else None
+    if WIN and vcvars is not None and not vcvars_has_windows_sdk(vcvars):
+        fail_missing_windows_sdk(vcvars)
     have_cc = vcvars is not None if WIN else shutil.which("g++") is not None
     missing = []
     if not have_cc:
@@ -8368,11 +8416,13 @@ def cmake_build(src, bdir, target, defs, vcvars, bat_name, *, jobs=None):
             fail("the Visual Studio 2022 C++ build tools were not found (Visual Studio 2019 is too old: the sources are C++20)",
                  "install Visual Studio 2022 Build Tools (workload 'Desktop development with C++'), then run setup again; a ready-made engine "
                  "needs no compiler: `strata update` fetches it")
+        if not vcvars_has_windows_sdk(vcvars):         # #899: fail fast if Windows 10/11 SDK (rc.exe / mt.exe) is missing
+            fail_missing_windows_sdk(vcvars)
         bat = ROOT / bat_name
         q = lambda c: " ".join(bat_arg(x) for x in c)  # noqa: E731
         # chcp 65001 pins the console code page to UTF-8 so MSVC's localized /showIncludes prefix always matches
         # Ninja's UTF-8 msvc_deps_prefix on non-English Windows (prevents silent 0-dep stale .obj links, #439/#448/#492).
-        bat.write_bytes((f'@echo off\r\nchcp 65001 >nul\r\ncall "{vcvars}"{vcvars_toolset(vcvars)} >nul\r\n{q(conf)} || exit /b 1\r\n{q(build)} && exit /b 0\r\n'
+        bat.write_bytes((f'@echo off\r\nchcp 65001 >nul\r\ncall "{vcvars}"{vcvars_toolset(vcvars)} >nul || exit /b 1\r\n{q(conf)} || exit /b 1\r\n{q(build)} && exit /b 0\r\n'
                          f'echo   (the build stopped - trying it once more)\r\n{q(build)} || exit /b 1\r\n').encode("utf-8"))
         # bytes, not text: the \r\n is written here, and text mode on Windows would turn each one into \r\r\n (#1939)
         run(["cmd", "/c", str(bat)])
