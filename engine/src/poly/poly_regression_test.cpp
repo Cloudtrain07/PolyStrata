@@ -1375,8 +1375,17 @@ struct StageNextTestAccess {
         e.async_swap_ = false;
         e.recent_.assign(e.layers_.size() * ne, 0.f);
         e.use_.assign(e.layers_.size() * ne, 0);
+        if (!e.prior_.empty()) e.prior_.assign(e.layers_.size() * ne, 0);
+        e.coming_.assign(e.layers_.size() * ne, 0);
+        // Make (il, out_e) the unique coldest resident expert and (il, in_e) the unique hot unresident expert.
+        for (size_t l = 0; l < e.layers_.size(); ++l) {
+            const Layer& LL = e.layers_[l];
+            if (LL.trade < 0) continue;
+            for (size_t ex = 0; ex < ne; ++ex)
+                if (LL.slot[ex]) e.recent_[l * ne + ex] = 50.f;
+        }
         e.recent_[(size_t) il * ne + (size_t) in_e] = 1000.f;
-        e.recent_[(size_t) il * ne + (size_t) out_e] = 0.001f;
+        e.recent_[(size_t) il * ne + (size_t) out_e] = 0.f;
 
         uint8_t* d_verify = nullptr;
         uint8_t* d_busy_a = nullptr;
