@@ -496,7 +496,9 @@ void attend_batch(void* stream, const float* q, const uint16_t* keys, const uint
 // Not the bits of attend_batch (fp16 p and products, another summation order): poly_tests/pattn_test.cpp holds it
 // against a double reference (5.9e-5 and 8.8e-5 of the output's magnitude); STRATA_SYCL_Q4_PATTN=1 turns it on.
 int g_pattn_force = -1;   // q4_sycl_pattn_force(): the tests' choice over the environment
-bool pattn_on() {
+bool pattn_on(void* stream) {
+    const sycl::device d = q(stream).q.get_device();
+    if (!strata::poly::xe::has_2d_block_io(d)) return false;
     static const bool on = [] {
         const char* v = std::getenv("STRATA_SYCL_Q4_PATTN");
         return v && v[0] == '1';
@@ -795,7 +797,9 @@ void attend_prompt_tile(void* stream, const float* qp, const uint16_t* keys, con
 // hi and lo in a 16-row buffer of its own made at the first call (outside the prompt's growing one: decode calls are
 // recorded in graphs), then the parts, then attend_merge().
 int g_dec_tile_force = -1;
-bool dec_tile_on() {
+bool dec_tile_on(void* stream) {
+    const sycl::device d = q(stream).q.get_device();
+    if (!strata::poly::xe::has_2d_block_io(d)) return false;
     static const bool on = [] {
         const char* v = std::getenv("STRATA_SYCL_Q4_DEC_TILE");
         return v && v[0] == '1';
@@ -947,10 +951,13 @@ namespace {
 // tiles of 2 tokens x 4 heads), so a lane ends with each token's 4 head dots in registers and adds their relus in the
 // kernels' order of heads; no exchanges and no product in memory.  Other bits than the default kernels.  From 64 rows,
 // without a card position.
-bool idx_xmx_on(int rows, const long long* at) {
+bool idx_xmx_on(int rows, const long long* at, void* stream) {
     if (rows < 64 || at) return false;
-    static const bool on = [] { const char* e = std::getenv("STRATA_SYCL_Q4_IDX_XMX"); return e && e[0] == '1'; }();
-    return on;
+    const sycl::device d = q(stream).q.get_device();
+    return strata::poly::xe_caps::resolve_opt_in_xe2(
+        std::getenv("STRATA_SYCL_Q4_IDX_XMX"),
+        strata::poly::xe::detect_intel_gen(d),
+        strata::poly::xe::has_sg16_dpas(d));
 }
 uint16_t* g_idx_h = nullptr;
 size_t g_idx_h_cap = 0;
@@ -1049,7 +1056,7 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
                   int64_t pos, int rows, void* stream, const long long* at) {
     if (rows <= 0 || max_blocks <= 0) return;
     const long long pos_l = (long long) pos;
-    if (idx_dim == 128 && idx_heads == 4 && idx_xmx_on(rows, at)) {
+    if (idx_dim == 128 && idx_heads == 4 && idx_xmx_on(rows, at, stream)) {
         idx_score_xmx(stream, idx_q, idx_pool, score, score_stride, max_blocks, idx_block, pos_l, rows);
         return;
     }
@@ -1281,7 +1288,7 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
     const size_t ml_floats = (size_t) rows * n_head * n_chunks;
     const size_t need_floats = acc_floats + 2 * ml_floats;
 
-    if (rows <= 16 && part_buf != nullptr && !is_q8 && G == 8 && dim == 256 && ring == 0 && dec_tile_on()) {
+    if (rows <= 16 && part_buf != nullptr && !is_q8 && G == 8 && dim == 256 && ring == 0 && dec_tile_on(stream)) {
         const int ns = std::min(kDecTileSplits, n_chunks);
         const size_t acc_t = (size_t) rows * n_head * ns * dim, ml_t = (size_t) rows * n_head * ns;
         if (part_floats >= acc_t + 2 * ml_t) {
@@ -1315,7 +1322,7 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
         }
         attend_merge(stream, part_acc, part_m, part_l, out, n_chunks, dim, n_head, rows);
     } else {
-        if (!is_q8 && G == 8 && dim == 256 && ring == 0 && pattn_on()) {
+        if (!is_q8 && G == 8 && dim == 256 && ring == 0 && pattn_on(stream)) {
             attend_prompt_tile(stream, q, keys, vals, sel_ids, sel_cap, sel_count, out, n_head, n_kv, rows, scale);
             return;
         }

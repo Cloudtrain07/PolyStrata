@@ -1,10 +1,13 @@
 // engine/sycl/src/poly/xe.hpp - the Xe dpas and 2D block load built-ins, for mmvq.cpp and blas.cpp.
 #pragma once
 
+#include "xe_caps.hpp"
+
 #include <sycl/sycl.hpp>
 
 #include <cstdint>
 #include <cstdlib>
+#include <string>
 
 // Xe built-ins, as SYCL-TLA's SPIR-V path declares them (cute/arch/mma_xe_legacy_spirv.hpp, copy_xe_legacy_spirv.hpp):
 // the fp16 dpas of 8 x 16 x 16 with float sums, and the 2D block load of 8 rows x 2 x 16 halves.  Operands, for a
@@ -20,6 +23,44 @@ typedef int i2v __attribute__((ext_vector_type(2)));
 typedef uint32_t u4a __attribute__((ext_vector_type(4), aligned(4)));
 typedef uint32_t u2a __attribute__((ext_vector_type(2), aligned(4)));
 constexpr int kFp16AB = 0x400 | 0x800;   // MatrixAFp16INTEL | MatrixBFp16INTEL
+
+// #775: runtime Intel GPU generation & SG16 DPAS capability probe so Xe2-only 2D block I/O / SG16 DPAS kernels
+// never run on Intel Arc Alchemist (DG2 / ACM-G10/G11/G12) where IGC rejects SPV_INTEL_2d_block_io.
+inline xe_caps::IntelGpuGen detect_intel_gen(const sycl::device& d) {
+    if (!d.is_gpu()) return xe_caps::IntelGpuGen::Unknown;
+    if (const int o = xe_caps::parse_intel_gen_override(std::getenv("STRATA_INTEL_GEN")); o >= 0)
+        return (xe_caps::IntelGpuGen) o;
+    try {
+        namespace exp = sycl::ext::oneapi::experimental;
+        const auto a = d.get_info<exp::info::device::architecture>();
+        if (a == exp::architecture::intel_gpu_bmg_g21 || a == exp::architecture::intel_gpu_bmg_g31)
+            return xe_caps::IntelGpuGen::Battlemage;
+        if (a == exp::architecture::intel_gpu_acm_g10 || a == exp::architecture::intel_gpu_acm_g11 ||
+            a == exp::architecture::intel_gpu_acm_g12)
+            return xe_caps::IntelGpuGen::Alchemist;
+    } catch (...) {
+    }
+    try {
+        const std::string name = d.get_info<sycl::info::device::name>();
+        return xe_caps::classify_intel_gpu_name(name.c_str());
+    } catch (...) {
+        return xe_caps::IntelGpuGen::Unknown;
+    }
+}
+
+inline bool has_sg16_dpas(const sycl::device& d) {
+    try {
+        for (const auto& c : d.get_info<sycl::ext::oneapi::experimental::info::device::matrix_combinations>()) {
+            if (c.nsize == 16) return true;
+        }
+    } catch (...) {
+    }
+    return false;
+}
+
+inline bool has_2d_block_io(const sycl::device& d) {
+    return xe_caps::xe2_2d_block_supported(detect_intel_gen(d), has_sg16_dpas(d));
+}
 }
 #ifdef __SYCL_DEVICE_ONLY__
 SYCL_EXTERNAL strata::poly::xe::f8v __spirv_SubgroupMatrixMultiplyAccumulateINTEL(int32_t, strata::poly::xe::s8v,

@@ -4,6 +4,7 @@
 // name, a CUDA block a work-group and a warp a sub-group of 32, with the sums in the same order, except attend(),
 // which is a flash-decoding kernel of its own (see there).
 #include "dev.hpp"
+#include "xe.hpp"
 #include "q4_split_view.hpp"
 
 #include "strata/poly/kernels.hpp"
@@ -909,15 +910,13 @@ void gdn_chunked(const float* qkv, const float* decay, const float* share, float
     });
 }
 
-inline bool gdn_chunk_on() {
+inline bool gdn_chunk_on(const sycl::device& d) {
     // STRATA_SYCL_GDN_CHUNK=0: the token-by-token recurrence (float sums) for prompt batches too.  The chunked scan's
-    // products are tf32; on the Arc B390 it took a 4096-token prompt's TTFT from 3.76 to 3.41 s (resident service), with
-    // the same top token as llama.cpp on every row compared and KL within 10% of the recurrence's.
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_SYCL_GDN_CHUNK");
-        return !(v && v[0] == '0');
-    }();
-    return on;
+    // products are tf32 on SG16 XMX (nsize == 16), so #775 also gates it off on Alchemist (DG2 / SG8 XMX).
+    return strata::poly::xe_caps::resolve_default_on_xe2(
+        std::getenv("STRATA_SYCL_GDN_CHUNK"),
+        strata::poly::xe::detect_intel_gen(d),
+        strata::poly::xe::has_sg16_dpas(d));
 }
 
 }  // namespace
@@ -1024,7 +1023,7 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
             for (int k = 0; k < PER; ++k) col[lane + k * WARP] = st[k];
         });
     };
-    if (dim == GD && !snap && rows >= GC && gdn_chunk_on())
+    if (dim == GD && !snap && rows >= GC && gdn_chunk_on(q(stream).q.get_device()))
         gdn_chunked(qkv, decay, share, s, out, n_head, k_heads, rows, stream);
     else switch (dim / WARP) {
     case 1: update(std::integral_constant<int, 1>{}); break;

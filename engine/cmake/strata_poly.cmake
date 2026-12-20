@@ -1209,6 +1209,9 @@ if(STRATA_BUILD_TESTS)
   target_compile_definitions(poly_conversations_test PRIVATE STRATA_POLY_HAVE_DISK_STORE=1)
   target_link_libraries(poly_conversations_test PRIVATE Threads::Threads)
   add_test(NAME poly_conversations_test COMMAND poly_conversations_test)
+  add_executable(poly_sycl_xe_caps_test src/poly/sycl_xe_caps_test.cpp)
+  target_include_directories(poly_sycl_xe_caps_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sycl/src/poly)
+  add_test(NAME poly_sycl_xe_caps_test COMMAND poly_sycl_xe_caps_test)
 endif()
 
 # Opt-in multi-arch compiler parallelism & Ninja GPU compile job pool (all default 0 / disabled).
