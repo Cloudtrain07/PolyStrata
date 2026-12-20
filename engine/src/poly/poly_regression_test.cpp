@@ -1348,6 +1348,10 @@ struct StageNextTestAccess {
         (void) e;
         return true;
 #else
+        // Unfreeze STRATA_GPU_EXPERTS cap and force card_far_ = false + empty mirror_of_ so the old
+        // `if (card_far_ && s->spare)` branch is skipped and follow() dispatches a real swap.
+        e.freeze_experts_ = false;
+        if (!e.swap_) e.start_swaps();
         if (!e.swap_ || e.n_swap_ <= 0 || !e.st_ || !e.swap_st_ || e.all_cached()) return false;
         int il = -1, out_e = -1, in_e = -1;
         for (int l = e.lo_; l < e.hi_ && il < 0; ++l) {
@@ -1366,7 +1370,6 @@ struct StageNextTestAccess {
         const size_t sb = L.slot_bytes;
         uint8_t* const orig_slot = L.slot[(size_t) out_e];
 
-        // Force card_far_ = false and empty mirror_of_ so the old `if (card_far_ && s->spare)` branch is skipped.
         e.card_far_ = false;
         e.mirror_of_.clear();
         e.async_swap_ = false;
