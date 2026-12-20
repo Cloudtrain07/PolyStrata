@@ -2499,11 +2499,99 @@ int main() {
                 expect(rewind_ok, (P + "a conversation rewound with load_state() gives the resident cache's logits").c_str());
                 if (!rewind_ok) std::fprintf(stderr, "  rewind: max |dlogit| %g\n", d_rewind);
                 }
+
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
                 q4_qsa_v3_override(-1);
 #endif
             }
         }
+                // 8b-clear: a conversation restore at pos must zero every K/V row and QSA index block above pos for
+                // every KV format (fp16, Q8_0 with its shared slab, Q4_0, NVFP4), without a ring and with
+                // --kv-resident 24 under VMM, and the restored prefix must replay the continuation bit-for-bit.
+                for (KvFmt fmt : {KvFmt::kFp16, KvFmt::kQ8_0, KvFmt::kQ4_0, KvFmt::kNvfp4}) {
+                    if (fmt == KvFmt::kNvfp4 && !is_cuda_sm80) continue;   // NVFP4 needs SM80+; fp16/Q8_0/Q4_0 run on Turing
+
+                    const char* fname = fmt == KvFmt::kFp16   ? "fp16"
+                                        : fmt == KvFmt::kQ8_0 ? "q8_0"
+                                        : fmt == KvFmt::kQ4_0 ? "q4_0"
+                                                              : "nvfp4";
+                    std::vector<int32_t> prompt(23), turn2(11);
+                    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (int32_t) (i % 64);
+                    for (size_t i = 0; i < turn2.size(); ++i) turn2[i] = (int32_t) ((i + 7) % 64);
+                    std::vector<int32_t> dec_toks = {3, 17, 42};
+                    for (int resident : {0, 24}) {
+                        std::string label = std::string("Qwen4 restore clear ") + fname +
+                                            (resident ? " resident-24" : " resident-0") +
+                                            ": restore at pos zeroes K/V rows above pos and replays the continuation";
+                        bool ok = false;
+                        try {
+                            Options o;
+                            o.model = qwen4_path.string();
+                            o.max_context = 128;
+                            o.prompt_batch = 128;
+                            o.graphs = false;
+                            o.kv_grow = true;   // VMM path: maps a prefix, and --kv-resident caps the cache
+                            o.kv_resident = resident;
+                            o.kv_format = fmt;
+                            auto eng = Engine::open(o);
+                            eng->eval(prompt.data(), (int) prompt.size(), true);
+                            std::vector<uint8_t> snap_rows((size_t) 23 * eng->row_bytes());
+                            std::vector<uint8_t> snap_state(eng->state_bytes());
+                            eng->save_rows(0, 23, snap_rows.data());
+                            eng->save_state(snap_state.data());
+                            eng->eval(turn2.data(), (int) turn2.size(), true);
+                            std::vector<float> ref_logits;
+                            for (int32_t tok : dec_toks) eng->eval(&tok, 1, true);
+                            ref_logits.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                            // Dirty the cache with a retired conversation (long enough to wrap the ring), then restore.
+                            eng->reset();
+                            std::vector<int32_t> old_conv(70);  // long enough to complete index block 0 (row 63)
+                            for (int i = 0; i < 70; ++i) old_conv[(size_t) i] = (i * 13 + 5) % 64;
+                            eng->eval(old_conv.data(), (int) old_conv.size(), true);
+                            eng->load_rows(snap_rows.data(), 0, 23, 0, 23);
+                            eng->load_state(snap_state.data(), 23);
+                            // Rows directly above the prefix must read back as zero (all KV bytes; the 64*4 B indexer
+                            // tail of a row is only written when a block completes).
+                            // save_rows() lays out every slot's K then V rows for the 4 rows, then the indexer tail.
+                            const size_t kv_total = 4 * (eng->row_bytes() - 256);
+                            cudaDeviceSynchronize();  // save_rows() reads on another stream; wait for the restore clear
+                            const size_t rb = eng->row_bytes();
+                            std::vector<uint8_t> stale(4 * rb, 0xAA);
+                            eng->save_rows(23, 4, stale.data());
+                            bool zero_ok = true;
+                            for (size_t b = 0; b < kv_total; ++b)
+                                if (stale[b] != 0) zero_ok = false;
+                            // Index block 0 ended at row 63 of the retired conversation; the restore at 23 reloaded
+                            // no block, so its pooled key at the end of row 63 must be zero too.
+                            std::vector<uint8_t> chk(64 * rb, 0xAA);
+                            eng->save_rows(0, 64, chk.data());
+                            const size_t idx_key = 64 * (rb - 256) + 63 * 256;
+                            bool idx_zero = true;
+                            for (size_t b = 0; b < 256; ++b)
+                                if (chk[idx_key + b] != 0) idx_zero = false;
+                            zero_ok = zero_ok && idx_zero;
+                            // The restored prefix must replay the continuation exactly.
+                            eng->eval(turn2.data(), (int) turn2.size(), true);
+                            for (int32_t tok : dec_toks) eng->eval(&tok, 1, true);
+                            double d = 0.0;
+                            bool same = !ref_logits.empty() && (size_t) eng->n_vocab() == ref_logits.size();
+                            for (int i = 0; same && i < eng->n_vocab(); ++i)
+                                d = std::max(d, std::fabs((double) eng->logits()[i] - (double) ref_logits[(size_t) i]));
+                            ok = zero_ok && same && std::isfinite(d) && d <= 1e-5;
+                            if (!ok) {
+                                size_t nz = 0, first = 0;
+                                for (size_t b = 0; b < kv_total; ++b)
+                                    if (stale[b] != 0) { if (!nz) first = b; ++nz; }
+                                std::fprintf(stderr, "  %s: stale_zero=%d same=%d maxdiff=%g rb=%zu nz=%zu first=%zu val=%02x idxz=%d\n",
+                                             label.c_str(), (int) zero_ok, (int) same, d, rb, nz, first,
+                                             first < stale.size() ? stale[first] : 0, (int) idx_zero);
+                            }
+                        } catch (const std::exception& e) {
+                            std::fprintf(stderr, "  %s threw: %s\n", label.c_str(), e.what());
+                        }
+                        expect(ok, label.c_str());
+                    }
+                }
     }
 
     // 9. Poly.12 Qwen4 curated draft vocab + 4-bit (Q4_0) draft head: default-OFF bit-exactness, high-ID remapping,

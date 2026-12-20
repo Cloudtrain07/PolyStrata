@@ -555,6 +555,8 @@ private:
                     bool whole, float* out, float* ml_out, bool fd);
     void start_kv_stage_dma(const CacheSlot& S, int buf, int64_t row0, int m, bool wait_store = false);
     void sync_hot_ring(int64_t pos);
+    /// Zeroes stale K/V rows and indexer blocks at/above `pos` after restore_extra_only() (cold restore only).
+    int clear_stale_kv_at_restore(int64_t pos);  // 0, or the cudaError_t that failed
     void turn_of(int64_t row, int32_t* thw) const;
     const int32_t* turns(int64_t pos, int n, int64_t* first);
     const int32_t* block_turns(int64_t pos, int n, int idx_block);
@@ -620,6 +622,8 @@ private:
     int n_gdn_ = 0, n_attn_ = 0, n_qsa_ = 0;
     int n_gdn_slots_ = 0, n_attn_slots_ = 0, n_qsa_slots_ = 0;
     size_t kv_rs_ = 0;
+    int8_t* kv_codes_slab_ = nullptr;    ///< the Q8_0 ring==0 slab of all layers' codes (kv_rs_ bytes a row)
+    uint16_t* kv_scales_slab_ = nullptr; ///< its matching scales slab
     size_t extra_bytes_ = 0;
     size_t ple_extra_off_ = 0;
     GdnMmaControl gdn_mma_;

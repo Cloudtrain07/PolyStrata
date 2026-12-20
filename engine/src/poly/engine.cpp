@@ -55,6 +55,7 @@
 #include "strata/poly/vmm_rollback.hpp"
 #include "poly_stack_limit_decl.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/kv_restore_clear.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "qwen4_ple_mtp.hpp"
 #include "strata/gpu/metal.hpp"
@@ -4501,6 +4502,40 @@ void* Engine::kv_alloc_lazy(size_t bytes, int per) {
     }
     bufs_.push_back({p, bytes, per});
     return p;
+}
+
+int Engine::kv_zero_rows(const void* p, size_t row_bytes, int64_t row0, int64_t row1, const char* what,
+                         int64_t* skipped_rows) {
+    if (skipped_rows) *skipped_rows = 0;
+    if (!p || row_bytes == 0 || row1 <= row0) return (int) cudaSuccess;
+    // A buffer is passed from its own base, so a reservation matches by base; the slabs and the indexer pool all do.
+    const uintptr_t a = (uintptr_t) p;
+    strata::core::KvRestoreOwner owner;
+    bool owned = false;
+    for (int pass = 0; pass < 2 && !owned; ++pass) {
+        for (const Kv& k : pass ? kv_lazy_ : kv_)
+            if (k.bytes && (uintptr_t) k.base == a) {
+                owner = {a, k.reserved, k.mapped, k.bytes};
+                owned = true;
+                break;
+            }
+    }
+    const strata::core::KvRestoreRange r = strata::core::kv_restore_range(p, row_bytes, row0, row1, owned ? &owner : nullptr);
+    if (skipped_rows) *skipped_rows = r.skipped_rows;
+    for (int64_t row = r.first_row; row < r.clear_end;) {
+        const int64_t n = strata::core::kv_restore_chunk_rows(r.stride, r.clear_end - row);
+        const uintptr_t addr = r.base + (size_t) row * r.stride;
+        const cudaError_t rc = cudaMemsetAsync((void*) addr, 0, (size_t) n * r.stride, cs(st_));
+        if (rc != cudaSuccess) {
+            std::fprintf(stderr,
+                         "strata-poly: restore clear: %s rows [%lld,%lld) at 0x%llx: cudaMemsetAsync failed: %s\n",
+                         what ? what : "cache", (long long) row, (long long) (row + n),
+                         (unsigned long long) addr, cudaGetErrorString(rc));
+            return (int) rc;
+        }
+        row += n;
+    }
+    return (int) cudaSuccess;
 }
 
 // kv_alloc_lazy()'s buffers hold rows for `end` (and a step ahead), like cover()'s without a ring.
