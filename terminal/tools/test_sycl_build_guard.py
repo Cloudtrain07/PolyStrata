@@ -123,6 +123,13 @@ class PolySyclAlchemistGuard(unittest.TestCase):
                 self.assertTrue(has_gate, f"{cpp.name} uses 2D block loads without an Xe2 capability gate")
         self.assertGreaterEqual(len(checked), 4, f"expected >=4 SYCL 2D-block files, saw {checked}")
 
+    def test_xe_capability_probe_caches_and_handles_ptl(self):
+        xe_hpp = (ROOT.parent / "engine" / "sycl" / "src" / "poly" / "xe.hpp").read_text(encoding="utf-8")
+        self.assertIn("intel_gpu_ptl_h", xe_hpp)
+        self.assertIn("intel_gpu_ptl_u", xe_hpp)
+        self.assertIn("thread_local std::optional<sycl::device>", xe_hpp)
+        self.assertIn("static const int override_gen", xe_hpp)
+
 
 if __name__ == "__main__":
     unittest.main()

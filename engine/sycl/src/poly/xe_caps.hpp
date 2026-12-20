@@ -29,7 +29,10 @@ inline IntelGpuGen classify_intel_gpu_name(const char* name) noexcept {
         if ((i > 0 && name[i - 1] != ' ') || (name[i] != 'A' && name[i] != 'B')) continue;
         size_t j = i + 1;
         while (j < len && name[j] >= '0' && name[j] <= '9') ++j;
-        if (j - i - 1 < 2 || j - i - 1 > 3 || (j < len && name[j] != ' ' && name[j] != '(')) continue;
+        const size_t digits = j - i - 1;
+        if (digits < 2 || digits > 3) continue;
+        if (j < len && (name[j] == 'M' || name[j] == 'm')) ++j;
+        if (j < len && name[j] != ' ' && name[j] != '(') continue;
         return name[i] == 'B' ? IntelGpuGen::Battlemage : IntelGpuGen::Alchemist;
     }
     return IntelGpuGen::Unknown;

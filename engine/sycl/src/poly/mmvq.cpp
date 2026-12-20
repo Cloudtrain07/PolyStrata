@@ -2577,10 +2577,11 @@ inline int xmx_tok(int64_t max_rows) { return max_rows <= 32 ? 32 : 64; }
 
 inline bool xmx_on(const sycl::device& d) {
     // #775: Alchemist (DG2) lacks SPV_INTEL_2d_block_io / SG16 DPAS; fall back to SG32 integer MMQ automatically.
-    return strata::poly::xe_caps::resolve_default_on_xe2(
-        std::getenv("STRATA_SYCL_MMQ_XMX"),
-        strata::poly::xe::detect_intel_gen(d),
-        strata::poly::xe::has_sg16_dpas(d));
+    static const bool env_on = [] {   // STRATA_SYCL_MMQ_XMX=0: the integer kernel for the experts' products
+        const char* v = std::getenv("STRATA_SYCL_MMQ_XMX");
+        return !(v && v[0] == '0');
+    }();
+    return env_on && strata::poly::xe::has_2d_block_io(d);
 }
 inline bool xmx_on() { return xmx_on(q(nullptr).q.get_device()); }
 
@@ -2695,10 +2696,11 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
         // the dpas kernel where it was faster than oneMKL in the model: 4096 columns at 768 rows of the batch or more (a
         // recurrent layer's output, 2048 x 4096: 612 -> 520 us a 1024-row batch on the Arc B390; at 8192 x 2048 and
         // 4096 x 2048 the two were the same).  STRATA_SYCL_DENSE_DPAS=0: oneMKL for all.
-        const bool dpas_on = strata::poly::xe_caps::resolve_default_on_xe2(
-            std::getenv("STRATA_SYCL_DENSE_DPAS"),
-            strata::poly::xe::detect_intel_gen(q(stream).q.get_device()),
-            strata::poly::xe::has_sg16_dpas(q(stream).q.get_device()));
+        static const bool dpas_env_on = [] {
+            const char* v = std::getenv("STRATA_SYCL_DENSE_DPAS");
+            return !(v && v[0] == '0');
+        }();
+        const bool dpas_on = dpas_env_on && strata::poly::xe::has_2d_block_io(q(stream).q.get_device());
         const bool fits = dpas_on && w_cols % 32 == 0 && ld_dst % 8 == 0 && w_rows <= INT32_MAX && total_rows <= INT32_MAX;
         if (fits && w_cols >= 4096 && total_rows >= 768 && w_rows % 128 == 0) {
             dense_dpas<4, 4, 4, 8>(q(stream).q, wh, xh, dst, ld_dst, int(w_rows), int(w_cols), int(total_rows));

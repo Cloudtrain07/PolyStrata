@@ -913,10 +913,11 @@ void gdn_chunked(const float* qkv, const float* decay, const float* share, float
 inline bool gdn_chunk_on(const sycl::device& d) {
     // STRATA_SYCL_GDN_CHUNK=0: the token-by-token recurrence (float sums) for prompt batches too.  The chunked scan's
     // products are tf32 on SG16 XMX (nsize == 16), so #775 also gates it off on Alchemist (DG2 / SG8 XMX).
-    return strata::poly::xe_caps::resolve_default_on_xe2(
-        std::getenv("STRATA_SYCL_GDN_CHUNK"),
-        strata::poly::xe::detect_intel_gen(d),
-        strata::poly::xe::has_sg16_dpas(d));
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_SYCL_GDN_CHUNK");
+        return !(v && v[0] == '0');
+    }();
+    return env_on && strata::poly::xe::has_2d_block_io(d);
 }
 
 }  // namespace

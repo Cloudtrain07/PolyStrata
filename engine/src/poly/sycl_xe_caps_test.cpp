@@ -50,6 +50,16 @@ int main() {
            "Arc A770 -> Alchemist");
     expect(classify_intel_gpu_name("Intel(R) Arc(TM) A750 Graphics") == IntelGpuGen::Alchemist,
            "Arc A750 -> Alchemist");
+    expect(classify_intel_gpu_name("Intel(R) Arc(TM) A770M Graphics") == IntelGpuGen::Alchemist,
+           "Mobile Arc A770M -> Alchemist");
+    expect(classify_intel_gpu_name("Intel(R) Arc(TM) A730M Graphics") == IntelGpuGen::Alchemist,
+           "Mobile Arc A730M -> Alchemist");
+    expect(classify_intel_gpu_name("Intel(R) Arc(TM) A550M Graphics") == IntelGpuGen::Alchemist,
+           "Mobile Arc A550M -> Alchemist");
+    expect(classify_intel_gpu_name("Intel(R) Arc(TM) A370M Graphics") == IntelGpuGen::Alchemist,
+           "Mobile Arc A370M -> Alchemist");
+    expect(classify_intel_gpu_name("Intel(R) Arc(TM) Pro A30M Graphics") == IntelGpuGen::Alchemist,
+           "Mobile Arc Pro A30M -> Alchemist");
     expect(classify_intel_gpu_name("Intel(R) Graphics [0x56a0]") == IntelGpuGen::Alchemist,
            "PCI 0x56a0 (ACM-G10) -> Alchemist");
     expect(classify_intel_gpu_name("Intel(R) Arc(TM) B580 Graphics") == IntelGpuGen::Battlemage,

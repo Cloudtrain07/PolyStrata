@@ -497,13 +497,12 @@ void attend_batch(void* stream, const float* q, const uint16_t* keys, const uint
 // against a double reference (5.9e-5 and 8.8e-5 of the output's magnitude); STRATA_SYCL_Q4_PATTN=1 turns it on.
 int g_pattn_force = -1;   // q4_sycl_pattn_force(): the tests' choice over the environment
 bool pattn_on(void* stream) {
-    const sycl::device d = q(stream).q.get_device();
-    if (!strata::poly::xe::has_2d_block_io(d)) return false;
     static const bool on = [] {
         const char* v = std::getenv("STRATA_SYCL_Q4_PATTN");
         return v && v[0] == '1';
     }();
-    return g_pattn_force >= 0 ? g_pattn_force != 0 : on;
+    if (!(g_pattn_force >= 0 ? g_pattn_force != 0 : on)) return false;
+    return strata::poly::xe::has_2d_block_io(q(stream).q.get_device());
 }
 
 // pattn_q16(): Q's fp16 hi and lo, [row][KV head][hi, lo][head][dim], in a device buffer of this file's own (grown
@@ -798,13 +797,12 @@ void attend_prompt_tile(void* stream, const float* qp, const uint16_t* keys, con
 // recorded in graphs), then the parts, then attend_merge().
 int g_dec_tile_force = -1;
 bool dec_tile_on(void* stream) {
-    const sycl::device d = q(stream).q.get_device();
-    if (!strata::poly::xe::has_2d_block_io(d)) return false;
     static const bool on = [] {
         const char* v = std::getenv("STRATA_SYCL_Q4_DEC_TILE");
         return v && v[0] == '1';
     }();
-    return g_dec_tile_force >= 0 ? g_dec_tile_force != 0 : on;
+    if (!(g_dec_tile_force >= 0 ? g_dec_tile_force != 0 : on)) return false;
+    return strata::poly::xe::has_2d_block_io(q(stream).q.get_device());
 }
 // 16 rows of Q's hi and lo, made once (a host call; graphs record only the convert into it)
 uint16_t* dec_q16_buf(void* stream, int n_head) {
@@ -952,12 +950,12 @@ namespace {
 // kernels' order of heads; no exchanges and no product in memory.  Other bits than the default kernels.  From 64 rows,
 // without a card position.
 bool idx_xmx_on(int rows, const long long* at, void* stream) {
-    if (rows < 64 || at) return false;
-    const sycl::device d = q(stream).q.get_device();
-    return strata::poly::xe_caps::resolve_opt_in_xe2(
-        std::getenv("STRATA_SYCL_Q4_IDX_XMX"),
-        strata::poly::xe::detect_intel_gen(d),
-        strata::poly::xe::has_sg16_dpas(d));
+    static const bool env_on = [] {
+        const char* e = std::getenv("STRATA_SYCL_Q4_IDX_XMX");
+        return e && e[0] == '1';
+    }();
+    if (!env_on || rows < 64 || at) return false;
+    return strata::poly::xe::has_2d_block_io(q(stream).q.get_device());
 }
 uint16_t* g_idx_h = nullptr;
 size_t g_idx_h_cap = 0;

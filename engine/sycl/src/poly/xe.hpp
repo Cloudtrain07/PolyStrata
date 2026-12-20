@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <string>
 
 // Xe built-ins, as SYCL-TLA's SPIR-V path declares them (cute/arch/mma_xe_legacy_spirv.hpp, copy_xe_legacy_spirv.hpp):
@@ -24,42 +25,87 @@ typedef uint32_t u4a __attribute__((ext_vector_type(4), aligned(4)));
 typedef uint32_t u2a __attribute__((ext_vector_type(2), aligned(4)));
 constexpr int kFp16AB = 0x400 | 0x800;   // MatrixAFp16INTEL | MatrixBFp16INTEL
 
-// #775: runtime Intel GPU generation & SG16 DPAS capability probe so Xe2-only 2D block I/O / SG16 DPAS kernels
-// never run on Intel Arc Alchemist (DG2 / ACM-G10/G11/G12) where IGC rejects SPV_INTEL_2d_block_io.
+// #775: cached per-device Intel GPU generation & SG16 DPAS capability probe so Xe2-only 2D block I/O / SG16 DPAS
+// kernels never run on Intel Arc Alchemist (DG2 / ACM-G10/G11/G12) where IGC rejects SPV_INTEL_2d_block_io, while
+// avoiding per-dispatch Level Zero/UR queries and getenv calls on the hot path.
 inline xe_caps::IntelGpuGen detect_intel_gen(const sycl::device& d) {
-    if (!d.is_gpu()) return xe_caps::IntelGpuGen::Unknown;
-    if (const int o = xe_caps::parse_intel_gen_override(std::getenv("STRATA_INTEL_GEN")); o >= 0)
-        return (xe_caps::IntelGpuGen) o;
-    try {
-        namespace exp = sycl::ext::oneapi::experimental;
-        const auto a = d.get_info<exp::info::device::architecture>();
-        if (a == exp::architecture::intel_gpu_bmg_g21 || a == exp::architecture::intel_gpu_bmg_g31)
-            return xe_caps::IntelGpuGen::Battlemage;
-        if (a == exp::architecture::intel_gpu_acm_g10 || a == exp::architecture::intel_gpu_acm_g11 ||
-            a == exp::architecture::intel_gpu_acm_g12)
-            return xe_caps::IntelGpuGen::Alchemist;
-    } catch (...) {
+    thread_local std::optional<sycl::device> cached_dev;
+    thread_local xe_caps::IntelGpuGen cached_gen = xe_caps::IntelGpuGen::Unknown;
+    if (cached_dev.has_value() && *cached_dev == d) return cached_gen;
+
+    xe_caps::IntelGpuGen gen = xe_caps::IntelGpuGen::Unknown;
+    if (d.is_gpu()) {
+        static const int override_gen = xe_caps::parse_intel_gen_override(std::getenv("STRATA_INTEL_GEN"));
+        if (override_gen >= 0) {
+            gen = (xe_caps::IntelGpuGen) override_gen;
+        } else {
+            bool matched = false;
+            try {
+                namespace exp = sycl::ext::oneapi::experimental;
+                const auto a = d.get_info<exp::info::device::architecture>();
+                if (a == exp::architecture::intel_gpu_bmg_g21 || a == exp::architecture::intel_gpu_bmg_g31 ||
+                    a == exp::architecture::intel_gpu_ptl_h || a == exp::architecture::intel_gpu_ptl_u) {
+                    gen = xe_caps::IntelGpuGen::Battlemage;
+                    matched = true;
+                } else if (a == exp::architecture::intel_gpu_acm_g10 || a == exp::architecture::intel_gpu_acm_g11 ||
+                           a == exp::architecture::intel_gpu_acm_g12) {
+                    gen = xe_caps::IntelGpuGen::Alchemist;
+                    matched = true;
+                }
+            } catch (...) {
+            }
+            if (!matched) {
+                try {
+                    const std::string name = d.get_info<sycl::info::device::name>();
+                    gen = xe_caps::classify_intel_gpu_name(name.c_str());
+                } catch (...) {
+                    gen = xe_caps::IntelGpuGen::Unknown;
+                }
+            }
+        }
     }
-    try {
-        const std::string name = d.get_info<sycl::info::device::name>();
-        return xe_caps::classify_intel_gpu_name(name.c_str());
-    } catch (...) {
-        return xe_caps::IntelGpuGen::Unknown;
-    }
+    cached_dev = d;
+    cached_gen = gen;
+    return gen;
 }
 
 inline bool has_sg16_dpas(const sycl::device& d) {
+    thread_local std::optional<sycl::device> cached_dev;
+    thread_local bool cached_val = false;
+    if (cached_dev.has_value() && *cached_dev == d) return cached_val;
+
+    bool found = false;
     try {
         for (const auto& c : d.get_info<sycl::ext::oneapi::experimental::info::device::matrix_combinations>()) {
-            if (c.nsize == 16) return true;
+            if (c.nsize == 16) {
+                found = true;
+                break;
+            }
         }
     } catch (...) {
     }
-    return false;
+    cached_dev = d;
+    cached_val = found;
+    return found;
 }
 
 inline bool has_2d_block_io(const sycl::device& d) {
-    return xe_caps::xe2_2d_block_supported(detect_intel_gen(d), has_sg16_dpas(d));
+    thread_local std::optional<sycl::device> cached_dev;
+    thread_local bool cached_val = false;
+    if (cached_dev.has_value() && *cached_dev == d) return cached_val;
+
+    const xe_caps::IntelGpuGen gen = detect_intel_gen(d);
+    bool supported = false;
+    if (gen == xe_caps::IntelGpuGen::Alchemist) {
+        supported = false;
+    } else if (gen == xe_caps::IntelGpuGen::Battlemage) {
+        supported = true;
+    } else {
+        supported = xe_caps::xe2_2d_block_supported(gen, has_sg16_dpas(d));
+    }
+    cached_dev = d;
+    cached_val = supported;
+    return supported;
 }
 }
 #ifdef __SYCL_DEVICE_ONLY__
