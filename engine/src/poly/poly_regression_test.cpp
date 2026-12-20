@@ -2527,7 +2527,9 @@ int main() {
                         try {
                             Options o;
                             o.model = qwen4_path.string();
-                            o.max_context = 128;
+                            // Larger than Metal's kv_rows_for(1) (4096): the restore clear must stop at a plain
+                            // cache's recorded capacity rather than memset to max_context (R2-1).
+                            o.max_context = 8192;
                             o.prompt_batch = 128;
                             o.graphs = false;
                             o.kv_grow = true;   // VMM path: maps a prefix, and --kv-resident caps the cache

@@ -45,8 +45,17 @@ struct KvRestoreRange {
     int64_t skipped_rows = 0; ///< whole rows in [first_row, end_row) that are not mapped
 };
 
+/// Rows a plain (non-VMM) kv_alloc() buffer really has when its allocator recorded the allocated bytes (Metal's
+/// metal_balanced attention caches, which grow in kv_rows_for() steps): capacity / stride, or -1 when the
+/// allocator keeps no separate capacity (the caller's bound is then the real one).
+inline int64_t kv_restore_capacity_rows(size_t capacity, size_t stride) {
+    return (capacity != 0 && stride != 0) ? (int64_t) (capacity / stride) : -1;
+}
+
+/// Resolves rows [row0, row1).  `owner` (VMM reservation) or `plain_capacity_rows` bounds a buffer that is
+/// shorter than the logical context: rows past either are not part of the buffer and are never addressed.
 inline KvRestoreRange kv_restore_range(const void* p, size_t row_bytes, int64_t row0, int64_t row1,
-                                       const KvRestoreOwner* owner) {
+                                       const KvRestoreOwner* owner, int64_t plain_capacity_rows = -1) {
     KvRestoreRange r;
     if (!p || row_bytes == 0 || row1 <= row0) return r;
     r.base = (uintptr_t) p;
@@ -56,8 +65,8 @@ inline KvRestoreRange kv_restore_range(const void* p, size_t row_bytes, int64_t 
         r.mapped_rows = std::min<int64_t>(r.total_rows, (int64_t) (owner->mapped / owner->bytes));
     } else {
         r.stride = row_bytes;
-        r.total_rows = row1;
-        r.mapped_rows = row1;
+        r.total_rows = plain_capacity_rows >= 0 ? std::min<int64_t>(row1, plain_capacity_rows) : row1;
+        r.mapped_rows = r.total_rows;
     }
     r.first_row = row0 < 0 ? 0 : row0;
     r.end_row = r.total_rows;

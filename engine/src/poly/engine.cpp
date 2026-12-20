@@ -4520,7 +4520,18 @@ int Engine::kv_zero_rows(const void* p, size_t row_bytes, int64_t row0, int64_t 
                 break;
             }
     }
-    const strata::core::KvRestoreRange r = strata::core::kv_restore_range(p, row_bytes, row0, row1, owned ? &owner : nullptr);
+    // On Metal with metal_balanced the attention caches are plain allocations that grow in kv_rows_for() steps:
+    // their real capacity is in bufs_, well below opt_.max_context until cover() grows them.
+    int64_t plain_capacity_rows = -1;
+#if defined(STRATA_GPU_METAL)
+    for (const Buf& b : bufs_)
+        if (b.per > 0 && b.p == p && b.capacity) {
+            plain_capacity_rows = strata::core::kv_restore_capacity_rows(b.capacity, b.bytes);
+            break;
+        }
+#endif
+    const strata::core::KvRestoreRange r =
+        strata::core::kv_restore_range(p, row_bytes, row0, row1, owned ? &owner : nullptr, plain_capacity_rows);
     if (skipped_rows) *skipped_rows = r.skipped_rows;
     for (int64_t row = r.first_row; row < r.clear_end;) {
         const int64_t n = strata::core::kv_restore_chunk_rows(r.stride, r.clear_end - row);

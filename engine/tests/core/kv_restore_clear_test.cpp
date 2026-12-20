@@ -116,6 +116,24 @@ int main() {
                "pool blocks [2, 8) with only 3 mapped: clear block 2, skip the rest");
     }
 
+    // Metal metal_balanced (R2-1): a plain kv_alloc() cache starts at kv_rows_for(1) = 4096 rows while
+    // max_context is larger (32768 here).  The clear must stop at the allocation's recorded capacity instead of
+    // addressing rows that belong to no buffer; once cover() grows it (8192 rows) the bound follows.
+    {
+        expect(kv_restore_capacity_rows(4096 * 288, 288) == 4096, "capacity rows = capacity / stride");
+        expect(kv_restore_capacity_rows(0, 288) == -1, "no recorded capacity leaves the caller's bound");
+        std::vector<uint8_t> buf(1, 0);
+        KvRestoreRange r = kv_restore_range(buf.data(), 288, 23, 32768, nullptr, 4096);
+        expect(r.stride == 288 && r.total_rows == 4096 && r.clear_end == 4096 && r.skipped_rows == 0,
+               "plain capacity 4096 clamps max_context 32768");
+        KvRestoreRange g = kv_restore_range(buf.data(), 288, 5000, 32768, nullptr, 8192);
+        expect(g.first_row == 5000 && g.total_rows == 8192 && g.clear_end == 8192,
+               "grown capacity 8192 is cleared from pos 5000");
+        KvRestoreRange n = kv_restore_range(buf.data(), 288, 5000, 32768, nullptr, 4096);
+        expect(n.first_row == 5000 && n.end_row == 4096 && n.clear_end == 4096 && n.skipped_rows == 0,
+               "pos past the current capacity addresses no row");
+    }
+
     // Host mirrors: rows [pos, max_context) of the pinned mirror are zeroed, rows below pos stay.
     {
         std::vector<uint8_t> host(8 * 16, 0xCD);
