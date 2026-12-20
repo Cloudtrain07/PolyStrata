@@ -1151,6 +1151,70 @@ void test_wddm_shared_guard_and_linux_uma_cap() {
     }
 }
 
+void test_wddm_prefill_kick_policy_904() {
+    // 1. Env parsing: auto/unset, off/false/no/0, on/true/yes, valid integers, clamping, strict rejections.
+    CHECK(parse_wddm_prefill_kick_env(nullptr) == -1);
+    CHECK(parse_wddm_prefill_kick_env("") == -1);
+    CHECK(parse_wddm_prefill_kick_env("   ") == -1);
+    CHECK(parse_wddm_prefill_kick_env("auto") == -1);
+    CHECK(parse_wddm_prefill_kick_env("AUTO") == -1);
+    CHECK(parse_wddm_prefill_kick_env("  Auto\t") == -1);
+
+    CHECK(parse_wddm_prefill_kick_env("0") == 0);
+    CHECK(parse_wddm_prefill_kick_env("off") == 0);
+    CHECK(parse_wddm_prefill_kick_env("OFF") == 0);
+    CHECK(parse_wddm_prefill_kick_env("false") == 0);
+    CHECK(parse_wddm_prefill_kick_env("no") == 0);
+
+    CHECK(parse_wddm_prefill_kick_env("on") == kDefaultWddmPrefillKickMs);
+    CHECK(parse_wddm_prefill_kick_env("true") == kDefaultWddmPrefillKickMs);
+    CHECK(parse_wddm_prefill_kick_env("yes") == kDefaultWddmPrefillKickMs);
+    CHECK(parse_wddm_prefill_kick_env(" YES ") == kDefaultWddmPrefillKickMs);
+
+    CHECK(parse_wddm_prefill_kick_env("1") == 1);
+    CHECK(parse_wddm_prefill_kick_env("4") == 4);
+    CHECK(parse_wddm_prefill_kick_env("25") == 25);
+    CHECK(parse_wddm_prefill_kick_env("  25  ") == 25);
+    CHECK(parse_wddm_prefill_kick_env("5000") == kMaxWddmPrefillKickMs);
+    CHECK(parse_wddm_prefill_kick_env("999999999999999999999999") == kMaxWddmPrefillKickMs);
+
+    CHECK(parse_wddm_prefill_kick_env("-5") == -1);
+    CHECK(parse_wddm_prefill_kick_env("12ms") == -1);
+    CHECK(parse_wddm_prefill_kick_env("+4") == -1);
+    CHECK(parse_wddm_prefill_kick_env("abc") == -1);
+
+    // 2. Policy resolution across auto, explicit disable, and explicit ms override.
+    CHECK(resolve_wddm_prefill_kick_ms({true, false, -1}) == kDefaultWddmPrefillKickMs);
+    CHECK(resolve_wddm_prefill_kick_ms({false, false, -1}) == 0);
+    CHECK(resolve_wddm_prefill_kick_ms({true, true, -1}) == 0);
+    CHECK(resolve_wddm_prefill_kick_ms({true, false, 0}) == 0);
+    CHECK(resolve_wddm_prefill_kick_ms({false, true, 12}) == 12);
+    CHECK(resolve_wddm_prefill_kick_ms({false, false, 5000}) == kMaxWddmPrefillKickMs);
+
+    // 3. Slow path with poll_interval == 0ms skips on_tick completely and wakes cleanly on notify.
+    {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::atomic<bool> done{false};
+        std::atomic<int> ticks{0};
+        std::thread producer([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                done.store(true, std::memory_order_release);
+            }
+            cv.notify_all();
+        });
+        wait_with_periodic_kick(mtx, cv, done, std::chrono::milliseconds(0), [&]() -> KickTick {
+            ticks.fetch_add(1, std::memory_order_acq_rel);
+            return KickTick::Continue;
+        });
+        producer.join();
+        CHECK(done.load(std::memory_order_acquire));
+        CHECK(ticks.load(std::memory_order_acquire) == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1182,6 +1246,7 @@ int main() {
     test_wddm_8gb_secondary_request_floor_guard();
     test_wait_with_periodic_kick();
     test_wddm_shared_guard_and_linux_uma_cap();
+    test_wddm_prefill_kick_policy_904();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;

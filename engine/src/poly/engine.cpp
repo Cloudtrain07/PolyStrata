@@ -13616,6 +13616,7 @@ void Engine::load(const Options& o) {
     }
 #endif
     fill_expert_cache();
+    refresh_wddm_prefill_kick_env();
     started_all_cached_ = all_cached();
 #if !defined(STRATA_GPU_METAL)
     fill_expert_card();
@@ -20423,14 +20424,27 @@ void Engine::win_release_cold_layer_pages(int il) const {
 #endif
 }
 
+void Engine::refresh_wddm_prefill_kick_env() noexcept {
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    wddm_prefill_kick_env_ = parse_wddm_prefill_kick_env(std::getenv("STRATA_POLY_WDDM_PREFILL_KICK_MS"));
+#else
+    wddm_prefill_kick_env_ = -1;
+#endif
+}
+
+int Engine::wddm_prefill_kick_ms() const noexcept {
+    return resolve_wddm_prefill_kick_ms({wddm_small_gpu_, all_cached(), wddm_prefill_kick_env_});
+}
+
 void Engine::wddm_wait_with_kick(std::mutex& m, std::condition_variable& cv, const std::atomic<bool>& done,
                                  const char* what) const {
     if (done.load(std::memory_order_acquire)) return;
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-    const bool can_kick = ev_wddm_kick_ != nullptr && st_ != nullptr;
+    const int poll_ms = wddm_prefill_kick_ms();
+    const bool can_kick = poll_ms > 0 && ev_wddm_kick_ != nullptr && st_ != nullptr;
     if (can_kick) ck(cudaEventRecord((cudaEvent_t) ev_wddm_kick_, cs(st_)), what);
     wait_with_periodic_kick(
-        m, cv, done, can_kick ? std::chrono::milliseconds(4) : std::chrono::milliseconds(0), [&]() -> KickTick {
+        m, cv, done, can_kick ? std::chrono::milliseconds(poll_ms) : std::chrono::milliseconds(0), [&]() -> KickTick {
             const cudaError_t q = cudaEventQuery((cudaEvent_t) ev_wddm_kick_);
             if (q == cudaSuccess) return KickTick::Done;
             if (q == cudaErrorNotReady) return KickTick::Continue;

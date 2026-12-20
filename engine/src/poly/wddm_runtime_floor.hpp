@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 
@@ -66,6 +67,67 @@ enum class KickTick {
     Continue,
     Done,
 };
+
+struct WddmPrefillKickPolicyInput {
+    bool wddm_small_gpu = false;
+    bool all_cached = false;
+    int env_override_ms = -1;
+};
+
+constexpr int kDefaultWddmPrefillKickMs = 4;
+constexpr int kMaxWddmPrefillKickMs = 1000;
+
+// Parses STRATA_POLY_WDDM_PREFILL_KICK_MS:
+//   - nullptr / empty / whitespace-only / "auto" -> -1 (auto policy)
+//   - "0" / "off" / "false" / "no"               -> 0 (disabled)
+//   - "on" / "true" / "yes"                      -> kDefaultWddmPrefillKickMs (4 ms)
+//   - strict non-negative ASCII integer          -> clamped to [0, kMaxWddmPrefillKickMs]
+//   - invalid value                              -> -1 (auto policy)
+inline int parse_wddm_prefill_kick_env(const char* raw) noexcept {
+    if (!raw) return -1;
+    auto is_ascii_space = [](unsigned char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+    };
+    auto ascii_lower = [](unsigned char c) noexcept -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+    };
+    const char* b = raw;
+    while (*b != '\0' && is_ascii_space(static_cast<unsigned char>(*b))) ++b;
+    const char* e = b;
+    while (*e != '\0') ++e;
+    while (e > b && is_ascii_space(static_cast<unsigned char>(e[-1]))) --e;
+    const size_t len = static_cast<size_t>(e - b);
+    if (len == 0) return -1;
+    auto ieq = [&](const char* lit) noexcept {
+        size_t i = 0;
+        for (; lit[i] != '\0'; ++i) {
+            if (i >= len || ascii_lower(static_cast<unsigned char>(b[i])) != lit[i]) return false;
+        }
+        return i == len;
+    };
+    if (ieq("auto")) return -1;
+    if (ieq("off") || ieq("false") || ieq("no")) return 0;
+    if (ieq("on") || ieq("true") || ieq("yes")) return kDefaultWddmPrefillKickMs;
+    uint64_t val = 0;
+    for (const char* p = b; p < e; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if (c < '0' || c > '9') return -1;
+        if (val <= static_cast<uint64_t>(kMaxWddmPrefillKickMs)) {
+            val = val * 10 + static_cast<uint64_t>(c - '0');
+        }
+    }
+    if (val == 0) return 0;
+    if (val > static_cast<uint64_t>(kMaxWddmPrefillKickMs)) return kMaxWddmPrefillKickMs;
+    return static_cast<int>(val);
+}
+
+// Resolves the periodic WDDM prefill kick interval in milliseconds (0 disables cudaEventRecord/cudaEventQuery).
+inline int resolve_wddm_prefill_kick_ms(const WddmPrefillKickPolicyInput& in) noexcept {
+    if (in.env_override_ms == 0) return 0;
+    if (in.env_override_ms > 0) return std::clamp(in.env_override_ms, 1, kMaxWddmPrefillKickMs);
+    if (in.all_cached || !in.wddm_small_gpu) return 0;
+    return kDefaultWddmPrefillKickMs;
+}
 
 // Waits until `done` becomes true. Zero overhead on the fast path where `done` is already true.
 // While waiting on the slow path with `poll_interval > 0`, wakes periodically, drops `mtx`, and invokes `on_tick()`
