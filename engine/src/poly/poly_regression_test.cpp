@@ -5604,6 +5604,16 @@ int main() {
         check_bell(10, -1, "13a Inkling 2 partial-VRAM bell matches solo, host and permuted rows");
         check_bell(10, 2, "13b Inkling 2 bell_add_ink_defer_rows matches solo and host with looped layers");
         check_bell(8, -1, "13c Inkling 2 cold pool bell and STRATA_POLY_BELL=nopool match solo");
+        {
+            bool ok = false;
+            try {
+                test::inkling_bell::check_bell_thread(ink_iq3s_path.string(), default_kv);
+                ok = cudaGetLastError() == cudaSuccess;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  13c2 bell_thread: %s\n", e.what());
+            }
+            expect(ok, "13c2 Inkling 2 STRATA_POLY_BELL_THREAD=1 bitwise parity and default-off check (#688)");
+        }
 #else
         // load_geometry() disables --batch on HIP. Never count a solo run as coverage.
         std::puts("SKIP 13a-c Inkling 2 does not support --batch on HIP");

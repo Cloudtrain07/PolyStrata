@@ -2561,6 +2561,7 @@ protected:
     std::shared_ptr<Workers> workers_;   ///< on several cards, one for all of them: they take turns
     std::unique_ptr<Aside> aside_;       ///< hands the card a call's cached experts while the workers do the CPU's
     std::unique_ptr<Aside> defer_aside_; ///< runs deferred CPU experts asynchronously while the card advances to next layer
+    std::unique_ptr<Aside> bell_aside_; ///< answers the doorbell's rings beside the caller (bell_serve_aside())
 #if !defined(STRATA_GPU_METAL)
     std::unique_ptr<ExpertCard> ecard_;  ///< --expert-gpu's card, or null
 #endif
@@ -3115,6 +3116,7 @@ protected:
     bool bell_ = false;                           ///< this call rings (run())
     bool bell_defer_ = false;                     ///< this call uses deferred doorbell slots (dslot[0..1], ack_def)
     bool bell_multi_ = false;                     ///< STRATA_POLY_BELL_MULTI=1: allow multi-row GPU doorbell
+    bool bell_thread_ = false;                    ///< STRATA_POLY_BELL_THREAD=1: answer doorbell rings on bell_aside_ (#688)
     bool bell_counts_ = false;                    ///< a call since follow() last read d_use_ rang: picks to read
     bool bell_pending_ = false;                   ///< a doorbell ring is queued on st_ and awaiting bell_serve() (#419)
     virtual bool bell_on(int n) const;
@@ -3130,6 +3132,7 @@ protected:
     void run_cpu_experts_pool(const Layer& L, int il, CpuExpert* host, int n_host, int rows, const float* hx,
                               float* out);
     void bell_serve();
+    void bell_serve_aside(); ///< bell_serve() with the rings answered on bell_aside_ (STRATA_POLY_BELL_THREAD=1)
     bool bell_job(uint32_t seq);
     bool bell_job_one(ExpertBell* bell, uint32_t seq, const float* hx, float* hcpu);
     void bell_job_defer(uint32_t seq);
