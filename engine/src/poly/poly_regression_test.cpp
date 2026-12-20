@@ -1370,10 +1370,8 @@ struct StageNextTestAccess {
         e.card_far_ = false;
         e.mirror_of_.clear();
         e.async_swap_ = false;
-        e.swap_every_ = 1;
-        e.swap_wait_ = 0;
         e.recent_.assign(e.layers_.size() * ne, 0.f);
-        e.use_.assign(e.layers_.size() * ne, 0.f);
+        e.use_.assign(e.layers_.size() * ne, 0);
         e.recent_[(size_t) il * ne + (size_t) in_e] = 1000.f;
         e.recent_[(size_t) il * ne + (size_t) out_e] = 0.001f;
 
