@@ -1348,9 +1348,10 @@ struct StageNextTestAccess {
         (void) e;
         return true;
 #else
-        // Unfreeze STRATA_GPU_EXPERTS cap and force card_far_ = false + empty mirror_of_ so the old
-        // `if (card_far_ && s->spare)` branch is skipped and follow() dispatches a real swap.
+        // Unfreeze STRATA_GPU_EXPERTS cap (which sets freeze_experts_=true and opt_.expert_swaps=0 at load)
+        // and force card_far_ = false + empty mirror_of_ so follow() dispatches a real swap.
         e.freeze_experts_ = false;
+        if (e.opt_.expert_swaps <= 0) e.opt_.expert_swaps = 2;
         if (!e.swap_) e.start_swaps();
         if (!e.swap_ || e.n_swap_ <= 0 || !e.st_ || !e.swap_st_ || e.all_cached()) return false;
         int il = -1, out_e = -1, in_e = -1;
