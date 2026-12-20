@@ -1717,7 +1717,9 @@ Engine::~Engine() {
                          cnt[0], cnt[1], pct);
         }
     }
+#if !defined(STRATA_GPU_METAL)
     bell_aside_.reset();
+#endif
     defer_aside_.reset();
     aside_.reset();
     workers_.reset();
@@ -19921,6 +19923,7 @@ void Engine::bell_serve_aside() {
     const std::function<void()> answer = [&] {
         try {
             for (;;) {
+                if (stop.load(std::memory_order_acquire)) return;
                 const uint32_t r = h_bell_->ring;
                 if (r != bell_seen_) {
                     busy.store(true, std::memory_order_release);
@@ -19957,10 +19960,14 @@ void Engine::bell_serve_aside() {
                         continue;
                     }
                 }
-                if (stop.load(std::memory_order_acquire)) return;
                 strata_cpu_pause();
             }
         } catch (...) {
+            // Signal abort to the card before returning so a driver-blocked cudaEventRecord()/cudaEventQuery()
+            // cannot wait forever for a ring this thread will no longer answer (#688).
+            h_bell_->abort = 1;
+            if (h_bell2_) h_bell2_->abort = 1;
+            std::atomic_thread_fence(std::memory_order_release);
             failed.store(true, std::memory_order_release);
             throw;
         }
@@ -19995,7 +20002,7 @@ void Engine::bell_serve_aside() {
 #if defined(STRATA_USE_HIP)
     (void) cudaStreamQuery(cs(st_));
 #endif
-    for (unsigned spins = 0;; ++spins) {
+    for (unsigned idle_spins = 0;;) {
         if (failed.load(std::memory_order_acquire)) {
             const std::exception_ptr ex = halt();
             bell_unwind();
@@ -20007,16 +20014,19 @@ void Engine::bell_serve_aside() {
             if (q == cudaSuccess) break;
             if (q != cudaErrorNotReady) {
                 const std::exception_ptr ex = halt();
+                if (ex) {
+                    bell_unwind();
+                    std::rethrow_exception(ex);
+                }
                 bell_pending_ = false;
-                if (ex) std::rethrow_exception(ex);
                 ck(q, "the doorbell");
             }
-        }
-        if (spins % 4096 == 0 && now_ms() - moved.load(std::memory_order_relaxed) > 60000) {
-            const std::exception_ptr ex = halt();
-            bell_unwind();
-            if (ex) std::rethrow_exception(ex);
-            throw std::runtime_error("the doorbell: no ring and no end from the card in 60 s");
+            if ((++idle_spins & 4095u) == 0 && now_ms() - moved.load(std::memory_order_relaxed) > 60000) {
+                const std::exception_ptr ex = halt();
+                bell_unwind();
+                if (ex) std::rethrow_exception(ex);
+                throw std::runtime_error("the doorbell: no ring and no end from the card in 60 s");
+            }
         }
         strata_cpu_pause();
     }
