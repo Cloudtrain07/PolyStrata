@@ -1242,6 +1242,224 @@ struct StageNextTestAccess {
 
         return first == one_expert_bytes && second == 0 && dropped_marked;
     }
+
+    // #573 regression 1: mirror_give() must drain st_ and swap_st_ (in addition to up_) before returning a pinned
+    // mirror buffer to mirror_spare_, preventing host-side overwrite / reuse WAR races.
+    static bool test_mirror_give_war_sync(Engine& e) {
+#if defined(STRATA_GPU_METAL)
+        (void) e;
+        return true;
+#else
+        int il = -1;
+        for (int l = e.lo_; l < e.hi_; ++l) {
+            if (e.layers_[(size_t) l].moe && e.layers_[(size_t) l].trade >= 0 && e.n_expert_ >= 1) { il = l; break; }
+        }
+        if (il < 0 || !e.st_) return false;
+        const int c = e.layers_[(size_t) il].trade;
+        const size_t ne = (size_t) e.n_expert_;
+        const size_t total = e.layers_.size() * ne;
+        constexpr size_t kCopyBytes = size_t(1) << 20;
+
+        uint8_t* h_mir = nullptr;
+        uint8_t* d_st = nullptr;
+        uint8_t* d_swap = nullptr;
+        cudaEvent_t ev_st = nullptr;
+        cudaEvent_t ev_swap = nullptr;
+        cudaStream_t temp_swap_st = nullptr;
+
+        const auto saved_mirror_of = e.mirror_of_;
+        const auto saved_mirror_spare = e.mirror_spare_;
+        void* const saved_swap_st = e.swap_st_;
+
+        bool ok = false;
+        do {
+            if (cudaMallocHost((void**) &h_mir, kCopyBytes) != cudaSuccess) break;
+            if (cudaMalloc((void**) &d_st, kCopyBytes) != cudaSuccess) break;
+            if (cudaMalloc((void**) &d_swap, kCopyBytes) != cudaSuccess) break;
+            if (cudaEventCreateWithFlags(&ev_st, cudaEventDisableTiming) != cudaSuccess) break;
+            if (cudaEventCreateWithFlags(&ev_swap, cudaEventDisableTiming) != cudaSuccess) break;
+            if (!e.swap_st_) {
+                if (cudaStreamCreateWithFlags(&temp_swap_st, cudaStreamNonBlocking) != cudaSuccess) break;
+                e.swap_st_ = temp_swap_st;
+            }
+
+            std::memset(h_mir, 0x55, kCopyBytes);
+            e.mirror_of_.assign(total, nullptr);
+            if (e.mirror_spare_.size() <= (size_t) c) e.mirror_spare_.resize((size_t) c + 1);
+            const size_t spare_before = e.mirror_spare_[(size_t) c].size();
+            e.mirror_of_[(size_t) il * ne + 0] = h_mir;
+
+            // Queue back-to-back async reads of h_mir on BOTH st_ and swap_st_.
+            bool queued = true;
+            for (int r = 0; r < 64; ++r) {
+                if (cudaMemcpyAsync(d_st, h_mir, kCopyBytes, cudaMemcpyHostToDevice, (cudaStream_t) e.st_) != cudaSuccess ||
+                    cudaMemcpyAsync(d_swap, h_mir, kCopyBytes, cudaMemcpyHostToDevice, (cudaStream_t) e.swap_st_) != cudaSuccess) {
+                    queued = false;
+                    break;
+                }
+            }
+            if (!queued) break;
+            if (cudaEventRecord(ev_st, (cudaStream_t) e.st_) != cudaSuccess) break;
+            if (cudaEventRecord(ev_swap, (cudaStream_t) e.swap_st_) != cudaSuccess) break;
+
+            // mirror_give() must synchronously drain st_, up_, and swap_st_ before releasing h_mir.
+            e.mirror_give(il, 0);
+
+            const bool st_done = (cudaEventQuery(ev_st) == cudaSuccess);
+            const bool swap_done = (cudaEventQuery(ev_swap) == cudaSuccess);
+            const bool returned = (e.mirror_of_[(size_t) il * ne + 0] == nullptr) &&
+                                  (e.mirror_spare_[(size_t) c].size() == spare_before + 1) &&
+                                  (e.mirror_spare_[(size_t) c].back() == h_mir);
+
+            // Immediately clobber h_mir after mirror_give(); device buffers must still hold 0x55 (no WAR race).
+            std::memset(h_mir, 0xAA, kCopyBytes);
+            std::vector<uint8_t> check_st(kCopyBytes, 0), check_swap(kCopyBytes, 0);
+            const bool rb_ok =
+                cudaMemcpy(check_st.data(), d_st, kCopyBytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                cudaMemcpy(check_swap.data(), d_swap, kCopyBytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+            bool bytes_ok = rb_ok;
+            for (size_t i = 0; bytes_ok && i < kCopyBytes; i += 4096) {
+                if (check_st[i] != 0x55 || check_swap[i] != 0x55) bytes_ok = false;
+            }
+            ok = st_done && swap_done && returned && bytes_ok && (cudaGetLastError() == cudaSuccess);
+        } while (false);
+
+        e.swap_st_ = saved_swap_st;
+        e.mirror_of_ = saved_mirror_of;
+        e.mirror_spare_ = saved_mirror_spare;
+        if (temp_swap_st) {
+            cudaStreamSynchronize(temp_swap_st);
+            cudaStreamDestroy(temp_swap_st);
+        }
+        if (ev_st) cudaEventDestroy(ev_st);
+        if (ev_swap) cudaEventDestroy(ev_swap);
+        if (d_st) cudaFree(d_st);
+        if (d_swap) cudaFree(d_swap);
+        if (h_mir) cudaFreeHost(h_mir);
+        return ok;
+#endif
+    }
+
+    // #573 regression 3: follow() dispatch_pair must record s->freed on st_ and set s->wait_freed even when
+    // card_far_ == false (and no mirror spare), preventing swap_st_ H2D from overwriting an evicted slot while
+    // st_ still has in-flight reads from it.
+    static bool test_follow_slot_freed_event_card_far_false(Engine& e) {
+#if defined(STRATA_GPU_METAL)
+        (void) e;
+        return true;
+#else
+        if (!e.swap_ || e.n_swap_ <= 0 || !e.st_ || !e.swap_st_ || e.all_cached()) return false;
+        int il = -1, out_e = -1, in_e = -1;
+        for (int l = e.lo_; l < e.hi_ && il < 0; ++l) {
+            const Layer& L = e.layers_[(size_t) l];
+            if (!L.moe || L.trade < 0 || L.slot_bytes == 0) continue;
+            int r = -1, u = -1;
+            for (int ex = 0; ex < e.n_expert_; ++ex) {
+                if (L.slot[(size_t) ex] && r < 0) r = ex;
+                if (!L.slot[(size_t) ex] && u < 0) u = ex;
+            }
+            if (r >= 0 && u >= 0) { il = l; out_e = r; in_e = u; }
+        }
+        if (il < 0) return false;
+        Layer& L = e.layers_[(size_t) il];
+        const size_t ne = (size_t) e.n_expert_;
+        const size_t sb = L.slot_bytes;
+        uint8_t* const orig_slot = L.slot[(size_t) out_e];
+
+        // Force card_far_ = false and empty mirror_of_ so the old `if (card_far_ && s->spare)` branch is skipped.
+        e.card_far_ = false;
+        e.mirror_of_.clear();
+        e.async_swap_ = false;
+        e.swap_every_ = 1;
+        e.swap_wait_ = 0;
+        e.recent_.assign(e.layers_.size() * ne, 0.f);
+        e.use_.assign(e.layers_.size() * ne, 0.f);
+        e.recent_[(size_t) il * ne + (size_t) in_e] = 1000.f;
+        e.recent_[(size_t) il * ne + (size_t) out_e] = 0.001f;
+
+        uint8_t* d_verify = nullptr;
+        uint8_t* d_busy_a = nullptr;
+        uint8_t* d_busy_b = nullptr;
+        constexpr size_t kBusyBytes = size_t(4) << 20;
+        bool ok = false;
+        do {
+            if (cudaMalloc((void**) &d_verify, sb) != cudaSuccess) break;
+            if (cudaMalloc((void**) &d_busy_a, kBusyBytes) != cudaSuccess) break;
+            if (cudaMalloc((void**) &d_busy_b, kBusyBytes) != cudaSuccess) break;
+
+            // Fill evicted slot with 0x5A before queuing work on st_.
+            if (cudaMemsetAsync(orig_slot, 0x5A, sb, (cudaStream_t) e.st_) != cudaSuccess) break;
+            if (cudaStreamSynchronize((cudaStream_t) e.st_) != cudaSuccess) break;
+
+            // Busy-pad st_ then read orig_slot into d_verify on st_.
+            for (int r = 0; r < 64; ++r) {
+                if (cudaMemcpyAsync(d_busy_b, d_busy_a, kBusyBytes, cudaMemcpyDeviceToDevice, (cudaStream_t) e.st_) != cudaSuccess)
+                    break;
+            }
+            if (cudaMemcpyAsync(d_verify, orig_slot, sb, cudaMemcpyDeviceToDevice, (cudaStream_t) e.st_) != cudaSuccess) break;
+
+            // Evict out_e and schedule H2D of in_e into orig_slot on swap_st_ while st_ is still busy.
+            e.follow(1);
+            if (L.slot[(size_t) out_e] != nullptr) break;  // must have dispatched the swap
+
+            // Drain both streams and complete the swap.
+            if (cudaStreamSynchronize((cudaStream_t) e.st_) != cudaSuccess) break;
+            for (int tries = 0; tries < 500 && e.swaps_in_flight(); ++tries) {
+                e.follow(0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            e.follow(0);
+
+            std::vector<uint8_t> got_verify(sb, 0);
+            if (cudaMemcpy(got_verify.data(), d_verify, sb, cudaMemcpyDeviceToHost) != cudaSuccess) break;
+            bool verify_intact = true;
+            for (size_t i = 0; i < sb; ++i) {
+                if (got_verify[i] != 0x5A) { verify_intact = false; break; }
+            }
+            ok = verify_intact && (L.slot[(size_t) in_e] == orig_slot) && (cudaGetLastError() == cudaSuccess);
+        } while (false);
+
+        if (d_verify) cudaFree(d_verify);
+        if (d_busy_a) cudaFree(d_busy_a);
+        if (d_busy_b) cudaFree(d_busy_b);
+        return ok;
+#endif
+    }
+};
+
+struct Qwen4RaceTestAccess {
+    // #573 regression 2: Qwen4::ple() records ev_ple_used_ on st_ and prepare_ple(async_stream=true) waits on it
+    // on ple_stream_ before overwriting ple_emb_ / d_ple_ctx_, matching synchronous execution bit-exact.
+    static bool test_ple_async_war_event(Qwen4& q_async, Qwen4& q_sync) {
+        if (!q_async.has_ple_ || !q_async.ev_ple_used_ || !q_async.ple_stream_) return false;
+        if (!q_sync.has_ple_) return false;
+        // Disable async ple_stream_ on the reference instance to force synchronous st_ uploads.
+        void* const saved_sync_stream = q_sync.ple_stream_;
+        q_sync.ple_stream_ = nullptr;
+
+        std::vector<int32_t> chunk(32);
+        bool ok = true;
+        for (int c = 0; c < 4 && ok; ++c) {
+            for (int i = 0; i < 32; ++i) chunk[(size_t) i] = (int32_t) ((c * 31 + i * 7 + 1) % 64);
+            q_async.eval(chunk.data(), 32, true);
+            q_sync.eval(chunk.data(), 32, true);
+            if (!q_async.ple_used_recorded_) ok = false;
+            const int V = q_async.n_vocab();
+            for (int v = 0; ok && v < V; ++v) {
+                if (q_async.logits()[v] != q_sync.logits()[v]) ok = false;
+            }
+        }
+        // Verify graph-launch -> next async prepare_ple() transition also records ev_ple_used_ on st_ and clears flag.
+        if (ok) {
+            q_async.on_graph_launch();
+            if (!q_async.ple_graph_used_) ok = false;
+            q_async.prepare_ple(chunk.data(), 32, /*async_stream=*/true, /*direct_metal=*/false, /*upload_gpu=*/true);
+            if (q_async.ple_graph_used_ || !q_async.ple_used_recorded_) ok = false;
+            if (cudaStreamSynchronize((cudaStream_t) q_async.ple_stream_) != cudaSuccess) ok = false;
+        }
+        q_sync.ple_stream_ = saved_sync_stream;
+        return ok && cudaGetLastError() == cudaSuccess;
+    }
 };
 }  // namespace strata::poly
 
@@ -7063,6 +7281,158 @@ int main() {
         expect(solo_ok, "#869: all_cached() host-routed Qwen4 draft() matches GPU card-routed draft()");
         expect(batch_ok, "#869: all_cached() host-routed Qwen4 draft_many() matches GPU card-routed draft()");
         expect(trunk_ok, "#869: trunk decode logits match bit-exact across STRATA_POLY_MEGA_GRAPH=0 and 1");
+    }
+
+    // 26. #573: Cross-stream synchronization regressions (mirror_give WAR sync, Qwen4 PLE async WAR event,
+    //     follow() dispatch_pair unconditional s->freed fence when card_far_ == false).
+    {
+        const fs::path q4_573_path = tmp.path / "qwen4_573_races.gguf";
+        {
+            constexpr uint32_t kEmbd = 256, kVocab = 64, kHc = 4, kHcDim = kHc * kEmbd, kHcLr = 64;
+            constexpr uint32_t kHead = 4, kKv = 1, kDim = 64, kRot = 64;
+            constexpr uint32_t kSDim = 64, kVHeads = 4, kKHeads = 2, kDInner = kVHeads * kSDim;
+            constexpr uint32_t kConvDim = 2 * kKHeads * kSDim + kDInner, kConv = 4;
+            constexpr uint32_t kFfSh = 128, kFfExp = 64, kExp = 8, kUsed = 2, kLayers = 2;
+            constexpr uint32_t kPleNgram = 3, kPlePerGram = 2;
+            constexpr uint32_t kPleHeadDim = 64, kPleRows = 64, kPleConvK = 4;
+
+            GgufBuilder m;
+            m.add_str("general.architecture", "qwen4exp");
+            m.add_u32("qwen4exp.vocab_size", kVocab);
+            m.add_u32("qwen4exp.context_length", 256);
+            m.add_u32("qwen4exp.embedding_length", kEmbd);
+            m.add_u32("qwen4exp.block_count", kLayers);
+            m.add_u32("qwen4exp.expert_count", kExp);
+            m.add_u32("qwen4exp.expert_used_count", kUsed);
+            m.add_u32("qwen4exp.expert_feed_forward_length", kFfExp);
+            m.add_u32("qwen4exp.expert_shared_feed_forward_length", kFfSh);
+            m.add_u32("qwen4exp.hyper_connection.count", kHc);
+            m.add_u32("qwen4exp.hyper_connection.low_rank", kHcLr);
+            m.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+            m.add_u32("qwen4exp.attention.head_count", kHead);
+            m.add_u32("qwen4exp.attention.head_count_kv", kKv);
+            m.add_u32("qwen4exp.attention.key_length", kDim);
+            m.add_u32("qwen4exp.attention.value_length", kDim);
+            m.add_u32("qwen4exp.rope.dimension_count", kRot);
+            m.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+            m.add_u32("qwen4exp.ssm.state_size", kSDim);
+            m.add_u32("qwen4exp.ssm.group_count", kKHeads);
+            m.add_u32("qwen4exp.ssm.time_step_rank", kVHeads);
+            m.add_u32("qwen4exp.ssm.inner_size", kDInner);
+            m.add_u32("qwen4exp.ssm.conv_kernel", kConv);
+            m.add_u32_arr("qwen4exp.attention.recurrent_layers", {1u, 0u});
+            m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 0u});
+            m.add_u32_arr("qwen4exp.ple.layers", {1u});
+            m.add_u32("qwen4exp.ple.ngram_size", kPleNgram);
+            m.add_u32("qwen4exp.ple.heads_per_ngram", kPlePerGram);
+            m.add_u32("qwen4exp.ple.conv_kernel", kPleConvK);
+            m.add_u32("qwen4exp.embedding_length_per_layer_input", kPleHeadDim);
+            m.add_u32("qwen4exp.ple.eos_token_id", 0u);
+            m.add_u32_arr("qwen4exp.ple.layer_multipliers", {131u, 257u, 521u});
+            m.add_u32_arr("qwen4exp.ple.head_offsets", {0u, 16u, 32u, 48u});
+            m.add_u32_arr("qwen4exp.ple.head_vocab_sizes", {16u, 16u, 16u, 16u});
+
+            uint32_t seed = 573;
+            m.add_q8_0_tensor("token_embd.weight", {kEmbd, kVocab}, ++seed);
+            m.add_q8_0_tensor("output.weight", {kEmbd, kVocab}, ++seed);
+            m.add_f32_tensor("output_hc_norm.weight", {kHcDim}, 1.0f);
+            m.add_q8_0_tensor("output_hc_down.weight", {kHcDim, kHcLr}, ++seed);
+            m.add_q8_0_tensor("output_hc_up.weight", {kHcLr, kHcDim}, ++seed);
+            m.add_q8_0_tensor("per_layer_token_embd.weight", {kPleHeadDim, kPleRows}, ++seed);
+            for (uint32_t il = 0; il < kLayers; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                m.add_f32_tensor(p + "hc_attn_norm.weight", {kHcDim}, 1.0f);
+                m.add_q8_0_tensor(p + "hc_attn_down.weight", {kHcDim, kHcLr}, ++seed);
+                m.add_q8_0_tensor(p + "hc_attn_inject.weight", {kHcDim, kHc}, ++seed);
+                m.add_q8_0_tensor(p + "hc_attn_up.weight", {kHcLr, kHcDim}, ++seed);
+                m.add_f32_tensor(p + "hc_ffn_norm.weight", {kHcDim}, 1.0f);
+                m.add_q8_0_tensor(p + "hc_ffn_down.weight", {kHcDim, kHcLr}, ++seed);
+                m.add_q8_0_tensor(p + "hc_ffn_inject.weight", {kHcDim, kHc}, ++seed);
+                m.add_q8_0_tensor(p + "hc_ffn_up.weight", {kHcLr, kHcDim}, ++seed);
+                if (il == 1) {
+                    m.add_q8_0_tensor(p + "ple_key.weight", {kEmbd, kHcDim}, ++seed);
+                    m.add_q8_0_tensor(p + "ple_value.weight", {kEmbd, kEmbd}, ++seed);
+                    m.add_f32_tensor(p + "ple_norm_key.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(p + "ple_norm_query.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(p + "ple_norm_conv.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(p + "ple_conv1d.weight", {kPleConvK, kHcDim}, 0.25f);
+                }
+                if (il == 0) {
+                    m.add_q8_0_tensor(p + "attn_qkv.weight", {kEmbd, kConvDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_gate.weight", {kEmbd, kDInner}, ++seed);
+                    m.add_q8_0_tensor(p + "ssm_alpha.weight", {kEmbd, kVHeads}, ++seed);
+                    m.add_q8_0_tensor(p + "ssm_beta.weight", {kEmbd, kVHeads}, ++seed);
+                    m.add_f32_tensor(p + "ssm_conv1d.weight", {kConv, kConvDim}, 0.1f);
+                    m.add_f32_tensor(p + "ssm_dt.bias", {kVHeads}, 0.0f);
+                    m.add_f32_tensor(p + "ssm_a", {kVHeads}, -0.5f);
+                    m.add_f32_tensor(p + "ssm_norm.weight", {kSDim}, 1.0f);
+                    m.add_q8_0_tensor(p + "ssm_out.weight", {kDInner, kEmbd}, ++seed);
+                } else {
+                    m.add_q8_0_tensor(p + "attn_q.weight", {kEmbd, 2 * kHead * kDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_k.weight", {kEmbd, kKv * kDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_v.weight", {kEmbd, kKv * kDim}, ++seed);
+                    m.add_f32_tensor(p + "attn_q_norm.weight", {kDim}, 1.0f);
+                    m.add_f32_tensor(p + "attn_k_norm.weight", {kDim}, 1.0f);
+                    m.add_q8_0_tensor(p + "attn_output.weight", {kHead * kDim, kEmbd}, ++seed);
+                }
+                m.add_f32_tensor(p + "ffn_gate_inp.weight", {kEmbd, kExp}, 0.01f);
+                m.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {kEmbd}, 0.01f);
+                m.add_q8_0_tensor(p + "ffn_gate_shexp.weight", {kEmbd, kFfSh}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_up_shexp.weight", {kEmbd, kFfSh}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_down_shexp.weight", {kFfSh, kEmbd}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {kEmbd, 2 * kFfExp, kExp}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFfExp, kEmbd, kExp}, ++seed);
+            }
+            m.write(q4_573_path);
+        }
+
+        // 26a: test_mirror_give_war_sync & 26b: test_ple_async_war_event
+        bool mirror_573_ok = false;
+        bool ple_573_ok = false;
+        try {
+            ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+            Options o;
+            o.model = q4_573_path.string();
+            o.max_context = 256;
+            o.prompt_batch = 64;
+            o.graphs = false;
+            o.draft = false;
+            o.kv_grow = false;
+            o.gpu_experts = true;
+            o.expert_swaps = 2;
+            auto eng_a = Engine::open(o);
+            auto eng_b = Engine::open(o);
+            mirror_573_ok = StageNextTestAccess::test_mirror_give_war_sync(*eng_a);
+            if (auto* qa = dynamic_cast<Qwen4*>(eng_a.get())) {
+                if (auto* qb = dynamic_cast<Qwen4*>(eng_b.get())) {
+                    ple_573_ok = Qwen4RaceTestAccess::test_ple_async_war_event(*qa, *qb);
+                }
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #573 mirror/ple test threw: %s\n", e.what());
+        }
+        expect(mirror_573_ok, "#573: mirror_give() drains st_ and swap_st_ before releasing pinned mirror (no WAR race)");
+        expect(ple_573_ok, "#573: Qwen4 PLE ev_ple_used_ fences ple_stream_ behind st_ across async chunks & graph launches");
+
+        // 26c: test_follow_slot_freed_event_card_far_false (partial cache so swap_ is active)
+        bool follow_573_ok = false;
+        try {
+            ScopedEnv cap_exp("STRATA_GPU_EXPERTS", "4");
+            Options o;
+            o.model = q4_573_path.string();
+            o.max_context = 128;
+            o.prompt_batch = 32;
+            o.graphs = false;
+            o.draft = false;
+            o.kv_grow = false;
+            o.gpu_experts = true;
+            o.expert_swaps = 2;
+            auto eng_partial = Engine::open(o);
+            follow_573_ok = StageNextTestAccess::test_follow_slot_freed_event_card_far_false(*eng_partial);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #573 follow swap test threw: %s\n", e.what());
+        }
+        expect(follow_573_ok, "#573: follow() dispatch_pair fences swap_st_ behind st_ via s->freed even when card_far_=false");
     }
 
     std::printf("%d checks, %d failed\n", checks, failed);

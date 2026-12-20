@@ -42,6 +42,7 @@ struct QsaSegSlot;
 class Qwen4 final : public Engine {
     friend struct DraftHeadTestAccess;
     friend struct PleGlobalPrefetchTestAccess;
+    friend struct Qwen4RaceTestAccess;
 public:
     ~Qwen4() override;
     void prompt_begins(const int32_t* tokens, int64_t pos0, int64_t total_n) override;
@@ -845,6 +846,9 @@ private:
     float* h_ple_emb_ = nullptr;   ///< pinned [rows_, ple_dim_]
     void* ple_stream_ = nullptr;
     void* ev_ple_ = nullptr;
+    void* ev_ple_used_ = nullptr;   ///< #573: recorded on st_ after ple_emb_/d_ple_ctx_ read; waited on by ple_stream_ before overwrite
+    bool ple_used_recorded_ = false;
+    bool ple_graph_used_ = false;
     int ple_prepared_rows_ = 0;
     bool ple_inflight_ = false;
     bool ple_wait_needed_ = false;
@@ -1018,6 +1022,8 @@ private:
     float* basin_qsa_probe_q_ = nullptr;       ///< [8, idx_heads_, idx_dim_] opt-in QSA-sparse BasinKV prefill probes
     float* basin_qsa_probe_scores_ = nullptr;  ///< [8, max_qsa_blocks] opt-in QSA-sparse BasinKV prefill scores
     int32_t* basin_qsa_sel_blks_ = nullptr;    ///< [basin_stage_rows_ / block_size] selected past block IDs (device)
+    int32_t* h_basin_qsa_sel_blks_ = nullptr;  ///< pinned staging buffer for basin_qsa_sel_blks_ H2D (#573)
+    int basin_qsa_sel_blks_cap_ = 0;
     int basin_qsa_max_blocks_ = 0;
 
     // Optional external DFlash2 speculative block drafter (--draft-model / --dflash2)

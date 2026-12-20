@@ -675,6 +675,7 @@ Qwen4::~Qwen4() {
     basin_store_.reset();
     if (ple_stream_) cudaStreamSynchronize(cs(ple_stream_));
     if (ev_ple_) cudaEventDestroy((cudaEvent_t) ev_ple_);
+    if (ev_ple_used_) cudaEventDestroy((cudaEvent_t) ev_ple_used_);
     if (ple_stream_) cudaStreamDestroy(cs(ple_stream_));
     if (kv_stream_) cudaStreamSynchronize(cs(kv_stream_));
     for (int i = 0; i < 2; ++i) {
@@ -2928,6 +2929,9 @@ void Qwen4::alloc_caches() {
                     std::fprintf(stderr,
                                  "strata-poly: warning: STRATA_METAL_BASINKV_QSA_PREFILL is an experimental approximate prefill path "
                                  "that can degrade long-context multi-key recall; prefer --kv nvfp4 for Qwen4 memory savings\n");
+                    h_basin_qsa_sel_blks_ = (int32_t*) hmalloc((size_t) max_sel_blks * sizeof(int32_t),
+                                                               "pinned BasinKV QSA prefill selected blocks");
+                    basin_qsa_sel_blks_cap_ = max_sel_blks;
                 }
 #endif
                 std::fprintf(stderr, "strata-poly: Qwen4 BasinKV-QSA: trunk indexer resident (%d blocks x %d dim, ratio %d%s)\n",
@@ -2959,6 +2963,15 @@ void Qwen4::alloc_caches() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     score_ = (float*) dmalloc(score_floats_ * sizeof(float), "the attention's scores");
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (qsa_sel_cap_ > 0 && device_ >= 0) {
+        int min_idx_blk = 0;
+        for (const auto& b : blocks_) {
+            if (b.idx_block > 0 && (min_idx_blk == 0 || b.idx_block < min_idx_blk)) min_idx_blk = b.idx_block;
+        }
+        if (min_idx_blk > 0) q4_qsa_select_prealloc(device_, opt_.max_context, min_idx_blk, rows_);
+    }
+#endif
 
     if (has_ple_ && runs(ple_layer_)) {
         ple_ring_.assign((size_t) (opt_.batch + 1), {});
@@ -2974,6 +2987,9 @@ void Qwen4::alloc_caches() {
         cudaEvent_t pev = nullptr;
         ck(cudaEventCreateWithFlags(&pev, cudaEventDisableTiming), "ev_ple");
         ev_ple_ = pev;
+        cudaEvent_t pevu = nullptr;
+        ck(cudaEventCreateWithFlags(&pevu, cudaEventDisableTiming), "ev_ple_used");
+        ev_ple_used_ = pevu;
 #if defined(STRATA_GPU_METAL)
         if (!ple_reader_ && metal_gpu_ple_enabled() && ple_ngram_ > 0 && ple_n_heads_ > 0) {
             d_ple_mult_ = (uint64_t*) dmalloc(ple_mult_.size() * sizeof(uint64_t), "PLE mult");
@@ -4591,6 +4607,15 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         }
         const size_t ctx_bytes = (size_t) n * (size_t) ple_ngram_ * sizeof(int32_t);
         if (async_stream && ple_stream_) {
+            if (ev_ple_used_) {
+                if (ple_graph_used_) {
+                    ck(cudaEventRecord((cudaEvent_t) ev_ple_used_, cs(st_)), "ev_ple_used");
+                    ple_used_recorded_ = true;
+                    ple_graph_used_ = false;
+                }
+                if (ple_used_recorded_)
+                    ck(cudaStreamWaitEvent(cs(ple_stream_), (cudaEvent_t) ev_ple_used_, 0), "wait ple_used");
+            }
             ck(cudaMemcpyAsync(d_ple_ctx_, h_ple_ctx_, ctx_bytes, cudaMemcpyHostToDevice, cs(ple_stream_)),
                "ple ctx h2d");
             ck(cudaEventRecord((cudaEvent_t) ev_ple_, cs(ple_stream_)), "ev_ple");
@@ -4932,6 +4957,15 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         ple_inflight_ = true;
         ple_wait_needed_ = false;
     } else if (async_stream && ple_stream_) {
+        if (ev_ple_used_) {
+            if (ple_graph_used_) {
+                ck(cudaEventRecord((cudaEvent_t) ev_ple_used_, cs(st_)), "ev_ple_used");
+                ple_used_recorded_ = true;
+                ple_graph_used_ = false;
+            }
+            if (ple_used_recorded_)
+                ck(cudaStreamWaitEvent(cs(ple_stream_), (cudaEvent_t) ev_ple_used_, 0), "wait ple_used");
+        }
         ck(cudaMemcpyAsync(ple_emb_, h_ple_emb_, bytes, cudaMemcpyHostToDevice, cs(ple_stream_)), "ple h2d");
         ck(cudaEventRecord((cudaEvent_t) ev_ple_, cs(ple_stream_)), "ev_ple");
         ple_inflight_ = true;
@@ -5388,6 +5422,11 @@ void Qwen4::ple(Block& B, int n) {
     }
 #endif
     if (!ple_done) lin_pair(B.ple_key, B.ple_value, ple_emb_, ple_k_, ple_v_, n, nullptr);
+    if (!recording_ && ev_ple_used_) {
+        ck(cudaEventRecord((cudaEvent_t) ev_ple_used_, cs(st_)), "ev_ple_used");
+        ple_used_recorded_ = true;
+        ple_graph_used_ = false;
+    }
     q4_ple_gate_norm(ple_k_, ple_v_, r_, fp(B.ple_norm_key), fp(B.ple_norm_query), fp(B.ple_norm_conv),
                      ple_gated_, ple_conv_in_, n_embd_, hc_, n, rms_eps_, st_);
     if (rows_of_) {
@@ -8069,6 +8108,7 @@ void Qwen4::on_end_capture() {
 }
 
 void Qwen4::on_graph_launch() {
+    if (has_ple_ && ev_ple_used_) ple_graph_used_ = true;
     if (step_launch_seqs_ && step_launch_n_ > 0) {
         for (int i = 0; i < step_launch_n_; ++i) {
             if (BasinKvPool* p = basinkv_of(step_launch_seqs_[i])) {
@@ -8244,9 +8284,17 @@ bool Qwen4::attn_basinkv_qsa_prefill(Block& B, CacheSlot& S, int64_t pos, int n,
     std::sort(sel_blks.begin() + (ptrdiff_t) mid_start, sel_blks.end());
     for (int b = elig_hi; b < past_blks; ++b) sel_blks.push_back((int32_t) b);
 
-    ck(cudaMemcpyAsync(basin_qsa_sel_blks_, sel_blks.data(), sel_blks.size() * sizeof(int32_t),
-                       cudaMemcpyHostToDevice, cs(st_)),
-       "BasinKV QSA prefill sel_blks h2d");
+    // #573: stage via pinned member buffer (st_ was synced above) so async H2D never reads stack memory.
+    const size_t sel_bytes = sel_blks.size() * sizeof(int32_t);
+    if (h_basin_qsa_sel_blks_ && (int) sel_blks.size() <= basin_qsa_sel_blks_cap_) {
+        std::memcpy(h_basin_qsa_sel_blks_, sel_blks.data(), sel_bytes);
+        ck(cudaMemcpyAsync(basin_qsa_sel_blks_, h_basin_qsa_sel_blks_, sel_bytes,
+                           cudaMemcpyHostToDevice, cs(st_)),
+           "BasinKV QSA prefill sel_blks h2d");
+    } else {
+        ck(cudaMemcpy(basin_qsa_sel_blks_, sel_blks.data(), sel_bytes, cudaMemcpyHostToDevice),
+           "BasinKV QSA prefill sel_blks h2d");
+    }
 
     const bool fd = fdec_ && pos >= fdec_from_;
     float* acc_ml = part_ml_;

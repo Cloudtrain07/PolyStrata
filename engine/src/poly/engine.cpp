@@ -14028,10 +14028,14 @@ void Engine::follow(int written) {
 #endif
             ck(cudaMemcpyAsync(s->spare, s->slot, layers_[(size_t) out_il].slot_bytes, cudaMemcpyDeviceToHost, cs(st_)),
                "expert upload");
-            ck(cudaEventRecord(s->freed, cs(st_)), "expert upload");
             mirror_of_[(size_t) s->out] = s->spare;
             s->spare = nullptr;
             s->out = -1;
+        }
+        // #573: unconditionally fence swap_st_ behind any in-flight st_ kernels still reading the evicted s->slot
+        // (regardless of card_far_ or mirror spares) before follow_loop overwrites s->slot via H2D.
+        if (s->freed) {
+            ck(cudaEventRecord(s->freed, cs(st_)), "expert upload");
             s->wait_freed = true;
         }
         // Under the RAM budget the expert the cache gives up is the CPU's from now on.  The one that comes in leaves
@@ -22107,6 +22111,10 @@ void Engine::win_release_cold_layer_pages(int il) const {
         return;
     const Layer& FL = layers_[(size_t) il];
     if (!FL.moe || FL.slot.empty()) return;
+    // #573: drain in-flight GPU/DMA streams before releasing cold mapped pages on Windows.
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "win_release_cold_layer_pages");
+    if (st_) ck(cudaStreamSynchronize(cs(st_)), "win_release_cold_layer_pages");
+    if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "win_release_cold_layer_pages");
     const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
     expert_runs(
         FL, n_expert_,
@@ -23463,7 +23471,11 @@ void Engine::mirror_give(int il, int e) {
     uint8_t*& m = mirror_of_[(size_t) il * (size_t) n_expert_ + (size_t) e];
     const int c = layers_[(size_t) il].trade;
     if (m && c >= 0) {
+        // #573: drain every stream that may still read `m` (st_ UVA/gather, up_ stage H2D, swap_st_ follow_loop H2D)
+        // before returning the pinned buffer to mirror_spare_.
+        if (st_) ck(cudaStreamSynchronize(cs(st_)), "the expert cache");
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert cache");
+        if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "the expert cache");
         mirror_spare_[(size_t) c].push_back(m);
     }
     m = nullptr;
