@@ -3499,6 +3499,9 @@ def find_nvcc(below=None):
     return best
 
 
+_VCVARS_SDK_CACHE: dict[tuple[str, str], bool] = {}
+
+
 def vcvars_has_windows_sdk(vcvars, toolset=None) -> bool:
     """True when `vcvars` (with its selected toolset) puts the Windows SDK tools (rc.exe and mt.exe) on PATH.
     #899: Visual Studio 2026 (version 18) can be installed with C++ Build Tools but without a Windows 10/11 SDK,
@@ -3508,12 +3511,19 @@ def vcvars_has_windows_sdk(vcvars, toolset=None) -> bool:
     if vcvars is None:
         return False
     ts = vcvars_toolset(vcvars) if toolset is None else toolset
+    key = (str(vcvars), ts)
+    if key in _VCVARS_SDK_CACHE:
+        return _VCVARS_SDK_CACHE[key]
     cmd = f'call "{vcvars}"{ts} >nul 2>&1 && where rc.exe >nul 2>&1 && where mt.exe >nul 2>&1'
     try:
-        done = subprocess.run(["cmd", "/c", cmd], capture_output=True, timeout=60)
-        return done.returncode == 0
+        # Pass a raw command string so CreateProcess bypasses Python's list2cmdline() (which turns "..." into \"...\"),
+        # and use /d /s /c so cmd.exe skips AutoRun and strips only the outermost quotes around paths with spaces/parens.
+        done = subprocess.run(f'cmd /d /s /c "{cmd}"', capture_output=True, timeout=60)
+        ok_sdk = done.returncode == 0
     except (OSError, subprocess.SubprocessError):
-        return False
+        ok_sdk = False
+    _VCVARS_SDK_CACHE[key] = ok_sdk
+    return ok_sdk
 
 
 def fail_missing_windows_sdk(vcvars):

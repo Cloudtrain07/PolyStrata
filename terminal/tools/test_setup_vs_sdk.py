@@ -11,6 +11,12 @@ import setup  # noqa: E402
 
 
 class WindowsSdkDetection(unittest.TestCase):
+    def setUp(self):
+        setup._VCVARS_SDK_CACHE.clear()
+
+    def tearDown(self):
+        setup._VCVARS_SDK_CACHE.clear()
+
     def _make_vs(self, root: Path, name: str, own: str, v143: str | None = None) -> Path:
         build = root / name / "VC" / "Auxiliary" / "Build"
         build.mkdir(parents=True, exist_ok=True)
@@ -118,6 +124,36 @@ class WindowsSdkDetection(unittest.TestCase):
                 msg = " ".join(str(a) for a in m_fail.call_args[0])
                 self.assertIn("Windows 10/11 SDK", msg)
                 self.assertIn("mt.exe", msg)
+
+    @unittest.skipUnless(os.name == "nt", "Windows cmd.exe real-execution test")
+    def test_vcvars_has_windows_sdk_real_cmd_spaces_and_parens(self):
+        """Real non-mock cmd.exe probe with spaces & parentheses in Program Files (x86) path."""
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t) / "Program Files (x86)" / "VS 18 (2026)" / "VC" / "Auxiliary" / "Build"
+            root.mkdir(parents=True)
+            sdk_bin = root / "sdk bin (x64)"
+            sdk_bin.mkdir()
+            (sdk_bin / "rc.exe").write_bytes(b"")
+            (sdk_bin / "mt.exe").write_bytes(b"")
+
+            # Positive: vcvars64.bat puts sdk_bin + System32 on PATH -> must return True
+            bat_ok = root / "vcvars64.bat"
+            bat_ok.write_text(
+                f'@echo off\r\nset "PATH={sdk_bin};%SystemRoot%\\System32"\r\n',
+                encoding="utf-8",
+            )
+            self.assertTrue(setup.vcvars_has_windows_sdk(bat_ok, toolset=""))
+            # Second call hits in-process cache without spawning cmd.exe again.
+            with mock.patch.object(setup.subprocess, "run", side_effect=AssertionError("expected cache hit")):
+                self.assertTrue(setup.vcvars_has_windows_sdk(bat_ok, toolset=""))
+
+            # Negative: vcvars64.bat strips PATH to System32 only (no rc.exe / mt.exe) -> must return False
+            bat_missing = root / "vcvars64_nosdk.bat"
+            bat_missing.write_text(
+                '@echo off\r\nset "PATH=%SystemRoot%\\System32"\r\n',
+                encoding="utf-8",
+            )
+            self.assertFalse(setup.vcvars_has_windows_sdk(bat_missing, toolset=""))
 
 
 if __name__ == "__main__":
