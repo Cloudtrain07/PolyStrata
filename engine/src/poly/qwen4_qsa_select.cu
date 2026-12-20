@@ -1514,6 +1514,8 @@ bool launch_cluster_topk(const float* score, int score_stride, int32_t* sel_ids,
 
 void q4_qsa_select_prealloc(int dev, int max_context, int idx_block, int max_rows) {
     if (select_v2_mode() <= 0 || dev < 0 || dev >= 64 || max_context <= 0 || idx_block <= 0 || max_rows <= 16) return;
+    int cur_dev = 0, major = 0, sms = 0;
+    if (!device_sm_info(cur_dev, major, sms) || cur_dev != dev || major < 8) return;
     const int64_t nv_max = (int64_t) max_context / (int64_t) idx_block;
     const int parts = (int) std::max<int64_t>(1, (nv_max + PART - 1) / PART);
     if (parts <= 1) return;
