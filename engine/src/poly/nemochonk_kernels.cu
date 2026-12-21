@@ -363,11 +363,29 @@ __device__ __forceinline__ void load_half8(const __half* __restrict__ p, float* 
 
 // Vectorized warp attention for a prompt row: one warp per (row, head), each lane holds 8 contiguous values so
 // K and V loads are single 16-byte accesses (head_dim 256), two keys unrolled to overlap dot and softmax.
+// A row of 8 values at `key`, from a Q8_0 cache when its codes are given, else from the fp16 one.
+__device__ __forceinline__ void load_kv8(const int8_t* __restrict__ c8, const uint16_t* __restrict__ s8,
+                                        const __half* __restrict__ h16, long long key, size_t dim, int lane,
+                                        float* out) {
+    if (c8) {
+        const size_t base = (size_t) key * dim + (size_t) lane * 8;
+        const float sc = __half2float(*reinterpret_cast<const __half*>(s8 + (size_t) key * (dim / 32) + (size_t) lane / 4));
+#pragma unroll
+        for (int j = 0; j < 8; ++j) out[j] = (float) c8[base + j] * sc;
+    } else {
+        load_half8(h16 + (size_t) key * dim + (size_t) lane * 8, out);
+    }
+}
+
 template <bool DENSE>
 __device__ __forceinline__ void attend_row_impl(const float* __restrict__ q, const uint16_t* __restrict__ kc,
                                                 const uint16_t* __restrict__ vc, const int32_t* __restrict__ sel,
                                                 int sel_stride, int top_k, long long pos, int rows, int n_head,
-                                                int head_dim, float scale, float* __restrict__ out) {
+                                                int head_dim, float scale, float* __restrict__ out,
+                                                const int8_t* __restrict__ kc8 = nullptr,
+                                                const uint16_t* __restrict__ ks8 = nullptr,
+                                                const int8_t* __restrict__ vc8 = nullptr,
+                                                const uint16_t* __restrict__ vs8 = nullptr) {
     const int t = (int) blockIdx.x;
     const int h = (int) blockIdx.y;
     const int lane = (int) threadIdx.x;
@@ -389,7 +407,7 @@ __device__ __forceinline__ void attend_row_impl(const float* __restrict__ q, con
     auto one = [&](long long key) {
         if (key < 0 || (!DENSE && key > at)) return;
         float xv[8], vv[8];
-        load_half8(kh + (size_t) key * dim + lane * 8, xv);
+        load_kv8(kc8, ks8, kh, key, dim, lane, xv);
         float d = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) d += qv[j] * xv[j];
@@ -399,7 +417,7 @@ __device__ __forceinline__ void attend_row_impl(const float* __restrict__ q, con
         const float p = __expf(d - mn);
         l = l * alpha + p;
         m = mn;
-        load_half8(vh + (size_t) key * dim + lane * 8, vv);
+        load_kv8(vc8, vs8, vh, key, dim, lane, vv);
 #pragma unroll
         for (int j = 0; j < 8; ++j) acc[j] = acc[j] * alpha + p * vv[j];
     };
@@ -415,8 +433,8 @@ __device__ __forceinline__ void attend_row_impl(const float* __restrict__ q, con
             continue;
         }
         float x0[8], x1[8];
-        load_half8(kh + (size_t) k0 * dim + lane * 8, x0);
-        load_half8(kh + (size_t) k1 * dim + lane * 8, x1);
+        load_kv8(kc8, ks8, kh, k0, dim, lane, x0);
+        load_kv8(kc8, ks8, kh, k1, dim, lane, x1);
         float d0 = 0.0f, d1 = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -436,8 +454,8 @@ __device__ __forceinline__ void attend_row_impl(const float* __restrict__ q, con
         l = l * alpha + p0 + p1;
         m = mn;
         float v0[8], v1[8];
-        load_half8(vh + (size_t) k0 * dim + lane * 8, v0);
-        load_half8(vh + (size_t) k1 * dim + lane * 8, v1);
+        load_kv8(vc8, vs8, vh, k0, dim, lane, v0);
+        load_kv8(vc8, vs8, vh, k1, dim, lane, v1);
 #pragma unroll
         for (int j = 0; j < 8; ++j) acc[j] = acc[j] * alpha + p0 * v0[j] + p1 * v1[j];
     }
@@ -453,20 +471,30 @@ __device__ __forceinline__ void attend_row_impl(const float* __restrict__ q, con
 
 __global__ void attend_kernel_dense(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel,
                                     int sel_stride, int top_k, long long pos, int rows, int n_head, int head_dim,
-                                    float scale, float* out) {
-    attend_row_impl<true>(q, kc, vc, sel, sel_stride, top_k, pos, rows, n_head, head_dim, scale, out);
+                                    float scale, float* out, const int8_t* kc8 = nullptr,
+                                    const uint16_t* ks8 = nullptr, const int8_t* vc8 = nullptr,
+                                    const uint16_t* vs8 = nullptr) {
+    attend_row_impl<true>(q, kc, vc, sel, sel_stride, top_k, pos, rows, n_head, head_dim, scale, out, kc8, ks8,
+                                          vc8, vs8);
 }
 __global__ void attend_kernel_sparse(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel,
                                      int sel_stride, int top_k, long long pos, int rows, int n_head, int head_dim,
-                                     float scale, float* out) {
-    attend_row_impl<false>(q, kc, vc, sel, sel_stride, top_k, pos, rows, n_head, head_dim, scale, out);
+                                     float scale, float* out, const int8_t* kc8 = nullptr,
+                                     const uint16_t* ks8 = nullptr, const int8_t* vc8 = nullptr,
+                                     const uint16_t* vs8 = nullptr) {
+    attend_row_impl<false>(q, kc, vc, sel, sel_stride, top_k, pos, rows, n_head, head_dim, scale, out, kc8, ks8,
+                                          vc8, vs8);
 }
 
 // Generic head_dim (multiple of 32, up to 256): lane reads strided values.
 __global__ void attend_kernel_generic(const float* __restrict__ q, const uint16_t* __restrict__ kc,
                                       const uint16_t* __restrict__ vc, const int32_t* __restrict__ sel, int sel_stride,
                                       int top_k, int dense_rows, long long pos, int rows, int n_head, int head_dim,
-                                      float scale, float* __restrict__ out) {
+                                      float scale, float* __restrict__ out,
+                                      const int8_t* __restrict__ kc8 = nullptr,
+                                      const uint16_t* __restrict__ ks8 = nullptr,
+                                      const int8_t* __restrict__ vc8 = nullptr,
+                                      const uint16_t* __restrict__ vs8 = nullptr) {
     const int t = (int) blockIdx.x;
     const int h = (int) blockIdx.y;
     const int lane = (int) threadIdx.x;
@@ -489,8 +517,12 @@ __global__ void attend_kernel_generic(const float* __restrict__ q, const uint16_
         if (key < 0 || key > pos + t) continue;
         const __half* kh = reinterpret_cast<const __half*>(kc) + (size_t) key * (size_t) head_dim;
         const __half* vh = reinterpret_cast<const __half*>(vc) + (size_t) key * (size_t) head_dim;
+        const size_t krow = (size_t) key * (size_t) head_dim;
+        const size_t srow8 = (size_t) key * (size_t) (head_dim / 32);
         float dot = 0.0f;
-        for (int k = 0; k < per; ++k) dot += qv[k] * __half2float(kh[lane + k * kWarp]);
+        for (int k = 0; k < per; ++k)
+            dot += qv[k] * (kc8 ? (float) kc8[krow + lane + k * kWarp] * __half2float(*reinterpret_cast<const __half*>(ks8 + srow8 + k))
+                               : __half2float(kh[lane + k * kWarp]));
         dot = warp_sum(dot) * scale;
         const float mn = fmaxf(m, dot);
         const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - mn);
@@ -498,7 +530,9 @@ __global__ void attend_kernel_generic(const float* __restrict__ q, const uint16_
         l = l * alpha + p;
         m = mn;
         for (int k = 0; k < per; ++k)
-            acc[k] = acc[k] * alpha + p * __half2float(vh[lane + k * kWarp]);
+            acc[k] = acc[k] * alpha +
+                     p * (vc8 ? (float) vc8[krow + lane + k * kWarp] * __half2float(*reinterpret_cast<const __half*>(vs8 + srow8 + k))
+                              : __half2float(vh[lane + k * kWarp]));
     }
     float* orow = out + ((size_t) t * n_head + (size_t) h) * (size_t) head_dim;
     const float inv = l > 0.0f ? 1.0f / l : 0.0f;
@@ -513,7 +547,9 @@ __global__ void __launch_bounds__(kWarp)
 attend_split_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
                     const int32_t* __restrict__ sel, int n_keys, int dense, long long pos, int n_head, float scale,
                     int n_splits, int per_split, float* __restrict__ pm, float* __restrict__ pl,
-                    float* __restrict__ pacc) {
+                    float* __restrict__ pacc, const int8_t* __restrict__ kc8 = nullptr,
+                    const uint16_t* __restrict__ ks8 = nullptr, const int8_t* __restrict__ vc8 = nullptr,
+                    const uint16_t* __restrict__ vs8 = nullptr) {
     const int h = (int) blockIdx.y;
     const int s = (int) blockIdx.x;
     const int lane = (int) threadIdx.x;
@@ -532,7 +568,7 @@ attend_split_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc
     auto one = [&](long long key) {
         if (key < 0 || (!dense && key > pos)) return;
         float xv[8], vv[8];
-        load_half8(kh + (size_t) key * dim + lane * 8, xv);
+        load_kv8(kc8, ks8, kh, key, dim, lane, xv);
         float d = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) d += qv[j] * xv[j];
@@ -542,7 +578,7 @@ attend_split_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc
         const float p = __expf(d - mn);
         l = l * alpha + p;
         m = mn;
-        load_half8(vh + (size_t) key * dim + lane * 8, vv);
+        load_kv8(vc8, vs8, vh, key, dim, lane, vv);
 #pragma unroll
         for (int j = 0; j < 8; ++j) acc[j] = acc[j] * alpha + p * vv[j];
     };
@@ -558,8 +594,8 @@ attend_split_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc
             continue;
         }
         float x0[8], x1[8];
-        load_half8(kh + (size_t) k0 * dim + lane * 8, x0);
-        load_half8(kh + (size_t) k1 * dim + lane * 8, x1);
+        load_kv8(kc8, ks8, kh, k0, dim, lane, x0);
+        load_kv8(kc8, ks8, kh, k1, dim, lane, x1);
         float d0 = 0.0f, d1 = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -579,8 +615,8 @@ attend_split_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc
         l = l * alpha + p0 + p1;
         m = mn;
         float v0[8], v1[8];
-        load_half8(vh + (size_t) k0 * dim + lane * 8, v0);
-        load_half8(vh + (size_t) k1 * dim + lane * 8, v1);
+        load_kv8(vc8, vs8, vh, k0, dim, lane, v0);
+        load_kv8(vc8, vs8, vh, k1, dim, lane, v1);
 #pragma unroll
         for (int j = 0; j < 8; ++j) acc[j] = acc[j] * alpha + p0 * v0[j] + p1 * v1[j];
     }
@@ -1432,7 +1468,8 @@ void gdp_gate_norm(const float* o, const float* gate, const float* ssm_norm, flo
 
 void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, const int32_t* sel, int sel_stride,
             int top_k, int dense_rows, int64_t pos, int rows, int n_head, int head_dim, float scale, float* out,
-            float* partial, void* stream) {
+            float* partial, void* stream, const int8_t* k_codes, const uint16_t* k_scales, const int8_t* v_codes,
+            const uint16_t* v_scales) {
     if (rows <= 0) return;
     if (head_dim > 256) throw std::runtime_error("nemochonk attend: head_dim over 256");
     const cudaStream_t s = (cudaStream_t) stream;
@@ -1451,7 +1488,7 @@ void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, co
         float* pacc = pl + (size_t) n_head * splits;
         dim3 grid((unsigned) splits, (unsigned) n_head);
         attend_split_kernel<<<grid, kWarp, 0, s>>>(q, k_cache, v_cache, sel, n_keys, dense ? 1 : 0, at, n_head, scale,
-                                                   splits, per, pm, pl, pacc);
+                                                   splits, per, pm, pl, pacc, k_codes, k_scales, v_codes, v_scales);
         check_launch("attend split");
         attend_split_combine_kernel<<<(unsigned) n_head, 256, 0, s>>>(pm, pl, pacc, n_head, splits, head_dim, out);
         check_launch("attend combine");
@@ -1461,16 +1498,17 @@ void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, co
     if (head_dim == 256) {
         if (dense_rows >= rows)
             attend_kernel_dense<<<grid, kWarp, 0, s>>>(q, k_cache, v_cache, sel, sel_stride, top_k, at, rows, n_head,
-                                                       head_dim, scale, out);
+                                                       head_dim, scale, out, k_codes, k_scales, v_codes, v_scales);
         else if (dense_rows == 0)
             attend_kernel_sparse<<<grid, kWarp, 0, s>>>(q, k_cache, v_cache, sel, sel_stride, top_k, at, rows, n_head,
-                                                        head_dim, scale, out);
+                                                        head_dim, scale, out, k_codes, k_scales, v_codes, v_scales);
         else {
             // Mixed dense/sparse rows: dispatch each row subset separately.
             if (dense_rows > 0) {
                 dim3 gd((unsigned) dense_rows, (unsigned) n_head);
                 attend_kernel_dense<<<gd, kWarp, 0, s>>>(q, k_cache, v_cache, sel, sel_stride, top_k, at, dense_rows,
-                                                         n_head, head_dim, scale, out);
+                                                         n_head, head_dim, scale, out, k_codes, k_scales, v_codes,
+                                                         v_scales);
             }
             const int sparse_rows = rows - dense_rows;
             if (sparse_rows > 0) {
@@ -1478,12 +1516,14 @@ void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, co
                 attend_kernel_sparse<<<gs, kWarp, 0, s>>>(
                     q + (size_t) dense_rows * (size_t) n_head * (size_t) head_dim, k_cache, v_cache,
                     sel + (size_t) dense_rows * (size_t) sel_stride, sel_stride, top_k, at + dense_rows, sparse_rows,
-                    n_head, head_dim, scale, out + (size_t) dense_rows * (size_t) n_head * (size_t) head_dim);
+                    n_head, head_dim, scale, out + (size_t) dense_rows * (size_t) n_head * (size_t) head_dim, k_codes,
+                    k_scales, v_codes, v_scales);
             }
         }
     } else {
         attend_kernel_generic<<<grid, kWarp, 0, s>>>(q, k_cache, v_cache, sel, sel_stride, top_k, dense_rows, at,
-                                                     rows, n_head, head_dim, scale, out);
+                                                     rows, n_head, head_dim, scale, out, k_codes, k_scales, v_codes,
+                                                     v_scales);
     }
     check_launch("attend");
 }

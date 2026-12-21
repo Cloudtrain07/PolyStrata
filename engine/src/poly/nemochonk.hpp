@@ -46,6 +46,7 @@ protected:
     void block_rows(int64_t pos, int n) override;
     void draft_step(int32_t token, int i) override;
     void on_zero_draft_gap(int64_t from, int64_t to) override;
+    std::string row_format_tag() const override { return kv_q8_ ? "nemochonk-q8" : std::string{}; }
     bool custom_moe_in_head() const override { return true; }
 
 private:
@@ -70,8 +71,12 @@ private:
         // Full attention + indexer
         Dev wq_a, wk_a, wv_a, wo_a;
         Dev idx_k, idx_q_norm, idx_q_norm_b, idx_q_b, idx_k_norm, idx_k_norm_b, idx_proj;
-        uint16_t* k_cache = nullptr;   ///< [max_context, 256] fp16
+        uint16_t* k_cache = nullptr;   ///< [max_context, 256] fp16 (--kv fp16)
         uint16_t* v_cache = nullptr;   ///< [max_context, 256] fp16
+        int8_t* k_codes = nullptr;     ///< [max_context, 256] Q8_0 codes (--kv q8_0)
+        uint16_t* k_scales = nullptr;  ///< [max_context, 8] Q8_0 scales
+        int8_t* v_codes = nullptr;     ///< [max_context, 256] Q8_0 codes
+        uint16_t* v_scales = nullptr;  ///< [max_context, 8] Q8_0 scales
         uint16_t* idx_keys = nullptr;  ///< [max_context, 128] fp16
 
         // Dense FFN
@@ -116,6 +121,7 @@ private:
     float w_scale_ = 3.16f;
     bool w_norm_ = true, router_bias_on_logits_ = false;
     bool has_attn_ = false;
+    bool kv_q8_ = false;   ///< --kv q8_0: the K/V caches are Q8_0 (the indexer keys stay fp16)
     size_t rec_n_calc_ = 0;
     int n_gdp_ = 0, n_attn_ = 0;
     int score_rows_ = 1;

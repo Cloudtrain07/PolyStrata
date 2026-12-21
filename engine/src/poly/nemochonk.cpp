@@ -240,6 +240,9 @@ void Nemochonk::load_geometry() {
     // Parallel slots: each sequence has its own state and KV/index caches (Engine binds them a row at a time).
     if (split_ || !opt_.layer_split.empty()) throw std::runtime_error("nemochonk: --layer-split is not supported yet");
     if (opt_.kv_resident > 0) throw std::runtime_error("nemochonk: --kv-resident is not supported yet");
+    need(opt_.kv_format == KvFmt::kAuto || opt_.kv_format == KvFmt::kFp16 || opt_.kv_format == KvFmt::kQ8_0,
+         "--kv other than fp16 or q8_0");
+    kv_q8_ = opt_.kv_format == KvFmt::kQ8_0;
     if (host_cache_requested()) {
         // The host tier serves the cold experts itself: keep the engine's mapped-file read-ahead and its
         // swap copies from putting those same weights through the page cache (and the disk) again.
@@ -579,13 +582,20 @@ void Nemochonk::alloc_caches() {
     if (off != rec_n_calc_) throw std::logic_error("nemochonk: state offsets disagree with recurrent_floats()");
 
     if (has_attn_) {
-        const size_t kv_row = (size_t) n_kv_attn_ * (size_t) head_dim_ * sizeof(uint16_t);
+        const size_t kv_dim = (size_t) n_kv_attn_ * (size_t) head_dim_;
         const size_t idx_row = (size_t) idx_dim_ * sizeof(uint16_t);
         for (size_t il = 0; il < blocks_.size(); ++il) {
             if (mixer_of_[il] != Mixer::kAttn) continue;
             Block& B = blocks_[il];
-            B.k_cache = (uint16_t*) kv_alloc(kv_row, 1);
-            B.v_cache = (uint16_t*) kv_alloc(kv_row, 1);
+            if (kv_q8_) {
+                B.k_codes = (int8_t*) kv_alloc(kv_dim, 1);
+                B.k_scales = (uint16_t*) kv_alloc(kv_dim / 32 * sizeof(uint16_t), 1);
+                B.v_codes = (int8_t*) kv_alloc(kv_dim, 1);
+                B.v_scales = (uint16_t*) kv_alloc(kv_dim / 32 * sizeof(uint16_t), 1);
+            } else {
+                B.k_cache = (uint16_t*) kv_alloc(kv_dim * sizeof(uint16_t), 1);
+                B.v_cache = (uint16_t*) kv_alloc(kv_dim * sizeof(uint16_t), 1);
+            }
             B.idx_keys = (uint16_t*) kv_alloc(idx_row, 1);
         }
     }
@@ -754,7 +764,8 @@ void Nemochonk::assign_scratch() {
 
 size_t Nemochonk::card_row_bytes() const {
     if (!has_attn_) return 0;
-    const size_t kv_row = (size_t) n_kv_attn_ * (size_t) head_dim_ * sizeof(uint16_t);
+    const size_t kv_dim = (size_t) n_kv_attn_ * (size_t) head_dim_;
+    const size_t kv_row = kv_q8_ ? kv_dim + kv_dim / 32 * sizeof(uint16_t) : kv_dim * sizeof(uint16_t);
     const size_t idx_row = (size_t) idx_dim_ * sizeof(uint16_t);
     return (size_t) n_attn_ * (2 * kv_row + idx_row);
 }
@@ -764,20 +775,29 @@ void Nemochonk::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
         throw std::logic_error("save_rows: the rows are outside the context");
     if (!has_attn_ || n == 0) return;
     ck(cudaStreamSynchronize(cs(st_)), "save rows");
-    const size_t kv_row = (size_t) n_kv_attn_ * (size_t) head_dim_ * sizeof(uint16_t);
+    const size_t kv_dim = (size_t) n_kv_attn_ * (size_t) head_dim_;
     const size_t idx_row = (size_t) idx_dim_ * sizeof(uint16_t);
-    const size_t kv_bytes = (size_t) n * kv_row, idx_bytes = (size_t) n * idx_row;
+    const size_t idx_bytes = (size_t) n * idx_row;
+    const size_t kv_row = kv_q8_ ? kv_dim + kv_dim / 32 * sizeof(uint16_t) : kv_dim * sizeof(uint16_t);
+    const size_t kv_bytes = (size_t) n * kv_row;
+    const size_t codes_bytes = (size_t) n * kv_dim, scales_bytes = (size_t) n * (kv_dim / 32) * sizeof(uint16_t);
+    const auto save = [&](const void* src, size_t bytes) {
+        ck(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost), "save rows");
+        dst += bytes;
+    };
     for (const Block& B : blocks_) {
-        if (!B.k_cache) continue;
-        ck(cudaMemcpy(dst, (const uint8_t*) B.k_cache + (size_t) first * kv_row, kv_bytes, cudaMemcpyDeviceToHost),
-           "save rows");
-        dst += kv_bytes;
-        ck(cudaMemcpy(dst, (const uint8_t*) B.v_cache + (size_t) first * kv_row, kv_bytes, cudaMemcpyDeviceToHost),
-           "save rows");
-        dst += kv_bytes;
-        ck(cudaMemcpy(dst, (const uint8_t*) B.idx_keys + (size_t) first * idx_row, idx_bytes, cudaMemcpyDeviceToHost),
-           "save rows");
-        dst += idx_bytes;
+        if (kv_q8_) {
+            if (!B.k_codes) continue;
+            save(B.k_codes + (size_t) first * kv_dim, codes_bytes);
+            save((const uint8_t*) B.k_scales + (size_t) first * (kv_dim / 32) * sizeof(uint16_t), scales_bytes);
+            save(B.v_codes + (size_t) first * kv_dim, codes_bytes);
+            save((const uint8_t*) B.v_scales + (size_t) first * (kv_dim / 32) * sizeof(uint16_t), scales_bytes);
+        } else {
+            if (!B.k_cache) continue;
+            save((const uint8_t*) B.k_cache + (size_t) first * kv_row, kv_bytes);
+            save((const uint8_t*) B.v_cache + (size_t) first * kv_row, kv_bytes);
+        }
+        save((const uint8_t*) B.idx_keys + (size_t) first * idx_row, idx_bytes);
     }
 }
 
@@ -786,22 +806,44 @@ void Nemochonk::load_card_rows(const uint8_t* src, int64_t from, int64_t count, 
         throw std::logic_error("load_rows: the rows are outside what was saved");
     if (!has_attn_ || n == 0) return;
     ck(cudaStreamSynchronize(cs(st_)), "load rows");
-    const size_t kv_row = (size_t) n_kv_attn_ * (size_t) head_dim_ * sizeof(uint16_t);
+    const size_t kv_dim = (size_t) n_kv_attn_ * (size_t) head_dim_;
     const size_t idx_row = (size_t) idx_dim_ * sizeof(uint16_t);
-    const size_t kv_all = (size_t) count * kv_row, idx_all = (size_t) count * idx_row;
-    const size_t kv_skip = (size_t) (first - from) * kv_row, idx_skip = (size_t) (first - from) * idx_row;
-    const size_t kv_bytes = (size_t) n * kv_row, idx_bytes = (size_t) n * idx_row;
+    const size_t idx_all = (size_t) count * idx_row;
+    const size_t idx_skip = (size_t) (first - from) * idx_row;
+    const size_t idx_bytes = (size_t) n * idx_row;
+    const size_t kv_row = kv_q8_ ? kv_dim + kv_dim / 32 * sizeof(uint16_t) : kv_dim * sizeof(uint16_t);
+    const size_t kv_all = (size_t) count * kv_row;
+    const size_t kv_skip = (size_t) (first - from) * kv_row;
+    const size_t kv_bytes = (size_t) n * kv_row;
+    const size_t codes_all = (size_t) count * kv_dim, codes_skip = (size_t) (first - from) * kv_dim;
+    const size_t codes_bytes = (size_t) n * kv_dim;
+    const size_t scales_all = (size_t) count * (kv_dim / 32) * sizeof(uint16_t);
+    const size_t scales_skip = (size_t) (first - from) * (kv_dim / 32) * sizeof(uint16_t);
+    const size_t scales_bytes = (size_t) n * (kv_dim / 32) * sizeof(uint16_t);
+    const auto load = [&](void* dst, const uint8_t* at, size_t bytes) {
+        ck(cudaMemcpy(dst, at, bytes, cudaMemcpyHostToDevice), "load rows");
+    };
     for (Block& B : blocks_) {
-        if (!B.k_cache) continue;
-        ck(cudaMemcpy((uint8_t*) B.k_cache + (size_t) first * kv_row, src + kv_skip, kv_bytes, cudaMemcpyHostToDevice),
-           "load rows");
-        src += kv_all;
-        ck(cudaMemcpy((uint8_t*) B.v_cache + (size_t) first * kv_row, src + kv_skip, kv_bytes, cudaMemcpyHostToDevice),
-           "load rows");
-        src += kv_all;
-        ck(cudaMemcpy((uint8_t*) B.idx_keys + (size_t) first * idx_row, src + idx_skip, idx_bytes,
-                      cudaMemcpyHostToDevice),
-           "load rows");
+        if (kv_q8_) {
+            if (!B.k_codes) continue;
+            load(B.k_codes + (size_t) first * kv_dim, src + codes_skip, codes_bytes);
+            src += codes_all;
+            load((uint8_t*) B.k_scales + (size_t) first * (kv_dim / 32) * sizeof(uint16_t), src + scales_skip,
+                 scales_bytes);
+            src += scales_all;
+            load(B.v_codes + (size_t) first * kv_dim, src + codes_skip, codes_bytes);
+            src += codes_all;
+            load((uint8_t*) B.v_scales + (size_t) first * (kv_dim / 32) * sizeof(uint16_t), src + scales_skip,
+                 scales_bytes);
+            src += scales_all;
+        } else {
+            if (!B.k_cache) continue;
+            load((uint8_t*) B.k_cache + (size_t) first * kv_row, src + kv_skip, kv_bytes);
+            src += kv_all;
+            load((uint8_t*) B.v_cache + (size_t) first * kv_row, src + kv_skip, kv_bytes);
+            src += kv_all;
+        }
+        load((uint8_t*) B.idx_keys + (size_t) first * idx_row, src + idx_skip, idx_bytes);
         src += idx_all;
     }
 }
@@ -1018,8 +1060,13 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
     if (!attn_batched) {
         lin(B.wq_a, xn_, q_, n, xq_);
         lin_pair(B.wk_a, B.wv_a, xn_, k_, v_, n, xq_);
-        store_f16(k_, B.k_cache, kv_dim, pos, n, st_);
-        store_f16(v_, B.v_cache, kv_dim, pos, n, st_);
+        if (kv_q8_) {
+            store_q8(k_, B.k_codes, B.k_scales, kv_dim, pos, n, st_);
+            store_q8(v_, B.v_codes, B.v_scales, kv_dim, pos, n, st_);
+        } else {
+            store_f16(k_, B.k_cache, kv_dim, pos, n, st_);
+            store_f16(v_, B.v_cache, kv_dim, pos, n, st_);
+        }
 
         // Indexer keys (LayerNorm with bias) and queries.
         lin(B.idx_k, xn_, h_, n, xq_);
@@ -1030,7 +1077,14 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
         lin(B.idx_proj, xn_, idx_w_, n, xq_);
     } else {
         layer_norm(h_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), idx_k_, idx_dim_, 1, idx_norm_eps_, st_);
-        nemochonk::store_f16_3_decode(k_, v_, idx_k_, B.k_cache, B.v_cache, B.idx_keys, kv_dim, idx_dim_, pos, st_);
+        if (kv_q8_) {
+            store_q8(k_, B.k_codes, B.k_scales, kv_dim, pos, 1, st_);
+            store_q8(v_, B.v_codes, B.v_scales, kv_dim, pos, 1, st_);
+            store_f16(idx_k_, B.idx_keys, idx_dim_, pos, 1, st_);
+        } else {
+            nemochonk::store_f16_3_decode(k_, v_, idx_k_, B.k_cache, B.v_cache, B.idx_keys, kv_dim, idx_dim_, pos,
+                                          st_);
+        }
         layer_norm(xn_, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, 1, idx_norm_eps_, st_);
         lin(B.idx_q_b, fo_, idx_q_, 1);
     }
@@ -1062,7 +1116,9 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
     }
     mark(10);
     nemochonk::attend(q_, B.k_cache, B.v_cache, sel_, idx_top_k_, idx_top_k_, dense, pos, n, n_head_attn_, head_dim_,
-                      1.0f / sqrtf((float) head_dim_), att_, att_part_, st_);
+                      1.0f / sqrtf((float) head_dim_), att_, att_part_, st_,
+                      kv_q8_ ? B.k_codes : nullptr, kv_q8_ ? B.k_scales : nullptr,
+                      kv_q8_ ? B.v_codes : nullptr, kv_q8_ ? B.v_scales : nullptr);
     mark(11);
     lin(B.wo_a, att_, ao_, n);
     mark(12);
@@ -1722,8 +1778,13 @@ void Nemochonk::attn_store_only(Block& B, int n, int64_t pos) {
     if (n <= 0) return;
     const int kv_dim = n_kv_attn_ * head_dim_;
     lin_pair(B.wk_a, B.wv_a, xn_, k_, v_, n, xq_);
-    store_f16(k_, B.k_cache, kv_dim, pos, n, st_);
-    store_f16(v_, B.v_cache, kv_dim, pos, n, st_);
+    if (kv_q8_) {
+        store_q8(k_, B.k_codes, B.k_scales, kv_dim, pos, n, st_);
+        store_q8(v_, B.v_codes, B.v_scales, kv_dim, pos, n, st_);
+    } else {
+        store_f16(k_, B.k_cache, kv_dim, pos, n, st_);
+        store_f16(v_, B.v_cache, kv_dim, pos, n, st_);
+    }
     lin(B.idx_k, xn_, h_, n, xq_);
     layer_norm(h_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), idx_k_, idx_dim_, n, idx_norm_eps_, st_);
     store_f16(idx_k_, B.idx_keys, idx_dim_, pos, n, st_);
@@ -1745,15 +1806,24 @@ void Nemochonk::on_zero_draft_gap(int64_t from, int64_t to) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (!draft_ || (int) blocks_.size() <= n_layer_) return;
     Block& B = blocks_[(size_t) n_layer_];
-    if (!B.k_cache) return;
+    if (!B.k_cache && !B.k_codes) return;
     from = std::max<int64_t>(0, from);
     to = std::min<int64_t>(to, opt_.max_context);
     if (to <= from) return;
     const size_t rows = (size_t) (to - from);
-    const size_t kv_bytes = (size_t) n_kv_attn_ * (size_t) head_dim_ * sizeof(uint16_t);
+    const size_t kv_dim = (size_t) n_kv_attn_ * (size_t) head_dim_;
     const size_t idx_bytes = (size_t) idx_dim_ * sizeof(uint16_t);
-    zero_vram((uint8_t*) B.k_cache + (size_t) from * kv_bytes, rows * kv_bytes);
-    zero_vram((uint8_t*) B.v_cache + (size_t) from * kv_bytes, rows * kv_bytes);
+    if (kv_q8_) {
+        const size_t codes_bytes = rows * kv_dim, scales_bytes = rows * (kv_dim / 32) * sizeof(uint16_t);
+        zero_vram(B.k_codes + (size_t) from * kv_dim, codes_bytes);
+        zero_vram((uint8_t*) B.k_scales + (size_t) from * (kv_dim / 32) * sizeof(uint16_t), scales_bytes);
+        zero_vram(B.v_codes + (size_t) from * kv_dim, codes_bytes);
+        zero_vram((uint8_t*) B.v_scales + (size_t) from * (kv_dim / 32) * sizeof(uint16_t), scales_bytes);
+    } else {
+        const size_t kv_bytes = kv_dim * sizeof(uint16_t);
+        zero_vram((uint8_t*) B.k_cache + (size_t) from * kv_bytes, rows * kv_bytes);
+        zero_vram((uint8_t*) B.v_cache + (size_t) from * kv_bytes, rows * kv_bytes);
+    }
     zero_vram((uint8_t*) B.idx_keys + (size_t) from * idx_bytes, rows * idx_bytes);
 #else
     (void) from;

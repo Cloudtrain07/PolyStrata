@@ -108,7 +108,12 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   IQ3_XXS experts and Q6_K dense weights) work the same way. Other NemoChonk GGUFs can be run with `--custom-gguf` or
   `--gguf-dir` when every tensor is a type these kernels read; exotic lower-bit files whose expert types are missing
   are refused with the type named.
-- `--kv` formats other than fp16 (the default) are not implemented.
+- `--kv` supports fp16 (the default) and q8_0. q8_0 stores the attention K/V caches as ggml Q8_0 blocks (half the
+  K/V bytes); the indexer keys stay fp16, and q4_0, nvfp4, int8 and fp8 are not implemented. The engine's
+  conversation cache records the format, so a cache saved with one is not read with the other. Under q8_0 a
+  drafted answer is not bit-identical to the same answer without drafting (fp16 is): the cache is lossy, so the
+  one-ulp rounding differences between a window's batched rows and one-at-a-time decode become different stored
+  blocks. The cache's error itself is small: the first token's distribution matched fp16 closely (below).
 - The AVX-512 MXFP4 CPU kernels are selected at runtime when the CPU has AVX-512 F/DQ/BW/VL + VNNI; other CPUs use
   the generic CPU expert path and have not been benchmarked.
 
@@ -149,6 +154,12 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   HIP cache and grouped prompt path and with `--no-gpu-experts` (all experts on CPU, with `STRATA_POLY_CPU_IQ8` on
   and off).
 - Server tests cover the template, the parser and the `tekken-num3` digit groups.
+- `--kv q8_0` (K/V as Q8_0, indexer keys fp16) on the RX 9070 XT 16 GB and the 53.4 GB `MXFP4_MOE` file, all
+  experts on CPU so the split could not change the answer: the first generated token's distribution matched fp16
+  closely (top-1 **0.999799** against **0.999789**, the same top-4 tokens), and a 64-token greedy answer matched the
+  fp16 one for its first 24 tokens before drifting, which is the expected loss of a quantized cache. q8 runs are
+  deterministic, and the split-K and plain attention kernels agree bit for bit. With MTP drafting the answer is not
+  bit-identical to no-draft under q8 (it is under fp16), as described above.
 - Not yet run: Windows, macOS, multi-GPU, CUDA builds/runs and contexts beyond 256K.
 - MTP drafting on the RX 9070 XT 16 GB with Unsloth's `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` as
   `--draft-model`: a 64-token greedy answer was token-identical to the same answer without the draft block at
