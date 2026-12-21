@@ -836,8 +836,13 @@ struct DFlash2Drafter::Impl {
         if (n_mats < 1 || n_mats > 3 || ncols < 1) throw std::invalid_argument("dflash2_poly: bad gemm args");
         const int n_in = mats[0]->n_in;
         const WeightQuant fmt = mats[0]->fmt;
+        static const bool df2_q4_fast = [] {
+            const char* v = std::getenv("STRATA_METAL_DF2_Q4_FAST");
+            return v == nullptr || std::strcmp(v, "0") != 0;
+        }();
         const bool use_ctx_mma =
-            (ncols > 8 && fmt == WeightQuant::kQ8_0 && gpu::metal::optimize() && (n_in & 63) == 0);
+            (ncols > 8 && gpu::metal::optimize() && (n_in & 63) == 0 &&
+             (fmt == WeightQuant::kQ8_0 || (fmt == WeightQuant::kQ4_0 && df2_q4_fast)));
         if (ncols > 8 && !use_ctx_mma) {
             const int nb = n_in >> 5;
             for (int c0 = 0; c0 < ncols; c0 += 8) {
@@ -911,7 +916,8 @@ struct DFlash2Drafter::Impl {
                 gpu::metal::prof_push_hint({gpu::metal::ProfCat::DraftDs, wb,
                                             2ULL * uint64_t(ncols) * uint64_t(total_rows) * uint64_t(n_in)});
             }
-            run_df2("df2_gemm_q8_ctx_mma", a, st, {grid_div(total_rows, 32u), grid_div(ncols, 64u), 1}, 128u,
+            const char* ctx_kname = (fmt == WeightQuant::kQ4_0) ? "df2_gemm_q4_ctx_mma" : "df2_gemm_q8_ctx_mma";
+            run_df2(ctx_kname, a, st, {grid_div(total_rows, 32u), grid_div(ncols, 64u), 1}, 128u,
                     {a.p, 11u, true, nullptr, modes, sizes});
             return;
         }
@@ -955,6 +961,32 @@ struct DFlash2Drafter::Impl {
                     threads = 64u;
                 }
             }
+        } else if (fmt == WeightQuant::kQ4_0 && df2_q4_fast && gpu::metal::optimize() && (n_in & 31) == 0) {
+            if (ncols >= 4 && ncols <= 8 && n_in >= 256 && (n_in & 255) == 0) {
+                bool all_mult8 = true;
+                for (int i = 0; i < n_mats; ++i) {
+                    if ((mats[i]->n_out & 7) != 0) {
+                        all_mult8 = false;
+                        break;
+                    }
+                }
+                if (all_mult8) {
+                    kname = "df2_gemm_q4_mma32";
+                    rows_per_tg = 32u;
+                    threads = 128u;
+                }
+            }
+            if (rows_per_tg == 4u) {
+                if (total_rows <= 512 && n_in >= 1024) {
+                    kname = "df2_gemm_q4_k4";
+                    rows_per_tg = 1u;
+                    threads = 128u;
+                } else {
+                    kname = "df2_gemm_q4_2";
+                    rows_per_tg = 2u;
+                    threads = 64u;
+                }
+            }
         }
         if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
             uint64_t wb = 0;
@@ -968,7 +1000,7 @@ struct DFlash2Drafter::Impl {
 
     void launch_attention(int layer_idx, cudaStream_t st, int n_spec = 0) {
         const int gqa = cfg.num_heads / cfg.num_kv_heads;
-        const int q_tiles = gqa / 4;
+        const int q_tiles = (gqa + 3) / 4;
         const int n_tiles = cfg.num_kv_heads * q_tiles;
         const int win = cfg.use_sliding_window ? cfg.sliding_window : 0;
         const int causal = cfg.is_causal ? 1 : 0;
@@ -1536,7 +1568,7 @@ struct DFlash2Drafter::Impl {
         const size_t hkv = (size_t) cfg.num_kv_heads * kHd;
         const size_t dyn_s = (size_t) (2 * cfg.conv_kernel_size * (cfg.hidden_size / cfg.conv_group_size));
         const size_t gqa = (size_t) (cfg.num_heads / cfg.num_kv_heads);
-        const size_t n_tiles = (size_t) cfg.num_kv_heads * (gqa / 4);
+        const size_t n_tiles = (size_t) cfg.num_kv_heads * ((gqa + 3u) / 4u);
         const size_t x_max = std::max({N, I, hq});
         const size_t xq_head_b = kernels::native_q8_1_bytes(cfg.hidden_size, kMsMaxHeadRows);
         auto dev = [&](auto** p, size_t cnt) {
@@ -1673,7 +1705,7 @@ struct DFlash2Drafter::Impl {
             const int dyn_half = cfg.conv_kernel_size * (N / G);
             const bool bf16 = (wquant == WeightQuant::kBF16);
             const int gqa = cfg.num_heads / cfg.num_kv_heads;
-            const int q_tiles = gqa / 4;
+            const int q_tiles = (gqa + 3) / 4;
             const int n_tiles = cfg.num_kv_heads * q_tiles;
             const int win = cfg.use_sliding_window ? cfg.sliding_window : 0;
             const int causal = cfg.is_causal ? 1 : 0;
@@ -2097,6 +2129,10 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         const JsonVal* v = obj.get(k);
         return (v && v->type == JsonVal::kNum) ? (float) v->num : def;
     };
+    auto get_d = [&](const JsonVal& obj, const char* k, double def) -> double {
+        const JsonVal* v = obj.get(k);
+        return (v && v->type == JsonVal::kNum) ? v->num : def;
+    };
     auto get_b = [&](const JsonVal& obj, const char* k, bool def) -> bool {
         const JsonVal* v = obj.get(k);
         return (v && v->type == JsonVal::kBool) ? v->b : def;
@@ -2115,9 +2151,19 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     C.is_causal = get_b(jcfg, "is_causal", false);
     C.use_gemma_norm = get_b(jcfg, "use_gemma_norm", false);
     C.rms_norm_eps = get_f(jcfg, "rms_norm_eps", 1e-6f);
-    C.rope_theta = get_f(jcfg, "rope_theta", 10000.0f);
-    if (const JsonVal* rs = jcfg.get("rope_scaling")) C.rope_theta = get_f(*rs, "rope_theta", C.rope_theta);
-    if (const JsonVal* rp = jcfg.get("rope_parameters")) C.rope_theta = get_f(*rp, "rope_theta", C.rope_theta);
+    double rope_theta_d = get_d(jcfg, "rope_theta", 10000.0);
+    if (const JsonVal* rs = jcfg.get("rope_scaling")) rope_theta_d = get_d(*rs, "rope_theta", rope_theta_d);
+    if (const JsonVal* rp = jcfg.get("rope_parameters")) rope_theta_d = get_d(*rp, "rope_theta", rope_theta_d);
+    C.rope_theta = (float) rope_theta_d;
+
+    if (opts.ring_window_fallback && !C.use_sliding_window) {
+        C.use_sliding_window = true;
+        C.sliding_window = kRing - 16;
+        std::fprintf(stderr,
+                     "strata-poly: dflash2_poly: config has use_sliding_window=false; enabling bounded %d-token "
+                     "drafter ring fallback (target remains full-context lossless)\n",
+                     C.sliding_window);
+    }
 
     const JsonVal* dc = jcfg.get("dflash_config");
     if (!dc || dc->type != JsonVal::kObj) {
@@ -2157,7 +2203,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         C.intermediate_size <= 0 || C.intermediate_size % 512 != 0 ||
         C.num_layers < 1 || C.num_layers > 8 || C.head_dim != kHd ||
         C.num_kv_heads < 1 || C.num_kv_heads > 16 || C.num_heads < C.num_kv_heads ||
-        C.num_heads % C.num_kv_heads != 0 || ((C.num_heads / C.num_kv_heads) % 4) != 0 ||
+        C.num_heads % C.num_kv_heads != 0 || (C.num_heads % 4) != 0 ||
         C.block_size < 2 || C.block_size > kMaxRows || C.conv_kernel_size != 2 ||
         C.conv_group_size <= 0 || C.hidden_size % C.conv_group_size != 0 ||
         ((2 * C.conv_kernel_size * (C.hidden_size / C.conv_group_size)) % 16) != 0 ||
@@ -2465,7 +2511,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     const size_t B = kMaxRows;
     const size_t CL = kLandingRows;
     const size_t max_k_act = std::max<size_t>({(size_t) TAP_N, (size_t) I, (size_t) HQ, (size_t) N});
-    const int n_tiles = C.num_kv_heads * ((C.num_heads / C.num_kv_heads) / 4);
+    const int n_tiles = C.num_kv_heads * (((C.num_heads / C.num_kv_heads) + 3) / 4);
 
     bool ok = dev_alloc(&impl_->d_meta, 32) &&
               dev_alloc(&impl_->d_cmeta, 32) &&
@@ -2580,7 +2626,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
 
     float inv_hi[64], inv_lo[64];
     for (int i = 0; i < 64; ++i) {
-        const double inv = std::pow((double) C.rope_theta, -(double) (2 * i) / (double) kHd);
+        const double inv = std::pow(rope_theta_d, -(double) (2 * i) / (double) kHd);
         inv_hi[i] = (float) inv;
         inv_lo[i] = (float) (inv - (double) inv_hi[i]);
     }

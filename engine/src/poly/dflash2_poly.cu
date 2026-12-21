@@ -9,6 +9,9 @@
 #include "draft_head_screen.hpp"
 #include "poly_pdl.hpp"
 #include "wide_mmvq.hpp"
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+#include "mmq_hip_wmma.hpp"
+#endif
 
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -850,8 +853,8 @@ __global__ void save_spec_kv_f32_kernel(const float* __restrict__ kblk, const fl
 }
 
 // ============================================================================
-// Generalized GQA Attention (supports 8:1, 4:1, etc. + is_causal + sliding window)
-// Each CTA handles 32 queries = 8 block rows x 4 Q-heads (q_tiles = gqa / 4 per KV head).
+// Generalized GQA Attention (supports 8:1, 6:1, 4:1, etc. + is_causal + sliding window)
+// Each CTA handles 32 queries = 8 block rows x up to 4 Q-heads (q_tiles = (gqa + 3) / 4 per KV head).
 // ============================================================================
 
 constexpr int AS_F32 = 132;
@@ -877,7 +880,7 @@ __global__ void __launch_bounds__(128) attn_part_f32_kernel(
     const int tile_idx = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
     const int kvh = tile_idx / q_tiles;
     const int qt = tile_idx % q_tiles;
-    const int gqa = q_tiles * 4;
+    const int gqa = n_heads / n_kv;
     const int n_tiles = n_kv * q_tiles;
 
     const int s = *anchor_pos;
@@ -896,7 +899,7 @@ __global__ void __launch_bounds__(128) attn_part_f32_kernel(
         const int a = i / (kHd / 4), d4 = i % (kHd / 4);
         const int row = a >> 2, g = qt * 4 + (a & 3);
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (row < n_blk) {
+        if (row < n_blk && g < gqa) {
             v = *reinterpret_cast<const float4*>(q + ((size_t) row * n_heads + kvh * gqa + g) * kHd + d4 * 4);
             v.x *= scale;
             v.y *= scale;
@@ -977,8 +980,8 @@ __global__ void __launch_bounds__(128) attn_part_f32_kernel(
             for (int i = 0; i < 4; ++i)
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const int qi = qg * 4 + i, t = kg * 4 + j, k = k0 + t, row = qi >> 2;
-                    bool ok = (row < n_blk) && (k < nkeys);
+                    const int qi = qg * 4 + i, t = kg * 4 + j, k = k0 + t, row = qi >> 2, g = qt * 4 + (qi & 3);
+                    bool ok = (row < n_blk) && (g < gqa) && (k < nkeys);
                     if (ok) {
                         if (k < nprev) {
                             ok = (window <= 0 || (lo + k) > (s + row - window)) && (kvalid[t] != 0);
@@ -1061,9 +1064,24 @@ __global__ void __launch_bounds__(128) attn_part_f32_kernel(
 #if defined(__HIP_PLATFORM_AMD__)
 typedef _Float16 poly_df2_h16 __attribute__((ext_vector_type(16)));
 typedef float poly_df2_f8 __attribute__((ext_vector_type(8)));
+typedef int poly_df2_i4 __attribute__((ext_vector_type(4)));
+typedef int poly_df2_i8 __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ uint32_t df2_hip_u4x4_to_s8x4(uint32_t q) {
+    return (q & 0x07070707u) | ((~q & 0x08080808u) * 0x1Fu);
+}
 __device__ __forceinline__ poly_df2_f8 poly_df2_wmma_f16(poly_df2_h16 a, poly_df2_h16 b, poly_df2_f8 c) {
 #if POLY_DF2_WMMA_GFX11
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+    (void) a;
+    (void) b;
+    __builtin_trap();
+    return c;
+#endif
+}
+__device__ __forceinline__ poly_df2_i8 poly_df2_wmma_i8(poly_df2_i4 a, poly_df2_i4 b, poly_df2_i8 c) {
+#if POLY_DF2_WMMA_GFX11
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
 #else
     (void) a;
     (void) b;
@@ -1104,7 +1122,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
     const int tile_idx = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
     const int kvh = tile_idx / q_tiles;
     const int qt = tile_idx % q_tiles;
-    const int gqa = q_tiles * 4;
+    const int gqa = n_heads / n_kv;
     const int n_tiles = n_kv * q_tiles;
     const int wave = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
 
@@ -1124,7 +1142,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
         const int a = i / (kHd / 4), d4 = i % (kHd / 4);
         const int row = a >> 2, g = qt * 4 + (a & 3);
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (row < n_blk)
+        if (row < n_blk && g < gqa)
             v = *reinterpret_cast<const float4*>(q + ((size_t) row * n_heads + kvh * gqa + g) * kHd + d4 * 4);
         _Float16 h4[4] = {(_Float16) (v.x * scale), (_Float16) (v.y * scale), (_Float16) (v.z * scale),
                           (_Float16) (v.w * scale)};
@@ -1192,7 +1210,8 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
             const int t = k_tile + l16;
             const int k = k0 + t;
             const int row = qi >> 2;
-            bool ok = (row < n_blk) && (k < nkeys);
+            const int g = qt * 4 + (qi & 3);
+            bool ok = (row < n_blk) && (g < gqa) && (k < nkeys);
             if (ok) {
                 if (k < nprev) ok = (window <= 0 || (lo + k) > (s + row - window)) && (kvalid[t] != 0);
                 else if (is_causal) ok = (k - nprev) <= row;
@@ -1307,7 +1326,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     const int tile_idx = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
     const int kvh = tile_idx / q_tiles;
     const int qt = tile_idx % q_tiles;
-    const int gqa = q_tiles * 4;
+    const int gqa = n_heads / n_kv;
     const int n_tiles = n_kv * q_tiles;
 
     const int warp = tid >> 5, lane = tid & 31;
@@ -1332,7 +1351,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
         const int a = i / (kHd / 4), d4 = i % (kHd / 4);
         const int row = a >> 2, gq = qt * 4 + (a & 3);
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (row < n_blk)
+        if (row < n_blk && gq < gqa)
             v = *reinterpret_cast<const float4*>(q + ((size_t) row * n_heads + kvh * gqa + gq) * kHd + d4 * 4);
         const uint32_t p0 = df2_f2bf16x2(v.x * scale, v.y * scale);
         const uint32_t p1 = df2_f2bf16x2(v.z * scale, v.w * scale);
@@ -1425,8 +1444,8 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
             df2_mma_bf16_m16n8k16(sc1, a0, a1, a2, a3, b2, b3);
         }
         auto store_sc = [&](int qi, int t, float val) {
-            const int k = k0 + t, row = qi >> 2;
-            bool ok = (row < n_blk) && (k < nkeys);
+            const int k = k0 + t, row = qi >> 2, gq = qt * 4 + (qi & 3);
+            bool ok = (row < n_blk) && (gq < gqa) && (k < nkeys);
             if (ok) {
                 if (k < nprev) ok = (window <= 0 || (lo + k) > (s + row - window)) && (kvalid[t] != 0);
                 else if (is_causal) ok = (k - nprev) <= row;
@@ -1537,10 +1556,10 @@ __global__ void attn_merge_kernel(const float* part, const int32_t* anchor_pos, 
     const int tile_idx = a >> 5, qi = a & 31, d = threadIdx.x;
     const int kvh = tile_idx / q_tiles;
     const int qt = tile_idx % q_tiles;
-    const int gqa = q_tiles * 4;
+    const int gqa = n_heads / n_kv;
     const int n_tiles = n_kv * q_tiles;
     const int row = qi >> 2, g = qt * 4 + (qi & 3);
-    if (row >= n_blk) return;
+    if (row >= n_blk || g >= gqa) return;
 
     const int s = *anchor_pos;
     const int lo = (window > 0 && s - (window - 1) > 0) ? s - (window - 1) : 0;
@@ -1937,6 +1956,132 @@ __global__ void __launch_bounds__(128) gemm_batch_tc_kernel(Df2Segs segs, const 
     (void) segs; (void) xq; (void) xd; (void) n_in; (void) ncols;
 #endif
 }
+
+#if defined(__HIP_PLATFORM_AMD__)
+// AMD gfx11 Wave32 INT8 WMMA batched GEMM for Q8_0 / Q4_0 tiled weights (16 rows x up to 32 cols per CTA).
+// Reads all DFlash2 layer weights ONCE across all concurrent sequences (8 KiB LDS, ~40 VGPRs, 0 B spill).
+template <bool Q4>
+__global__ void __launch_bounds__(128) gemm_batch_wmma_gfx11_kernel(Df2Segs segs, const int8_t* __restrict__ xq,
+                                                                    const float* __restrict__ xd, int n_in, int ncols) {
+#if POLY_DF2_WMMA_GFX11
+    __shared__ __align__(16) union {
+        struct {
+            int4 xq[32][9];
+            float xd[32][4];
+            float dw[4][16];
+        } stg;
+        float out[4][16][32];
+    } smem;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
+    const int r8 = l16 & 7;
+
+    const int row_g = blockIdx.x * 16;
+    const int c_base = blockIdx.y * 32;
+    const int nc = min(32, ncols - c_base);
+    if (row_g >= segs.total_rows || nc <= 0) return;
+
+    const Df2Seg sg = df2_pick(segs, row_g);
+    const int row0 = row_g - sg.row0;
+    const int nb = n_in >> 5, steps = nb >> 4;
+    const int n_in_i4 = n_in >> 4;
+    const int4* xq4 = reinterpret_cast<const int4*>(xq);
+
+    const uint8_t* base_q0 = static_cast<const uint8_t*>(sg.q) + (size_t) row0 * (Q4 ? (n_in >> 1) : n_in);
+    const uint8_t* base_q1 = base_q0 + (size_t) 8 * (Q4 ? (n_in >> 1) : n_in);
+    const __half* base_d0 = sg.d + (size_t) row0 * nb;
+    const __half* base_d1 = base_d0 + (size_t) 8 * nb;
+    const uint8_t* my_q_base = (l16 < 8) ? base_q0 : base_q1;
+    const __half* my_d_base = (l16 < 8) ? base_d0 : base_d1;
+
+    float acc[2][8];
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[nt][i] = 0.0f;
+
+    const int tot_i4 = nc * 8;
+    const int tot_d = nc * 4;
+    for (int st = 0; st < steps; ++st) {
+        for (int s = 0; s < 4; ++s) {
+            for (int i = tid; i < tot_i4; i += 128) {
+                const int c = i >> 3, k4 = i & 7;
+                smem.stg.xq[c][k4] = xq4[(size_t) (c_base + c) * n_in_i4 + st * 32 + s * 8 + k4];
+            }
+            for (int i = tid; i < tot_d; i += 128) {
+                const int c = i >> 2, bi4 = i & 3;
+                smem.stg.xd[c][bi4] = xd[(size_t) (c_base + c) * nb + st * 16 + s * 4 + bi4];
+            }
+            const int bi = s * 4 + wave;
+            if (hi == 0) {
+                smem.stg.dw[wave][l16] = __half2float(my_d_base[(size_t) st * 128 + r8 * 16 + bi]);
+            }
+            __syncthreads();
+
+            poly_df2_i4 a_lo, a_hi;
+            if constexpr (Q4) {
+                const uint4 raw = *reinterpret_cast<const uint4*>(my_q_base + (size_t) st * 2048 + r8 * 256 + bi * 16);
+                a_lo = poly_df2_i4{(int) df2_hip_u4x4_to_s8x4(raw.x & 0x0F0F0F0Fu),
+                                   (int) df2_hip_u4x4_to_s8x4((raw.x >> 4) & 0x0F0F0F0Fu),
+                                   (int) df2_hip_u4x4_to_s8x4(raw.y & 0x0F0F0F0Fu),
+                                   (int) df2_hip_u4x4_to_s8x4((raw.y >> 4) & 0x0F0F0F0Fu)};
+                a_hi = poly_df2_i4{(int) df2_hip_u4x4_to_s8x4(raw.z & 0x0F0F0F0Fu),
+                                   (int) df2_hip_u4x4_to_s8x4((raw.z >> 4) & 0x0F0F0F0Fu),
+                                   (int) df2_hip_u4x4_to_s8x4(raw.w & 0x0F0F0F0Fu),
+                                   (int) df2_hip_u4x4_to_s8x4((raw.w >> 4) & 0x0F0F0F0Fu)};
+            } else {
+                const uint8_t* p = my_q_base + (size_t) st * 4096 + r8 * 512 + bi * 32;
+                const int4 w0 = *reinterpret_cast<const int4*>(p);
+                const int4 w1 = *reinterpret_cast<const int4*>(p + 16);
+                a_lo = poly_df2_i4{w0.x, w0.y, w0.z, w0.w};
+                a_hi = poly_df2_i4{w1.x, w1.y, w1.z, w1.w};
+            }
+
+            float dw_l[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) dw_l[i] = smem.stg.dw[wave][2 * i + hi];
+
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                if (nt * 16 >= nc) break;
+                const int c_col = nt * 16 + l16;
+                const int4 b0 = (c_col < nc) ? smem.stg.xq[c_col][wave * 2 + 0] : make_int4(0, 0, 0, 0);
+                const int4 b1 = (c_col < nc) ? smem.stg.xq[c_col][wave * 2 + 1] : make_int4(0, 0, 0, 0);
+                const poly_df2_i4 b_lo = poly_df2_i4{b0.x, b0.y, b0.z, b0.w};
+                const poly_df2_i4 b_hi = poly_df2_i4{b1.x, b1.y, b1.z, b1.w};
+                poly_df2_i8 d = poly_df2_i8{0, 0, 0, 0, 0, 0, 0, 0};
+                d = poly_df2_wmma_i8(a_lo, b_lo, d);
+                d = poly_df2_wmma_i8(a_hi, b_hi, d);
+                const float dx = (c_col < nc) ? smem.stg.xd[c_col][wave] : 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[nt][i] = fmaf(dw_l[i] * dx, (float) d[i], acc[nt][i]);
+            }
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        const int c_col = nt * 16 + l16;
+        if (c_col < nc) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) smem.out[wave][2 * i + hi][c_col] = acc[nt][i];
+        }
+    }
+    __syncthreads();
+
+    const int r = tid >> 3, c_sub = tid & 7;
+    for (int c = c_sub; c < nc; c += 8) {
+        sg.y[(size_t) (c_base + c) * sg.n_out + row0 + r] =
+            (smem.out[0][r][c] + smem.out[1][r][c]) + (smem.out[2][r][c] + smem.out[3][r][c]);
+    }
+#else
+    (void) segs; (void) xq; (void) xd; (void) n_in; (void) ncols;
+    __builtin_trap();
+#endif
+}
+#endif
 
 // Native BF16 Tensor Core GEMM (sm_80+, 16 output rows x up to 8 cols, FP32 accumulation).
 __global__ void __launch_bounds__(128) gemm_bf16_tc_kernel(Df2Segs segs, const float* x, int n_in, int ncols) {
@@ -3364,6 +3509,7 @@ struct DFlash2Drafter::Impl {
 #if defined(__HIP_PLATFORM_AMD__)
     bool hip_wmma = false;
     bool hip_rdna34 = false;
+    int hip_wmma_gemm_min_cols = 9;
 #endif
 
     void drop_graphs(bool drop_early = false) {
@@ -3525,7 +3671,7 @@ struct DFlash2Drafter::Impl {
         const size_t TAP_N = std::max<size_t>(cfg.tap_layers.size(), 1) * N;
         const size_t block_w = std::max<size_t>({N, HQ, I});
         const size_t ctx_w = std::max<size_t>(TAP_N, N);
-        const int n_tiles = cfg.num_kv_heads * ((cfg.num_heads / cfg.num_kv_heads) / 4);
+        const int n_tiles = cfg.num_kv_heads * (((cfg.num_heads / cfg.num_kv_heads) + 3) / 4);
         const size_t part_n = (size_t) kMaxAttnChunks * (size_t) n_tiles * 32u * 130u;
 
         void *hm = nullptr, *dm = nullptr, *ho = nullptr, *dout = nullptr, *ha = nullptr, *da = nullptr;
@@ -3873,6 +4019,15 @@ struct DFlash2Drafter::Impl {
 
         const bool is_q4 = (fmt == WeightQuant::kQ4_0);
         const int8_t* xqp_ptr = reinterpret_cast<const int8_t*>(xq_in);
+#if defined(__HIP_PLATFORM_AMD__)
+        if (hip_wmma && ncols >= hip_wmma_gemm_min_cols && (total_rows & 15) == 0 && (n_in & 511) == 0) {
+            const dim3 grid((unsigned) (total_rows / 16), (unsigned) ((ncols + 31) / 32));
+            if (is_q4) gemm_batch_wmma_gfx11_kernel<true><<<grid, 128, 0, st>>>(segs, xqp_ptr, xd_in, n_in, ncols);
+            else gemm_batch_wmma_gfx11_kernel<false><<<grid, 128, 0, st>>>(segs, xqp_ptr, xd_in, n_in, ncols);
+            check_kernel(is_q4 ? "gemm4_batch_wmma_gfx11" : "gemm8_batch_wmma_gfx11");
+            return;
+        }
+#endif
         if (ncols > 8) {
 #if !defined(__HIPCC__)
             if (sm80 && (total_rows & 15) == 0 && (n_in & 511) == 0) {
@@ -3963,7 +4118,7 @@ struct DFlash2Drafter::Impl {
                               const float* v_in, const int32_t* pos_dev, const int32_t* epoch_dev, float* part_buf,
                               float* ao_out, uint8_t* xqp_out, float* xdp_out, cudaStream_t st, int n_spec = 0) {
         const int gqa = cfg.num_heads / cfg.num_kv_heads;
-        const int q_tiles = gqa / 4;
+        const int q_tiles = (gqa + 3) / 4;
         const int n_tiles = cfg.num_kv_heads * q_tiles;
         const int win = cfg.use_sliding_window ? cfg.sliding_window : 0;
         const int causal = cfg.is_causal ? 1 : 0;
@@ -4308,6 +4463,12 @@ struct DFlash2Drafter::Impl {
                             // Fast INT8 TC MMA Q6_K/Q5_K/Q4_K/Q8_0 draft head (~2.1x faster than native_mmvq at ndraft=7)
                         } else
 #endif
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+                        if (head_type == 14u &&
+                            hip_q6k_head_mul(head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st)) {
+                            // gfx1151 1-pass Q6_K LM head (Wave32 GEMV n<=2, INT8 WMMA n=3..64)
+                        } else
+#endif
                         if (il_on && kernels::native_mmvq_il_supported((int) head_type, ndraft, (int) n_dvocab)) {
                             kernels::native_q8_1_interleave(xq_head, xil_head, N, ndraft, st);
                             kernels::native_mmvq_il((int) head_type, head_w, xq_head, xil_head, logits, N, (int) n_dvocab,
@@ -4649,6 +4810,10 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         const JsonVal* v = obj.get(k);
         return (v && v->type == JsonVal::kNum) ? (float) v->num : def;
     };
+    auto get_d = [&](const JsonVal& obj, const char* k, double def) -> double {
+        const JsonVal* v = obj.get(k);
+        return (v && v->type == JsonVal::kNum) ? v->num : def;
+    };
     auto get_b = [&](const JsonVal& obj, const char* k, bool def) -> bool {
         const JsonVal* v = obj.get(k);
         return (v && v->type == JsonVal::kBool) ? v->b : def;
@@ -4664,12 +4829,22 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     C.block_size = get_i(jcfg, "block_size", 8);
     C.sliding_window = get_i(jcfg, "sliding_window", 2048);
     C.use_sliding_window = get_b(jcfg, "use_sliding_window", true);
-    C.is_causal = get_b(jcfg, "is_causal", true);
+    C.is_causal = get_b(jcfg, "is_causal", false);
     C.use_gemma_norm = get_b(jcfg, "use_gemma_norm", false);
     C.rms_norm_eps = get_f(jcfg, "rms_norm_eps", 1e-6f);
-    C.rope_theta = get_f(jcfg, "rope_theta", 10000.0f);
-    if (const JsonVal* rs = jcfg.get("rope_scaling")) C.rope_theta = get_f(*rs, "rope_theta", C.rope_theta);
-    if (const JsonVal* rp = jcfg.get("rope_parameters")) C.rope_theta = get_f(*rp, "rope_theta", C.rope_theta);
+    double rope_theta_d = get_d(jcfg, "rope_theta", 10000.0);
+    if (const JsonVal* rs = jcfg.get("rope_scaling")) rope_theta_d = get_d(*rs, "rope_theta", rope_theta_d);
+    if (const JsonVal* rp = jcfg.get("rope_parameters")) rope_theta_d = get_d(*rp, "rope_theta", rope_theta_d);
+    C.rope_theta = (float) rope_theta_d;
+
+    if (opts.ring_window_fallback && !C.use_sliding_window) {
+        C.use_sliding_window = true;
+        C.sliding_window = kRing - 16;
+        std::fprintf(stderr,
+                     "strata-poly: dflash2_poly: config has use_sliding_window=false; enabling bounded %d-token "
+                     "drafter ring fallback (target remains full-context lossless)\n",
+                     C.sliding_window);
+    }
 
     const JsonVal* dc = jcfg.get("dflash_config");
     if (!dc || dc->type != JsonVal::kObj) {
@@ -4710,7 +4885,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         C.intermediate_size <= 0 || C.intermediate_size % 512 != 0 ||
         C.num_layers < 1 || C.num_layers > 8 || C.head_dim != kHd ||
         C.num_kv_heads < 1 || C.num_kv_heads > 16 || C.num_heads < C.num_kv_heads ||
-        C.num_heads % C.num_kv_heads != 0 || ((C.num_heads / C.num_kv_heads) % 4) != 0 ||
+        C.num_heads % C.num_kv_heads != 0 || (C.num_heads % 4) != 0 ||
         C.block_size < 2 || C.block_size > kMaxRows || C.conv_kernel_size != 2 ||
         C.conv_group_size <= 0 || C.hidden_size % C.conv_group_size != 0 ||
         ((2 * C.conv_kernel_size * (C.hidden_size / C.conv_group_size)) % 16) != 0 ||
@@ -4842,6 +5017,11 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
 #if defined(__HIP_PLATFORM_AMD__)
     impl_->hip_wmma = hip_is_gfx11_wmma(device);
     if (const char* e = std::getenv("STRATA_DFLASH_WMMA"); e && e[0] == '0') impl_->hip_wmma = false;
+    impl_->hip_wmma_gemm_min_cols = 9;
+    if (const char* e = std::getenv("STRATA_POLY_DF2_HIP_WMMA_MIN_COLS"); e && *e) {
+        const int v = std::atoi(e);
+        if (v > 0) impl_->hip_wmma_gemm_min_cols = v;
+    }
     impl_->hip_rdna34 = hip_is_rdna34(device);
     impl_->fork_default = false;
 #else
@@ -5106,7 +5286,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     const size_t B = kMaxRows;
     const size_t CL = kLandingRows;
     const size_t max_k_act = std::max<size_t>({(size_t) TAP_N, (size_t) I, (size_t) HQ, (size_t) N});
-    const int n_tiles = C.num_kv_heads * ((C.num_heads / C.num_kv_heads) / 4);
+    const int n_tiles = C.num_kv_heads * (((C.num_heads / C.num_kv_heads) + 3) / 4);
 
     bool ok = dev_alloc(&impl_->d_meta, 32) &&
               dev_alloc(&impl_->d_meta_early, 32) &&
@@ -5232,7 +5412,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
             cudaMemsetAsync(impl_->vring[l], 0, (size_t) kRing * C.num_kv_heads * kHd * sizeof(float), impl_->cs);
         }
     }
-    rope_inv_kernel<<<1, 64, 0, impl_->cs>>>((double) C.rope_theta, impl_->rope_inv);
+    rope_inv_kernel<<<1, 64, 0, impl_->cs>>>(rope_theta_d, impl_->rope_inv);
     if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
         err = "dflash2_poly: init sync failed";
         impl_->release_all();
@@ -6890,13 +7070,23 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
                                          (int) impl_->n_dvocab, M_head, st)))
 #endif
                     {
-                        const size_t xq_col_bytes = (size_t) (N / 32) * 36u;
-                        for (int c0 = 0; c0 < M_head; c0 += 8) {
-                            const int nc = std::min(8, M_head - c0);
-                            kernels::native_mmvq((int) impl_->head_type, impl_->head_w,
-                                                 static_cast<const uint8_t*>(bw->xq_head) + (size_t) c0 * xq_col_bytes,
-                                                 bw->logits + (size_t) c0 * impl_->n_dvocab, N, (int) impl_->n_dvocab,
-                                                 nc, st);
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+                        if (impl_->head_type == 14u &&
+                            hip_q6k_head_mul(impl_->head_w, bw->xq_head, bw->logits, N, (int) impl_->n_dvocab,
+                                             M_head, st)) {
+                            // gfx1151 1-pass Q6_K LM head for multi-slot DFlash2
+                        } else
+#endif
+                        {
+                            const size_t xq_col_bytes = (size_t) (N / 32) * 36u;
+                            for (int c0 = 0; c0 < M_head; c0 += 8) {
+                                const int nc = std::min(8, M_head - c0);
+                                kernels::native_mmvq((int) impl_->head_type, impl_->head_w,
+                                                     static_cast<const uint8_t*>(bw->xq_head) +
+                                                         (size_t) c0 * xq_col_bytes,
+                                                     bw->logits + (size_t) c0 * impl_->n_dvocab, N,
+                                                     (int) impl_->n_dvocab, nc, st);
+                            }
                         }
                     }
                     if (impl_->head_scale != 1.0f)

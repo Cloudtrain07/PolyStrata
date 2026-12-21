@@ -86,11 +86,11 @@ inline int poly_df2_bucket_extra(const PolyDf2BucketConfig& cfg, int eff_slots, 
     return std::max(0, w);
 }
 
-/// Default policy for native multi-concurrency batched DFlash2 on CUDA (0 env vars required; =0 disables).
+/// Default policy for native multi-concurrency batched DFlash2 on CUDA & HIP (0 env vars required; =0 disables).
 inline bool poly_batch_df2_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_POLY_BATCH_DF2");
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         return !(v && v[0] == '0');
 #else
         return v && v[0] == '1';
@@ -103,7 +103,7 @@ inline bool poly_batch_df2_enabled() noexcept {
 inline bool poly_batch_fixed_graph_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_POLY_BATCH_FIXED_GRAPH");
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         return !(v && v[0] == '0');
 #else
         return v && v[0] == '1';

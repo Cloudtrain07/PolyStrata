@@ -209,6 +209,7 @@ protected:
     bool pick_guess(Likeliest* out) override;   // 2-bit shortlist screen / head2 / Leviathan MTP sampler; not on Metal
     void on_draft_picked(int i) override;       // publishes MTP stochastic top-16 slot into dflash2_draw_context()
     void prepare_lm_head() override;            // q8_planes in-place repack + opt-in SM120 bit-plane LM head
+    bool bitplane_picks_ready() const override { return lm_head_sm120_ != nullptr; }
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
 #endif
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead
@@ -225,6 +226,8 @@ protected:
     bool supports_moe_agg() const override { return true; }
     int agg_tail_state_floats() const override { return hc_; }
     float* agg_tail_state_ptr() override { return gr_inj_ffn_; }
+    bool agg_can_defer_tail(int il) const override;
+    void agg_set_deferred_tail(bool active, const float* tail_state) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     bool can_defer_step(int il) const override;
@@ -331,7 +334,8 @@ private:
 
         // QSA / full attention state
         float* idx_raw_ring = nullptr;   ///< seq_alloc: 32 * idx_dim floats
-        float* idx_pool = nullptr;       ///< kv_alloc: idx_dim floats per idx_block rows
+        float* idx_pool = nullptr;       ///< kv_alloc: idx_dim floats per idx_block rows (FP32)
+        uint16_t* idx_pool_f16 = nullptr;///< kv_alloc: idx_dim FP16 halves per idx_block rows (Metal default)
         uint16_t* keys = nullptr;
         uint16_t* vals = nullptr;
         int8_t*   k_codes = nullptr;
@@ -506,7 +510,8 @@ private:
     // r_xn (SYCL): xn is not in memory; the gate mean makes it again from r_xn, gr_inv_ and w.norm.  r_fused (CUDA):
     // a prompt batch's up projection and gate mean as one kernel (gr_up_fused()), the norm having written gr_inv_.
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
-                   const float* r_xn = nullptr, const float* r_fused = nullptr);
+                   const float* r_xn = nullptr, const float* r_fused = nullptr,
+                   bool i8m_first_ready = false, bool gr_f16_ready = false);
 #if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
     int gr_half_type(const Dev& w, int n) const;
     bool gr_no_xn(const GrWeights& w) const;
@@ -541,7 +546,7 @@ private:
     void attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, int n);
     void attn_stream_dense(CacheSlot& S, int slot_idx, int64_t pos, int n, const float* q, float* out);
     void attn_stream_qsa(Block& B, CacheSlot& S, int slot_idx, int64_t pos, int n, const float* q, float* out,
-                         const float* idx_q = nullptr, const float* idx_pool = nullptr);
+                         const float* idx_q = nullptr, const void* idx_pool = nullptr);
     void attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n);
     void attn_basinkv_exact(CacheSlot& S, int64_t pos, int n, const float* q, float* out);
     bool attn_basinkv_qsa_prefill(Block& B, CacheSlot& S, int64_t pos, int n, const float* q, float* out);
@@ -563,7 +568,29 @@ private:
     void upload_dmtp_ring(int64_t pos0, int64_t n);
     void ensure_df2_owner_for_pos(int64_t pos0);
     bool fuse_sh_gate(const Layer& L, int il, int n) const;
+    bool idx_pool_fp16() const noexcept {
 #if defined(STRATA_GPU_METAL)
+        return opt_.metal_optimize && metal_idx_pool_fp16_enabled();
+#else
+        return false;
+#endif
+    }
+    static bool has_idx_pool(const CacheSlot& S) noexcept {
+        return S.idx_pool != nullptr || S.idx_pool_f16 != nullptr;
+    }
+    static void* idx_pool_ptr(const CacheSlot& S) noexcept {
+        return S.idx_pool_f16 ? static_cast<void*>(S.idx_pool_f16) : static_cast<void*>(S.idx_pool);
+    }
+    size_t idx_pool_block_bytes() const noexcept {
+        return (size_t) idx_dim_ * (idx_pool_fp16() ? sizeof(uint16_t) : sizeof(float));
+    }
+    void idx_store_pool_raw(const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring, void* idx_pool,
+                            int idx_block, int64_t pos, int64_t turn0, int rows,
+                            const long long* at = nullptr, const int32_t* block_axes = nullptr) const;
+    void qsa_score_pool(const float* idx_q, const void* pool_base, float* score, int score_stride,
+                        int max_blocks, int idx_block, int64_t pos, int rows, const long long* at = nullptr) const;
+#if defined(STRATA_GPU_METAL)
+    static bool metal_idx_pool_fp16_enabled() noexcept;
     static bool metal_gpu_ple_enabled() noexcept;
     static bool metal_mtp_chain_enabled() noexcept;
     static int metal_mtp_chain_k() noexcept;
@@ -662,6 +689,7 @@ private:
     bool ple_wait_needed_ = false;
     bool gr_deferred_write_ = false;
     bool gr_deferred_moe_combine_ = false;
+    const float* gr_deferred_inj_ptr_ = nullptr;
     int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair)
     bool all_layers_moe_combine_ok_ = false;
     PleWarmer ple_warmer_;
