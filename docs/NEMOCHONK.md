@@ -50,9 +50,13 @@ the K/IQ quantizations the quant layer and `gemm_iq_i8_grouped` cover); an unrea
 tensor named.
 
 Images are on by default (`--vision yes`; `--vision no` turns them off): setup also downloads the 3.4 GB
-`mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` and writes the CPU picture reader into the config. The Pixtral tower
-runs on the CPU in this version (`vision_cpu_only`), so `--vision gpu` uses the CPU reader with a warning. On an
-RX 9070 XT 16 GB the default is the CPU reader anyway; the encoder is elastic and stops after 120 s without a picture.
+`mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` and writes the picture reader into the config. The Pixtral tower
+runs on the GPU with CUDA or HIP builds (`vit_gpu.cu`; ~3.3 GiB of GPU memory at its 300-token limit, about 7 s to
+load and warm up) and on the CPU (`vit_cpu.cpp`) otherwise or with `--vision cpu`. Setup picks the GPU reader from
+23.5 GB of VRAM (`vision_gpu_min_gb`), so an RX 9070 XT 16 GB gets the CPU reader by default; `--vision gpu` builds and
+selects the HIP reader there, and the server needs room for it (on 16 GB, an elastic `vision` section with
+`elastic_mib` ~4500 gives it VRAM from the expert cache; see the tested runs below). The CPU reader is elastic and stops
+after 120 s without a picture; the server starts the GPU reader on demand when the config is elastic.
 Setup offers 8K, 32K, 64K (the default), 128K and 200K contexts; `--max-context` overrides it. 64K takes about 0.8 GB
 of attention-cache VRAM in fp16; 200K takes about 2.4 GB. A 256K context (`--max-context 262144`) has also been run on
 the 16 GB card below.
@@ -100,7 +104,8 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   cache and can still be evicted if memory is tight.
 - Pictures: `tools/vision/own` reads the mmproj geometry (`vit_geometry.cpp`, projector `pixtral`), prepares the
   picture exactly as mtmd's dynamic-size preprocessor (bicubic with padding, 8 to 1,024 merged tokens), and runs the
-  tower on the CPU (`vit_cpu.cpp`). The reader returns merged patch rows and `[IMG_BREAK]` rows as one SVE1 record;
+  tower on the GPU (`vit_gpu.cu`, CUDA and HIP) or on the CPU (`vit_cpu.cpp`). The reader returns merged patch rows and
+  `[IMG_BREAK]` rows as one SVE1 record;
   the server replaces each `[IMG]` in the prompt with that many pad rows followed by `[IMG_END]`, and the engine's
   ordinary `Image` row path feeds them to `strata-poly`. NemoChonk has no position table or RoPE on text positions, so
   picture rows are ordinary positions in the sequence.
@@ -109,9 +114,11 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
 
 ## Limits of this build
 
-- The Pixtral vision tower runs on the CPU only in this version. `strata-vision --gpu` refuses its 128-value heads
-  and the server falls back to the CPU reader; the model's encoder therefore takes seconds per picture rather than a
-  fraction of a second. Setup marks the family `vision_cpu_only`.
+- The Pixtral vision tower runs on the GPU on CUDA and HIP builds (`vit_gpu.cu`) and on the CPU otherwise; the Metal
+  and SYCL picture readers still use their generic paths and fall back to the CPU for this tower. On a 16 GB card the
+  GPU encoder takes about 3.3 GiB of VRAM, so the default setup keeps the CPU reader there and `--vision gpu` (or an
+  elastic vision section) is the opt-in. Its GPU output matches the CPU reader closely but is not bit-identical (see
+  the tested runs below).
 - No MTP draft block, no snapshots and no repeated-text window (`--window 1`).
 - One sequence and one card: `--batch`, `--layer-split` and `--draft-model` are refused.
 - Quantized tensors must use a type the selected kernels cover. The engine runs the MXFP4_MOE, Q4_K_M, UD-Q4_K_XL and
@@ -171,6 +178,14 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   answered: "A red circle, blue square, and green triangle appear above the black text “STRATA 42” on a white
   background." (314 prompt tokens including the picture rows and `[IMG_END]`). Text requests continue to work after
   the picture.
+- Pixtral on the GPU (`vit_gpu.cu`, HIP, RX 9070 XT 16 GB, `gfx1201`, 300-token limit): encoding `shapes.png` (285
+  rows) took **60 ms** against 2,282 ms on the CPU tower, and `code4217.png` (287 rows) 65 ms against 2,300 ms;
+  outputs had the same shape and token count, global cosine **0.999958** / **0.999963** against the CPU rows, largest
+  absolute difference 0.023 / 0.025. The reader loaded in 7.0 s and warmed up at 305 tokens in 0.6 s using 3,311 MiB
+  of GPU memory. Through the live server with an elastic `vision` section (`elastic_mib` 4500, shrinking the expert
+  cache while the encoder ran), the first `shapes.png` request took 10.8 s including the 8.2 s encoder start and
+  answered correctly; a following warm request with `code4217.png` took **1.93 s** (including 299 prompt tokens and
+  64 decoded tokens) with 559.8 prompt tokens/s. The CPU reader took 2.28 s for the same encode.
 - Server tests cover the template (including the `[IMG]` marker), the parser, the picture-row expansion with
   `[IMG_END]`, and the `tekken-num3` digit groups.
 - Not yet run: Windows, macOS, multi-GPU, CUDA builds/runs, the Pixtral tower on a GPU, and contexts beyond 256K.

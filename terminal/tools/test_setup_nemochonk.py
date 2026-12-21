@@ -48,9 +48,10 @@ class Pins(unittest.TestCase):
                                    FAM["models"][model]["download_gb"], delta=0.06)
             for f in files:
                 self.assertEqual(len(FAM["sha256"][f][1]), 64)
-        # pictures: the BF16 Pixtral mmproj, run on the CPU in this version
+        # pictures: the BF16 Pixtral mmproj, GPU reader on CUDA/HIP (default from 24 GB) and the CPU reader otherwise
         self.assertIs(FAM["vision"], True)
-        self.assertTrue(FAM["vision_cpu_only"])
+        self.assertNotIn("vision_cpu_only", FAM)
+        self.assertEqual(FAM["vision_gpu_min_gb"], 23.5)
         self.assertEqual(FAM["mmproj"], MMPROJ)
         self.assertEqual(FAM["sha256"][MMPROJ], (3375478720, "89b57b7d5c2a9b0085b7ea87cef42567d34dcf51c0918cce0d7f29bcd18fc4fd"))
         self.assertEqual(setup.POLY_GGUF_ARCHS["nemochonk"], ("nemochonk",))
@@ -106,12 +107,14 @@ class Main(unittest.TestCase):
         self.assertNotIn("cpu_exe", vis)
         self.assertIn("images: on (encoder on the CPU)", out)
 
-    def test_a_gpu_vision_reader_asks_for_the_cpu_reader(self):
+    def test_a_gpu_vision_reader_is_used_on_a_large_card(self):
         self.downloads, self.runs, self.verified = [], [], []
         code, out, cfg = self.main(["--vision", "gpu"], family="nemochonk", model="MXFP4_MOE", ram=64.0, vram=31.84)
         self.assertEqual(code, 0, out)
-        self.assertIn("runs on the CPU in this version", out)
-        self.assertFalse(cfg["vision"]["gpu"])
+        self.assertNotIn("runs on the CPU in this version", out)
+        self.assertEqual(cfg["vision"]["exe"], str(self.t / setup.ENGINE_POLY_DIR / setup.VEXE))
+        self.assertTrue(cfg["vision"]["gpu"])
+        self.assertIn("images: on", out)
 
     def test_unsloth_ud_q4_k_xl_installs_from_its_repository(self):
         self.downloads, self.runs, self.verified = [], [], []

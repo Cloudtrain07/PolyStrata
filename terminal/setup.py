@@ -1360,7 +1360,7 @@ FAMILIES = {
                         "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/",
                   "file": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-0000{i}-of-00002.gguf", "shards": 2,
                   "tag": "nemochonk-", "name": "mistral-5-nano", "arch": "nemochonk", "engine": "poly",
-                  "vision": True, "vision_cpu_only": True,
+                  "vision": True, "vision_gpu_min_gb": 23.5,
                   "mmproj_hf": hf("AtomicChat/NemoChonk-Nano-95B-A7B-GGUF"),
                   "mmproj": "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
                   "vision_gb": 3.4, "vision_vram_gb": 4.5,
@@ -11621,7 +11621,8 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     # images: the encoder on the GPU takes VRAM the experts would have, so a small card gets it on the CPU
     vision = "none"
     if sees:
-        auto = "cpu" if fam.get("vision_cpu_only") else ("gpu" if vram >= POLY_VISION_GPU_GB else "cpu")
+        vmin = fam.get("vision_gpu_min_gb", POLY_VISION_GPU_GB)
+        auto = "cpu" if fam.get("vision_cpu_only") else ("gpu" if vram >= vmin else "cpu")
         if a.vision:
             vision = {"yes": auto, "no": "none"}.get(a.vision, a.vision)
             if vision == "gpu" and fam.get("vision_cpu_only"):
