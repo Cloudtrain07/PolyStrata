@@ -87,9 +87,13 @@ void layer_norm_q8_decode(const float* x, const float* w, const float* b, float*
 /// update r-1.  q_norm is scoped by q_scale (the caller applies 1/sqrt(dim) as in gdn_step()).
 /// Layouts: q [rows, heads * dim]; k [rows, r, heads * dim]; v [rows, r, heads * v_dim]; alpha [rows, heads];
 /// beta [rows, r, heads]; state [heads, v_dim, dim]; out [rows, heads * v_dim].
+/// With snap, the state after some of the call's tokens is also written there, for a window of guessed tokens to go
+/// back to: `snaps` has a bit for each token that leaves it, and the states lie in the tokens' order, `snap_stride`
+/// floats apart (the same convention as conv4_silu()).
 void gdp_recurrence(const float* q_norm, const float* k_norm, const float* v_conv, const float* alpha,
                     const float* beta, const float* dt_bias, const float* ssm_a, float* state, float* out,
-                    int rows, int heads, int dim, int v_dim, int r, float eps, void* stream);
+                    int rows, int heads, int dim, int v_dim, int r, float eps, void* stream,
+                    float* snap = nullptr, size_t snap_stride = 0, unsigned snaps = 0);
 
 /// GDP output gate and norm: y = rms_norm_per_head(o * silu(gate), v_dim, eps) * ssm_norm.
 void gdp_gate_norm(const float* o, const float* gate, const float* ssm_norm, float* y, int rows, int heads,

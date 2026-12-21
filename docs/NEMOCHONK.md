@@ -85,13 +85,23 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   with 4 tokens generated in 59-69 ms; without the cache the same prompts varied from about 13 to 24 s, and could stall
   to 40-60 s when memory pressure evicted the page cache. Experts outside the locked budget stay in the ordinary page
   cache and can still be evicted if memory is tight.
+- MTP drafting (`--window N` with the MTP block, `--mtp-window` for its depth): the block after the model's own
+  (`blk.40`) is a full-attention MoE block without hyper-connections. It reads the model's output for the token
+  before it and the token's embedding through `nextn.eh_proj`, and its guess goes through the model's own head. A
+  window's verify pass writes the GDP convolution and delta state after each token into the rollback snapshot, so a
+  rejected guess puts the state back and only the accepted tokens are replayed. The MTP weights are not in the
+  AtomicChat MXFP4_MOE file: Unsloth ships them as `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`, which is passed
+  with `--draft-model`.
 - `STRATA_POLY_CPU_X2=0`, `STRATA_CPU_PROFILE=1`, `STRATA_NEMO_DECODE_STATS=1` and `STRATA_NEMO_PROFILE=1` (or `2`
   for host timings only) are profiling/debug switches used while tuning this path.
 
 ## Limits of this build
 
-- Text only. No image tower, no MTP draft block, no snapshots and no repeated-text window (`--window 1`).
-- One sequence and one card: `--batch`, `--layer-split` and `--draft-model` are refused.
+- Text only. No image tower.
+- No SSD conversation snapshots.
+- One sequence and one card: `--batch` and `--layer-split` are refused.
+- MTP drafting is correct but is not faster on this 16 GB card at short context: most experts run outside VRAM, so a
+  window's verify rows cost more than the guesses save (see the numbers below). It is opt-in and off by default.
 - Quantized tensors must use a type the selected kernels cover. The engine runs the MXFP4_MOE, Q4_K_M, UD-Q4_K_XL and
   UD-Q8_K_XL files, and each layer's expert type is used by `native_mmvq`, `cpu_experts` and (for prompt batches)
   `gemm_iq_i8_grouped`; mixed per-layer types such as Me-Daniel's single-file DMix Q2_K (30.7 GB, IQ2_XS/IQ2_XXS/
@@ -140,3 +150,11 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   and off).
 - Server tests cover the template, the parser and the `tekken-num3` digit groups.
 - Not yet run: Windows, macOS, multi-GPU, CUDA builds/runs and contexts beyond 256K.
+- MTP drafting on the RX 9070 XT 16 GB with Unsloth's `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` as
+  `--draft-model`: a 64-token greedy answer was token-identical to the same answer without the draft block at
+  `--window 4` (19 of 39 guesses accepted, so windows with partial acceptance replayed) and with `--draft-vocab 8`
+  (0 of 34 guesses accepted, so every window restored its snapshot). Experts were all on the CPU in both runs so the
+  expert split could not change the answer. Decode speed of a 128-token answer at 4K context, same split rules,
+  `--expert-swaps 0`: **55.4 tokens/s** without drafting, **54.3** at `--window 2` (21 of 23 guesses right) and
+  **48.9** at `--window 4` (33 of 38). The verify rows are the cost: each one runs the whole model, and outside VRAM
+  the expert time grows with the rows.

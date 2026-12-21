@@ -224,6 +224,13 @@ void Nemochonk::load_geometry() {
     }
     need(n_gdp_ > 0, "no GDP layers");
     need(n_layer_ == (int) mixer_of_.size(), "bad layer count");
+    if (draft_) {
+        // The block that guesses ahead is one more block after the model's: a full-attention MoE block.
+        mixer_of_.push_back(Mixer::kAttn);
+        ffn_of_.push_back(Ffn::kMoe);
+        ++n_attn_;
+        ++n_moe_;
+    }
     has_attn_ = n_attn_ > 0;
 
     const size_t gdp_conv_floats = (size_t) 3 * (size_t) gdp_channels_;
@@ -232,9 +239,7 @@ void Nemochonk::load_geometry() {
 
     // Parallel slots: each sequence has its own state and KV/index caches (Engine binds them a row at a time).
     if (split_ || !opt_.layer_split.empty()) throw std::runtime_error("nemochonk: --layer-split is not supported yet");
-    if (opt_.draft_model.size()) throw std::runtime_error("nemochonk: --draft-model is not supported yet");
     if (opt_.kv_resident > 0) throw std::runtime_error("nemochonk: --kv-resident is not supported yet");
-    opt_.window = 1;   // no repeated-text MTP/snapshot path in this first implementation
     if (host_cache_requested()) {
         // The host tier serves the cold experts itself: keep the engine's mapped-file read-ahead and its
         // swap copies from putting those same weights through the page cache (and the disk) again.
@@ -254,6 +259,8 @@ void Nemochonk::load_layer(int il) {
     Block& B = blocks_[(size_t) il];
     B.mixer = mixer_of_[(size_t) il];
     B.ffn = ffn_of_[(size_t) il];
+    // The block that guesses ahead is one more block after the model's: it has no hyper-connection streams.
+    const bool is_draft = il == n_layer_;
 
     auto f32 = [&](const char* n, int64_t a, int64_t b = 1) {
         return upload(tensor(il, n), blk(il, n), a, b, kF32);
@@ -265,14 +272,18 @@ void Nemochonk::load_layer(int il) {
     if (il == 0)
         hc_head_read_ = upload(gg_->find("hc_head_read.weight"), "hc_head_read.weight", kHc, 1, kF32);
     L.attn_norm = f32("attn_norm.weight", n_embd_);
-    B.hc_attn_read = f32("hc_attn_read.weight", kHc, 1);
-    B.hc_attn_write = f32("hc_attn_write.weight", kHc, 1);
-    B.hc_attn_mix = f32("hc_attn_mix.weight", kHc, kHc);
+    if (!is_draft) {
+        B.hc_attn_read = f32("hc_attn_read.weight", kHc, 1);
+        B.hc_attn_write = f32("hc_attn_write.weight", kHc, 1);
+        B.hc_attn_mix = f32("hc_attn_mix.weight", kHc, kHc);
+    }
     if (B.ffn != Ffn::kNone) {
         L.ffn_norm = f32("ffn_norm.weight", n_embd_);
-        B.hc_ffn_read = f32("hc_ffn_read.weight", kHc, 1);
-        B.hc_ffn_write = f32("hc_ffn_write.weight", kHc, 1);
-        B.hc_ffn_mix = f32("hc_ffn_mix.weight", kHc, kHc);
+        if (!is_draft) {
+            B.hc_ffn_read = f32("hc_ffn_read.weight", kHc, 1);
+            B.hc_ffn_write = f32("hc_ffn_write.weight", kHc, 1);
+            B.hc_ffn_mix = f32("hc_ffn_mix.weight", kHc, kHc);
+        }
     }
 
     if (B.mixer == Mixer::kGdp) {
@@ -309,7 +320,7 @@ void Nemochonk::load_layer(int il) {
         B.ffn_down = mat("ffn_down.weight", n_ff_, n_embd_);
     } else if (B.ffn == Ffn::kMoe) {
         B.ffn_pre_exp_norm = f32("ffn_pre_exp_norm.weight", n_embd_);
-        B.hc_moe_read = f32("hc_moe_read.weight", kHc, 1);
+        if (!is_draft) B.hc_moe_read = f32("hc_moe_read.weight", kHc, 1);
         B.routed_norm = f32("ffn_routed_norm.weight", latent_, 1);
         B.latent_down = mat("ffn_latent_down.weight", n_embd_, latent_);
         B.latent_up = mat("ffn_latent_up.weight", latent_, n_embd_);
@@ -949,7 +960,10 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
     float* kc = qc + n * q_channels;
     float* vc = kc + n * k_channels;
     const float* conv_w = fp(B.conv1d);
-    if (n == 1) {
+    // A window of guessed tokens snapshots the state after each token, which the fused decode kernels do not
+    // write: one row of a window takes the general path.
+    const bool decode_fast = n == 1 && !snap_bits_;
+    if (decode_fast) {
         nemochonk::gdp_conv3_silu_decode(
             gdp_q_, gdp_k_, gdp_v_, B.conv_state, B.conv_state + 3 * q_channels,
             B.conv_state + 3 * (q_channels + k_channels), conv_w, conv_w + 4 * q_channels,
@@ -958,17 +972,23 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
         nemochonk::l2_norm_qk_decode(qc, kc, (int) h, (int) (r * h), (int) d, 1e-6f, 1.0f / sqrtf((float) d), 1.0f,
                                      st_);
     } else {
-        conv4_silu(gdp_q_, B.conv_state, conv_w, qc, (int) q_channels, n, st_);
-        conv4_silu(gdp_k_, B.conv_state + 3 * q_channels, conv_w + 4 * q_channels, kc, (int) k_channels, n, st_);
+        // A window of guessed tokens: the conv and delta state after the tokens that leave it go to snap_, for a
+        // rejected guess to put back (the same convention as qwen35's gdn_mma_step).
+        float* const snap_conv = snap_bits_ ? snap_at_ + (B.conv_state - state_) : nullptr;
+        conv4_silu(gdp_q_, B.conv_state, conv_w, qc, (int) q_channels, n, st_, snap_conv, snap_stride_, snap_bits_);
+        conv4_silu(gdp_k_, B.conv_state + 3 * q_channels, conv_w + 4 * q_channels, kc, (int) k_channels, n, st_,
+                   snap_conv ? snap_conv + 3 * q_channels : nullptr, snap_stride_, snap_bits_);
         conv4_silu(gdp_v_, B.conv_state + 3 * (q_channels + k_channels), conv_w + 4 * (q_channels + k_channels),
-                   vc, (int) v_channels, n, st_);
+                   vc, (int) v_channels, n, st_,
+                   snap_conv ? snap_conv + 3 * (q_channels + k_channels) : nullptr, snap_stride_, snap_bits_);
         nemochonk::l2_norm_rows(qc, n * (int) h, (int) d, 1e-6f, 1.0f / sqrtf((float) d), st_);
         nemochonk::l2_norm_rows(kc, n * (int) (r * h), (int) d, 1e-6f, 1.0f, st_);
     }
     mark(6);
     nemochonk::gdp_recurrence(qc, kc, vc, gdp_alpha_, gdp_beta_, fp(B.ssm_dt), fp(B.ssm_a), B.gdp_state,
-                              gdp_o_, n, (int) h, (int) d, (int) v, (int) r, 1e-6f, st_);
-    if (n == 1) {
+                              gdp_o_, n, (int) h, (int) d, (int) v, (int) r, 1e-6f, st_,
+                              snap_bits_ ? snap_at_ + (B.gdp_state - state_) : nullptr, snap_stride_, snap_bits_);
+    if (decode_fast) {
         nemochonk::gdp_gate_norm_q8(gdp_o_, gdp_gate_, fp(B.ssm_norm), gdp_out_, xq_hid_, 1, (int) h, (int) v,
                                     rms_eps_, st_);
         lin(B.wo, gdp_out_, ao_, 1, xq_hid_);
@@ -1188,7 +1208,8 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                                                fp(B.routed_norm), latent_out_, latent_, rms_eps_, st_);
             lin(B.latent_up, latent_out_, h_, 1);
         } else {
-            if ((nc > 0 || cpu_any) && B.latent_up.type == kTypeQ8_0 && B.latent_up.scale == 1.0f)
+            // the fused epilogue writes the hyper-connection streams; the block that guesses ahead has none
+            if ((nc > 0 || cpu_any) && B.hc_ffn_mix.p && B.latent_up.type == kTypeQ8_0 && B.latent_up.scale == 1.0f)
                 fused_epilogue = nemochonk::decode_moe_combine_latent_hc3(
                     dec_out_, cw, nc, cpu_any ? lat_cpu_dev_ : nullptr, fp(B.routed_norm), B.latent_up.p, r_, fo_,
                     fp(B.hc_ffn_mix), fp(B.hc_ffn_write), xq_lat_, n_embd_, latent_, rms_eps_, st_);
@@ -1685,6 +1706,101 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
     rms_norm(latent_out_, fp(B.routed_norm), latent_out_, latent_, n, rms_eps_, st_);
     lin(B.latent_up, latent_out_, h_, n);
     axpy(h_, 1.0f, fo_, n * n_embd_, true, st_);
+}
+
+// ---------------------------------------------------------------- draft block (MTP)
+
+void Nemochonk::check_draft_block() {
+    if (blocks_.size() <= (size_t) n_layer_) throw std::logic_error("nemochonk: the draft block was not loaded");
+    const Block& B = blocks_[(size_t) n_layer_];
+    if (B.mixer != Mixer::kAttn || B.ffn != Ffn::kMoe)
+        throw std::runtime_error("nemochonk: the draft block is not an attention + MoE block");
+}
+
+// The draft block's rows of the model's tokens: its attention keeps them for the guesses, but computes no output.
+void Nemochonk::attn_store_only(Block& B, int n, int64_t pos) {
+    if (n <= 0) return;
+    const int kv_dim = n_kv_attn_ * head_dim_;
+    lin_pair(B.wk_a, B.wv_a, xn_, k_, v_, n, xq_);
+    store_f16(k_, B.k_cache, kv_dim, pos, n, st_);
+    store_f16(v_, B.v_cache, kv_dim, pos, n, st_);
+    lin(B.idx_k, xn_, h_, n, xq_);
+    layer_norm(h_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), idx_k_, idx_dim_, n, idx_norm_eps_, st_);
+    store_f16(idx_k_, B.idx_keys, idx_dim_, pos, n, st_);
+}
+
+// The block that guesses ahead is one more attention layer.
+void Nemochonk::block_attend(int64_t pos, int n) {
+    if (!draft_ || n <= 0) return;
+    attn_layer(blocks_[(size_t) n_layer_], n_layer_, n, pos);
+}
+
+void Nemochonk::block_rows(int64_t pos, int n) {
+    if (!draft_ || n <= 0) return;
+    attn_store_only(blocks_[(size_t) n_layer_], n, pos);
+}
+
+// keep() puts the recurrent state back to a token of the window; the rows after it are the block's again.
+void Nemochonk::on_zero_draft_gap(int64_t from, int64_t to) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!draft_ || (int) blocks_.size() <= n_layer_) return;
+    Block& B = blocks_[(size_t) n_layer_];
+    if (!B.k_cache) return;
+    from = std::max<int64_t>(0, from);
+    to = std::min<int64_t>(to, opt_.max_context);
+    if (to <= from) return;
+    const size_t rows = (size_t) (to - from);
+    const size_t kv_bytes = (size_t) n_kv_attn_ * (size_t) head_dim_ * sizeof(uint16_t);
+    const size_t idx_bytes = (size_t) idx_dim_ * sizeof(uint16_t);
+    zero_vram((uint8_t*) B.k_cache + (size_t) from * kv_bytes, rows * kv_bytes);
+    zero_vram((uint8_t*) B.v_cache + (size_t) from * kv_bytes, rows * kv_bytes);
+    zero_vram((uint8_t*) B.idx_keys + (size_t) from * idx_bytes, rows * idx_bytes);
+#else
+    (void) from;
+    (void) to;
+#endif
+}
+
+// One guessed token through the block that guesses ahead at pos() + i.  It is a full-attention MoE block without
+// hyper-connection streams, so its mixer and FFN write to the ordinary buffers and its output goes through the
+// model's own head.
+void Nemochonk::draft_step(int32_t token, int i) {
+    Layer& L = layers_[(size_t) n_layer_];
+    Block& B = blocks_[(size_t) n_layer_];
+    float* own = hn_ + n_embd_;   // the block's output, which stands in for the model's from the second guess on
+    float* x = draft_input(&token, pos_ + i, i == 0 ? hn_ : own, 1);
+
+    // The router and latent input depend only on the pre-mixer residual: queue them before the mixer, as
+    // layer_head() does, so routing runs while the card does the attention.
+    rms_norm(x, fp(B.ffn_pre_exp_norm), shortcut_, n_embd_, 1, rms_eps_, st_);
+    bool routed_latent = false;
+    if (L.gate_inp.type == 0 && L.gate_inp.scale == 1.0f && B.latent_down.type == kTypeQ8_0 &&
+        B.latent_down.scale == 1.0f)
+        routed_latent = nemochonk::decode_router_latent(L.gate_inp.p, B.latent_down.p, shortcut_, nullptr, dec_rl_lat_,
+                                                        n_embd_, n_expert_, latent_, st_);
+    if (!routed_latent) {
+        lin(L.gate_inp, shortcut_, dec_rl_lat_, 1);
+        lin(B.latent_down, shortcut_, dec_rl_lat_ + n_expert_, 1);
+    }
+    ck(cudaMemcpyAsync(h_dec_log_, dec_rl_lat_, ((size_t) n_expert_ + (size_t) latent_) * sizeof(float),
+                       cudaMemcpyDeviceToHost, cs(st_)),
+       "draft router");
+    ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "draft moe ready");
+    kernels::native_quantize_q8_1(dec_rl_lat_ + n_expert_, xq_lat_, latent_, 1, st_);
+
+    attn_layer(B, n_layer_, 1, pos_ + i);
+    axpy(ao_, 1.f, x, n_embd_, true, st_);
+    rms_norm(x, fp(L.ffn_norm), xn_, n_embd_, 1, rms_eps_, st_);
+    kernels::native_quantize_q8_1(xn_, xq_, n_embd_, 1, st_);
+    tok_ = nullptr;   // a guess's row has no token of the sequence
+    moe_ffn(B, n_layer_, 1);
+    axpy(h_, 1.f, fo_, n_embd_, true, st_);   // the shared expert onto the routed sum
+    axpy(fo_, 1.f, x, n_embd_, true, st_);    // and the residual
+    rms_norm(x, fp(d_head_), own, n_embd_, 1, rms_eps_, st_);
+    Dev head = output_;
+    head.n_out = draft_rows();
+    lin(head, own, logits_, 1);
+    finish_logits(logits_, 1);
 }
 
 }  // namespace strata::poly
