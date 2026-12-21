@@ -37,9 +37,10 @@ Dev Qwen3Next::ba_half(int il, const char* name, int64_t n_out, bool alpha_half)
         throw std::runtime_error("unsupported model: the value heads do not divide into the key heads");
     const int64_t per_head = n_out / k_heads_;   // the value heads one key head covers: Qwen3-Next's, 2
     const size_t col = (size_t) (n_in / bv) * (size_t) bb, bytes = col * (size_t) n_out;
-    const Dev d{dense_ ? dense_ + dense_at_ : nullptr, t->type, (int) n_in, (int) n_out};
+    // Engine:: on the arena: Qwen35's dense_ is a bool (the dense-file flag) and hides it in this scope
+    const Dev d{Engine::dense_ ? Engine::dense_ + dense_at_ : nullptr, t->type, (int) n_in, (int) n_out};
     dense_at_ += pad(bytes) + kTail;
-    if (!dense_) return d;
+    if (!Engine::dense_) return d;
     if (dense_at_ > dense_bytes_) throw std::logic_error("the dense arena is too small for " + blk(il, name));
     const uint8_t* src = home(*t).data(*t);
     std::vector<uint8_t> q(bytes);
