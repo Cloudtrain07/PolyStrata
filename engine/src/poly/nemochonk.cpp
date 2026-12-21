@@ -246,6 +246,10 @@ void Nemochonk::load_geometry() {
     need(opt_.kv_format == KvFmt::kAuto || opt_.kv_format == KvFmt::kFp16 || opt_.kv_format == KvFmt::kQ8_0,
          "--kv other than fp16 or q8_0");
     kv_q8_ = opt_.kv_format == KvFmt::kQ8_0;
+    route_gpu_ = [] {
+        const char* v = std::getenv("STRATA_NEMO_ROUTE_GPU");
+        return v && v[0] != '0';
+    }();
     if (host_cache_requested()) {
         // The host tier serves the cold experts itself: keep the engine's mapped-file read-ahead and its
         // swap copies from putting those same weights through the page cache (and the disk) again.
@@ -337,6 +341,7 @@ void Nemochonk::load_layer(int il) {
             home(*b).payload(*b);
             B.probs_b.resize((size_t) n_expert_);
             std::memcpy(B.probs_b.data(), home(*b).data(*b), (size_t) n_expert_ * sizeof(float));
+            B.probs_b_dev = upload(b, blk(il, "exp_probs_b.bias"), n_expert_, 1, kF32);
         } else {
             B.probs_b.assign((size_t) n_expert_, 0.f);
         }
@@ -616,6 +621,10 @@ void Nemochonk::alloc_caches() {
         h_prompt_in_ = (float*) hmalloc(max_rows * (size_t) latent_ * sizeof(float), "nemochonk prompt input");
         h_prompt_out_ = (float*) hmalloc(max_rows * (size_t) latent_ * sizeof(float), "nemochonk prompt output");
         h_prompt_log_ = (float*) hmalloc(max_rows * (size_t) n_expert_ * sizeof(float), "nemochonk prompt router");
+        d_route_ids_ = (int32_t*) dmalloc(max_rows * (size_t) n_used_ * sizeof(int32_t), "nemochonk prompt route ids");
+        d_route_w_ = (float*) dmalloc(max_rows * (size_t) n_used_ * sizeof(float), "nemochonk prompt route weights");
+        h_route_ids_ = (int32_t*) hmalloc(max_rows * (size_t) n_used_ * sizeof(int32_t), "nemochonk prompt route ids");
+        h_route_w_ = (float*) hmalloc(max_rows * (size_t) n_used_ * sizeof(float), "nemochonk prompt route weights");
     }
     if (!gqa_inited_) {
         gqa_inited_ = true;
@@ -908,10 +917,23 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
             ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "moe ready");
             kernels::native_quantize_q8_1(dec_rl_lat_ + n_expert_, xq_lat_, latent_, 1, st_);
         } else if (n >= 64) {
+            // The picks are made on the card (moe_route()); only the ids and weights come back, 40x less than the
+            // logits, and the CPU only groups the routes.
             lin(Lm.gate_inp, shortcut_, rl_, n);
-            ck(cudaMemcpyAsync(h_prompt_log_, rl_, (size_t) n * (size_t) n_expert_ * sizeof(float),
-                               cudaMemcpyDeviceToHost, cs(st_)),
-               "router");
+            if (route_gpu_) {
+                nemochonk::moe_route(rl_, fp(B.probs_b_dev), d_route_ids_, d_route_w_, n, n_expert_, n_used_,
+                                     kMinWeightSum, w_scale_, w_norm_ ? 1 : 0, st_);
+                ck(cudaMemcpyAsync(h_route_ids_, d_route_ids_, (size_t) n * (size_t) n_used_ * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, cs(st_)),
+                   "router ids");
+                ck(cudaMemcpyAsync(h_route_w_, d_route_w_, (size_t) n * (size_t) n_used_ * sizeof(float),
+                                   cudaMemcpyDeviceToHost, cs(st_)),
+                   "router weights");
+            } else {
+                ck(cudaMemcpyAsync(h_prompt_log_, rl_, (size_t) n * (size_t) n_expert_ * sizeof(float),
+                                   cudaMemcpyDeviceToHost, cs(st_)),
+                   "router");
+            }
             ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "router");
         }
     }
@@ -1312,29 +1334,82 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
     // mixer, and this waits on their copy's event rather than draining the stream.
     const double rt0 = pmode ? nemo_now_ms() : 0.0;
     const size_t ne = (size_t) n_expert_;
-    std::vector<float> hlog;
+    std::vector<int32_t> ids;
+    std::vector<float> ws;
+    const int32_t* ids_p = nullptr;
+    const float* ws_p = nullptr;
     if (n >= 64) {
+        // layer_head() already queued the router before the mixer; wait for its copy.
         ck(cudaEventSynchronize((cudaEvent_t) moe_ev_), "router");
+        if (route_gpu_) {
+            ids_p = h_route_ids_;
+            ws_p = h_route_w_;
+        } else {
+            ids.resize((size_t) n * (size_t) n_used_);
+            ws.resize((size_t) n * (size_t) n_used_);
+            const auto route_one = [&](int t) {
+                static thread_local std::vector<float> tmp;
+                if (tmp.size() < 2 * ne) tmp.resize(2 * ne);
+                route(il, h_prompt_log_ + (size_t) t * ne, tok_ ? tok_[(size_t) t] : -1,
+                      ids.data() + (size_t) t * n_used_, ws.data() + (size_t) t * n_used_, tmp.data());
+            };
+            if (workers_)
+                workers_->run(n, route_one);
+            else
+                for (int t = 0; t < n; ++t) route_one(t);
+            ids_p = ids.data();
+            ws_p = ws.data();
+        }
+        static const bool route_check = std::getenv("STRATA_NEMO_ROUTE_CHECK") != nullptr;
+        if (route_check) {
+            std::vector<float> hl((size_t) n * ne);
+            ck(cudaMemcpyAsync(hl.data(), rl_, hl.size() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "check");
+            ck(cudaStreamSynchronize(cs(st_)), "check");
+            std::vector<int> cid((size_t) n_used_);
+            std::vector<float> cw((size_t) n_used_);
+            std::vector<float> tmp(2 * ne);
+            int bad = 0;
+            for (int t = 0; t < n && bad < 3; ++t) {
+                route(il, hl.data() + (size_t) t * ne, -1, cid.data(), cw.data(), tmp.data());
+                bool same = true;
+                for (int k = 0; k < n_used_; ++k)
+                    if (cid[(size_t) k] != ids_p[(size_t) t * n_used_ + k] ||
+                        cw[(size_t) k] != ws_p[(size_t) t * n_used_ + k])
+                        same = false;
+                if (!same) {
+                    ++bad;
+                    std::fprintf(stderr, "nemo route check row %d: cpu", t);
+                    for (int k = 0; k < 4; ++k) std::fprintf(stderr, " %d:%.6f", cid[(size_t) k], cw[(size_t) k]);
+                    std::fprintf(stderr, " gpu");
+                    for (int k = 0; k < 4; ++k)
+                        std::fprintf(stderr, " %d:%.6f", ids_p[(size_t) t * n_used_ + k],
+                                     ws_p[(size_t) t * n_used_ + k]);
+                    std::fprintf(stderr, "\n");
+                }
+            }
+            std::fprintf(stderr, "nemo route check: %d rows differ of %d checked\n", bad, n);
+        }
     } else {
+        std::vector<float> hlog((size_t) n * ne);
         lin(L.gate_inp, shortcut_, rl_, n);
-        hlog.resize((size_t) n * ne);
         ck(cudaMemcpyAsync(hlog.data(), rl_, hlog.size() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "router");
         ck(cudaStreamSynchronize(cs(st_)), "router");
+        ids.resize((size_t) n * (size_t) n_used_);
+        ws.resize((size_t) n * (size_t) n_used_);
+        const auto route_one = [&](int t) {
+            static thread_local std::vector<float> tmp;
+            if (tmp.size() < 2 * ne) tmp.resize(2 * ne);
+            route(il, hlog.data() + (size_t) t * ne, tok_ ? tok_[(size_t) t] : -1,
+                  ids.data() + (size_t) t * n_used_, ws.data() + (size_t) t * n_used_, tmp.data());
+        };
+        if (workers_ && n >= 64)
+            workers_->run(n, route_one);
+        else
+            for (int t = 0; t < n; ++t) route_one(t);
+        ids_p = ids.data();
+        ws_p = ws.data();
     }
-    const float* const hlog_p = n >= 64 ? h_prompt_log_ : hlog.data();
     const double rh0 = pmode ? nemo_now_ms() : 0.0;
-    std::vector<int32_t> ids((size_t) n * (size_t) n_used_);
-    std::vector<float> ws((size_t) n * (size_t) n_used_);
-    const auto route_one = [&](int t) {
-        static thread_local std::vector<float> tmp;
-        if (tmp.size() < 2 * ne) tmp.resize(2 * ne);
-        route(il, hlog_p + (size_t) t * ne, tok_ ? tok_[(size_t) t] : -1, ids.data() + (size_t) t * n_used_,
-              ws.data() + (size_t) t * n_used_, tmp.data());
-    };
-    if (workers_ && n >= 64)
-        workers_->run(n, route_one);
-    else
-        for (int t = 0; t < n; ++t) route_one(t);
     if (pmode) {
         nemo_prof_add(13, nemo_now_ms() - rt0);
         nemo_prof_add(27, nemo_now_ms() - rh0);
@@ -1371,8 +1446,8 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         // First pass: collect VRAM-resident routes and count the cold routes of each expert.
         for (int t = 0; t < n; ++t) {
             for (int k = 0; k < n_used_; ++k) {
-                const int e = ids[(size_t) t * n_used_ + k];
-                const float w = ws[(size_t) t * n_used_ + k];
+                const int e = ids_p[(size_t) t * n_used_ + k];
+                const float w = ws_p[(size_t) t * n_used_ + k];
                 if (e < 0 || e >= n_expert_ || w == 0.f) continue;
                 const size_t ui = (size_t) il * (size_t) n_expert_ + (size_t) e;
                 if (ui < use_.size()) ++use_[ui];
@@ -1472,8 +1547,8 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         // Second pass: cold routes become streamed GPU routes or CPU experts.
         for (int t = 0; t < n; ++t) {
             for (int k = 0; k < n_used_; ++k) {
-                const int e = ids[(size_t) t * n_used_ + k];
-                const float w = ws[(size_t) t * n_used_ + k];
+                const int e = ids_p[(size_t) t * n_used_ + k];
+                const float w = ws_p[(size_t) t * n_used_ + k];
                 if (e < 0 || e >= n_expert_ || w == 0.f) continue;
                 if (use_gpu && L.slot[(size_t) e]) continue;
                 if (any_stream && s_slot_[(size_t) e] >= 0) {

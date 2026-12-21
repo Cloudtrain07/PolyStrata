@@ -95,6 +95,13 @@ void gdp_recurrence(const float* q_norm, const float* k_norm, const float* v_con
                     int rows, int heads, int dim, int v_dim, int r, float eps, void* stream,
                     float* snap = nullptr, size_t snap_stride = 0, unsigned snaps = 0);
 
+/// Top-k routing of a prompt chunk's rows as Nemochonk::route() does it on the CPU: one warp a row, a pick is the
+/// largest sigmoid(logits) + bias (the smaller expert id on ties), its weight the sigmoid of that expert,
+/// normalized over the picks (at least min_sum) and scaled by w_scale when that is not 0.  n_expert is a multiple
+/// of 32 up to 512; bias may be null (all zeros).
+void moe_route(const float* logits, const float* bias, int32_t* ids, float* ws, int rows, int n_expert, int n_used,
+               float min_sum, float w_scale, int norm, void* stream);
+
 /// GDP output gate and norm: y = rms_norm_per_head(o * silu(gate), v_dim, eps) * ssm_norm.
 void gdp_gate_norm(const float* o, const float* gate, const float* ssm_norm, float* y, int rows, int heads,
                    int v_dim, float eps, void* stream);

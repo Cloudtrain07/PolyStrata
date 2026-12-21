@@ -665,6 +665,65 @@ __global__ void attend_split_combine_kernel(const float* __restrict__ pm, const 
     }
 }
 
+// Top-k routing of a prompt chunk's rows, as Nemochonk::route() does it on the CPU: one warp a row, each lane
+// holding n_expert / 32 logits.  probs = sigmoid(logits), a pick is the largest probs + bias (the smaller expert id
+// on ties, as the CPU's ascending scan with a strict compare gives), and a pick's weight is its unpicked prob,
+// normalized over the picks and scaled.
+__global__ void moe_route_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
+                                 int32_t* __restrict__ ids, float* __restrict__ ws, int rows, int n_expert,
+                                 int n_used, float min_sum, float w_scale, int norm) {
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int row = (int) blockIdx.x * (int) (blockDim.x >> 5) + warp;
+    if (row >= rows) return;
+    constexpr int kMaxPer = 16;   // n_expert <= 512
+    const int per = n_expert >> 5;
+    float p[kMaxPer], pick[kMaxPer];
+    const float* lr = logits + (size_t) row * n_expert;
+    for (int j = 0; j < per; ++j) {
+        const int e = lane + j * 32;
+        p[j] = 1.0f / (1.0f + expf(-lr[e]));
+        pick[j] = p[j] + (bias ? bias[e] : 0.0f);
+    }
+    float sum = 0.0f;
+    for (int k = 0; k < n_used; ++k) {
+        float best = -INFINITY;
+        int besti = -1;
+        for (int j = 0; j < per; ++j)
+            if (pick[j] > best) {
+                best = pick[j];
+                besti = lane + j * 32;
+            }
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, besti, o);
+            if (ov > best || (ov == best && oi < besti)) {
+                best = ov;
+                besti = oi;
+            }
+        }
+        float mine = 0.0f;
+        for (int j = 0; j < per; ++j)
+            if (lane + j * 32 == besti) mine = p[j];
+        const float pw = __shfl_sync(0xffffffffu, mine, besti & 31);
+        if (lane == (besti & 31))
+            for (int j = 0; j < per; ++j)
+                if (lane + j * 32 == besti) pick[j] = -INFINITY;
+        sum += pw;
+        if (lane == 0) {
+            ids[(size_t) row * n_used + k] = besti;
+            ws[(size_t) row * n_used + k] = pw;
+        }
+    }
+    if (lane == 0) {
+        const float denom = norm ? fmaxf(sum, min_sum) : 1.0f;
+        for (int k = 0; k < n_used; ++k) {
+            float w = ws[(size_t) row * n_used + k] / denom;
+            if (w_scale != 0.0f) w *= w_scale;
+            ws[(size_t) row * n_used + k] = w;
+        }
+    }
+}
+
 constexpr int kIdxTile = 32;
 
 // One warp computes the combined 4-head score of keys from a shared 32-key tile: 4 groups of 8 lanes hold the four
@@ -1529,6 +1588,16 @@ void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, co
                                                      v_scales);
     }
     check_launch("attend");
+}
+
+void moe_route(const float* logits, const float* bias, int32_t* ids, float* ws, int rows, int n_expert, int n_used,
+               float min_sum, float w_scale, int norm, void* stream) {
+    if (rows <= 0) return;
+    if (n_expert % 32 != 0 || n_expert > 512) throw std::runtime_error("nemochonk moe_route: n_expert must be 32..512");
+    const int warps = 8;
+    moe_route_kernel<<<(unsigned) ((rows + warps - 1) / warps), warps * kWarp, 0, (cudaStream_t) stream>>>(
+        logits, bias, ids, ws, rows, n_expert, n_used, min_sum, w_scale, norm);
+    check_launch("moe_route");
 }
 
 }  // namespace strata::poly::nemochonk

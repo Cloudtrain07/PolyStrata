@@ -83,7 +83,7 @@ private:
         Dev ffn_up, ffn_down;
 
         // MoE layer extras (router/shared/expert pointers live in Layer)
-        Dev latent_down, latent_up, routed_norm;
+        Dev latent_down, latent_up, routed_norm, probs_b_dev;
         std::vector<float> probs_b;    ///< ffn_gate_inp bias in score/logit space
     };
 
@@ -170,7 +170,10 @@ private:
            gqa_off_tok_off_ = 0, gqa_off_pos_idx_ = 0, gqa_off_pos_w_ = 0;
     size_t gqa_desc_chunk_bytes_ = 0, gqa_desc_bytes_ = 0, gqa_max_chunks_ = 0;
     float *h_prompt_in_ = nullptr, *h_prompt_out_ = nullptr;   // pinned prompt input/output staging
-    float* h_prompt_log_ = nullptr;   // pinned prompt router logits, queued before the mixer
+    int32_t *d_route_ids_ = nullptr, *h_route_ids_ = nullptr;   // prompt router picks, on the card and pinned
+    float *d_route_w_ = nullptr, *h_route_w_ = nullptr;
+    float* h_prompt_log_ = nullptr;   // pinned prompt router logits, when the picks are made on the CPU
+    bool route_gpu_ = false;         // STRATA_NEMO_ROUTE_GPU: the prompt chunk's top-k runs on the card
     std::vector<CpuExpert> prompt_ce_;
     std::vector<int> g_counts_, g_off_, g_cursor_, g_tok_count_, g_tok_cursor_, g_ch_exp_, g_ch_cnt_;
     std::vector<int32_t> g_all_exp_, g_all_tok_, g_grouped_tok_, g_all_w_;   // g_all_w_ bits of float
