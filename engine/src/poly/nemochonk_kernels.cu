@@ -386,8 +386,9 @@ __device__ __forceinline__ void attend_row_impl(const float* __restrict__ q, con
                                                 const uint16_t* __restrict__ ks8 = nullptr,
                                                 const int8_t* __restrict__ vc8 = nullptr,
                                                 const uint16_t* __restrict__ vs8 = nullptr) {
-    const int t = (int) blockIdx.x;
-    const int h = (int) blockIdx.y;
+    // Heads on x: the blocks running together are the heads of one row, reading the same K/V rows (L2).
+    const int t = (int) blockIdx.y;
+    const int h = (int) blockIdx.x;
     const int lane = (int) threadIdx.x;
     if (t >= rows || h >= n_head) return;
     const size_t dim = (size_t) head_dim;
@@ -495,8 +496,9 @@ __global__ void attend_kernel_generic(const float* __restrict__ q, const uint16_
                                       const uint16_t* __restrict__ ks8 = nullptr,
                                       const int8_t* __restrict__ vc8 = nullptr,
                                       const uint16_t* __restrict__ vs8 = nullptr) {
-    const int t = (int) blockIdx.x;
-    const int h = (int) blockIdx.y;
+    // Heads on x: the blocks running together are the heads of one row, reading the same K/V rows (L2).
+    const int t = (int) blockIdx.y;
+    const int h = (int) blockIdx.x;
     const int lane = (int) threadIdx.x;
     if (t >= rows || h >= n_head) return;
     const int per = head_dim / kWarp;
@@ -550,8 +552,9 @@ attend_split_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc
                     float* __restrict__ pacc, const int8_t* __restrict__ kc8 = nullptr,
                     const uint16_t* __restrict__ ks8 = nullptr, const int8_t* __restrict__ vc8 = nullptr,
                     const uint16_t* __restrict__ vs8 = nullptr) {
-    const int h = (int) blockIdx.y;
-    const int s = (int) blockIdx.x;
+    // Heads on x: the blocks running together are the heads of one split, reading the same K/V rows (L2).
+    const int h = (int) blockIdx.x;
+    const int s = (int) blockIdx.y;
     const int lane = (int) threadIdx.x;
     if (h >= n_head) return;
     const size_t dim = 256;
@@ -1486,7 +1489,7 @@ void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, co
         float* pm = partial;
         float* pl = pm + (size_t) n_head * splits;
         float* pacc = pl + (size_t) n_head * splits;
-        dim3 grid((unsigned) splits, (unsigned) n_head);
+        dim3 grid((unsigned) n_head, (unsigned) splits);
         attend_split_kernel<<<grid, kWarp, 0, s>>>(q, k_cache, v_cache, sel, n_keys, dense ? 1 : 0, at, n_head, scale,
                                                    splits, per, pm, pl, pacc, k_codes, k_scales, v_codes, v_scales);
         check_launch("attend split");
@@ -1494,7 +1497,7 @@ void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, co
         check_launch("attend combine");
         return;
     }
-    dim3 grid((unsigned) rows, (unsigned) n_head);
+    dim3 grid((unsigned) n_head, (unsigned) rows);
     if (head_dim == 256) {
         if (dense_rows >= rows)
             attend_kernel_dense<<<grid, kWarp, 0, s>>>(q, k_cache, v_cache, sel, sel_stride, top_k, at, rows, n_head,
@@ -1505,14 +1508,14 @@ void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, co
         else {
             // Mixed dense/sparse rows: dispatch each row subset separately.
             if (dense_rows > 0) {
-                dim3 gd((unsigned) dense_rows, (unsigned) n_head);
+                dim3 gd((unsigned) n_head, (unsigned) dense_rows);
                 attend_kernel_dense<<<gd, kWarp, 0, s>>>(q, k_cache, v_cache, sel, sel_stride, top_k, at, dense_rows,
                                                          n_head, head_dim, scale, out, k_codes, k_scales, v_codes,
                                                          v_scales);
             }
             const int sparse_rows = rows - dense_rows;
             if (sparse_rows > 0) {
-                dim3 gs((unsigned) sparse_rows, (unsigned) n_head);
+                dim3 gs((unsigned) n_head, (unsigned) sparse_rows);
                 attend_kernel_sparse<<<gs, kWarp, 0, s>>>(
                     q + (size_t) dense_rows * (size_t) n_head * (size_t) head_dim, k_cache, v_cache,
                     sel + (size_t) dense_rows * (size_t) sel_stride, sel_stride, top_k, at + dense_rows, sparse_rows,
