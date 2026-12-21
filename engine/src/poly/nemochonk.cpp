@@ -36,11 +36,14 @@ constexpr float kMinWeightSum = 6.103515625e-5f;
 // 0: off; 1: sync the stream at each phase boundary for clean device phase times; 2: host-side times only.
 struct NemoProfile {
     int mode = 0;
+    int every = 16;   ///< frames a printed line averages (STRATA_NEMO_PROFILE_EVERY; a long prompt is many frames)
     double acc[32] = {};
     int frames = 0;
     NemoProfile() {
         const char* v = std::getenv("STRATA_NEMO_PROFILE");
         if (v && *v) mode = std::atoi(v);
+        const char* e = std::getenv("STRATA_NEMO_PROFILE_EVERY");
+        if (e && *e) every = std::max(16, std::atoi(e));
     }
 };
 NemoProfile& nprof() {
@@ -64,7 +67,7 @@ void nemo_prof_frame(int n) {
     NemoProfile& p = nprof();
     if (p.mode == 0) return;
     ++p.frames;
-    if (p.frames < 16) return;
+    if (p.frames < p.every) return;
     std::fprintf(stderr, "nemo prof%s n=%d frames=%d:", p.mode == 1 ? "[sync]" : "[host]", n, p.frames);
     for (int i = 0; i < 28; ++i) {
         if (p.acc[i] > 0.0) std::fprintf(stderr, " %s=%.2f", kNemoProfNames[i], p.acc[i] / p.frames);
@@ -612,6 +615,7 @@ void Nemochonk::alloc_caches() {
         gqa_max_prompt_rows_ = max_rows;
         h_prompt_in_ = (float*) hmalloc(max_rows * (size_t) latent_ * sizeof(float), "nemochonk prompt input");
         h_prompt_out_ = (float*) hmalloc(max_rows * (size_t) latent_ * sizeof(float), "nemochonk prompt output");
+        h_prompt_log_ = (float*) hmalloc(max_rows * (size_t) n_expert_ * sizeof(float), "nemochonk prompt router");
     }
     if (!gqa_inited_) {
         gqa_inited_ = true;
@@ -881,24 +885,35 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
         nemochonk::hc3_pre_norm(r_, fp(B.hc_attn_read), fp(L.attn_norm), nullptr, nullptr, xn_, nullptr, xq_, n_embd_,
                                 n, rms_eps_, st_);
     mark(0);
-    if (B.ffn == Ffn::kMoe && n == 1) {
-        // The router logits and latent input depend only on the pre-mixer shortcut, so queue them before the mixer
-        // and let the CPU route and run the uncached experts while the card runs the mixer and shared expert.
+    if (B.ffn == Ffn::kMoe) {
+        // The router logits (and, for one row, the latent input) depend only on the pre-mixer shortcut, so queue
+        // them before the mixer and let the CPU route and run the uncached experts while the card runs the mixer
+        // and shared expert.  A prompt chunk reads its logits from pinned memory and waits on this event, not on
+        // the whole stream.
         Layer& Lm = layers_[(size_t) il];
-        bool routed_latent = false;
-        if (Lm.gate_inp.type == 0 && Lm.gate_inp.scale == 1.0f && B.latent_down.type == kTypeQ8_0 &&
-            B.latent_down.scale == 1.0f)
-            routed_latent = nemochonk::decode_router_latent(
-                Lm.gate_inp.p, B.latent_down.p, shortcut_, xq_short_, dec_rl_lat_, n_embd_, n_expert_, latent_, st_);
-        if (!routed_latent) {
-            lin(Lm.gate_inp, shortcut_, dec_rl_lat_, 1);
-            lin(B.latent_down, shortcut_, dec_rl_lat_ + n_expert_, 1, xq_short_);
+        if (n == 1) {
+            bool routed_latent = false;
+            if (Lm.gate_inp.type == 0 && Lm.gate_inp.scale == 1.0f && B.latent_down.type == kTypeQ8_0 &&
+                B.latent_down.scale == 1.0f)
+                routed_latent = nemochonk::decode_router_latent(
+                    Lm.gate_inp.p, B.latent_down.p, shortcut_, xq_short_, dec_rl_lat_, n_embd_, n_expert_, latent_,
+                    st_);
+            if (!routed_latent) {
+                lin(Lm.gate_inp, shortcut_, dec_rl_lat_, 1);
+                lin(B.latent_down, shortcut_, dec_rl_lat_ + n_expert_, 1, xq_short_);
+            }
+            ck(cudaMemcpyAsync(h_dec_log_, dec_rl_lat_, ((size_t) n_expert_ + (size_t) latent_) * sizeof(float),
+                               cudaMemcpyDeviceToHost, cs(st_)),
+               "router and latent");
+            ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "moe ready");
+            kernels::native_quantize_q8_1(dec_rl_lat_ + n_expert_, xq_lat_, latent_, 1, st_);
+        } else if (n >= 64) {
+            lin(Lm.gate_inp, shortcut_, rl_, n);
+            ck(cudaMemcpyAsync(h_prompt_log_, rl_, (size_t) n * (size_t) n_expert_ * sizeof(float),
+                               cudaMemcpyDeviceToHost, cs(st_)),
+               "router");
+            ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "router");
         }
-        ck(cudaMemcpyAsync(h_dec_log_, dec_rl_lat_, ((size_t) n_expert_ + (size_t) latent_) * sizeof(float),
-                           cudaMemcpyDeviceToHost, cs(st_)),
-           "router and latent");
-        ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "moe ready");
-        kernels::native_quantize_q8_1(dec_rl_lat_ + n_expert_, xq_lat_, latent_, 1, st_);
     }
     if (B.mixer == Mixer::kGdp) {
         gdp_layer(B, il, n);
@@ -1293,20 +1308,27 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         nemo_prof_add(14, nemo_now_ms() - sh0);
     }
 
-    // Router logits on the pre-mixer normed shortcut.
+    // Router logits on the pre-mixer normed shortcut: a prompt chunk's are queued by layer_head() before the
+    // mixer, and this waits on their copy's event rather than draining the stream.
     const double rt0 = pmode ? nemo_now_ms() : 0.0;
-    lin(L.gate_inp, shortcut_, rl_, n);
     const size_t ne = (size_t) n_expert_;
-    std::vector<float> hlog((size_t) n * ne);
-    ck(cudaMemcpyAsync(hlog.data(), rl_, hlog.size() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "router");
-    ck(cudaStreamSynchronize(cs(st_)), "router");
+    std::vector<float> hlog;
+    if (n >= 64) {
+        ck(cudaEventSynchronize((cudaEvent_t) moe_ev_), "router");
+    } else {
+        lin(L.gate_inp, shortcut_, rl_, n);
+        hlog.resize((size_t) n * ne);
+        ck(cudaMemcpyAsync(hlog.data(), rl_, hlog.size() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "router");
+        ck(cudaStreamSynchronize(cs(st_)), "router");
+    }
+    const float* const hlog_p = n >= 64 ? h_prompt_log_ : hlog.data();
     const double rh0 = pmode ? nemo_now_ms() : 0.0;
     std::vector<int32_t> ids((size_t) n * (size_t) n_used_);
     std::vector<float> ws((size_t) n * (size_t) n_used_);
     const auto route_one = [&](int t) {
         static thread_local std::vector<float> tmp;
         if (tmp.size() < 2 * ne) tmp.resize(2 * ne);
-        route(il, hlog.data() + (size_t) t * ne, tok_ ? tok_[(size_t) t] : -1, ids.data() + (size_t) t * n_used_,
+        route(il, hlog_p + (size_t) t * ne, tok_ ? tok_[(size_t) t] : -1, ids.data() + (size_t) t * n_used_,
               ws.data() + (size_t) t * n_used_, tmp.data());
     };
     if (workers_ && n >= 64)
