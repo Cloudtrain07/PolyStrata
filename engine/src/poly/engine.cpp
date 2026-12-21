@@ -15548,7 +15548,8 @@ void Engine::load(const Options& o) {
     // bounded pinned, cold LUT, an opt-in/cgroup uncached pool (whose cold misses bypass the OS file cache),
     // or uncached cold-expert staging (unless --lock-experts asked to lock outside experts)
     if (!all_cached() && mirror_of_.empty() && !bounded_pinned_ && !(pool_uncached_ && pool_) &&
-        !(stage_uncached_ && outside.empty()) && (!cold_lut_active() || !outside.empty())) {
+        !(stage_uncached_ && outside.empty()) && (!cold_lut_active() || !outside.empty()) &&
+        !skips_cold_mapper()) {
         // Until the mapper finishes it may fault pages back in after trim() drops them.
         const auto start_mapper = [this](auto work) {
             mapper_done_.store(false, std::memory_order_release);
@@ -21847,7 +21848,8 @@ bool Engine::moe_rows_ahead(int n) const {
 
 bool Engine::read_cross_layer_prefetch(int all) const {
     const bool suppress_prefetch = prefill_bias_active(all) && opt_.cache_bias_from_rank <= 0;
-    return opt_.prefill_prefetch && !host_pages_dropped_ && !stage_uncached_ && !suppress_prefetch;
+    return opt_.prefill_prefetch && !host_pages_dropped_ && !stage_uncached_ && !suppress_prefetch &&
+           !skips_engine_prefetch();
 }
 
 void Engine::sync_prefill_bias() {

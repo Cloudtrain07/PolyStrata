@@ -33969,6 +33969,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NEMO_HOST_CACHE_MB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/nemochonk.cpp",
+     "line": 346,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/nemochonk.cpp",
+     "line": 353,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/NEMOCHONK.md:98"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "MiB (or auto) of mapped cold-expert pages to lock in host RAM for NemoChonk (default off; PR #909 host tier; engine/src/poly/nemochonk.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NEMO_IDX4",
    "backends": [
     "cuda-hip"

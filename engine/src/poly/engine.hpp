@@ -1565,6 +1565,12 @@ protected:
     virtual void on_whole_window_graph_launch() { on_graph_launch(); }
     /// Optional hook called after load() finishes sizing expert caches, RAM expert budgets, cold LUTs and mirrors.
     virtual void on_loaded() {}
+    /// An architecture with its own host expert cache fills it at on_loaded(); the engine's background touch of the
+    /// mapped cold experts would only put the same bytes in the page cache twice.
+    virtual bool skips_cold_mapper() const { return false; }
+    /// An architecture that keeps the cold experts in its own RAM tier skips the engine's page-cache read-ahead
+    /// of the mapped expert weights: those pages are not the ones its forward pass reads.
+    virtual bool skips_engine_prefetch() const { return false; }
     /// Available physical host RAM in bytes (cgroup-aware on Linux; 0 if unavailable).
     size_t host_ram_available() const;
     /// Total physical host RAM in bytes (0 if unavailable).

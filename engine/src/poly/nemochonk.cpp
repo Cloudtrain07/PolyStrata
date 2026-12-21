@@ -22,6 +22,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace strata::poly {
 
@@ -231,6 +235,12 @@ void Nemochonk::load_geometry() {
     if (opt_.draft_model.size()) throw std::runtime_error("nemochonk: --draft-model is not supported yet");
     if (opt_.kv_resident > 0) throw std::runtime_error("nemochonk: --kv-resident is not supported yet");
     opt_.window = 1;   // no repeated-text MTP/snapshot path in this first implementation
+    if (host_cache_requested()) {
+        // The host tier serves the cold experts itself: keep the engine's mapped-file read-ahead and its
+        // swap copies from putting those same weights through the page cache (and the disk) again.
+        opt_.prefill_prefetch = false;
+        opt_.expert_swaps = 0;
+    }
 #endif
 }
 
@@ -324,6 +334,211 @@ void Nemochonk::load_layer(int il) {
 void Nemochonk::on_loaded() {
     // The whole layer has already run inside layer_head(); the base MoE dispatcher must not run a second time.
     for (Layer& L : layers_) L.moe = false;
+    init_host_cache();
+}
+
+// Host expert cache, adapted from PolyStrata PR #909's NC_HOST_CACHE_MIB host tier: when the GGUF is larger than
+// what the page cache can keep, the CPU experts and the prompt streaming ring would fault the model mapping from disk
+// on every batch.  Lock the coldest (least-used) experts' mapped pages in RAM with mlock, selected by the profile's
+// use counts, and prefetch the rest into the page cache.  Locked pages are pinned page cache: no second copy of the
+// weights is made and the mapping's pointers stay valid.
+bool Nemochonk::host_cache_requested() const {
+    const char* v = std::getenv("STRATA_NEMO_HOST_CACHE_MB");
+    if (!v || !*v) v = std::getenv("NC_HOST_CACHE_MIB");   // PR #909's name, as an alias
+    return v && *v && std::strcmp(v, "0") != 0;
+}
+
+void Nemochonk::init_host_cache() {
+    if (!host_cache_requested()) return;
+    const char* v = std::getenv("STRATA_NEMO_HOST_CACHE_MB");
+    if (!v || !*v) v = std::getenv("NC_HOST_CACHE_MIB");
+    const bool auto_mode = !v || !*v || std::strcmp(v, "auto") == 0 || std::atoll(v) < 0;
+    const uint64_t asked = auto_mode ? SIZE_MAX : (uint64_t) std::atoll(v) << 20;
+    const size_t ne = (size_t) n_expert_;
+    const size_t n_layers = layers_.size();
+    const double t0 = nemo_now_ms();
+    struct Cand {
+        int il, e;
+        int64_t score;
+        size_t bytes;
+    };
+    std::vector<Cand> cands;
+    size_t cold_bytes = 0;
+    for (size_t il = 0; il < n_layers; ++il) {
+        if (ffn_of_[il] != Ffn::kMoe) continue;
+        const Layer& L = layers_[il];
+        if (L.gu_bytes == 0 || L.d_bytes == 0 || L.u_bytes != 0) continue;
+        for (int e = 0; e < n_expert_; ++e) {
+            if (L.slot[(size_t) e]) continue;
+            const size_t key = il * ne + (size_t) e;
+            const int64_t pr = key < prior_.size() ? prior_[key] : 0;
+            const int64_t us = key < use_.size() ? use_[key] : 0;
+            cands.push_back({(int) il, e, pr + us, L.gu_bytes + L.d_bytes});
+            cold_bytes += L.gu_bytes + L.d_bytes;
+        }
+    }
+    if (cands.empty()) return;
+#if !defined(__linux__)
+    std::fprintf(stderr, "nemochonk: host expert cache: only implemented on Linux (mlock): off\n");
+    (void) asked; (void) auto_mode;
+    return;
+#else
+    size_t avail = 0;
+    if (const auto a = effective_host_avail_bytes()) avail = (size_t) *a;
+    else avail = host_ram_available();
+    const size_t total_ram = (size_t) host_ram_total();
+    const size_t base_used = total_ram > avail ? total_ram - avail : 0;
+    const size_t headroom = base_used + (size_t(8) << 30);
+    const size_t cap = avail > headroom ? avail - headroom : 0;
+    const size_t budget = auto_mode ? (size_t) std::min<uint64_t>(cold_bytes, cap)
+                                    : (size_t) std::min<uint64_t>(asked, cap);
+    if (budget == 0) {
+        std::fprintf(stderr, "nemochonk: host expert cache: not enough free host RAM (%.1f GiB available, %.1f GiB headroom): off\n",
+                     (double) avail / (1 << 30), (double) headroom / (1 << 30));
+        return;
+    }
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.il != b.il) return a.il < b.il;
+        return a.e < b.e;
+    });
+    struct Chosen {
+        int il, e;
+        size_t bytes;
+    };
+    std::vector<Chosen> chosen;
+    size_t total_bytes = 0;
+    for (const Cand& c : cands) {
+        if (total_bytes + c.bytes > budget) continue;
+        chosen.push_back({c.il, c.e, c.bytes});
+        total_bytes += c.bytes;
+    }
+    if (chosen.empty()) return;
+    std::sort(chosen.begin(), chosen.end(), [](const Chosen& a, const Chosen& b) {
+        if (a.il != b.il) return a.il < b.il;
+        return a.e < b.e;
+    });
+    const size_t pg = (size_t) sysconf(_SC_PAGESIZE);
+    const auto mlock_span = [&](const uint8_t* p, size_t n) -> bool {
+        if (!p || !n) return true;
+        const uintptr_t a = (uintptr_t) p & ~(uintptr_t) (pg - 1);
+        const uintptr_t b = ((uintptr_t) p + n + pg - 1) & ~(uintptr_t) (pg - 1);
+        return b <= a || ::mlock((void*) a, b - a) == 0;
+    };
+    size_t locked_bytes = 0, locked = 0;
+    bool lock_failed = false;
+    for (; locked < chosen.size(); ++locked) {
+        const Chosen& c = chosen[locked];
+        const Layer& L = layers_[(size_t) c.il];
+        const uint8_t* up = L.exp_gate + (size_t) c.e * L.gu_stride;
+        const uint8_t* down = L.exp_down + (size_t) c.e * L.d_bytes;
+        if (!(mlock_span(up, L.gu_bytes) && mlock_span(down, L.d_bytes))) {
+            lock_failed = true;
+            break;
+        }
+        locked_bytes += c.bytes;
+    }
+    if (!lock_failed) {
+        std::fprintf(stderr, "nemochonk: host expert cache: %.1f GiB of %zu cold experts locked in RAM (mlock)\n",
+                     (double) locked_bytes / (1 << 30), locked);
+    } else {
+        std::fprintf(stderr,
+                     "nemochonk: host expert cache: mlock stopped after %.1f GiB (%zu of %zu cold experts); rest stays "
+                     "in the page cache\n",
+                     (double) locked_bytes / (1 << 30), locked, chosen.size());
+    }
+    if (locked == 0) return;
+    host_cache_experts_ = locked;
+    host_cache_bytes_ = locked_bytes;
+    std::vector<uint8_t> locked_mask(n_layers * ne, 0);
+    for (size_t i = 0; i < locked; ++i) locked_mask[(size_t) chosen[i].il * ne + (size_t) chosen[i].e] = 1;
+    // Drop mapped pages the prompt does not read: the dense weights and the card's experts' source pages.
+    const auto drop_span = [&](const uint8_t* p, size_t n) {
+        if (!p || !n) return;
+        const uintptr_t a = (uintptr_t) p & ~(uintptr_t) (pg - 1);
+        const uintptr_t b = ((uintptr_t) p + n + pg - 1) & ~(uintptr_t) (pg - 1);
+        if (b > a) (void) ::madvise((void*) a, b - a, MADV_DONTNEED);
+    };
+    gg_->each([&](const TensorInfo& t) {
+        if (t.name == "token_embd.weight") return;
+        if (t.name.find("_exps") != std::string::npos) return;
+        drop_span(gg_->data(t), gg_->payload(t));
+    });
+    for (size_t il = 0; il < n_layers; ++il) {
+        if (ffn_of_[il] != Ffn::kMoe) continue;
+        const Layer& L = layers_[il];
+        for (int e = 0; e < n_expert_; ++e) {
+            if (!L.slot[(size_t) e]) continue;
+            drop_span(L.exp_gate + (size_t) e * L.gu_stride, L.gu_bytes);
+            drop_span(L.exp_down + (size_t) e * L.d_bytes, L.d_bytes);
+        }
+    }
+    // Fetch the cold experts that are not locked, and the token embedding table, into cache in file order.
+    struct SpanJob {
+        int file;
+        uint64_t off;
+        const uint8_t* src;
+        size_t len;
+    };
+    std::vector<SpanJob> pjobs;
+    size_t prefetch_bytes = 0, prefetch_experts = 0;
+    if (const TensorInfo* te = gg_->find("token_embd.weight")) {
+        const uint8_t* base = gg_->data(*te);
+        const auto [f, o] = gg_->place(base);
+        pjobs.push_back({f, o, base, gg_->payload(*te)});
+        prefetch_bytes += gg_->payload(*te);
+    }
+    const auto avail_now_opt = effective_host_avail_bytes();
+    const size_t avail_now = avail_now_opt ? (size_t) *avail_now_opt : host_ram_available();
+    const size_t prefetch_reserve = (size_t(2) << 30);
+    const size_t prefetch_budget = avail_now > prefetch_reserve ? avail_now - prefetch_reserve : 0;
+    for (const Cand& c : cands) {
+        if (locked_mask[(size_t) c.il * ne + (size_t) c.e]) continue;
+        if (prefetch_bytes + c.bytes > prefetch_budget) continue;
+        const Layer& L = layers_[(size_t) c.il];
+        const uint8_t* up = L.exp_gate + (size_t) c.e * L.gu_stride;
+        const uint8_t* down = L.exp_down + (size_t) c.e * L.d_bytes;
+        const auto [fu, ou] = gg_->place(up);
+        const auto [fd, od] = gg_->place(down);
+        pjobs.push_back({fu, ou, up, L.gu_bytes});
+        pjobs.push_back({fd, od, down, L.d_bytes});
+        prefetch_bytes += c.bytes;
+        ++prefetch_experts;
+    }
+    if (!pjobs.empty()) {
+        std::sort(pjobs.begin(), pjobs.end(), [](const SpanJob& a, const SpanJob& b) {
+            if (a.file != b.file) return a.file < b.file;
+            return a.off < b.off;
+        });
+        const int nw = std::max(1, std::min(threads() > 0 ? threads() : 1, 16));
+        const double p0 = nemo_now_ms();
+        on_threads(nw, [&](int t) {
+            std::vector<uint8_t> buf((size_t) 4 << 20);
+            volatile uint8_t seen = 0;
+            const size_t i0 = pjobs.size() * (size_t) t / (size_t) nw;
+            const size_t i1 = pjobs.size() * (size_t) (t + 1) / (size_t) nw;
+            for (size_t i = i0; i < i1; ++i) {
+                const SpanJob& j = pjobs[i];
+                for (size_t at = 0; at < j.len; at += buf.size()) {
+                    const size_t take = std::min(buf.size(), j.len - at);
+                    if (!(j.file >= 0 && read_file(buf.data(), j.src + at, take))) {
+                        const volatile uint8_t* p = j.src + at;
+                        for (size_t k = 0; k < take; k += 4096) seen = (uint8_t) (seen ^ p[k]);
+                    }
+                }
+                const volatile uint8_t* p = j.src;
+                for (size_t at = 0; at < j.len; at += 4096) seen = (uint8_t) (seen ^ p[at]);
+                if (j.len) seen = (uint8_t) (seen ^ p[j.len - 1]);
+            }
+            (void) seen;
+        });
+        std::fprintf(stderr,
+                     "nemochonk: host expert cache: prefetched %zu more cold experts and token_embd (%.1f GiB) in %.1f s\n",
+                     prefetch_experts, (double) prefetch_bytes / (1 << 30), (nemo_now_ms() - p0) / 1000.0);
+    }
+    std::fprintf(stderr, "nemochonk: host expert cache ready in %.1f s (%zu experts, %.1f GiB locked)\n",
+                 (nemo_now_ms() - t0) / 1000.0, host_cache_experts_, (double) host_cache_bytes_ / (1 << 30));
+#endif
 }
 
 int Nemochonk::widest() const {
@@ -1359,11 +1574,15 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         if (route_stats) {
             int cpu_uniq = 0;
             std::vector<int> seen((size_t) n_expert_, 0);
-            for (const auto& c : prompt_ce_) {
-                const int e = (int) ((c.gate - L.exp_gate) / L.gu_stride);
-                if (!seen[(size_t) e]) {
-                    seen[(size_t) e] = 1;
-                    ++cpu_uniq;
+            for (int t = 0; t < n; ++t) {
+                for (int k = 0; k < n_used_; ++k) {
+                    const int e = ids[(size_t) t * n_used_ + (size_t) k];
+                    if (e < 0 || e >= n_expert_ || L.slot[(size_t) e]) continue;
+                    if (any_stream && s_slot_[(size_t) e] >= 0) continue;
+                    if (!seen[(size_t) e]) {
+                        seen[(size_t) e] = 1;
+                        ++cpu_uniq;
+                    }
                 }
             }
             std::fprintf(stderr,

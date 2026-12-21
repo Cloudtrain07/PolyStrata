@@ -11,6 +11,7 @@
 #include "engine.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace strata::poly {
@@ -82,6 +83,16 @@ private:
     void moe_ffn(const Block& B, int il, int n);
     int latent_dim() const { return latent_; }
     bool gqa_layer_ok(const Layer& L) const;
+
+    // Host expert cache (adapted from PolyStrata PR #909's NC_HOST_CACHE_MIB host tier): when the GGUF does not fit
+    // in the page cache, the cold experts the CPU and the prompt streaming ring read are locked in RAM (mlock) so
+    // memory pressure cannot evict them; the remaining cold experts and the token embedding are prefetched into the
+    // page cache.  Selection is by the expert profile (prior_ + use_), largest use first, up to a RAM budget.
+    bool host_cache_requested() const;
+    bool skips_cold_mapper() const override { return host_cache_requested(); }
+    bool skips_engine_prefetch() const override { return host_cache_requested(); }
+    void init_host_cache();
+    size_t host_cache_bytes_ = 0, host_cache_experts_ = 0;
 
     Dev hc_head_read_;
     std::vector<Block> blocks_;
@@ -157,6 +168,8 @@ private:
     // computes the low-use experts; the card runs the streamed experts through the same grouped int8 GEMM.
     void* gqa_stage_ = nullptr;
     void* gqa_copy_st_ = nullptr;
+    void* gqa_copy_bounce_ = nullptr;   ///< two pinned slots for staging heap-source streamed experts
+    void* gqa_copy_ev_[2] = {nullptr, nullptr};
     size_t gqa_stage_slots_ = 0, gqa_slot_stride_ = 0;
     int stage_layer_ = -1, stage_epoch_ = 0;
     std::vector<int> stage_slot_exp_, stage_slot_epoch_;

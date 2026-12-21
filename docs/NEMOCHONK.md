@@ -71,6 +71,20 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   cached expert used less, so the VRAM share rises during an answer instead of staying at the profile's initial
   placement. The prompt path fuses squared-ReLU clamp with its int8 activation quantization, and the GDP recurrence
   computes two value columns a warp with the decay and beta gates computed once a warp.
+- Opt-in host expert cache (`STRATA_NEMO_HOST_CACHE_MB`, whose PR #909 name `NC_HOST_CACHE_MIB` is accepted as an
+  alias; `0` or unset off, `auto` or a MiB number on): when the GGUF is larger than the page cache can keep, the
+  engine selects the cold (outside-VRAM) experts with the highest profile use counts, locks their mapped pages in RAM
+  with `mlock` up to the budget, drops the mapped pages of dense and VRAM-resident weights, and prefetches the
+  remaining cold experts and `token_embd.weight` into the page cache. While it is on, the engine's background cold
+  mapper, page-cache read-ahead and expert swaps are disabled. `auto` leaves 8 GiB of host RAM free above the baseline
+  in use and caps the cache at the cold experts' bytes; a number is capped the same way. On Linux only (the lock is
+  `mlock`); it needs a memlock limit that allows the chosen size (the server container's `ulimit memlock=-1` does).
+  Measured on the RX 9070 XT 16 GB, Ryzen 9 9950X3D and 60 GiB RAM with the 53.4 GB `MXFP4_MOE` file: `auto` locked
+  33.0 GiB (10,586 experts) and prefetched 6.8 GiB (1,913 experts plus the token table) in 11.5 s. A 10,704-token
+  document prompt read in 11.06 s (**967.4 tokens/s** prefill) and a 11,952-token one in 11.08 s (**1,079.1 tokens/s**),
+  with 4 tokens generated in 59-69 ms; without the cache the same prompts varied from about 13 to 24 s, and could stall
+  to 40-60 s when memory pressure evicted the page cache. Experts outside the locked budget stay in the ordinary page
+  cache and can still be evicted if memory is tight.
 - `STRATA_POLY_CPU_X2=0`, `STRATA_CPU_PROFILE=1`, `STRATA_NEMO_DECODE_STATS=1` and `STRATA_NEMO_PROFILE=1` (or `2`
   for host timings only) are profiling/debug switches used while tuning this path.
 
