@@ -2154,7 +2154,7 @@ VramBudgetConfig Engine::vram_budget_config() const {
     //     the expert cache.
     WddmRuntimeMarginInput margin_in{};
     margin_in.wddm_small_gpu = wddm_small_gpu_;
-    margin_in.wddm_cliff_cap = wddm_cliff_cap_;
+    margin_in.wddm_cliff_cap = opt_.disable_wddm_cliff_cap ? 0 : wddm_cliff_cap_;
     margin_in.vram_physical = vram_physical_;
     margin_in.pool_claimed = pool_on_ && pool_claimed_;
     margin_in.ram_tight = ram_tight_;
@@ -2228,7 +2228,7 @@ VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool for
         snap.dxgi_valid = strata::platform::gpu_local_memory_budget(
             luid_, snap.dxgi_budget_bytes, snap.dxgi_usage_bytes, why);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-        if (snap.dxgi_valid && !vram_physical_ && wddm_cliff_cap_ > 0) {
+        if (snap.dxgi_valid && !vram_physical_ && !opt_.disable_wddm_cliff_cap && wddm_cliff_cap_ > 0) {
             snap.dxgi_budget_bytes = std::min<uint64_t>(snap.dxgi_budget_bytes, wddm_cliff_cap_);
         }
 #endif
@@ -2567,7 +2567,8 @@ size_t Engine::wddm_clamp_free_bytes(size_t free_b) const {
         uint64_t dxgi_b = 0, dxgi_u = 0;
         std::string why;
         if (strata::platform::gpu_local_memory_budget(luid_, dxgi_b, dxgi_u, why) && dxgi_b > 0) {
-            if (wddm_cliff_cap_ > 0) dxgi_b = std::min<uint64_t>(dxgi_b, wddm_cliff_cap_);
+            if (!opt_.disable_wddm_cliff_cap && wddm_cliff_cap_ > 0)
+                dxgi_b = std::min<uint64_t>(dxgi_b, wddm_cliff_cap_);
             const size_t dxgi_free =
                 dxgi_b > dxgi_u ? (size_t) std::min<uint64_t>(dxgi_b - dxgi_u, (uint64_t) SIZE_MAX) : 0;
             free_b = std::min(free_b, dxgi_free);
@@ -2613,7 +2614,7 @@ size_t Engine::vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece
             peak_dxgi_b = std::max(peak_dxgi_b, dxgi_b);
             const uint64_t raw_room = dxgi_b > dxgi_u ? dxgi_b - dxgi_u : 0;
             if (std::min<uint64_t>(cf, raw_room) < (uint64_t) n + (uint64_t) margin_bytes) break;
-            if (wddm_cliff_cap_ > 0) {
+            if (!opt_.disable_wddm_cliff_cap && wddm_cliff_cap_ > 0) {
                 const uint64_t cap_room = wddm_cliff_cap_ > dxgi_u ? wddm_cliff_cap_ - dxgi_u : 0;
                 if (cap_room < (uint64_t) n + (uint64_t) cliff_margin) break;
             }
@@ -2671,10 +2672,14 @@ size_t Engine::vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece
             if (!cliff_recovered && ok_n && bn + kCliffDropBytes > peak_dxgi_b && cfn >= target_cap_margin &&
                 un + (uint64_t) target_cap_margin <= bn) {
                 cliff_recovered = true;
-                wddm_cliff_cap_ = (wddm_cliff_cap_ == 0) ? un : std::min<uint64_t>(wddm_cliff_cap_, un);
+                if (!opt_.disable_wddm_cliff_cap) {
+                    wddm_cliff_cap_ = (wddm_cliff_cap_ == 0) ? un : std::min<uint64_t>(wddm_cliff_cap_, un);
+                }
             }
             const bool ok_raw = !ok_n || (un + (uint64_t) margin_bytes <= bn);
-            const bool ok_cap = !ok_n || wddm_cliff_cap_ == 0 || (un + (uint64_t) target_cap_margin <= wddm_cliff_cap_);
+            const bool ok_cap =
+                opt_.disable_wddm_cliff_cap || !ok_n || wddm_cliff_cap_ == 0 ||
+                (un + (uint64_t) target_cap_margin <= wddm_cliff_cap_);
             if (cliff_recovered && cfn >= target_cap_margin && ok_raw && ok_cap) {
                 break;
             }
@@ -7838,7 +7843,8 @@ void Engine::fill_expert_cache() {
         if ((!pool_on_ || !pool_claimed_) && arena_.mapped > before_arena)
             dxgi_reclaim_.note_alloc(arena_.mapped - before_arena);
         exp_ = (uint8_t*) arena_.base;
-        const bool wddm_capped = arena_zeroed && (wddm_cliff_cap_ > 0 || arena_.mapped < wanted_arena);
+        const bool wddm_capped =
+            arena_zeroed && ((!opt_.disable_wddm_cliff_cap && wddm_cliff_cap_ > 0) || arena_.mapped < wanted_arena);
         budget_ = (wddm_capped ? arena_.mapped : (free_b - reserve)) + other_rows();
         for (const Kv& k : kv_) budget_ += k.mapped;
         for (const Kv& k : kv_lazy_) budget_ += k.mapped;
@@ -9201,8 +9207,9 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
                     if (raw_ok0 &&
                         strata::platform::gpu_local_memory_budget(luid_, raw_b, raw_u, why) &&
                         raw_b >= raw_b0 + kRecoverJump) {
-                        wddm_cliff_cap_ =
-                            (wddm_cliff_cap_ == 0) ? raw_u : std::min<uint64_t>(wddm_cliff_cap_, raw_u);
+                        if (!opt_.disable_wddm_cliff_cap) {
+                            wddm_cliff_cap_ = (wddm_cliff_cap_ == 0) ? raw_u : std::min<uint64_t>(wddm_cliff_cap_, raw_u);
+                        }
                         raw_b0 = raw_b;
                     }
                     const VramBudgetSnapshot snap_now = query_vram_snapshot(0, /*force=*/true);
@@ -12077,6 +12084,12 @@ void Engine::load(const Options& o) {
     // on an NVIDIA card, every free figure that sizes VRAM is the card's own from NVML (sizing_free_bytes()): under
     // WDDM cudaMemGetInfo's free is capped by the same budget.  With the pool or without it (--kv-whole).
     vram_physical_ = opt_.vram_physical;
+#if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (opt_.disable_wddm_cliff_cap)
+        std::fprintf(stderr,
+                     "strata-poly: --disable-wddm-cliff-cap: learned WDDM cliff cap disabled; "
+                     "live DXGI/CUDA budget checks and allocation rollback remain enabled\n");
+#endif
     if (vram_physical_) {
 #if defined(_WIN32)
         uint64_t dxgi_b = 0, dxgi_u = 0;

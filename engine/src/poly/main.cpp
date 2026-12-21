@@ -6926,6 +6926,9 @@ void usage() {
                  "                         than the Windows DXGI budget, which keeps about 1 GB of an 8 GB card unused\n"
                  "                         (also STRATA_VRAM_PHYSICAL=1; --vram-pool-physical is the same); only for a\n"
                  "                         GPU that drives no display (default off)\n"
+                 "  --disable-wddm-cliff-cap opt-in (Windows CUDA): do not learn or apply the persistent WDDM VRAM cliff cap;\n"
+                 "                         live DXGI/CUDA budget checks and allocation rollback stay enabled; see\n"
+                 "                         docs/DETAILS.md: Disabling the learned WDDM cliff cap\n"
                  "  --layer-split S        the model's layers across the CUDA devices this process sees, in their\n"
                  "                         order: S is auto (by each card's free VRAM) or the first layer of each\n"
                  "                         later card, as 20 or 20,30 (default: the first card alone)\n"
@@ -7588,6 +7591,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--vram-pool") o.vram_pool = true;
         else if (a == "--vram-physical" || a == "--vram-pool-physical") o.vram_physical = true;
+        else if (a == "--disable-wddm-cliff-cap") o.disable_wddm_cliff_cap = true;
         else if (a == "--expert-profile") o.profile = val();
         else if (a == "--pinned-session") pinned = val();
         else if (a == "--pin-dir") pin_dir = val();
