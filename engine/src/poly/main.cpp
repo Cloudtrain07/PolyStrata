@@ -5538,6 +5538,7 @@ int serve(Session& ss) {
             return false;
         }
         kept.assign(which.size(), 1);
+        std::vector<uint8_t> slot_nonfinite(which.size(), 0);
         if (batch_df2) {
             batch_out_toks.resize(which.size());
             batch_next_tok.assign(which.size(), 0);
@@ -5548,9 +5549,10 @@ int serve(Session& ss) {
             std::exception_ptr pick_err;
             std::mutex pick_err_mu;
             engine.on_threads((int) which.size(), [&](int i) {
+                const size_t si = (size_t) i;
+                Slot& sl = slots[which[si]];
+                const size_t held0 = sl.held.size();
                 try {
-                    const size_t si = (size_t) i;
-                    Slot& sl = slots[which[si]];
                     Sampler& sp = samplers[which[si]];
                     auto& out_t = batch_out_toks[si];
                     out_t.clear();
@@ -5655,12 +5657,29 @@ int serve(Session& ss) {
                     batch_next_tok[si] = next_t;
                     batch_acc_kept[si] = acc_kept;
                     batch_acc_match[si] = acc_match;
+                } catch (const strata::poly::NonFiniteLogitsError& e) {
+                    sl.held.resize(held0);
+                    slot_nonfinite[si] = 1;
+                    batch_out_toks[si].clear();
+                    kept[si] = 1;
+                    if (use_trees) {
+                        strata::poly::PolyCommitPath p{};
+                        p.kept = 1;
+                        p.idx[0] = 0;
+                        batch_paths[si] = p;
+                    }
+                    batch_acc_kept[si] = 0;
+                    batch_acc_match[si] = 0;
+                    std::fprintf(stderr, "strata-poly: batch-df2: slot %zu: %s; ending slot (nonfinite)\n",
+                                 which[si], e.what());
                 } catch (...) {
+                    sl.held.resize(held0);
                     std::lock_guard<std::mutex> lk(pick_err_mu);
                     if (!pick_err) pick_err = std::current_exception();
                 }
             });
             if (pick_err) {
+                engine.abandon_pending();
                 flush_batch_decode_window(true);
                 try {
                     std::rethrow_exception(pick_err);
@@ -5676,6 +5695,10 @@ int serve(Session& ss) {
                 return false;
             }
             for (size_t i = 0; i < which.size(); ++i) {
+                if (slot_nonfinite[i]) {
+                    kept[i] = 1;
+                    continue;
+                }
                 Slot& sl = slots[which[i]];
                 sl.drafts_off += (int64_t) (win_counts[i] - 1);
                 sl.drafts_acc += (int64_t) batch_acc_kept[i];
@@ -5702,6 +5725,7 @@ int serve(Session& ss) {
                 bdec_slots_max = std::max(bdec_slots_max, (int) which.size());
                 bdec_rows += (int64_t) win_toks.size();
                 for (size_t i = 0; i < which.size(); ++i) {
+                    if (slot_nonfinite[i]) continue;
                     bdec_tokens += kept[i];
                     bdec_drafts_off += win_counts[i] - 1;
                     bdec_drafts_acc += batch_acc_match[i];
@@ -5724,7 +5748,6 @@ int serve(Session& ss) {
         // the CPU's threads take a slot each, where one thread took 1.1 ms of a 16-slot step.  A guess that is what
         // was picked has been through the model already, so the token after it is picked too, unless the answer ends
         // with the first; the token an answer ends with is shown and never fed, as without guesses.
-        std::vector<uint8_t> slot_nonfinite(which.size(), 0);
         std::exception_ptr pick_err;
         std::mutex pick_err_mu;
         engine.on_threads((int) which.size(), [&](int i) {
@@ -5897,6 +5920,7 @@ int serve(Session& ss) {
                     }
                 }
                 for (size_t i = 0; i < which.size(); ++i) {
+                    if (slot_nonfinite[i]) continue;
                     const int sent = win_counts[i] - 1;
                     if (sent > 0 && batch_max_d > 0) {
                         const int eval_cap = batch_ended_early[i] ? batch_acc_match[i] : sent;
