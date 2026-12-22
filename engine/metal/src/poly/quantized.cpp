@@ -10,6 +10,7 @@
 #include "repack.hpp"
 #include "moe_mpp.hpp"
 #include "moe_i8.hpp"
+#include "dense_a10.hpp"
 #include "mmq.hpp"
 #include <algorithm>
 #include <atomic>
@@ -836,13 +837,21 @@ bool mm_rows(int64_t cols) {
 const void* dq_to_half_cached(const void* w, int type, int64_t nr, int64_t nc, void* s) {
     if(!w || nr<=0 || nc<=0 || nr>INT32_MAX || nc>INT32_MAX) return nullptr;
     if(type==1) return w;
+    const auto pack_fmt=__builtin_expect(poly::metal_planar_pack_registry_active(),0)
+                            ? poly::metal_planar_pack_query(w)
+                            : poly::PlanarPackFormat::None;
+    if(type==14 && pack_fmt==poly::PlanarPackFormat::Q6_K_N8) {
+        poly::metal_planar_q6_n8_abort_unsupported("dq_to_half_cached", w);
+    }
     if(!mm_rows(nc) || (nc%16)!=0) return nullptr;
     if(uint64_t(nr) > uint64_t(kDqMax/2) / uint64_t(nc)) return nullptr;
     const size_t half_bytes=size_t(nr)*size_t(nc)*2;
-    const bool is_planar_q8=__builtin_expect(
-        type==8 && poly::metal_planar_q8_registry_active() && poly::metal_planar_q8_is_registered(w),0);
-    const char* qname=is_planar_q8?nullptr:quant_name(type);
-    if(!is_planar_q8 && (!qname || (nc%block_values(type))!=0)) return nullptr;
+    const bool is_planar_q8=(type==8 && pack_fmt==poly::PlanarPackFormat::Q8_0_Legacy);
+    const bool is_planar_q8_k8=(type==8 && pack_fmt==poly::PlanarPackFormat::Q8_0_K8);
+    if(is_planar_q8_k8 && (nc<256 || (nc%256)!=0)) return nullptr;
+    const bool is_any_planar_q8=(is_planar_q8 || is_planar_q8_k8);
+    const char* qname=is_any_planar_q8?nullptr:quant_name(type);
+    if(!is_any_planar_q8 && (!qname || (nc%block_values(type))!=0)) return nullptr;
 
     void* cur_dq=nullptr;
     bool dq_hit=false;
@@ -855,7 +864,9 @@ const void* dq_to_half_cached(const void* w, int type, int64_t nr, int64_t nc, v
     if(!cur_dq) return nullptr;
     if(!dq_hit) {
         try {
-            if(is_planar_q8) {
+            if(is_planar_q8_k8) {
+                poly::planar_q8_k8_dq_to_f16(w,cur_dq,nr,nc,s);
+            } else if(is_planar_q8) {
                 poly::planar_q8_dq_to_f16(w,cur_dq,nr,nc,s);
             } else {
                 MArgs m;m.p[0]=w;m.p[1]=cur_dq;m.row_bytes=quant::row_bytes(type,nc);m.ni=int(nc);m.no=int(nr);
@@ -1573,8 +1584,9 @@ bool launch_dense_gu_glu_q8(int ggml_type, const void* w_gate, const void* w_up,
                             int rows, int ni, int n_ff, bool gelu, void* s) {
     if (!dense_gu_swiglu_q8_supported(ggml_type, ni, n_ff, rows)) return false;
     if (!w_gate || !w_up || !x_q8_1 || !q8_out) return false;
-    if (ggml_type == 8 && poly::metal_planar_q8_registry_active() &&
-        (poly::metal_planar_q8_is_registered(w_gate) || poly::metal_planar_q8_is_registered(w_up)))
+    if (poly::metal_planar_pack_registry_active() &&
+        (poly::metal_planar_pack_query(w_gate) != poly::PlanarPackFormat::None ||
+         poly::metal_planar_pack_query(w_up) != poly::PlanarPackFormat::None))
         return false;
     static const auto source = quant_source();
     const size_t w_b = quant::row_bytes(ggml_type, ni) * size_t(n_ff);
@@ -1676,6 +1688,12 @@ void native_mmvq(int type,const void* w,const void* x,float* y,int ni,int no,int
         }
         return;
     }
+    if(__builtin_expect(type==8 && poly::metal_planar_pack_registry_active() &&
+                        poly::metal_planar_pack_query(w)==poly::PlanarPackFormat::Q8_0_K8,0)) {
+        poly::planar_q8_k8_mmvq(w,x,y,ni,no,rows,s);
+        return;
+    }
+    poly::metal_planar_q6_n8_guard("native_mmvq",type,w);
     QArgs a;a.p[0]=w;a.p[1]=x;a.p[2]=y;a.ni=ni;a.no=no;a.rows=rows;a.xstride=native_q8_1_bytes(ni);a.ystride=no;
     if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
         const uint64_t b=uint64_t(quant::row_bytes(type,ni))*no+native_q8_1_bytes(ni,rows)+4ULL*uint64_t(no)*rows;
@@ -1702,7 +1720,11 @@ void native_mmvq(int type,const void* w,const void* x,float* y,int ni,int no,int
 bool native_mmvq_slots(int t,const MmvqSlots& a,int count,int ni,int no,void* s) {
     if(!native_mmvq_supported(t) || count<0 || count>8) return false;
     if(!count) return true;
-    for(int i=0;i<count;++i) poly::metal_planar_q8_guard("native_mmvq_slots",t,a.w[i]);
+    for(int i=0;i<count;++i) {
+        poly::metal_planar_q8_guard("native_mmvq_slots",t,a.w[i]);
+        poly::metal_planar_q8_k8_guard("native_mmvq_slots",t,a.w[i]);
+        poly::metal_planar_q6_n8_guard("native_mmvq_slots",t,a.w[i]);
+    }
     if(!gpu::metal::optimize()) {
         for(int i=0;i<count;++i) native_mmvq(t,a.w[i],a.x[i],a.y[i],ni,no,1,s);
         return true;
@@ -1731,6 +1753,7 @@ bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s) {
 bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s,int picks_per_seq) {
     if(!native_mmvq_supported(t)) return false;
     if(!count) return true;
+    poly::metal_planar_q6_n8_guard_table("native_mmvq_ids",t,a.table,a.offset,count,a.ids);
     native_mmvq_weight_bytes(t,ni,no);
     QArgs q;q.p[0]=a.table;q.p[1]=a.x;q.p[2]=a.y;q.p[3]=a.ids;q.ni=ni;q.no=no;q.rows=count;
     q.xstride=a.x_stride;q.ystride=a.y_stride;q.offset=a.offset;q.every=a.x_every;q.kind=1;
@@ -1856,6 +1879,22 @@ void native_mmvq_many(int t,const NativeMmvqMany& m,int ni,void* s) {
             return;
         }
     }
+    if(__builtin_expect(t==8 && poly::metal_planar_pack_registry_active(),0)) {
+        int n_k8=0;
+        for(int j=0;j<m.count;++j)
+            if(poly::metal_planar_pack_query(m.w[j])==poly::PlanarPackFormat::Q8_0_K8) ++n_k8;
+        if(n_k8==m.count) {
+            poly::planar_q8_k8_mmvq_many(m,ni,1,s);
+            return;
+        }
+        if(n_k8>0) {
+            for(int j=0;j<m.count;++j) native_mmvq(t,m.w[j],m.x_q8_1[j],m.y[j],ni,m.n_out[j],1,s);
+            return;
+        }
+    }
+    if(__builtin_expect(t==14 && poly::metal_planar_pack_registry_active(),0)) {
+        for(int j=0;j<m.count;++j) poly::metal_planar_q6_n8_guard("native_mmvq_many",t,m.w[j]);
+    }
     QArgs q;q.ni=ni;q.rows=1;q.count=m.count;q.kind=9;
     uint64_t packed[4]={};   // n_out[j], 32 bits each, in the four 64-bit fields kind 9 does not otherwise read
     uint32_t total=0;
@@ -1929,6 +1968,22 @@ void native_mmvq_many_rows(int t,const NativeMmvqMany& m,int ni,int rows,void* s
             for(int j=0;j<m.count;++j) native_mmvq(t,m.w[j],m.x_q8_1[j],m.y[j],ni,m.n_out[j],rows,s);
             return;
         }
+    }
+    if(__builtin_expect(t==8 && poly::metal_planar_pack_registry_active(),0)) {
+        int n_k8=0;
+        for(int j=0;j<m.count;++j)
+            if(poly::metal_planar_pack_query(m.w[j])==poly::PlanarPackFormat::Q8_0_K8) ++n_k8;
+        if(n_k8==m.count) {
+            poly::planar_q8_k8_mmvq_many(m,ni,rows,s);
+            return;
+        }
+        if(n_k8>0) {
+            for(int j=0;j<m.count;++j) native_mmvq(t,m.w[j],m.x_q8_1[j],m.y[j],ni,m.n_out[j],rows,s);
+            return;
+        }
+    }
+    if(__builtin_expect(t==14 && poly::metal_planar_pack_registry_active(),0)) {
+        for(int j=0;j<m.count;++j) poly::metal_planar_q6_n8_guard("native_mmvq_many_rows",t,m.w[j]);
     }
     QArgs q;q.ni=ni;q.rows=rows;q.count=m.count;q.kind=9;
     uint64_t packed[4]={};
@@ -2260,6 +2315,7 @@ Mmq::Mmq() {
         if(backend == MmBackend::Metal4Mpp) {
             warm_moe_i8_pipelines();
             warm_moe_mpp_pipelines();
+            poly::warm_dense_a10_pipelines();
             if(gemm64_enabled() && coop_k4()) {
                 const auto& mmsrc=mm_source();
                 for(const char* k:{"poly_gemm_half_half_64_32_4","poly_gemm_half_half_64_64_4","poly_gemm_half_half_128_64_4"})
@@ -2425,15 +2481,16 @@ void mm_mul_launch(const void* w,const int64_t* at,int type,int64_t nr,int64_t n
              {m.p,7,true,(w==nullptr && at!=nullptr)?static_cast<const void*>(at):nullptr,modes,sizes,true});
 }
 bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t nr, int64_t nc,
-                      const void* x, int64_t total, float* y, void* s) {
+                      const void* x, int64_t total, float* y, void* s, bool is_q8_k8 = false) {
     if (g_suppress_dense_i8) return false;
     if (cfg.mode == DenseI8Mode::Off || total < kDqRows || nr <= 0 || nc <= 0) return false;
     if (nr < int64_t(cfg.min_n) || nc < int64_t(cfg.min_k)) return false;
     if (cfg.max_k > 0 && nc > int64_t(cfg.max_k)) return false;
+    if (is_q8_k8 && (type != 8 || (nc % 256) != 0 || (reinterpret_cast<uintptr_t>(w) & 15ULL) != 0ULL)) return false;
     const bool is_k256 = (cfg.mode == DenseI8Mode::K256);
     if (!is_k256 && nc > 131072) return false;  // 133144 * 127 * 127 > INT32_MAX
     if (is_k256 ? (nc % 256) != 0 : (nc % 64) != 0) return false;
-    const char* qname = quant_name(type);
+    const char* qname = is_q8_k8 ? "q8_0_k8" : quant_name(type);
     if (!qname) return false;
 
     const size_t n_scales = is_k256 ? size_t(nc / 256) : size_t(1);
@@ -2665,6 +2722,63 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
         }
         return;
     }
+    if(__builtin_expect(type==8 && poly::metal_planar_pack_registry_active() &&
+                        poly::metal_planar_pack_query(w)==poly::PlanarPackFormat::Q8_0_K8,0)) {
+        if(bounds || ids || from || ld!=nr || n!=1) {
+            poly::metal_planar_q8_k8_abort_unsupported("Mmq::mul(batched/indexed/strided)",w);
+        }
+        if(mm_rows(nc)) {
+            if(const DenseI8Config i8_cfg=dense_i8_active_config();
+               i8_cfg.mode!=DenseI8Mode::Off &&
+               try_dense_i8_mul(i8_cfg,w,type,nr,nc,x,total,y,s,/*is_q8_k8=*/true)) {
+                return;
+            }
+            if(half_bytes>kDqMax) poly::metal_planar_q8_k8_abort_unsupported("Mmq::mul(half_bytes>kDqMax)",w);
+            void* cur_dq=nullptr;
+            bool dq_hit=false;
+            const LayerDqCache::Key key{w,type,nr,nc,0};
+            if(__builtin_expect(layer_dq_cache().is_active_for(s),0) && !gpu::stream_capturing(static_cast<gpu::Stream>(s))) {
+                cur_dq=layer_dq_cache().lookup_or_alloc(s,key,half_bytes,dq_hit);
+            }
+            const bool in_layer_cache=cur_dq!=nullptr;
+            if(!cur_dq) cur_dq=dq_store_ensure(half_bytes);
+            if(!cur_dq) poly::metal_planar_q8_k8_abort_unsupported("Mmq::mul(dq_store OOM)",w);
+            if(!dq_hit) {
+                try {
+                    poly::planar_q8_k8_dq_to_f16(w,cur_dq,nr,nc,s);
+                } catch (...) {
+                    if(in_layer_cache) layer_dq_cache().rollback_alloc(s,key,cur_dq);
+                    throw;
+                }
+            }
+            mm_gemm(x,cur_dq,y,int(total),int(nr),int(nc),false,s);
+            return;
+        }
+        poly::planar_q8_k8_mmvq(w,x,y,int(nc),int(nr),int(total),s);
+        return;
+    }
+    if(__builtin_expect(type==14 && poly::metal_planar_pack_registry_active(),0)) {
+        int64_t n_in_reg=0, n_out_reg=0;
+        if(poly::metal_planar_pack_query_entry(w,&n_in_reg,&n_out_reg)==poly::PlanarPackFormat::Q6_K_N8) {
+            if(bounds || ids || from || ld!=nr || n!=1) {
+                poly::metal_planar_q6_n8_abort_unsupported("Mmq::mul(batched/indexed/strided)",w);
+            }
+            if((nr&7)!=0 || (n_out_reg&7)!=0) {
+                poly::metal_planar_q6_n8_abort_unsupported("Mmq::mul(unaligned row slice)",w);
+            }
+            if(!mm_rows(nc)) {
+                poly::metal_planar_q6_n8_abort_unsupported("Mmq::mul(non-FP16 input)",w);
+            }
+            const bool fm=poly::metal_fast_math_enabled();
+            for(int64_t at=0; at<total; at+=32) {
+                const int chunk=int(std::min<int64_t>(32,total-at));
+                poly::planar_q6_n8_gemm_f16(
+                    w,static_cast<const uint16_t*>(x)+size_t(at)*size_t(nc),
+                    y+size_t(at)*size_t(nr),int(nc),int(nr),chunk,s,fm);
+            }
+            return;
+        }
+    }
     if(const DenseI8Config i8_cfg=dense_i8_active_config();
        i8_cfg.mode!=DenseI8Mode::Off && mm_rows(nc) && !bounds && !ids && !from && n==1 && ld==nr &&
        try_dense_i8_mul(i8_cfg,w,type,nr,nc,x,total,y,s)) {
@@ -2698,7 +2812,11 @@ void Mmq::mul_at(const void* w,const int64_t* at,int type,int64_t nr,int64_t nc,
                  const int32_t* bounds,const int32_t* ids,int64_t total,int64_t max_rows,float* y,int64_t ld,void* s,
                  const int32_t* from) {
     if(n<=0 || total<=0 || max_rows<=0) return;
-    if(w) poly::metal_planar_q8_guard("Mmq::mul_at",type,w);
+    if(w) {
+        poly::metal_planar_q8_guard("Mmq::mul_at",type,w);
+        poly::metal_planar_q8_k8_guard("Mmq::mul_at",type,w);
+        poly::metal_planar_q6_n8_guard("Mmq::mul_at",type,w);
+    }
     const bool m3=(mm_backend()==MmBackend::Metal3Simdgroup);
     if(!fits(type,nr,nc) || !mm_rows(nc) || !bounds || !at)
         throw std::invalid_argument("Metal MMQ mul_at shape");
@@ -2746,6 +2864,8 @@ void mmvq_rows_indexed(int ggml_type, const void* weights, const int32_t* row_id
     if (!type_name || !weights || !row_ids || !x_q8_1 || !y || n_out <= 0 || rows <= 0 || rows > 8 || n_in <= 0)
         throw std::invalid_argument("mmvq_rows_indexed: unsupported type or shape");
     metal_planar_q8_guard("mmvq_rows_indexed", ggml_type, weights);
+    metal_planar_q8_k8_guard("mmvq_rows_indexed", ggml_type, weights);
+    metal_planar_q6_n8_guard("mmvq_rows_indexed", ggml_type, weights);
     const size_t w_b = kernels::native_mmvq_weight_bytes(ggml_type, n_in, n_out);
     const size_t x_row_b = kernels::native_q8_1_bytes(n_in);
     metal_detail::QArgs a;

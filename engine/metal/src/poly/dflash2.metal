@@ -1736,6 +1736,7 @@ kernel void df2_topk_part(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgr
     threadgroup int wi[8], wt[8];
 
     const int n = a.n[0];
+    const int stride = (a.n[1] > 0) ? a.n[1] : n;
     const int row = int(tg.x), blk = int(tg.y);
     const uint lane = tid & 31u, warp = tid >> 5u;
     const int cs = (n + kTopBlocks - 1) / kTopBlocks;
@@ -1748,7 +1749,7 @@ kernel void df2_topk_part(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgr
         li[j] = 0x7fffffff;
     }
 
-    device const float* lrow = static_cast<device const float*>(a.p[0]) + ulong(row) * ulong(n);
+    device const float* lrow = static_cast<device const float*>(a.p[0]) + ulong(row) * ulong(stride);
     for (int i = c0 + int(tid); i < c1; i += 256) {
         float v = lrow[i];
         int id = i;

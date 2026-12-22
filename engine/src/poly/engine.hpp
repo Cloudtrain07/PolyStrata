@@ -391,6 +391,7 @@ struct Layer {
     bool mxfp8_slots = false;          ///< opt-in STRATA_POLY_MXFP8_EXPERTS=1: cached Q8_0 slots hold MXFP8 on sm_120a
     size_t mxfp8_gu_bytes = 0;         ///< MXFP8 byte size of one expert's gate (or up) matrix
     size_t mxfp8_d_bytes = 0;          ///< MXFP8 byte size of one expert's down matrix
+    bool planar_q6_n8 = false;         ///< opt-in STRATA_METAL_PLANAR_Q6K: cached Q6_K down slots hold TileQ6K_N8
 };
 
 /// A routed expert is run from the VRAM cache or on the CPU when tokens come a few at a time, as an answer's do
@@ -417,7 +418,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 40;
+constexpr uint32_t kPolyEngineAbiRev = 41;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1183,6 +1184,16 @@ protected:
     }
     /// The floats of every recurrent layer's state together.  They are state_'s first.
     virtual size_t recurrent_floats() const = 0;
+    /// Called once in Engine::alloc() after final geometry is known and before recurrent_device_floats() is read.
+    virtual void init_state_layout() {}
+    /// Device-resident float-unit count of recurrent state (equals recurrent_floats() unless compact BF16 GDN state is active).
+    virtual size_t recurrent_device_floats() const { return recurrent_floats(); }
+    /// Whether GDN S.s matrices are stored in BF16 inside state_ while checkpoints stay logical FP32.
+    virtual bool compact_gdn_state_bf16() const { return false; }
+    /// Converts compact BF16 GDN S.s regions inside a logical-sized raw checkpoint buffer to FP32 in-place.
+    virtual void unpack_saved_state(uint8_t* raw_dst) const { (void) raw_dst; }
+    /// Packs logical FP32 checkpoint buffer `raw_src` into compact device layout `dev_dst` (must support raw_src == dev_dst).
+    virtual void pack_load_state(const uint8_t* raw_src, uint8_t* dev_dst) const { (void) raw_src; (void) dev_dst; }
     /// Whether the recurrent layers leave their state after any tokens of a call, and not only after its first
     /// ones.  A window then takes more tokens than it has places for their states (snap_tokens()).
     virtual bool snaps_spread() const { return false; }
@@ -1469,6 +1480,11 @@ protected:
     bool planar_q8_ok_ = false;
     int planar_repack_tensors_ = 0;
     size_t planar_repack_bytes_ = 0;
+    bool output_planar_q6_n8_ = false;
+    int saved_expert_swaps_ = -1;
+    virtual bool head_slices_aligned_8() const { return true; }
+    void maybe_repack_planar_q6k(bool allow_head = true);
+    virtual void maybe_repack_planar_q8_k8() {}
     /// Opt-in per architecture: returns true if a dense Q8_0 tensor `name` may be repacked to Planar Q8_0 at load.
     virtual bool allow_planar_q8_tensor(const std::string& name) const {
         (void) name;
@@ -1743,7 +1759,7 @@ protected:
     void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq,
-                  bool xq_is_half = false);
+                  bool xq_is_half = false, const void* xh_in = nullptr);
     void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);
     /// Fused residual add (optional) + RMS norm + projection input quantization (FP16 into mqx_ on Metal prefill,
     /// else Q8_1 into xq_q8). Returns the populated input buffer (or nullptr) and sets xq_is_half accordingly.
@@ -1776,6 +1792,10 @@ protected:
         held_x_ = nullptr;
         held_xq_ = nullptr;
 #if defined(STRATA_GPU_METAL)
+        a10_held_x_ = nullptr;
+        a10_held_xh_ = nullptr;
+        a10_held_cols_ = 0;
+        a10_held_n_ = 0;
         if (held_x_epoch_) invalidate_held_x_epoch();
 #endif
     }
@@ -1786,6 +1806,9 @@ protected:
         held_x_ = x, held_xq_ = xh ? xh : mqx_, held_cols_ = cols, held_n_ = n, held_type_ = type;
     }
     const void* prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows = true);
+#if defined(STRATA_GPU_METAL)
+    const void* prepare_a10_half_x(const float* x, int ni, int n);
+#endif
     /// The layer's ExpertScales for rows of the experts ids[r] (on the card), or none.
     ExpertScales expert_scales(const Layer& L, const int32_t* ids = nullptr) const;
     void fill_expert_cache();
@@ -2569,6 +2592,7 @@ protected:
     int buf_rows_ = 1;           ///< the tokens the scratch's layout is for: rows_, or fewer (use_scratch())
     float* state_ = nullptr;     ///< every recurrent layer's state; with a draft block, hn_'s first row
     size_t state_n_ = 0, rec_n_ = 0;   ///< all of it, and the recurrent layers' part
+    size_t state_dev_n_ = 0, rec_dev_n_ = 0;   ///< compact device float-unit counts (alloc, copy, reset, snap_)
     // The draft block reads the model's output for the token before each of its tokens.  Row 0 is the output of
     // the last token of the sequence, and the outputs of the tokens of the call under way follow it.
     float* hn_ = nullptr;
@@ -2709,6 +2733,10 @@ protected:
     int held_n_ = 0, held_type_ = -1;
 #if defined(STRATA_GPU_METAL)
     uint64_t held_x_epoch_ = 0;  ///< Unique while mqx_ holds the same activation across dense INT8 projections.
+    const float* a10_held_x_ = nullptr;
+    const void* a10_held_xh_ = nullptr;
+    int64_t a10_held_cols_ = 0;
+    int a10_held_n_ = 0;
 #endif
     size_t mqx_bytes_ = 0;
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
