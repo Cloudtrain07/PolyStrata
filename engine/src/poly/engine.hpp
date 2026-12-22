@@ -1799,6 +1799,12 @@ protected:
         if (held_x_epoch_) invalidate_held_x_epoch();
 #endif
     }
+    /// Invalidate both SameX cached quantized input (`held_xq_`) and piggybacked HIP F16 `xn_` cache
+    /// (`hip_xn_f16_rows_`) before overwriting `mqx_`.
+    void invalidate_mqx() noexcept {
+        drop_held_x();
+        hip_xn_f16_rows_ = 0;
+    }
     /// In a SameX scope: held_xq_ (default mqx_) holds x's n rows of cols as Mmq::quantize() writes them for a product of type.
     void hold_x(const float* x, int64_t cols, int n, int type, const void* xh = nullptr) {
         if (same_x_ == 0) return;

@@ -14638,7 +14638,7 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         (size_t) n * (size_t) w1.n_in * sizeof(uint16_t) <= mqx_bytes_) {
         const bool reuse = (!recording_ && x == xn_ && hip_xn_f16_rows_ == n && w1.n_in == n_embd_);
         if (!reuse) {
-            hip_xn_f16_rows_ = 0;
+            invalidate_mqx();
             hip_f32_to_f16_rows(x, mqx_, n, w1.n_in, w1.n_in, st_);
             if (!recording_ && x == xn_ && w1.n_in == n_embd_) hip_xn_f16_rows_ = n;
         }
@@ -14655,7 +14655,7 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
     if (mmq_ && n >= kStageRows && !prompt_lent_ && !work_lent_ && w1.n_in == w2.n_in &&
         Mmq::int8((int) w1.type, w1.n_in) && Mmq::int8((int) w2.type, w2.n_in) &&
         !(half_sum_guard_ && (Mmq::half_sums((int) w1.type) || Mmq::half_sums((int) w2.type)))) {
-        hip_xn_f16_rows_ = 0;
+        invalidate_mqx();
         Mmq::quantize(x, nullptr, mqx_, (int) w1.type, w1.n_in, w1.n_in, n, st_);
         mmq_->mul(w1.p, (int) w1.type, w1.n_out, w1.n_in, 0, 1, mqx_, nullptr, nullptr, n, n, y1, w1.n_out, st_);
         if (w1.scale != 1.0f) axpy(y1, w1.scale, y1, n * w1.n_out, false, st_);
@@ -14929,10 +14929,11 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
                     // Reuse piggybacked xn_ F16 directly!
                 } else if (!recording_ && hip_xn_f16_rows_ == n &&
                            (size_t) n * (size_t) (n_embd_ + w.n_in) * sizeof(uint16_t) <= mqx_bytes_) {
+                    drop_held_x();
                     x_buf = static_cast<uint16_t*>(mqx_) + (size_t) n * (size_t) n_embd_;
                     hip_f32_to_f16_rows(x, x_buf, n, w.n_in, w.n_in, st_);
                 } else {
-                    hip_xn_f16_rows_ = 0;
+                    invalidate_mqx();
                     hip_f32_to_f16_rows(x, mqx_, n, w.n_in, w.n_in, st_);
                     if (!recording_ && x == xn_ && w.n_in == n_embd_) hip_xn_f16_rows_ = n;
                 }
@@ -14986,10 +14987,11 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
                 // Reuse piggybacked xn_ F16 directly!
             } else if (!recording_ && hip_xn_f16_rows_ == n &&
                        (size_t) n * (size_t) (n_embd_ + w.n_in) * sizeof(uint16_t) <= mqx_bytes_) {
+                drop_held_x();
                 x_buf = static_cast<uint16_t*>(mqx_) + (size_t) n * (size_t) n_embd_;
                 hip_f32_to_f16_rows(x, x_buf, n, w.n_in, w.n_in, st_);
             } else {
-                hip_xn_f16_rows_ = 0;
+                invalidate_mqx();
                 hip_f32_to_f16_rows(x, mqx_, n, w.n_in, w.n_in, st_);
                 if (!recording_ && x == xn_ && w.n_in == n_embd_) hip_xn_f16_rows_ = n;
             }
@@ -15016,8 +15018,7 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
 #endif
         const void* x_in = held ? held_xq_ : mqx_;
         if (!held) {
-            drop_held_x();
-            hip_xn_f16_rows_ = 0;
+            invalidate_mqx();
             float* xs = const_cast<float*>(x);
             if (guard) guard_half_sums(xs, w.n_in, w.n_in, n, hf_, st_);
             Mmq::quantize(x, nullptr, mqx_, (int) w.type, w.n_in, w.n_in, n, st_);
@@ -15050,10 +15051,11 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
             // Reuse piggybacked xn_ F16 directly!
         } else if (!recording_ && hip_xn_f16_rows_ == n &&
                    (size_t) n * (size_t) (n_embd_ + w.n_in) * sizeof(uint16_t) <= mqx_bytes_) {
+            drop_held_x();
             x_buf = static_cast<uint16_t*>(mqx_) + (size_t) n * (size_t) n_embd_;
             hip_f32_to_f16_rows(x, x_buf, n, w.n_in, w.n_in, st_);
         } else {
-            hip_xn_f16_rows_ = 0;
+            invalidate_mqx();
             hip_f32_to_f16_rows(x, mqx_, n, w.n_in, w.n_in, st_);
             if (!recording_ && x == xn_ && w.n_in == n_embd_) hip_xn_f16_rows_ = n;
         }
