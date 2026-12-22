@@ -7265,40 +7265,89 @@ def engine_version_of(folder: Path) -> str:
         return "?"
 
 
+_WIN_RETRY_DELAYS = (0.1, 0.2, 0.4, 0.6, 0.8)        # 6 attempts (~2.1 s max) for transient Windows WinError 5
+
+
+def _win_retry_access_denied(action, *, delays=_WIN_RETRY_DELAYS):
+    """Retry a filesystem operation briefly on Windows WinError 5 (Access is denied) during directory replacement or
+    cleanup.  Runs once with no delay off Windows or for any other error."""
+    for delay in delays:
+        try:
+            return action()
+        except PermissionError as exc:
+            if not (WIN and getattr(exc, "winerror", None) == 5):
+                raise
+            time.sleep(delay)
+    return action()
+
+
+def _rmtree_retry(path: Path, *, ignore_errors: bool = False) -> None:
+    """Remove a directory tree, retrying briefly on Windows WinError 5."""
+    if not path.exists():
+        return
+    try:
+        _win_retry_access_denied(lambda: shutil.rmtree(path))
+    except OSError:
+        if not ignore_errors:
+            raise
+
+
 def install_unpacked(tmp: Path, eng: Path) -> None:
     """#670: the unpacked engine (tmp) replaces the installed one in `eng`, which is kept, one generation, in
     eng/.previous (about 210 MiB): a new engine that turns out bad has a way back (`setup.py --rollback-engine`).  The
     swap is all or nothing: a failure part-way puts the old files back instead of leaving a mix of old and new."""
+    import tempfile
+
     prev = eng / PREVIOUS_ENGINE
     new = list(tmp.iterdir())
     old = [eng / p.name for p in new if p.name != PREVIOUS_ENGINE and (eng / p.name).exists()]
     if (eng / KQ_LIB).exists() and all(p.name != KQ_LIB for p in new):   # a zip without strata_kq: an older one of
         old.append(eng / KQ_LIB)                       # another build would only be refused (kept in .previous too)
-    shutil.rmtree(prev, ignore_errors=True)
+    stash_parent: Path | None = None
+    stashed: Path | None = None
+    created_prev = False
     moved, placed = [], []
     try:
+        if prev.exists():
+            stash_parent = Path(tempfile.mkdtemp(prefix=".previous-bak-", dir=eng))
+            stashed = stash_parent / PREVIOUS_ENGINE
+            _win_retry_access_denied(lambda: prev.rename(stashed))
         if old:
             prev.mkdir()
+            created_prev = True
         for dst in old:
-            shutil.move(str(dst), str(prev / dst.name))
+            _win_retry_access_denied(lambda dst=dst: shutil.move(str(dst), str(prev / dst.name)))
             moved.append(dst)
         for p in new:
-            p.replace(eng / p.name)
+            _win_retry_access_denied(lambda p=p: p.replace(eng / p.name))
             placed.append(eng / p.name)
     except OSError:
         for dst in placed:                             # back to the old engine, whole
-            shutil.rmtree(dst) if dst.is_dir() else dst.unlink(missing_ok=True)
-        for dst in moved:
-            shutil.move(str(prev / dst.name), str(dst))
-        shutil.rmtree(prev, ignore_errors=True)
+            if dst.is_dir():
+                _rmtree_retry(dst, ignore_errors=True)
+            else:
+                try:
+                    _win_retry_access_denied(lambda dst=dst: dst.unlink(missing_ok=True))
+                except OSError:
+                    pass
+        for dst in reversed(moved):
+            _win_retry_access_denied(lambda dst=dst: shutil.move(str(prev / dst.name), str(dst)))
+        if created_prev:
+            _rmtree_retry(prev, ignore_errors=True)
+        if stashed is not None and stashed.exists():
+            _win_retry_access_denied(lambda: stashed.rename(prev))
+        if stash_parent is not None:
+            _rmtree_retry(stash_parent, ignore_errors=True)
         raise
+    if stash_parent is not None:
+        _rmtree_retry(stash_parent, ignore_errors=True)
     # #1403 debt: get_prebuilt moved the old BUILD.json aside (BUILD.json.prev) instead of deleting it; it goes with the
     # engine it describes, so engine_version_of(.previous) says the version instead of "?"
     kept = eng / "BUILD.json.prev"
     if kept.exists():
         try:
             if moved and not (prev / "BUILD.json").exists():
-                shutil.move(str(kept), str(prev / "BUILD.json"))
+                _win_retry_access_denied(lambda: shutil.move(str(kept), str(prev / "BUILD.json")))
             else:
                 kept.unlink()
         except OSError:
@@ -7330,17 +7379,17 @@ def rollback_engine(toolkit=13, *, target: str | None = None) -> int:
         warn(f"no earlier engine is kept in {prev} (one is kept when an update replaces the engine)")
         return 1
     swap = eng / ".swap"
-    shutil.rmtree(swap, ignore_errors=True)
+    _rmtree_retry(swap, ignore_errors=True)
     swap.mkdir()
     was = engine_version_of(eng)
     for p in list(prev.iterdir()):                     # what the earlier engine has: the current copy goes aside
         cur = eng / p.name
         if cur.exists():
-            shutil.move(str(cur), str(swap / p.name))
-        shutil.move(str(p), str(cur))
+            _win_retry_access_denied(lambda cur=cur, dst=swap / p.name: shutil.move(str(cur), str(dst)))
+        _win_retry_access_denied(lambda p=p, cur=cur: shutil.move(str(p), str(cur)))
     for p in list(swap.iterdir()):
-        shutil.move(str(p), str(prev / p.name))
-    shutil.rmtree(swap, ignore_errors=True)
+        _win_retry_access_denied(lambda p=p, dst=prev / p.name: shutil.move(str(p), str(dst)))
+    _rmtree_retry(swap, ignore_errors=True)
     ok(f"engine {engine_version_of(eng)} is installed again (it replaced {was}, which is kept in {prev})")
     return 0
 
@@ -11140,40 +11189,37 @@ def _install_poly_hip_release(eng: Path, base: str, full: str, src: str, family:
     acquisition.require("AMD HIP strata-poly engine")
     eng.mkdir(exist_ok=True)
     for asset, (size, sha) in choices:
-        with tempfile.TemporaryDirectory(prefix=".hip-release-", dir=eng) as path:
+        with tempfile.TemporaryDirectory(prefix=".hip-release-", dir=eng, ignore_cleanup_errors=True) as path:
             work = Path(path)
             staging = work / "staged"
             try:
-                location = transfer.resolve_ref(base, asset)
-                z = transfer.download(location, work / asset, size=size, sha256=sha, what=asset, say=say)
-                if asset == delta:
-                    poly_hip_delta.stage(z, eng, staging)
-                else:
-                    _safe_extract_poly_archive(z, staging)
-                meta, _, matches = _poly_hip_matches(staging, src, cards)
-                if not matches or (meta.get("source"), meta.get("platform"), meta.get("family")) != (
-                        "release-hip", "windows-x64", family):
-                    raise ValueError("the archive is for a different source or GPU family")
-            except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, RuntimeError) as error:
-                action = "downloading the full engine" if asset == delta else "keeping the installed engine"
-                reason = "the download does not match the release checksum" if isinstance(error, transfer.ChecksumMismatch) else str(error)
-                warn(f"{asset} could not be used ({reason}); {action}")
-                continue
-            prev = eng / PREVIOUS_ENGINE
-            backup = work / PREVIOUS_ENGINE
-            try:
-                if prev.exists():
-                    prev.rename(backup)
-                install_unpacked(staging, eng)
-            except OSError as error:
-                if backup.exists():
-                    backup.rename(prev)
-                warn(f"the engine could not be replaced ({error}); keeping the installed engine")
-                return False
-            if asset == full:
-                hip_runtime_beside_exe(eng)
-            ok(f"verified {'incremental' if asset == delta else 'full'} AMD HIP engine installed")
-            return True
+                try:
+                    location = transfer.resolve_ref(base, asset)
+                    z = transfer.download(location, work / asset, size=size, sha256=sha, what=asset, say=say)
+                    if asset == delta:
+                        poly_hip_delta.stage(z, eng, staging)
+                    else:
+                        _safe_extract_poly_archive(z, staging)
+                    meta, _, matches = _poly_hip_matches(staging, src, cards)
+                    if not matches or (meta.get("source"), meta.get("platform"), meta.get("family")) != (
+                            "release-hip", "windows-x64", family):
+                        raise ValueError("the archive is for a different source or GPU family")
+                except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, RuntimeError) as error:
+                    action = "downloading the full engine" if asset == delta else "keeping the installed engine"
+                    reason = "the download does not match the release checksum" if isinstance(error, transfer.ChecksumMismatch) else str(error)
+                    warn(f"{asset} could not be used ({reason}); {action}")
+                    continue
+                try:
+                    install_unpacked(staging, eng)
+                except OSError as error:
+                    warn(f"the engine could not be replaced ({error}); keeping the installed engine")
+                    return False
+                if asset == full:
+                    hip_runtime_beside_exe(eng)
+                ok(f"verified {'incremental' if asset == delta else 'full'} AMD HIP engine installed")
+                return True
+            finally:
+                _rmtree_retry(staging, ignore_errors=True)
     return False
 
 
@@ -11231,23 +11277,23 @@ def get_poly_prebuilt_hip(gpu) -> bool:
         warn(f"the ready-made HIP strata-poly is not installed ({e})")
         return False
     tmp = eng / "_unpack"
-    shutil.rmtree(tmp, ignore_errors=True)
+    _rmtree_retry(tmp, ignore_errors=True)
     try:
-        _safe_extract_poly_archive(z, tmp)
-    except (OSError, zipfile.BadZipFile, RuntimeError) as e:
-        warn(f"the ready-made HIP strata-poly could not be unpacked ({e})")
-        shutil.rmtree(tmp, ignore_errors=True)
-        return False
+        try:
+            _safe_extract_poly_archive(z, tmp)
+        except (OSError, zipfile.BadZipFile, RuntimeError) as e:
+            warn(f"the ready-made HIP strata-poly could not be unpacked ({e})")
+            return False
+        finally:
+            drop_archive(z)
+        new, archs, matches = _poly_hip_matches(tmp, src, cards)
+        if not matches:
+            warn(f"the ready-made HIP strata-poly is built for {', '.join(sorted(archs)) or 'other cards'}, not for "
+                 f"{', '.join(sorted(cards - archs)) or 'this source'}")
+            return False
+        install_unpacked(tmp, eng)
     finally:
-        drop_archive(z)
-    new, archs, matches = _poly_hip_matches(tmp, src, cards)
-    if not matches:
-        warn(f"the ready-made HIP strata-poly is built for {', '.join(sorted(archs)) or 'other cards'}, not for "
-             f"{', '.join(sorted(cards - archs)) or 'this source'}")
-        shutil.rmtree(tmp, ignore_errors=True)
-        return False
-    install_unpacked(tmp, eng)
-    shutil.rmtree(tmp, ignore_errors=True)
+        _rmtree_retry(tmp, ignore_errors=True)
     if WIN:
         hip_runtime_beside_exe(eng)
     ok(f"ready-made AMD HIP strata-poly ({fam}) for {', '.join(sorted(archs))} (ROCm {new.get('rocm', '?')})")

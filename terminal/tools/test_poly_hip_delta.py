@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import random
+import shutil
 import sys
 import tempfile
 import unittest
@@ -182,6 +183,138 @@ class HipDelta(unittest.TestCase):
         self.assertEqual((prior / "strata-poly.exe").read_bytes(), b"earlier backup")
         self.assertTrue(setup.get_poly_prebuilt_hip(self.gpu))
         self.assertEqual(self.active(), NEW)
+
+    def _win_denied(self) -> PermissionError:
+        exc = PermissionError(13, "Access is denied")
+        exc.winerror = 5
+        return exc
+
+    def test_default_full_path_retries_transient_winerror5_on_rocm_replace(self):
+        real_replace = type(self.engine).replace
+        attempts = 0
+        sleeps = []
+
+        def flaky_rocm(path, target):
+            nonlocal attempts
+            if path.parent.name == "_unpack" and path.name == "rocm":
+                attempts += 1
+                if attempts <= 2:
+                    raise self._win_denied()
+            return real_replace(path, target)
+
+        with mock.patch.dict("os.environ", {"STRATA_POLY_HIP_DELTA": "0"}), \
+                mock.patch.object(setup.time, "sleep", sleeps.append), \
+                mock.patch.object(type(self.engine), "replace", flaky_rocm):
+            self.assertTrue(setup.get_poly_prebuilt_hip(self.gpu))
+
+        self.assertEqual(attempts, 3)
+        self.assertEqual(len(sleeps), 2)
+        self.assertEqual(self.active(), NEW)
+        self.assertEqual((self.engine / "rocm/bin/amdhip64_7.dll").read_bytes(), RUNTIME)
+        self.assertFalse((self.engine / "_unpack").exists())
+
+    def test_default_full_path_persistent_winerror5_cleans_unpack_and_recovers(self):
+        # Fresh install (S4b): persistent WinError 5 removes _unpack and partial files, then retry succeeds
+        real_replace = type(self.engine).replace
+        sleeps = []
+
+        def deny_rocm(path, target):
+            if path.parent.name == "_unpack" and path.name == "rocm":
+                raise self._win_denied()
+            return real_replace(path, target)
+
+        with mock.patch.dict("os.environ", {"STRATA_POLY_HIP_DELTA": "0"}), \
+                mock.patch.object(setup.time, "sleep", sleeps.append), \
+                mock.patch.object(type(self.engine), "replace", deny_rocm), \
+                self.assertRaises(PermissionError) as ctx:
+            setup.get_poly_prebuilt_hip(self.gpu)
+
+        self.assertEqual(getattr(ctx.exception, "winerror", None), 5)
+        self.assertFalse((self.engine / "_unpack").exists())
+        self.assertEqual(list(self.engine.iterdir()), [])
+
+        with mock.patch.dict("os.environ", {"STRATA_POLY_HIP_DELTA": "0"}):
+            self.assertTrue(setup.get_poly_prebuilt_hip(self.gpu))
+        self.assertEqual(self.active(), NEW)
+        self.assertFalse((self.engine / "_unpack").exists())
+
+    def test_default_full_path_persistent_winerror5_preserves_existing_install_and_previous(self):
+        self.install_old()
+        prior = self.engine / ".previous"
+        prior.mkdir()
+        (prior / "strata-poly.exe").write_bytes(b"earlier backup")
+        real_replace = type(self.engine).replace
+        sleeps = []
+
+        def deny_rocm(path, target):
+            if path.parent.name == "_unpack" and path.name == "rocm":
+                raise self._win_denied()
+            return real_replace(path, target)
+
+        with mock.patch.dict("os.environ", {"STRATA_POLY_HIP_DELTA": "0"}), \
+                mock.patch.object(setup.time, "sleep", sleeps.append), \
+                mock.patch.object(type(self.engine), "replace", deny_rocm), \
+                self.assertRaises(PermissionError) as ctx:
+            setup.get_poly_prebuilt_hip(self.gpu)
+
+        self.assertEqual(getattr(ctx.exception, "winerror", None), 5)
+        self.assertEqual(self.active(), OLD)
+        self.assertEqual((self.engine / "rocm/bin/amdhip64_7.dll").read_bytes(), RUNTIME)
+        self.assertEqual((prior / "strata-poly.exe").read_bytes(), b"earlier backup")
+        self.assertFalse((self.engine / "_unpack").exists())
+
+        with mock.patch.dict("os.environ", {"STRATA_POLY_HIP_DELTA": "0"}):
+            self.assertTrue(setup.get_poly_prebuilt_hip(self.gpu))
+        self.assertEqual(self.active(), NEW)
+        self.assertEqual(setup.rollback_engine(), 0)
+        self.assertEqual(self.active(), OLD)
+
+    def test_opt_in_path_retries_transient_winerror5_and_cleans_staging_on_persistent_denial(self):
+        self.package()
+        real_replace = type(self.engine).replace
+        attempts = 0
+        sleeps = []
+
+        def flaky_rocm(path, target):
+            nonlocal attempts
+            if path.parent.name == "staged" and path.name == "rocm":
+                attempts += 1
+                if attempts <= 2:
+                    raise self._win_denied()
+            return real_replace(path, target)
+
+        with mock.patch.object(setup.time, "sleep", sleeps.append), \
+                mock.patch.object(type(self.engine), "replace", flaky_rocm):
+            self.assertTrue(setup.get_poly_prebuilt_hip(self.gpu))
+        self.assertEqual(attempts, 3)
+        self.assertEqual(self.active(), NEW)
+        self.assertEqual(list(self.engine.glob(".hip-release-*")), [])
+
+        # Persistent denial on existing install preserves active engine and .previous, leaving no .hip-release-* dirs
+        for p in list(self.engine.iterdir()):
+            if p.is_dir():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+        self.install_old()
+        prior = self.engine / ".previous"
+        prior.mkdir()
+        (prior / "strata-poly.exe").write_bytes(b"earlier backup")
+        sleeps2 = []
+
+        def deny_exe(path, target):
+            if path.parent.name == "staged" and path.name == "strata-poly.exe":
+                raise self._win_denied()
+            return real_replace(path, target)
+
+        with mock.patch.object(setup.time, "sleep", sleeps2.append), \
+                mock.patch.object(type(self.engine), "replace", deny_exe):
+            self.assertFalse(setup.get_poly_prebuilt_hip(self.gpu))
+        self.assertGreaterEqual(len(sleeps2), 1)
+        self.assertLessEqual(sum(sleeps2), 3.0)
+        self.assertEqual(self.active(), OLD)
+        self.assertEqual((prior / "strata-poly.exe").read_bytes(), b"earlier backup")
+        self.assertEqual(list(self.engine.glob(".hip-release-*")), [])
 
 
 if __name__ == "__main__":

@@ -26,6 +26,12 @@ def engine(folder: Path, version: str, exe: bytes) -> None:
     (folder / "lib" / "x.dll").write_bytes(exe)
 
 
+def win_access_denied(message: str = "Access is denied") -> PermissionError:
+    exc = PermissionError(13, message)
+    exc.winerror = 5
+    return exc
+
+
 class KeepPrevious(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -142,6 +148,135 @@ class KeepPrevious(unittest.TestCase):
         self.assertEqual((self.eng / "lib" / "x.dll").read_bytes(), b"old")
         self.assertEqual(setup.engine_version_of(self.eng), "0.1.39")
         self.assertFalse((self.eng / ".previous").exists())
+
+    def test_win_access_denied_transient_retry_recovers_and_skips_retry_off_windows(self):
+        self.eng.mkdir()
+        engine(self.new, "0.1.40", b"new")
+        (self.new / "rocm" / "bin").mkdir(parents=True)
+        (self.new / "rocm" / "bin" / "amdhip64_7.dll").write_bytes(b"hip-runtime")
+        real = Path.replace
+        attempts = 0
+        sleeps = []
+
+        def flaky_rocm(self_, target):
+            nonlocal attempts
+            if self_.parent == self.new and self_.name == "rocm":
+                attempts += 1
+                if attempts <= 2:
+                    raise win_access_denied()
+            return real(self_, target)
+
+        with mock.patch.object(setup, "WIN", True), \
+                mock.patch.object(setup.time, "sleep", sleeps.append), \
+                mock.patch.object(Path, "replace", flaky_rocm):
+            setup.install_unpacked(self.new, self.eng)
+
+        self.assertEqual(attempts, 3)
+        self.assertEqual(len(sleeps), 2)
+        self.assertEqual((self.eng / "rocm" / "bin" / "amdhip64_7.dll").read_bytes(), b"hip-runtime")
+        self.assertEqual(setup.engine_version_of(self.eng), "0.1.40")
+        self.assertFalse((self.eng / ".previous").exists())
+
+        # Non-Windows must not retry or sleep even if an exception carries winerror=5
+        eng2 = self.root / "engine-posix"
+        eng2.mkdir()
+        unpack2 = eng2 / "_unpack"
+        engine(unpack2, "0.1.40", b"new")
+        posix_sleeps = []
+        posix_attempts = 0
+
+        def always_denied(self_, target):
+            nonlocal posix_attempts
+            if self_.parent == unpack2 and self_.name == "strata.exe":
+                posix_attempts += 1
+                raise win_access_denied()
+            return real(self_, target)
+
+        with mock.patch.object(setup, "WIN", False), \
+                mock.patch.object(setup.time, "sleep", posix_sleeps.append), \
+                mock.patch.object(Path, "replace", always_denied), \
+                self.assertRaises(PermissionError) as ctx:
+            setup.install_unpacked(unpack2, eng2)
+
+        self.assertEqual(getattr(ctx.exception, "winerror", None), 5)
+        self.assertEqual(posix_attempts, 1)
+        self.assertEqual(posix_sleeps, [])
+
+    def test_win_access_denied_persistent_fails_bounded_and_cleans_fresh_install(self):
+        self.eng.mkdir()
+        engine(self.new, "0.1.40", b"new")
+        (self.new / "rocm").mkdir()
+        (self.new / "rocm" / "rt.dll").write_bytes(b"rt")
+        real = Path.replace
+        rocm_attempts = 0
+        sleeps = []
+
+        def deny_rocm(self_, target):
+            nonlocal rocm_attempts
+            if self_.parent == self.new and self_.name == "rocm":
+                rocm_attempts += 1
+                raise win_access_denied()
+            return real(self_, target)
+
+        with mock.patch.object(setup, "WIN", True), \
+                mock.patch.object(setup.time, "sleep", sleeps.append), \
+                mock.patch.object(Path, "replace", deny_rocm), \
+                self.assertRaises(PermissionError) as ctx:
+            setup.install_unpacked(self.new, self.eng)
+
+        self.assertEqual(getattr(ctx.exception, "winerror", None), 5)
+        self.assertGreaterEqual(rocm_attempts, 2)
+        self.assertLessEqual(rocm_attempts, 8)
+        self.assertLessEqual(sum(sleeps), 3.0)
+        self.assertEqual([p.name for p in self.eng.iterdir() if p != self.new], [])
+        self.assertFalse((self.eng / ".previous").exists())
+
+        # Fresh retry after failure succeeds cleanly
+        engine(self.new, "0.1.40", b"new")
+        (self.new / "rocm").mkdir(exist_ok=True)
+        (self.new / "rocm" / "rt.dll").write_bytes(b"rt")
+        setup.install_unpacked(self.new, self.eng)
+        self.assertEqual(setup.engine_version_of(self.eng), "0.1.40")
+        self.assertEqual((self.eng / "rocm" / "rt.dll").read_bytes(), b"rt")
+
+    def test_failed_update_preserves_existing_previous_backup_and_recovers_on_retry(self):
+        engine(self.eng, "0.1.38", b"oldest")
+        engine(self.new, "0.1.39", b"old")
+        setup.install_unpacked(self.new, self.eng)
+        self.assertEqual(setup.engine_version_of(self.eng / ".previous"), "0.1.38")
+
+        engine(self.new, "0.1.40", b"new")
+        real = Path.replace
+        sleeps = []
+
+        def deny_lib(self_, target):
+            if self_.parent == self.new and self_.name == "lib":
+                raise win_access_denied()
+            return real(self_, target)
+
+        with mock.patch.object(setup, "WIN", True), \
+                mock.patch.object(setup.time, "sleep", sleeps.append), \
+                mock.patch.object(Path, "replace", deny_lib), \
+                self.assertRaises(PermissionError) as ctx:
+            setup.install_unpacked(self.new, self.eng)
+
+        self.assertEqual(getattr(ctx.exception, "winerror", None), 5)
+        self.assertEqual(setup.engine_version_of(self.eng), "0.1.39")
+        self.assertEqual((self.eng / "strata.exe").read_bytes(), b"old")
+        self.assertEqual((self.eng / "lib" / "x.dll").read_bytes(), b"old")
+        self.assertEqual(setup.engine_version_of(self.eng / ".previous"), "0.1.38")
+        self.assertEqual((self.eng / ".previous" / "strata.exe").read_bytes(), b"oldest")
+        self.assertEqual([p.name for p in self.eng.glob(".previous-bak-*")], [])
+
+        # Retry update and rollback both work cleanly after the failed attempt
+        engine(self.new, "0.1.40", b"new")
+        setup.install_unpacked(self.new, self.eng)
+        self.assertEqual(setup.engine_version_of(self.eng), "0.1.40")
+        self.assertEqual(setup.engine_version_of(self.eng / ".previous"), "0.1.39")
+        with mock.patch.object(setup, "ROOT", self.root):
+            self.assertEqual(setup.rollback_engine(), 0)
+            self.assertEqual(setup.engine_version_of(self.eng), "0.1.39")
+            self.assertEqual((self.eng / "strata.exe").read_bytes(), b"old")
 
 
 if __name__ == "__main__":
