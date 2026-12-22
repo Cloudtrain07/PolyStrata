@@ -2609,8 +2609,8 @@ class StrataEngine:
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
         slot_q = self.slot_q
         slot_busy = self.slot_busy                      # this process's (a restart makes new ones)
-        slot_co_ok = self.slot_co_ok
-        slot_co_ok_ts = self.slot_co_ok_ts
+        slot_co_ok = self.__dict__.get("slot_co_ok")
+        slot_co_ok_ts = self.__dict__.get("slot_co_ok_ts")
         log = getattr(self, "log", None)                # retain this process's log across a restart
         line = None
         terminated_by_pump = False
@@ -2676,7 +2676,11 @@ class StrataEngine:
                 try:
                     b = int(line.split()[1])
                     with self.slot_cv:
-                        if 0 <= b < len(slot_busy) and slot_busy[b]:
+                        if slot_busy and 0 <= b < len(slot_busy) and slot_busy[b]:
+                            if slot_co_ok is None:
+                                slot_co_ok = self.__dict__.setdefault("slot_co_ok", set())
+                            if slot_co_ok_ts is None:
+                                slot_co_ok_ts = self.__dict__.setdefault("slot_co_ok_ts", {})
                             slot_co_ok.add(b)
                             slot_co_ok_ts[b] = time.monotonic()
                             self.slot_cv.notify_all()
@@ -2954,7 +2958,9 @@ class StrataEngine:
         answer; run beside an admission they took its PP / T / BADM lines, and the admission its answer.  They take the
         lines like a request does.  One request at a time: nothing to take."""
         if cancel is not None:
-            self.end_tokenizing(cancel)
+            end_tok = getattr(self, "end_tokenizing", None)
+            if end_tok is not None:
+                end_tok(cancel)
         ctl = self.__dict__.get("ctl")
         if not self.batch or ctl is None or self._ctl_held:
             yield
@@ -4285,7 +4291,9 @@ class StrataEngine:
         `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
         entry = [plen, time.monotonic(), new, prompt, cancel]           # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST; the prompt and request, for STRATA_COALESCE_PREFILL)
         with self.slot_cv:
-            self._end_tokenizing_locked(cancel)
+            end_tok_lk = getattr(self, "_end_tokenizing_locked", None)
+            if end_tok_lk is not None:
+                end_tok_lk(cancel)
             self.waiting += 1
             self.wait_lens.append(entry)
             self.arrivals.append(entry[1])
@@ -4480,7 +4488,9 @@ class StrataEngine:
                         claimed_gen = gen_now
                     if ok:
                         return True
-                    self._end_tokenizing_locked(cancel)
+                    end_tok_lk = getattr(self, "_end_tokenizing_locked", None)
+                    if end_tok_lk is not None:
+                        end_tok_lk(cancel)
                     if tracker is not None and tracker.last_stage != "queued":
                         wait_needed = True
                     else:
@@ -5218,7 +5228,9 @@ class StrataEngine:
                 break
         finally:
             if not cvec_entered:
-                self.end_tokenizing(cancel)
+                end_tok = getattr(self, "end_tokenizing", None)
+                if end_tok is not None:
+                    end_tok(cancel)
                 self._cvec_unwait(self.gen, cvec_gen_id)
                 self._release_preslot(cancel)
         holding = True                                  # (the engine it now has the control lines of)
@@ -6382,7 +6394,9 @@ class StrataEngine:
         if getattr(self, "batch", 0) and not prefill_only:
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
-        self.end_tokenizing(cancel)
+        end_tok = getattr(self, "end_tokenizing", None)
+        if end_tok is not None:
+            end_tok(cancel)
         if prefill_only and getattr(self, "batch", 0) and hasattr(self, "_exclusive_control"):
             with self._exclusive_control():
                 yield from self._generate_solo(ids, max_new, sampling, cancel,
@@ -9389,10 +9403,16 @@ class Service:
         end a reply, and how it writes a tool call."""
         with self._prompt_cache_lock:
             self._exact_prompt_cache.clear()
-            self._shared_prefix_tok_cache.clear()
+            sp_cache = getattr(self, "_shared_prefix_tok_cache", None)
+            if sp_cache is not None:
+                sp_cache.clear()
             self._shared_prefix_tok_bytes = 0
-            stale_inflight = list(self._shared_prefix_inflight.values())
-            self._shared_prefix_inflight.clear()
+            sp_inflight = getattr(self, "_shared_prefix_inflight", None)
+            if sp_inflight is not None:
+                stale_inflight = list(sp_inflight.values())
+                sp_inflight.clear()
+            else:
+                stale_inflight = []
             self._render_inc_cache.clear()
             self._tpl_const_cache.clear()
         for ev in stale_inflight:
@@ -13072,7 +13092,11 @@ class Service:
                 messages, conv_digest = self._restore_reasoning_and_digest(messages)
         if self.preserve_thinking and kwargs.get("preserve_thinking") is not False:
             messages = self.restore_reasoning(messages)
-        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs, cancel=cancel)
+        ids = encoded_ids = (
+            self.encode_prompt(messages, tools, kwargs, cancel=cancel)
+            if cancel is not None
+            else self.encode_prompt(messages, tools, kwargs)
+        )
         if self.drop_oldest:
             pre_drop_messages = messages
             messages, ids = self.drop_oldest_turns(messages, tools, kwargs, ids, max_new)
@@ -16306,7 +16330,9 @@ def make_handler(svc: Service):
             tracked.add(key)
             begin(cancel)
             if self.held is not None:
-                self.held.callback(eng.end_tokenizing, cancel)
+                end = getattr(eng, "end_tokenizing", None)
+                if end is not None:
+                    self.held.callback(end, cancel)
 
         def _end_tokenizing(self, cancel) -> None:
             eng = getattr(svc, "engine", None)

@@ -13,7 +13,6 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -400,6 +399,46 @@ public:
     }
 
 private:
+    template <typename PutFn>
+    static bool flush_stage_buf(PutFn& put, const uint8_t* data, size_t& used) {
+        if (used == 0) return true;
+        const bool ok_w = put(data, used);
+        used = 0;
+        return ok_w;
+    }
+
+    template <typename PutFn>
+    static bool stream_raw_spans(const SharedPrefixPayload& payload, PutFn&& put) {
+        constexpr size_t kStageBytes = 65536;
+        std::vector<uint8_t> stage(kStageBytes);
+        size_t stage_used = 0;
+        for (const auto& sp : payload.raw_spans) {
+            if (sp.len == 0) continue;
+            const uint8_t* src =
+                (sp.aux_off != SIZE_MAX) ? (payload.raw_spans_aux.data() + sp.aux_off) : sp.ptr;
+            if (src == nullptr) {
+                size_t left = sp.len;
+                while (left > 0) {
+                    if (stage_used == kStageBytes && !flush_stage_buf(put, stage.data(), stage_used)) return false;
+                    const size_t n = std::min(left, kStageBytes - stage_used);
+                    std::memset(stage.data() + stage_used, 0, n);
+                    stage_used += n;
+                    left -= n;
+                }
+                continue;
+            }
+            if (sp.len >= kStageBytes) {
+                if (!flush_stage_buf(put, stage.data(), stage_used)) return false;
+                if (!put(src, sp.len)) return false;
+            } else {
+                if (stage_used + sp.len > kStageBytes && !flush_stage_buf(put, stage.data(), stage_used)) return false;
+                std::memcpy(stage.data() + stage_used, src, sp.len);
+                stage_used += sp.len;
+            }
+        }
+        return flush_stage_buf(put, stage.data(), stage_used);
+    }
+
     static bool parse_prefix_hash_from_name(const std::string& fname, uint64_t& out_hash) {
         if (fname.size() != 27 || fname.compare(0, 7, "prefix-") != 0 || fname.compare(23, 4, ".bin") != 0)
             return false;
@@ -600,40 +639,7 @@ private:
                     if (!put(pin.data() + rs.byte_offset, rs.byte_len)) return false;
                 }
             } else if (!job.payload.raw_spans.empty()) {
-                constexpr size_t kStageBytes = 65536;
-                std::array<uint8_t, kStageBytes> stage;
-                size_t stage_used = 0;
-                const auto flush_stage = [&]() -> bool {
-                    if (stage_used == 0) return true;
-                    const bool ok_w = put(stage.data(), stage_used);
-                    stage_used = 0;
-                    return ok_w;
-                };
-                for (const auto& sp : job.payload.raw_spans) {
-                    if (sp.len == 0) continue;
-                    const uint8_t* src =
-                        (sp.aux_off != SIZE_MAX) ? (job.payload.raw_spans_aux.data() + sp.aux_off) : sp.ptr;
-                    if (src == nullptr) {
-                        size_t left = sp.len;
-                        while (left > 0) {
-                            if (stage_used == kStageBytes && !flush_stage()) return false;
-                            const size_t n = std::min(left, kStageBytes - stage_used);
-                            std::memset(stage.data() + stage_used, 0, n);
-                            stage_used += n;
-                            left -= n;
-                        }
-                        continue;
-                    }
-                    if (sp.len >= kStageBytes) {
-                        if (!flush_stage()) return false;
-                        if (!put(src, sp.len)) return false;
-                    } else {
-                        if (stage_used + sp.len > kStageBytes && !flush_stage()) return false;
-                        std::memcpy(stage.data() + stage_used, src, sp.len);
-                        stage_used += sp.len;
-                    }
-                }
-                if (!flush_stage()) return false;
+                if (!stream_raw_spans(job.payload, put)) return false;
             } else if (!job.payload.copied_rows.empty()) {
                 if (!put(job.payload.copied_rows.data(), job.payload.copied_rows.size())) return false;
             }
