@@ -7332,6 +7332,7 @@ def install_unpacked(tmp: Path, eng: Path) -> None:
             placed.append(eng / p.name)
     except OSError as exc:
         rollback_errors: list[str] = []
+        failed_names: set[str] = set()
         for dst in placed:                             # remove newly placed entries before restoring old ones
             try:
                 if dst.is_dir():
@@ -7339,8 +7340,10 @@ def install_unpacked(tmp: Path, eng: Path) -> None:
                 elif dst.exists():
                     _win_retry_access_denied(lambda dst=dst: dst.unlink())
             except OSError as err:
+                failed_names.add(dst.name)
                 rollback_errors.append(f"could not remove {dst.name}: {err}")
-            if dst.exists() and not any(dst.name in msg for msg in rollback_errors):
+            if dst.exists() and dst.name not in failed_names:
+                failed_names.add(dst.name)
                 rollback_errors.append(f"{dst.name} still exists after removal")
         for dst in reversed(moved):
             src = prev / dst.name
@@ -7395,50 +7398,112 @@ def install_unpacked(tmp: Path, eng: Path) -> None:
            f"{' --cuda 12' if eng.name == ENGINE12_DIR else ''} puts it back")
 
 
+_ROLLBACK_STATE = ".rollback-state.json"
+_ROLLBACK_STATE_TMP = f"{_ROLLBACK_STATE}.tmp"
+_ROLLBACK_META = frozenset({_ROLLBACK_STATE, _ROLLBACK_STATE_TMP})
+
+
 def _has_dir_entries(folder: Path) -> bool:
     return folder.is_dir() and any(folder.iterdir())
 
 
-def _recover_interrupted_rollback(eng: Path, prev: Path, swap: Path) -> str:
-    """Recover a non-empty `.swap` directory left by an interrupted `rollback_engine` call.
-    Returns 'completed' (Phase 2 finished cleanly), 'undone' (Phase 1 undone back to pre-rollback state),
-    or 'failed' (ambiguous or blocked; `.swap` is never deleted while non-empty)."""
-    pending = list(swap.iterdir())
-    if not pending:
+def _swap_payload(swap: Path) -> list[Path]:
+    return [p for p in swap.iterdir() if p.name not in _ROLLBACK_META] if swap.is_dir() else []
+
+
+def _safe_rollback_name(name: object) -> bool:
+    return (isinstance(name, str) and bool(name)
+            and name not in (".", "..", PREVIOUS_ENGINE, ".swap", _ROLLBACK_STATE, _ROLLBACK_STATE_TMP)
+            and "/" not in name and "\\" not in name and "\0" not in name and Path(name).name == name)
+
+
+def _write_rollback_state(swap: Path, phase: str, cur_names: list[str], prev_names: list[str]) -> None:
+    tmp = swap / _ROLLBACK_STATE_TMP
+    body = json.dumps({"phase": phase, "cur": cur_names, "prev": prev_names}) + "\n"
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write(body)
+        fh.flush()
+    _replace_retry(tmp, swap / _ROLLBACK_STATE)
+
+
+def _read_rollback_state(swap: Path) -> tuple[str, list[str], list[str]] | None:
+    path = swap / _ROLLBACK_STATE
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    phase, cur_names, prev_names = data.get("phase"), data.get("cur"), data.get("prev")
+    if phase not in ("phase1", "phase2") or not isinstance(cur_names, list) or not isinstance(prev_names, list):
+        return None
+    if not (all(_safe_rollback_name(n) for n in cur_names) and all(_safe_rollback_name(n) for n in prev_names)):
+        return None
+    return phase, cur_names, prev_names
+
+
+def _clear_rollback_swap(swap: Path) -> None:
+    if not swap.exists() or _swap_payload(swap):
+        return
+    for meta in _ROLLBACK_META:
+        p = swap / meta
+        if p.exists():
+            _win_retry_access_denied(lambda p=p: p.unlink(missing_ok=True))
+    if not any(swap.iterdir()):
         _rmtree_retry(swap, ignore_errors=True)
-        return "undone"
-    phase1_entries, phase2_entries, ambiguous = [], [], []
-    for item in pending:
-        in_eng = (eng / item.name).exists()
-        in_prev = (prev / item.name).exists()
-        if in_eng and not in_prev:
-            phase2_entries.append(item)
-        elif not in_eng and in_prev:
-            phase1_entries.append(item)
-        else:
-            ambiguous.append(item.name)
-    if ambiguous:
-        warn(f"previous rollback was interrupted with ambiguous files in {swap} ({', '.join(sorted(ambiguous))}); "
+
+
+def _recover_interrupted_rollback(eng: Path, prev: Path, swap: Path) -> str:
+    """Recover a `.swap` directory left by an interrupted `rollback_engine` call using `_ROLLBACK_STATE`.
+    Returns 'none' (empty/stale dir cleared), 'completed_phase2' (Phase 2 finished cleanly),
+    'recovered_to_before' (Phase 1 undone back to pre-rollback state), or 'failed' (`.swap` preserved intact)."""
+    payload = _swap_payload(swap)
+    if not payload and not (swap / _ROLLBACK_STATE).exists():
+        _clear_rollback_swap(swap)
+        return "none"
+    state = _read_rollback_state(swap)
+    if state is None:
+        warn(f"previous rollback left files in {swap} without a valid state journal; "
+             f"inspect {eng} and {swap} before retrying")
+        return "failed"
+    phase, cur_names, prev_names = state
+    cur_set = set(cur_names)
+    unexpected = sorted(p.name for p in payload if p.name not in cur_set)
+    if unexpected:
+        warn(f"previous rollback left unexpected files in {swap} ({', '.join(unexpected)}); "
              f"inspect {eng} and {swap} before retrying")
         return "failed"
     try:
-        if not phase1_entries:                         # pure Phase 2 completion (v1 already in eng, v2 waiting in swap)
+        if phase == "phase2":
+            collisions = sorted(p.name for p in payload if (prev / p.name).exists())
+            if collisions:
+                warn(f"previous rollback could not finish saving {', '.join(collisions)} into {prev} (already exists); "
+                     f"inspect {eng} and {swap} before retrying")
+                return "failed"
             prev.mkdir(exist_ok=True)
-            for item in phase2_entries:
+            for item in payload:
                 _replace_retry(item, prev / item.name)
-            if not any(swap.iterdir()):
-                _rmtree_retry(swap, ignore_errors=True)
-            return "completed"
-        # Interrupted Phase 1: undo any entries already placed in eng, then restore every entry from swap back to eng
-        prev.mkdir(exist_ok=True)
-        for item in phase2_entries:
-            _replace_retry(eng / item.name, prev / item.name)
-        for item in pending:
-            if not (eng / item.name).exists():
-                _replace_retry(item, eng / item.name)
-        if not any(swap.iterdir()):
-            _rmtree_retry(swap, ignore_errors=True)
-        return "undone"
+            _clear_rollback_swap(swap)
+            return "completed_phase2"
+        # phase == "phase1": undo any Phase 1b placements back into .previous, then restore .swap entries back to eng
+        swap_names = {p.name for p in payload}
+        for name in prev_names:
+            if (eng / name).exists() and not (prev / name).exists() and (name in swap_names or name not in cur_set):
+                prev.mkdir(exist_ok=True)
+                _replace_retry(eng / name, prev / name)
+        for item in payload:
+            if (eng / item.name).exists():
+                warn(f"previous rollback left conflicting entry {item.name} in both {eng} and {swap}; "
+                     f"inspect {eng} and {swap} before retrying")
+                return "failed"
+            _replace_retry(item, eng / item.name)
+        if _swap_payload(swap):
+            warn(f"could not finish recovering interrupted rollback in {swap}; files remain in {swap}")
+            return "failed"
+        _clear_rollback_swap(swap)
+        return "recovered_to_before"
     except OSError as err:
         warn(f"could not finish recovering interrupted rollback in {swap} ({err}); files remain in {swap}")
         return "failed"
@@ -7451,7 +7516,9 @@ def rollback_engine(toolkit=13, *, target: str | None = None) -> int:
         engines.update({name: ROOT / name for name in (ENGINE_POLY_DIR, OLD_ENGINE_POLY_DIR)})
     if target is None:
         available = [name for name, folder in engines.items()
-                     if _has_dir_entries(folder / PREVIOUS_ENGINE) or _has_dir_entries(folder / ".swap")]
+                     if _has_dir_entries(folder / PREVIOUS_ENGINE)
+                     or bool(_swap_payload(folder / ".swap"))
+                     or (folder / ".swap" / _ROLLBACK_STATE).is_file()]
         if len(available) > 1:
             warn(f"more than one earlier engine is kept. Run --rollback-engine with one of: {', '.join(available)}")
             return 1
@@ -7463,32 +7530,32 @@ def rollback_engine(toolkit=13, *, target: str | None = None) -> int:
     prev = eng / PREVIOUS_ENGINE
     swap = eng / ".swap"
     if swap.exists():
-        if _has_dir_entries(swap):
-            state = _recover_interrupted_rollback(eng, prev, swap)
-            if state == "failed":
-                return 1
-            if state == "completed":
-                ok(f"completed interrupted rollback: engine {engine_version_of(eng)} is installed (previous engine kept in {prev})")
-                return 0
-        else:
-            _rmtree_retry(swap, ignore_errors=True)
+        state = _recover_interrupted_rollback(eng, prev, swap)
+        if state == "failed":
+            return 1
+        if state == "completed_phase2":
+            ok(f"completed interrupted rollback: engine {engine_version_of(eng)} is installed (previous engine kept in {prev})")
+            return 0
     if not _has_dir_entries(prev):
         warn(f"no earlier engine is kept in {prev} (one is kept when an update replaces the engine)")
         return 1
-    swap.mkdir(exist_ok=True)
     was = engine_version_of(eng)
     prev_entries = list(prev.iterdir())
+    cur_entries = [eng / p.name for p in prev_entries if (eng / p.name).exists()]
+    prev_names = [p.name for p in prev_entries]
+    cur_names = [p.name for p in cur_entries]
     moved_cur: list[Path] = []
     moved_prev: list[Path] = []
     try:
-        for p in prev_entries:                         # Phase 1a: move active entries aside into .swap
-            cur = eng / p.name
-            if cur.exists():
-                _replace_retry(cur, swap / p.name)
-                moved_cur.append(cur)
+        swap.mkdir(exist_ok=True)
+        _write_rollback_state(swap, "phase1", cur_names, prev_names)
+        for cur in cur_entries:                        # Phase 1a: move active entries aside into .swap
+            _replace_retry(cur, swap / cur.name)
+            moved_cur.append(cur)
         for p in prev_entries:                         # Phase 1b: move saved generation into active folder
             _replace_retry(p, eng / p.name)
             moved_prev.append(eng / p.name)
+        _write_rollback_state(swap, "phase2", cur_names, prev_names)
     except OSError as err:
         undo_errors: list[str] = []
         for dst in reversed(moved_prev):
@@ -7504,15 +7571,14 @@ def rollback_engine(toolkit=13, *, target: str | None = None) -> int:
                     _replace_retry(src, dst)
                 except OSError as undo_err:
                     undo_errors.append(f"{dst.name}: {undo_err}")
-        if swap.exists() and not any(swap.iterdir()):
-            _rmtree_retry(swap, ignore_errors=True)
-        if undo_errors or _has_dir_entries(swap):
-            warn(f"rollback failed ({err}) and recovery left files in {swap}; run --rollback-engine again to recover")
-        else:
+        if not undo_errors and not _swap_payload(swap):
+            _clear_rollback_swap(swap)
             warn(f"rollback failed ({err}); kept the installed engine")
+        else:
+            warn(f"rollback failed ({err}) and recovery left files in {swap}; run --rollback-engine again to recover")
         return 1
     try:
-        for p in list(swap.iterdir()):                 # Phase 2: move displaced generation from .swap into .previous
+        for p in _swap_payload(swap):                  # Phase 2: move displaced generation from .swap into .previous
             dst = prev / p.name
             if dst.exists():
                 raise FileExistsError(f"{dst} already exists while finishing rollback")
@@ -7521,8 +7587,7 @@ def rollback_engine(toolkit=13, *, target: str | None = None) -> int:
         warn(f"rollback restored {engine_version_of(eng)}, but saving the replaced engine into {prev} was interrupted "
              f"({err}); run --rollback-engine again to finish (remaining files are kept in {swap})")
         return 1
-    if swap.exists() and not any(swap.iterdir()):
-        _rmtree_retry(swap, ignore_errors=True)
+    _clear_rollback_swap(swap)
     ok(f"engine {engine_version_of(eng)} is installed again (it replaced {was}, which is kept in {prev})")
     return 0
 

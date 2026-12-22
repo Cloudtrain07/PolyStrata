@@ -462,6 +462,170 @@ class KeepPrevious(unittest.TestCase):
             self.assertEqual(setup.rollback_engine(), 1)
         self.assertEqual((eng / ".swap" / "rocm" / "v3.dll").read_bytes(), b"v3-rocm")
 
+    def test_ce2_mode_e2_partial_undo_rocm_lock_recovers_without_hybrid_corruption(self):
+        eng = self.root / setup.ENGINE_POLY_DIR
+        prev = eng / ".previous"
+        swap = eng / ".swap"
+        self._make_hip_tree(prev, "v1", b"v1-exe", "v1.dll", b"v1-rocm")
+        self._make_hip_tree(eng, "v2", b"v2-exe", "v2.dll", b"v2-rocm")
+
+        real_replace = Path.replace
+        real_iterdir = Path.iterdir
+
+        def ordered_iterdir(self_):
+            items = list(real_iterdir(self_))
+            if self_ in (prev, swap):
+                items.sort(key=lambda p: (0 if p.name == "rocm" else (1 if p.name == "strata-poly.exe" else 2), p.name))
+            return iter(items)
+
+        def fail_e2(self_, target):
+            dst = Path(target)
+            # Phase 1b fails on strata-poly.exe after rocm moved to eng; undo fails ONLY on eng/rocm -> prev/rocm
+            if (self_ == prev / "strata-poly.exe" and dst == eng / "strata-poly.exe") or (
+                self_ == eng / "rocm" and dst == prev / "rocm"
+            ):
+                raise win_access_denied(f"denied {self_} -> {dst}")
+            return real_replace(self_, target)
+
+        with mock.patch.object(setup, "ROOT", self.root), \
+                mock.patch.object(setup, "WIN", True), \
+                mock.patch.object(setup.time, "sleep", lambda _: None), \
+                mock.patch.object(Path, "iterdir", ordered_iterdir), \
+                mock.patch.object(Path, "replace", fail_e2):
+            rc1 = setup.rollback_engine()
+
+        self.assertEqual(rc1, 1)
+        self.assertTrue((swap / "rocm" / "v2.dll").exists())
+
+        # Run 2 with fault cleared must undo partial Phase 1 cleanly and complete rollback to pure v1 / pure v2
+        with mock.patch.object(setup, "ROOT", self.root), \
+                mock.patch.object(setup, "WIN", True), \
+                mock.patch.object(setup.time, "sleep", lambda _: None):
+            rc2 = setup.rollback_engine()
+
+        self.assertEqual(rc2, 0)
+        self.assertFalse(swap.exists())
+        self.assertEqual(setup.engine_version_of(eng), "v1")
+        self.assertEqual((eng / "strata-poly.exe").read_bytes(), b"v1-exe")
+        self.assertEqual((eng / "rocm" / "v1.dll").read_bytes(), b"v1-rocm")
+        self.assertFalse((eng / "rocm" / "v2.dll").exists())
+        self.assertEqual(setup.engine_version_of(prev), "v2")
+        self.assertEqual((prev / "strata-poly.exe").read_bytes(), b"v2-exe")
+        self.assertEqual((prev / "rocm" / "v2.dll").read_bytes(), b"v2-rocm")
+        self.assertFalse((prev / "rocm" / "v1.dll").exists())
+
+    def test_ce2_mode_e3_asymmetric_prev_only_strata_kq_recovers_cleanly(self):
+        eng = self.root / setup.ENGINE_POLY_DIR
+        prev = eng / ".previous"
+        swap = eng / ".swap"
+        self._make_hip_tree(prev, "v1", b"v1-exe", "v1.dll", b"v1-rocm")
+        (prev / "strata_kq.dll").write_bytes(b"v1-kq")
+        self._make_hip_tree(eng, "v2", b"v2-exe", "v2.dll", b"v2-rocm")
+
+        real_replace = Path.replace
+        real_iterdir = Path.iterdir
+
+        def ordered_iterdir(self_):
+            items = list(real_iterdir(self_))
+            if self_ in (prev, swap):
+                order = {"rocm": 0, "strata-poly.exe": 1, "BUILD.json": 2, "strata_kq.dll": 3}
+                items.sort(key=lambda p: (order.get(p.name, 9), p.name))
+            return iter(items)
+
+        def fail_e3(self_, target):
+            dst = Path(target)
+            # Phase 1b fails last on asymmetric prev-only strata_kq.dll, and undo is blocked
+            if self_ == prev / "strata_kq.dll" and dst == eng / "strata_kq.dll":
+                raise win_access_denied("denied prev->eng strata_kq.dll")
+            if self_.parent == eng and dst.parent == prev:
+                raise win_access_denied(f"denied undo {self_} -> {dst}")
+            return real_replace(self_, target)
+
+        with mock.patch.object(setup, "ROOT", self.root), \
+                mock.patch.object(setup, "WIN", True), \
+                mock.patch.object(setup.time, "sleep", lambda _: None), \
+                mock.patch.object(Path, "iterdir", ordered_iterdir), \
+                mock.patch.object(Path, "replace", fail_e3):
+            rc1 = setup.rollback_engine()
+
+        self.assertEqual(rc1, 1)
+
+        with mock.patch.object(setup, "ROOT", self.root), \
+                mock.patch.object(setup, "WIN", True), \
+                mock.patch.object(setup.time, "sleep", lambda _: None):
+            rc2 = setup.rollback_engine()
+
+        self.assertEqual(rc2, 0)
+        self.assertFalse(swap.exists())
+        self.assertEqual(setup.engine_version_of(eng), "v1")
+        self.assertEqual((eng / "strata_kq.dll").read_bytes(), b"v1-kq")
+        self.assertEqual((eng / "rocm" / "v1.dll").read_bytes(), b"v1-rocm")
+        self.assertEqual(setup.engine_version_of(prev), "v2")
+        self.assertFalse((prev / "strata_kq.dll").exists())
+        self.assertEqual((prev / "rocm" / "v2.dll").read_bytes(), b"v2-rocm")
+
+    def test_ce2_asymmetric_cur_only_entry_preserved_in_phase1_undo_and_phase2(self):
+        # Phase 1 journal with cur-only entry in .swap restores it to eng and preserves it on subsequent rollback
+        for phase in ("phase1", "phase2"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                eng = root / setup.ENGINE_POLY_DIR
+                prev = eng / ".previous"
+                swap = eng / ".swap"
+                if phase == "phase1":
+                    self._make_hip_tree(prev, "v1", b"v1-exe", "v1.dll", b"v1-rocm")
+                    self._make_hip_tree(swap, "v2", b"v2-exe", "v2.dll", b"v2-rocm")
+                    (swap / "v2_only.dll").write_bytes(b"v2-extra")
+                    eng.mkdir(parents=True, exist_ok=True)
+                else:
+                    self._make_hip_tree(eng, "v1", b"v1-exe", "v1.dll", b"v1-rocm")
+                    prev.mkdir(parents=True, exist_ok=True)
+                    self._make_hip_tree(swap, "v2", b"v2-exe", "v2.dll", b"v2-rocm")
+                    (swap / "v2_only.dll").write_bytes(b"v2-extra")
+                (swap / setup._ROLLBACK_STATE).write_text(
+                    json.dumps({
+                        "phase": phase,
+                        "cur": ["BUILD.json", "rocm", "strata-poly.exe", "v2_only.dll"],
+                        "prev": ["BUILD.json", "rocm", "strata-poly.exe"],
+                    }),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(setup, "ROOT", root):
+                    self.assertEqual(setup.rollback_engine(), 0)
+                self.assertFalse(swap.exists())
+                self.assertEqual(setup.engine_version_of(eng), "v1")
+                self.assertEqual(setup.engine_version_of(prev), "v2")
+                if phase == "phase1":
+                    # Undone to eng (v2 + v2_only.dll), then fresh rollback leaves v2_only.dll untouched in eng
+                    self.assertEqual((eng / "v2_only.dll").read_bytes(), b"v2-extra")
+                else:
+                    # Phase 2 completion moves all displaced v2 payload (including v2_only.dll) into .previous
+                    self.assertEqual((prev / "v2_only.dll").read_bytes(), b"v2-extra")
+
+    def test_ce2_missing_or_corrupt_rollback_state_refuses_and_preserves_swap(self):
+        for kind in ("missing", "corrupt", "bad_phase", "unsafe_name"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                eng = root / setup.ENGINE_POLY_DIR
+                prev = eng / ".previous"
+                swap = eng / ".swap"
+                self._make_hip_tree(eng, "v1", b"v1-exe", "v1.dll", b"v1-rocm")
+                prev.mkdir(parents=True, exist_ok=True)
+                self._make_hip_tree(swap, "v2", b"v2-exe", "v2.dll", b"v2-rocm")
+                if kind == "corrupt":
+                    (swap / setup._ROLLBACK_STATE).write_text("{not json", encoding="utf-8")
+                elif kind == "bad_phase":
+                    (swap / setup._ROLLBACK_STATE).write_text(
+                        json.dumps({"phase": "unknown", "cur": ["rocm"], "prev": ["rocm"]}), encoding="utf-8"
+                    )
+                elif kind == "unsafe_name":
+                    (swap / setup._ROLLBACK_STATE).write_text(
+                        json.dumps({"phase": "phase2", "cur": ["../escape"], "prev": ["rocm"]}), encoding="utf-8"
+                    )
+                with mock.patch.object(setup, "ROOT", root):
+                    self.assertEqual(setup.rollback_engine(), 1)
+                self.assertEqual((swap / "rocm" / "v2.dll").read_bytes(), b"v2-rocm")
+
 
 if __name__ == "__main__":
     unittest.main()
