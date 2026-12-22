@@ -7301,12 +7301,37 @@ class IncompleteRollbackError(OSError):
     """An engine swap failed and rollback could not restore every file."""
 
 
+class PendingRollbackError(OSError):
+    """An engine update was refused because an interrupted rollback is still pending in .swap."""
+
+
+def _pending_rollback_swap(eng: Path) -> Path | None:
+    swap = eng / ".swap"
+    if not (swap.exists() or swap.is_symlink()):
+        return None
+    if (not swap.is_symlink() and swap.is_dir() and not _swap_payload(swap)
+            and not (swap / _ROLLBACK_STATE).exists()
+            and not (swap / _ROLLBACK_STATE_TMP).exists()):
+        _clear_rollback_swap(swap)
+        return None
+    return swap
+
+
+def _pending_rollback_message(eng: Path, swap: Path) -> str:
+    target = "engine" if eng.name == ENGINE12_DIR else eng.name
+    cuda = " --cuda 12" if eng.name == ENGINE12_DIR else ""
+    return f"an interrupted rollback is still pending in {swap}; run setup.py --rollback-engine {target}{cuda} before updating"
+
+
 def install_unpacked(tmp: Path, eng: Path) -> None:
     """#670: the unpacked engine (tmp) replaces the installed one in `eng`, which is kept, one generation, in
     eng/.previous (about 210 MiB): a new engine that turns out bad has a way back (`setup.py --rollback-engine`).  The
     swap is all or nothing: a failure part-way puts the old files back instead of leaving a mix of old and new."""
     import tempfile
 
+    swap = _pending_rollback_swap(eng)
+    if swap is not None:
+        raise PendingRollbackError(_pending_rollback_message(eng, swap))
     prev = eng / PREVIOUS_ENGINE
     new = list(tmp.iterdir())
     old = [eng / p.name for p in new if p.name != PREVIOUS_ENGINE and (eng / p.name).exists()]
@@ -11375,6 +11400,10 @@ def _install_poly_hip_release(eng: Path, base: str, full: str, src: str, family:
 
     from strata_control import poly_hip_delta, transfer
 
+    swap = _pending_rollback_swap(eng)
+    if swap is not None:
+        warn(_pending_rollback_message(eng, swap))
+        return False
     full_digest = assets.get(full)
     if full_digest is None:
         warn(f"no verified Windows HIP release asset for {full}; keeping the installed engine")
@@ -11409,6 +11438,9 @@ def _install_poly_hip_release(eng: Path, base: str, full: str, src: str, family:
                     continue
                 try:
                     install_unpacked(staging, eng)
+                except PendingRollbackError as error:
+                    warn(str(error))
+                    return False
                 except IncompleteRollbackError as error:
                     warn(f"the engine could not be replaced and rollback was incomplete ({error})")
                     return False
@@ -11430,6 +11462,10 @@ def get_poly_prebuilt_hip(gpu) -> bool:
     asset exists for this family and source, on an unsupported OS/CPU, or when verification/validation fails.  An
     already-installed HIP engine matching this source and cards is reused."""
     eng = ROOT / ENGINE_POLY_DIR
+    swap = _pending_rollback_swap(eng)
+    if swap is not None:
+        warn(_pending_rollback_message(eng, swap))
+        return False
     src = source_hash(ENGINE_SOURCES)
     raw = gpu.get("archs") or ([gpu["arch"]] if gpu.get("arch") else [])
     cards = {str(x).lower() for x in raw if x}

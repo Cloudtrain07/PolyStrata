@@ -626,6 +626,101 @@ class KeepPrevious(unittest.TestCase):
                     self.assertEqual(setup.rollback_engine(), 1)
                 self.assertEqual((swap / "rocm" / "v2.dll").read_bytes(), b"v2-rocm")
 
+    def _snapshot(self, folder: Path) -> dict[str, bytes]:
+        return {
+            p.relative_to(folder).as_posix(): p.read_bytes()
+            for p in sorted(folder.rglob("*"))
+            if p.is_file()
+        }
+
+    def test_pending_swap_blocks_install_unpacked_and_recovers_to_clean_v3_and_rollback(self):
+        scenarios = ("mode_b_blocked_undo", "mode_e2", "mode_c", "mode_d")
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                eng = root / setup.ENGINE_POLY_DIR
+                prev = eng / ".previous"
+                swap = eng / ".swap"
+                self._make_hip_tree(prev, "v1", b"v1-exe", "v1.dll", b"v1-rocm")
+                self._make_hip_tree(eng, "v2", b"v2-exe", "v2.dll", b"v2-rocm")
+
+                real_replace = Path.replace
+                real_iterdir = Path.iterdir
+
+                def ordered_iterdir(self_):
+                    items = list(real_iterdir(self_))
+                    if self_ in (prev, swap):
+                        items.sort(key=lambda p: (0 if p.name == "rocm" else (1 if p.name == "strata-poly.exe" else 2), p.name))
+                    return iter(items)
+
+                def inject_fault(self_, target):
+                    dst = Path(target)
+                    if scenario == "mode_b_blocked_undo" and (
+                        (self_ == prev / "rocm" and dst == eng / "rocm")
+                        or (self_ == swap / "rocm" and dst == eng / "rocm")
+                    ):
+                        raise win_access_denied("mode_b_blocked_undo")
+                    if scenario == "mode_e2" and (
+                        (self_ == prev / "strata-poly.exe" and dst == eng / "strata-poly.exe")
+                        or (self_ == eng / "rocm" and dst == prev / "rocm")
+                    ):
+                        raise win_access_denied("mode_e2")
+                    if scenario == "mode_c" and self_ == swap / "rocm" and dst == prev / "rocm":
+                        raise win_access_denied("mode_c")
+                    if scenario == "mode_d" and self_ == swap / "strata-poly.exe" and dst == prev / "strata-poly.exe":
+                        raise win_access_denied("mode_d")
+                    return real_replace(self_, target)
+
+                with mock.patch.object(setup, "ROOT", root), \
+                        mock.patch.object(setup, "WIN", True), \
+                        mock.patch.object(setup.time, "sleep", lambda _: None), \
+                        mock.patch.object(Path, "iterdir", ordered_iterdir), \
+                        mock.patch.object(Path, "replace", inject_fault):
+                    self.assertEqual(setup.rollback_engine(), 1)
+
+                before_snap = self._snapshot(eng)
+                v3_unpack = root / "v3_unpack"
+                self._make_hip_tree(v3_unpack, "v3", b"v3-exe", "v3.dll", b"v3-rocm")
+
+                # Direct install_unpacked must fail closed and leave eng/, .previous/, .swap/ byte-for-byte intact
+                with self.assertRaises(setup.PendingRollbackError):
+                    setup.install_unpacked(v3_unpack, eng)
+                self.assertEqual(self._snapshot(eng), before_snap)
+
+                # Recovering via rollback_engine restores clean v1 in eng/ and v2 in .previous/
+                with mock.patch.object(setup, "ROOT", root):
+                    self.assertEqual(setup.rollback_engine(), 0)
+                self.assertFalse(swap.exists())
+                self.assertEqual(setup.engine_version_of(eng), "v1")
+                self.assertEqual((eng / "rocm" / "v1.dll").read_bytes(), b"v1-rocm")
+                self.assertEqual(setup.engine_version_of(prev), "v2")
+                self.assertEqual((prev / "rocm" / "v2.dll").read_bytes(), b"v2-rocm")
+
+                # Normal v3 update now succeeds and subsequent rollback swaps v3 <-> v1 cleanly
+                setup.install_unpacked(v3_unpack, eng)
+                self.assertEqual(setup.engine_version_of(eng), "v3")
+                self.assertEqual((eng / "rocm" / "v3.dll").read_bytes(), b"v3-rocm")
+                self.assertEqual(setup.engine_version_of(prev), "v1")
+                self.assertEqual((prev / "rocm" / "v1.dll").read_bytes(), b"v1-rocm")
+                with mock.patch.object(setup, "ROOT", root):
+                    self.assertEqual(setup.rollback_engine(), 0)
+                    self.assertEqual(setup.engine_version_of(eng), "v1")
+                    self.assertEqual((eng / "rocm" / "v1.dll").read_bytes(), b"v1-rocm")
+                    self.assertEqual(setup.engine_version_of(prev), "v3")
+                    self.assertEqual((prev / "rocm" / "v3.dll").read_bytes(), b"v3-rocm")
+                    self.assertEqual(setup.rollback_engine(), 0)
+                    self.assertEqual(setup.engine_version_of(eng), "v3")
+                    self.assertEqual((eng / "rocm" / "v3.dll").read_bytes(), b"v3-rocm")
+
+    def test_empty_stale_swap_is_auto_cleaned_before_install_unpacked(self):
+        self._make_hip_tree(self.eng, "v1", b"v1-exe", "v1.dll", b"v1-rocm")
+        (self.eng / ".swap").mkdir()
+        self._make_hip_tree(self.new, "v2", b"v2-exe", "v2.dll", b"v2-rocm")
+        setup.install_unpacked(self.new, self.eng)
+        self.assertFalse((self.eng / ".swap").exists())
+        self.assertEqual(setup.engine_version_of(self.eng), "v2")
+        self.assertEqual(setup.engine_version_of(self.eng / ".previous"), "v1")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -354,6 +354,113 @@ class HipDelta(unittest.TestCase):
         self.assertTrue(any("incomplete" in w.lower() for w in warnings), warnings)
         self.assertFalse(any("keeping the installed engine" in w.lower() for w in warnings), warnings)
 
+    def _snapshot(self, folder: Path) -> dict[str, bytes]:
+        return {
+            p.relative_to(folder).as_posix(): p.read_bytes()
+            for p in sorted(folder.rglob("*"))
+            if p.is_file()
+        }
+
+    def test_pending_swap_blocks_full_and_delta_updates_before_download_then_recovers(self):
+        V3 = "c" * 16
+        v3_release = self.release.parent / "release_v3"
+        v3_release.mkdir()
+        v3_zip = v3_release / ASSET.format(V3)
+        self.write_full(v3_zip, V3)
+        self.assertEqual(
+            packager.main([str(v3_release), "--delta-only", "--delta-from", str(self.previous), "--families", "rdna4"]),
+            0,
+        )
+        for mode in ("phase1_e2", "phase2_d"):
+            for delta_flag in ("0", "1"):
+                with self.subTest(mode=mode, delta_flag=delta_flag):
+                    # Reset engine-poly to clean v1 -> v2 upgrade state, then interrupt rollback into v2 -> v1
+                    if self.engine.exists():
+                        shutil.rmtree(self.engine)
+                    self.install_old()
+                    with mock.patch.dict("os.environ", {"STRATA_POLY_HIP_DELTA": "0"}):
+                        self.assertTrue(setup.get_poly_prebuilt_hip(self.gpu))
+                    self.assertEqual(self.active(), NEW)
+
+                    prev = self.engine / ".previous"
+                    swap = self.engine / ".swap"
+                    real_replace = type(self.engine).replace
+                    real_iterdir = type(self.engine).iterdir
+
+                    def ordered_iterdir(self_):
+                        items = list(real_iterdir(self_))
+                        if self_ in (prev, swap):
+                            items.sort(key=lambda p: (0 if p.name == "rocm" else (1 if p.name == "strata-poly.exe" else 2), p.name))
+                        return iter(items)
+
+                    def interrupt(self_, target):
+                        dst = Path(target)
+                        if mode == "phase1_e2" and (
+                            (self_ == prev / "strata-poly.exe" and dst == self.engine / "strata-poly.exe")
+                            or (self_ == self.engine / "rocm" and dst == prev / "rocm")
+                        ):
+                            raise self._win_denied()
+                        if mode == "phase2_d" and self_ == swap / "strata-poly.exe" and dst == prev / "strata-poly.exe":
+                            raise self._win_denied()
+                        return real_replace(self_, target)
+
+                    with mock.patch.object(setup.time, "sleep", lambda _: None), \
+                            mock.patch.object(type(self.engine), "iterdir", ordered_iterdir), \
+                            mock.patch.object(type(self.engine), "replace", interrupt):
+                        self.assertEqual(setup.rollback_engine(), 1)
+
+                    before_snap = self._snapshot(self.engine)
+                    warnings = []
+                    with mock.patch.dict("os.environ", {"STRATA_POLY_HIP_DELTA": delta_flag}), \
+                            mock.patch.object(setup, "POLY_PREBUILT_URL", str(v3_release)), \
+                            mock.patch.object(setup, "source_hash", lambda _: V3), \
+                            mock.patch.object(setup, "warn", warnings.append), \
+                            mock.patch.object(setup, "download", side_effect=AssertionError("should not download")), \
+                            mock.patch.object(setup, "_poly_hip_release_assets", side_effect=AssertionError("should not fetch assets")):
+                        self.assertFalse(setup.get_poly_prebuilt_hip(self.gpu))
+
+                    self.assertEqual(self._snapshot(self.engine), before_snap)
+                    self.assertFalse((self.engine / "_unpack").exists())
+                    self.assertEqual(list(self.engine.glob(".hip-release-*")), [])
+                    self.assertTrue(any("--rollback-engine" in w for w in warnings), warnings)
+                    self.assertFalse(any("keeping the installed engine" in w.lower() for w in warnings), warnings)
+
+                    # Direct _install_poly_hip_release also fails closed before download
+                    assets = {v3_zip.name: (v3_zip.stat().st_size, sha256_file(v3_zip))}
+                    direct_warnings = []
+                    with mock.patch.object(setup, "warn", direct_warnings.append):
+                        self.assertFalse(setup._install_poly_hip_release(
+                            self.engine, str(v3_release), v3_zip.name, V3, "rdna4", {"gfx1200"}, OLD, assets
+                        ))
+                    self.assertEqual(self._snapshot(self.engine), before_snap)
+                    self.assertEqual(list(self.engine.glob(".hip-release-*")), [])
+                    self.assertTrue(any("--rollback-engine" in w for w in direct_warnings), direct_warnings)
+                    self.assertFalse(any("keeping the installed engine" in w.lower() for w in direct_warnings), direct_warnings)
+
+                    # Recover interrupted rollback -> exact v1 in eng/, v2 in .previous/ -> update to v3 -> rollback v3 <-> v1
+                    self.assertEqual(setup.rollback_engine(), 0)
+                    self.assertFalse(swap.exists())
+                    self.assertEqual(self.active(), OLD)
+                    self.assertEqual((prev / "strata-poly.exe").read_text(), NEW)
+
+                    with mock.patch.dict("os.environ", {"STRATA_POLY_HIP_DELTA": delta_flag}), \
+                            mock.patch.object(setup, "POLY_PREBUILT_URL", str(v3_release)), \
+                            mock.patch.object(setup, "source_hash", lambda _: V3):
+                        self.assertTrue(setup.get_poly_prebuilt_hip(self.gpu))
+                    self.assertEqual(self.active(), V3)
+                    self.assertEqual((prev / "strata-poly.exe").read_text(), OLD)
+                    self.assertEqual(setup.rollback_engine(), 0)
+                    self.assertEqual(self.active(), OLD)
+                    self.assertEqual((prev / "strata-poly.exe").read_text(), V3)
+
+    def test_empty_stale_swap_is_auto_cleaned_before_hip_update(self):
+        self.install_old()
+        self.package()
+        (self.engine / ".swap").mkdir()
+        self.assertTrue(setup.get_poly_prebuilt_hip(self.gpu))
+        self.assertFalse((self.engine / ".swap").exists())
+        self.assertEqual(self.active(), NEW)
+
 
 if __name__ == "__main__":
     unittest.main()
