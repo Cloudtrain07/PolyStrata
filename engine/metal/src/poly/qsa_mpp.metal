@@ -777,14 +777,7 @@ kernel void q4_qsa_score_mpp_64x64_f16k(constant Q4Args& a [[buffer(0)]],
 }
 
 // ---- 1b. 1-Dispatch FP16-Index -> U16 QSA Decode Score (STRATA_METAL_QSA_DECODE_U16=1, opt-in) ----
-
-inline ushort encode_qsa_score_u16(float sc, bool masked) {
-    if (masked || !(sc > 0.0f)) {
-        return (masked || !(sc == sc) || sc < 0.0f) ? ushort(0u) : ushort(1u);
-    }
-    const float clamped = min(sc, kQsaHalfMax);
-    return ushort(1u + uint(as_type<ushort>(half(clamped))));
-}
+// Reuses encode_qsa_score_u16() defined above.
 
 template <int TM, int TN, int NTH>
 inline void qsa_score_zero_tile_u16(device ushort* score_u16, int score_stride,

@@ -5263,6 +5263,7 @@ void set_qsa_topk_part_release_for_test(int mode) noexcept {
 void metal_qsa_topk_part_release_scratch(void* stream) {
     qsa_mpp_store().release_uncaptured(stream);
     qsa_mpp_k_store().release_uncaptured(stream);
+    qsa_topk_part_scratch().release(stream);
 }
 
 bool q4_metal_qsa_score_v3_enabled() noexcept {
