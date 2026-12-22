@@ -62813,6 +62813,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_GRAPH_FLOOR_MIB",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/runtime.cpp",
+     "line": 535,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "sycl/poly",
+   "note": "Minimum free VRAM (MiB) required before finalizing a SYCL command graph on discrete GPUs; default 384, 0 disables",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_GR_CACHED_NORM",
    "backends": [
     "sycl"
