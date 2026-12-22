@@ -335,6 +335,10 @@ void Flint::save_extra_only(uint8_t* dst) {
     ck(cudaStreamSynchronize(cs(st_)), "save state");
 }
 
+bool Flint::burst_needs_extra(int t) const {
+    return extra_bytes() > 0 && swa_burst_needs_extra(pos_, t, ring_, keep_);
+}
+
 int64_t Flint::live_trim_floor() const {
     int64_t local = INT64_MAX;
     if (state_n_ == 0 && !draft_) {
@@ -357,12 +361,13 @@ void Flint::restore_extra_only(const uint8_t* src, int64_t pos) {
     const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
     const size_t code_row = (size_t) n_kv_ * head_dim_ * (q8 ? 1 : sizeof(uint16_t));
     const size_t scale_row = q8 ? (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t) : 0;
+    bool copied = false;
     for (const Block& B : blocks_) {
         if (!B.swa) continue;
         auto load_ring = [&](uint8_t* cache, size_t one_row) {
             window_runs(pos, [&](size_t slot, size_t at, size_t m) {
-                ck(cudaMemcpy(cache + at * one_row, src + slot * one_row, m * one_row, cudaMemcpyHostToDevice),
-                   "load state");
+                h2d(cache + at * one_row, src + slot * one_row, m * one_row);
+                copied = true;
             });
             src += (size_t) keep_ * one_row;
         };
@@ -376,6 +381,7 @@ void Flint::restore_extra_only(const uint8_t* src, int64_t pos) {
         load_ring((uint8_t*) B.keys, code_row);
         load_ring((uint8_t*) B.vals, code_row);
     }
+    if (copied) sync_st("load state");
 }
 
 void Flint::load_extra(const uint8_t* src, int64_t pos) {
@@ -529,6 +535,7 @@ void Flint::layer_head(Layer& L, int il, int n) {
 #if defined(STRATA_GPU_METAL)
         if (n >= kStageRows && !in_step_ && !opt_.dump && mmq_ != nullptr && mm_rows_active(n_embd_) &&
             (n_embd_ % 32) == 0) {
+            hip_xn_f16_rows_ = 0;
             kernels::native_add_rms_norm_q8_1(r_, ao_, fp(L.ffn_norm), xn_, nullptr, n_embd_, n, rms_eps_,
                                               sum_threads(n_embd_), st_);
         } else

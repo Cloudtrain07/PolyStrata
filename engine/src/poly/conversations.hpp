@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -1761,6 +1762,30 @@ public:
         }
         return false;
     }
+    /// Remove any auto-captured shared prefix matching `tokens[0..at)` (releasing its CoW reference and deleting its
+    /// attached disk file if present). Used to evict prefixes captured during a request that ended with non-finite logits.
+    bool drop_auto_prefix_at(const std::vector<int32_t>& tokens, int64_t at) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        drain_pending_cow_releases_locked();
+        if (at < 1 || (int64_t) tokens.size() < at) return false;
+        bool removed = false;
+        for (auto it = auto_prefixes_.begin(); it != auto_prefixes_.end();) {
+            if (len(it->slot) == at && std::equal(it->slot.seq.begin(), it->slot.seq.end(), tokens.begin())) {
+                if (!it->disk_path.empty()) {
+                    std::u8string u8(it->disk_path.size(), u8'\0');
+                    std::memcpy(u8.data(), it->disk_path.data(), it->disk_path.size());
+                    std::error_code ec;
+                    std::filesystem::remove(std::filesystem::path(u8), ec);
+                }
+                cow_release(it->cow_id);
+                it = auto_prefixes_.erase(it);
+                removed = true;
+            } else {
+                ++it;
+            }
+        }
+        return removed;
+    }
     size_t auto_prefix_count() const {
         std::lock_guard<std::recursive_mutex> lk(m_);
         return auto_prefixes_.size();
@@ -2433,6 +2458,10 @@ public:
     DiskStoreStats disk_stats() const {
         std::lock_guard<std::recursive_mutex> lk(m_);
         return disk_ && disk_->enabled() ? disk_->stats() : DiskStoreStats{};
+    }
+    DiskConversationStore* disk_store_for_test() {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return disk_.get();
     }
     void flush_disk() {
         DiskConversationStore* d = nullptr;
@@ -5700,26 +5729,6 @@ private:
         return false;
     }
 
-    bool slot_persisted_on_disk_locked(const Slot& s) const {
-        if (s.seq.empty()) return false;
-        const int64_t end = s.marks.empty() ? len(s) : s.marks.back().pos;
-        if (end <= 0 || end > (int64_t) s.seq.size()) return false;
-#if STRATA_POLY_HAVE_DISK_STORE
-        if (disk_ && disk_->enabled()) {
-            std::vector<int32_t> cut_seq(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end);
-            if (disk_->holds(cut_seq)) return true;
-        }
-#endif
-        for (const DiskConvEntry& d : disk_convs_) {
-            if (d.pending) continue;
-            if ((int64_t) d.seq.size() >= end &&
-                std::equal(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end, d.seq.begin())) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     bool flush_parked_to_disk_store_locked(size_t idx) {
         if (idx >= slots_.size()) return false;
         return flush_ram_slot_to_disk_store_locked(slots_[idx], idx);
@@ -6037,6 +6046,26 @@ private:
         return dm.tokens;
     }
 #endif
+
+    bool slot_persisted_on_disk_locked(const Slot& s) const {
+        if (s.seq.empty()) return false;
+        const int64_t end = s.marks.empty() ? len(s) : s.marks.back().pos;
+        if (end <= 0 || end > (int64_t) s.seq.size()) return false;
+#if STRATA_POLY_HAVE_DISK_STORE
+        if (disk_ && disk_->enabled()) {
+            std::vector<int32_t> cut_seq(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end);
+            if (disk_->holds_durable(cut_seq)) return true;
+        }
+#endif
+        for (const DiskConvEntry& d : disk_convs_) {
+            if (d.pending) continue;
+            if ((int64_t) d.seq.size() >= end &&
+                std::equal(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end, d.seq.begin())) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     E& e_;
     CacheOptions o_;
