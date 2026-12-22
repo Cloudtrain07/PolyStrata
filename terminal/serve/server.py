@@ -34,12 +34,14 @@ if sys.platform == "win32":
 
 import argparse
 import array
+import bisect
 import contextlib
 import collections
 import base64
 import hashlib
 import hmac
 import inspect
+import itertools
 import codecs
 import json
 import math
@@ -85,8 +87,10 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     COALESCE_BURST_MS,
     COALESCE_MIN_REQS,
     COALESCE_PREFILL,
+    COALESCE_SHARED_PREFIX_MIN_LCP,
     COALESCE_TOKENS,
     COALESCE_WAIT_MS,
+    COALESCE_WAVE_SIZE,
     CTX_SLACK,
     ContextOverflow,
     DegenerateLoopGuard,
@@ -551,6 +555,268 @@ def _fast_stream():
 
 def _fast_sse_batch_enabled() -> bool:
     return os.environ.get("STRATA_FAST_SSE_BATCH", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+_PREFIX_TOK_CACHE_MIN_CHARS = 4096
+_PREFIX_TOK_CACHE_MAX_ENTRIES = 8
+_PREFIX_TOK_CACHE_MAX_BYTES = 12 * 1024 * 1024
+_PREFIX_TOK_CACHE_OVERLAP_TOKS = 16
+_PREFIX_TOK_CACHE_ANCHOR_TOKS = 8
+_PREFIX_TOK_CACHE_MIN_MARGIN_CHARS = 128
+_PREFIX_TOK_CACHE_PE_GAP_CHARS = 1024
+_PREFIX_TOK_CACHE_INFLIGHT_WAIT_S = 0.5
+
+
+def _shared_prefix_tok_cache_enabled() -> bool:
+    """Opt-in STRATA_SHARED_PREFIX_TOK_CACHE toggle (default off; 1/true/on/yes enables)."""
+    raw = os.environ.get("STRATA_SHARED_PREFIX_TOK_CACHE")
+    if raw is None or raw.strip() == "":
+        return False
+    return raw.strip().lower() in ("1", "true", "on", "yes")
+
+
+def _lcp_chars(a: str, b: str) -> int:
+    """Longest common character prefix length via doubling 4 KiB slices + bisect.
+
+    Mirrors `strata_tokenizer.common_prefix_len` to avoid importing `regex` at top-level in `server.py`.
+    """
+    n = min(len(a), len(b))
+    lo, step = 0, 4096
+    while lo < n:
+        hi = min(n, lo + step)
+        if a[lo:hi] != b[lo:hi]:
+            break
+        lo, step = hi, min(step * 2, 1 << 20)
+    else:
+        return n
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def _plain_spans_agree_until(a, b, limit: int) -> int:
+    """First position below `limit` where two sorted disjoint `plain` span tuples differ, or `limit`.
+
+    Mirrors `strata_tokenizer.plain_agree_until` to avoid importing `regex` at top-level in `server.py`.
+    """
+    if not a and not b:
+        return limit
+    ca = [(x, min(y, limit)) for x, y in a if x < limit and y > x]
+    cb = [(x, min(y, limit)) for x, y in b if x < limit and y > x]
+    for (xa, ya), (xb, yb) in zip(ca, cb):
+        if (xa, ya) != (xb, yb):
+            return min(xa, xb) if xa != xb else min(ya, yb)
+    if len(ca) != len(cb):
+        longer = ca if len(ca) > len(cb) else cb
+        return longer[min(len(ca), len(cb))][0]
+    return limit
+
+
+def _is_safe_tok_split_boundary(prompt: str, pos: int, is_raw: bool) -> bool:
+    """True when `pos` is a provable pre-tokenizer barrier so no regex piece or BPE merge crosses it."""
+    if pos <= 0 or pos >= len(prompt):
+        return False
+    prev = prompt[pos - 1]
+    nxt = prompt[pos]
+    # 1) Universal newline barrier (for raw SentencePiece / Gemma 4, GEMMA4_PATTERN = r"[^\n]+|\n+" splits
+    #    strictly on `\n` after replacing spaces with `▁`, so indented lines starting with space/tab are exact).
+    if prev == "\n":
+        if is_raw:
+            return nxt not in ("\r", "\n") and not unicodedata.category(nxt).startswith("M")
+        return (nxt not in ("\r", "\n", " ", "\t", "/")
+                and not nxt.isspace()
+                and not unicodedata.category(nxt).startswith("M"))
+    if is_raw:
+        return False
+    # 2) Non-raw word-to-space-word barrier: "<alnum> <alpha>".
+    if prev.isascii() and prev.isalnum() and nxt == " " and pos + 1 < len(prompt):
+        n2 = prompt[pos + 1]
+        if n2.isascii() and n2.isalpha():
+            return True
+    # 3) Non-raw digit-to-punctuation barrier (e.g. minified JSON): "<digit>[,}];:]".
+    if prev.isascii() and prev.isdigit() and nxt in (",", "}", "]", ";", ":"):
+        return True
+    # 4) Non-raw letter-to-digit barrier: "<letter><digit>".
+    if prev.isalpha() and not unicodedata.category(prev).startswith("M") and nxt.isascii() and nxt.isdigit():
+        return True
+    # 5) Non-raw letter-to-CJK-punctuation barrier (no apostrophe contractions).
+    if prev.isalpha() and not unicodedata.category(prev).startswith("M") and nxt in ("，", "。", "！", "？", "；", "：", "、"):
+        return True
+    return False
+
+
+def _find_tok_split_candidates(prompt: str, lo: int, hi: int, is_raw: bool, limit: int = 16) -> list[int]:
+    """Candidate split positions in `(lo, hi]`, preferring `\\n\\n`, then `\\n`, then non-raw piece barriers."""
+    if hi <= lo:
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    p = hi
+    while len(out) < limit and p > lo:
+        idx = prompt.rfind("\n\n", lo, p)
+        if idx < 0:
+            break
+        cand = idx + 2
+        if cand <= hi and cand not in seen and _is_safe_tok_split_boundary(prompt, cand, is_raw):
+            out.append(cand)
+            seen.add(cand)
+        p = idx
+    p = hi
+    while len(out) < limit and p > lo:
+        idx = prompt.rfind("\n", lo, p)
+        if idx < 0:
+            break
+        cand = idx + 1
+        if cand <= hi and cand not in seen and _is_safe_tok_split_boundary(prompt, cand, is_raw):
+            out.append(cand)
+            seen.add(cand)
+        p = idx
+    if is_raw or len(out) >= limit:
+        return out
+    for pos in range(hi, lo, -1):
+        if pos not in seen and _is_safe_tok_split_boundary(prompt, pos, is_raw):
+            out.append(pos)
+            seen.add(pos)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _safe_tok_decode(tok, ids: list[int]) -> str | None:
+    """Decode `ids` rejecting split UTF-8 byte sequences (never returning a silent replacement char)."""
+    try:
+        return tok.decode(ids, errors="strict")
+    except TypeError:
+        try:
+            s = tok.decode(ids)
+        except Exception:
+            return None
+        return None if "\ufffd" in s else s
+    except Exception:
+        return None
+
+
+def _tok_has_special_near(tok, prompt: str, lo: int, hi: int) -> bool:
+    """True if any special token overlaps `prompt[lo:hi]`."""
+    lo = max(0, lo)
+    hi = min(len(prompt), hi)
+    if lo >= hi:
+        return False
+    sp_re = getattr(tok, "_special_re", None)
+    if sp_re is not None:
+        return sp_re.search(prompt, lo, hi) is not None
+    specials = getattr(tok, "special_tokens", None)
+    if isinstance(specials, dict) and specials:
+        sub = prompt[lo:hi]
+        return any(s in sub for s in specials)
+    specials_seq = getattr(tok, "SPECIALS", None) or getattr(tok, "control_tokens", None)
+    if specials_seq:
+        sub = prompt[lo:hi]
+        return any(s in sub for s in specials_seq)
+    sub = prompt[lo:hi]
+    return ("<|" in sub) or ("|>" in sub) or ("<think>" in sub) or ("</think>" in sub)
+
+
+def _decode_prefix_near(tok, ids: list[int], idx: int, lo_k: int, hi_k: int) -> tuple[int, str] | None:
+    for delta in (0, -1, -2, -3, 1, 2, 3):
+        k = idx + delta
+        if lo_k <= k <= hi_k:
+            d = _safe_tok_decode(tok, ids[:k])
+            if d is not None:
+                return k, d
+    return None
+
+
+def _find_generic_cut_index(tok, cached_str: str, cached_ids: list[int], prompt: str,
+                            target_chars: int, max_k: int) -> tuple[int, str] | None:
+    """Safeguarded interpolated search for exact token index `k` with `decode(cached_ids[:k]) == prompt[:target_chars]`."""
+    if max_k < 1 or target_chars <= 0:
+        return None
+    lo_k, hi_k = 1, max_k
+    lo_len, hi_len = 0, len(cached_str)
+    mid = max(lo_k, min(hi_k, int(len(cached_ids) * target_chars / max(1, len(cached_str)))))
+    visited: set[int] = set()
+    for _ in range(20):
+        if lo_k > hi_k:
+            break
+        if mid in visited:
+            mid = (lo_k + hi_k) // 2
+            if mid in visited:
+                break
+        res = _decode_prefix_near(tok, cached_ids, mid, lo_k, hi_k)
+        if res is None:
+            break
+        k, d = res
+        visited.add(mid)
+        visited.add(k)
+        dlen = len(d)
+        if dlen == target_chars:
+            return (k, d) if prompt.startswith(d) else None
+        if dlen < target_chars:
+            lo_k = k + 1
+            lo_len = dlen
+        else:
+            hi_k = k - 1
+            hi_len = dlen
+        if lo_k > hi_k:
+            break
+        if hi_len > lo_len and lo_len < target_chars < hi_len:
+            est = lo_k + int((hi_k - lo_k) * (target_chars - lo_len) / (hi_len - lo_len))
+        else:
+            est = (lo_k + hi_k) // 2
+        mid = max(lo_k, min(hi_k, est))
+    return None
+
+
+class _SharedPrefixTokEntry:
+    __slots__ = ("scope", "head_hash", "text", "plain", "ids", "text_bytes",
+                 "cum_bytes", "utf8_bytes", "is_ascii", "offset_checked", "index_lock")
+
+    def __init__(self, scope: tuple, head_hash: int, text: str, plain: tuple, ids: list[int], text_bytes: int):
+        self.scope = scope
+        self.head_hash = head_hash
+        self.text = text
+        self.plain = plain
+        self.ids = ids
+        self.text_bytes = text_bytes
+        self.cum_bytes: array.array | None = None
+        self.utf8_bytes: bytes | None = None
+        self.is_ascii: bool = False
+        self.offset_checked: bool = False
+        self.index_lock = threading.Lock()
+
+
+def _ensure_entry_byte_index(tok, entry: _SharedPrefixTokEntry) -> tuple[array.array | None, bytes | None, bool]:
+    """Lazily build exact cumulative UTF-8 byte offsets once per reused cached entry (never holds `_prompt_cache_lock`)."""
+    with entry.index_lock:
+        if entry.offset_checked:
+            return entry.cum_bytes, entry.utf8_bytes, entry.is_ascii
+        tb = getattr(tok, "token_bytes", None)
+        cum_bytes = None
+        utf8_bytes = None
+        is_ascii = False
+        if callable(tb):
+            try:
+                pieces = [tb(i) for i in entry.ids]
+                full_bytes = b"".join(pieces)
+                raw_utf8 = entry.text.encode("utf-8")
+                if full_bytes == raw_utf8 and len(raw_utf8) < (1 << 32):
+                    cum_bytes = array.array("I", itertools.accumulate(map(len, pieces), initial=0))
+                    is_ascii = (len(raw_utf8) == len(entry.text))
+                    utf8_bytes = None if is_ascii else raw_utf8
+            except Exception:
+                cum_bytes = None
+                utf8_bytes = None
+                is_ascii = False
+        entry.cum_bytes = cum_bytes
+        entry.utf8_bytes = utf8_bytes
+        entry.is_ascii = is_ascii
+        entry.offset_checked = True
+        return cum_bytes, utf8_bytes, is_ascii
 
 
 def _freeze_val(v):
@@ -2261,6 +2527,8 @@ class StrataEngine:
         self.slot_releasing: set[int] = set()
         self.slot_parked: set[int] = set()
         self.slot_paused: set[int] = set()              # resident slots paused between decode quantums (still owned in slot_claims)
+        self.slot_co_ok: set[int] = set()               # slots whose BCO prompt was confirmed by engine BCOK
+        self.slot_co_ok_ts: dict[int, float] = {}       # monotonic timestamp when each slot entered slot_co_ok (priority TTL)
         self.active_decode_slots: set[int] = set()      # slots currently holding an active decode permit (BGEN / BT..BDONE)
         self.decode_waiters: collections.deque = collections.deque()   # FIFO waiter tokens for active decode permits
         self._orphan_seen: dict[int, float] = {}
@@ -2271,6 +2539,7 @@ class StrataEngine:
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
+        self.slot_active_prompt: list[list[int]] = [[] for _ in range(self.batch)]   # prompt currently decoding in each slot
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
         self._solo_live = None
@@ -2283,6 +2552,8 @@ class StrataEngine:
             self.waiting = 0                            # requests waiting for the control lines (ctl)
             self.ctl_waiters = 0                        # exclusive-control waiters (e.g. GCOMP) that should wake solo GEN
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
+            self._tokenizing_reqs = 0                   # HTTP requests actively tokenizing before entering _take_control()
+            self._tokenizing_tokens: dict = {}          # token -> (prefix_sig, est_tokens)
             self.par_counters = {"queued": 0, "queue_wait_s": 0.0}
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
             self.arrivals = collections.deque(maxlen=64)   # monotonic times of the last requests that came for the control lines (STRATA_COALESCE_*)
@@ -2338,6 +2609,8 @@ class StrataEngine:
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
         slot_q = self.slot_q
         slot_busy = self.slot_busy                      # this process's (a restart makes new ones)
+        slot_co_ok = self.slot_co_ok
+        slot_co_ok_ts = self.slot_co_ok_ts
         log = getattr(self, "log", None)                # retain this process's log across a restart
         line = None
         terminated_by_pump = False
@@ -2399,6 +2672,16 @@ class StrataEngine:
             if line.startswith("CSTAT "):
                 self._update_cache_info(proc, self._cache_fields(line))
                 continue
+            if line.startswith("BCOK "):
+                try:
+                    b = int(line.split()[1])
+                    with self.slot_cv:
+                        if 0 <= b < len(slot_busy) and slot_busy[b]:
+                            slot_co_ok.add(b)
+                            slot_co_ok_ts[b] = time.monotonic()
+                            self.slot_cv.notify_all()
+                except (IndexError, ValueError):
+                    pass
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     b = int(line.split()[1])
@@ -2670,6 +2953,8 @@ class StrataEngine:
         them (`ctl`) before it sends or reads anything there.  VRAM and SAVE / RESTORE read the same lines for their
         answer; run beside an admission they took its PP / T / BADM lines, and the admission its answer.  They take the
         lines like a request does.  One request at a time: nothing to take."""
+        if cancel is not None:
+            self.end_tokenizing(cancel)
         ctl = self.__dict__.get("ctl")
         if not self.batch or ctl is None or self._ctl_held:
             yield
@@ -3507,7 +3792,15 @@ class StrataEngine:
                 self._ctl_result = ("badm", len(f) >= 3 and f[2] == "1")
                 return
             elif line.startswith("BCOK "):               # STRATA_COALESCE_PREFILL: <slot> <tokens>: the slot holds a waiting prompt
-                pass
+                try:
+                    b = int(line.split()[1])
+                    with self.slot_cv:
+                        if 0 <= b < len(self.slot_busy) and self.slot_busy[b]:
+                            self.__dict__.setdefault("slot_co_ok", set()).add(b)
+                            self.__dict__.setdefault("slot_co_ok_ts", {})[b] = time.monotonic()
+                            self.slot_cv.notify_all()
+                except (IndexError, ValueError):
+                    pass
             elif line.startswith("YIELDED "):            # the read gave way (BYIELD): <slot> <tokens read>
                 f = line.split()
                 if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
@@ -3640,6 +3933,9 @@ class StrataEngine:
         except EngineDied:
             pass
         q, busy, held = self.slot_q[slot], self.slot_busy, self.slot_held   # this process's: restart() replaces them
+        active_prompts = self.__dict__.get("slot_active_prompt")
+        co_ok_slots = self.__dict__.get("slot_co_ok")
+        co_ok_ts = self.__dict__.get("slot_co_ok_ts")
         releasing, claims = self.slot_releasing, self.slot_claims
         active_decode = self.__dict__.get("active_decode_slots")
         paused_slots = self.__dict__.get("slot_paused")
@@ -3690,11 +3986,17 @@ class StrataEngine:
                 self._record_recent_seq(held[slot], prompt_len, born=born)
             with self.slot_cv:
                 busy[slot] = False
+                if active_prompts is not None and slot < len(active_prompts):
+                    active_prompts[slot] = []
                 releasing.discard(slot)
                 if active_decode is not None:
                     active_decode.discard(slot)
                 if paused_slots is not None:
                     paused_slots.discard(slot)
+                if co_ok_slots is not None:
+                    co_ok_slots.discard(slot)
+                if co_ok_ts is not None:
+                    co_ok_ts.pop(slot, None)
                 self.slot_cv.notify_all()
             if done is not None:                         # slot is free now (BDONE or engine gone): release the cvec gate
                 done()
@@ -3707,6 +4009,16 @@ class StrataEngine:
         self.slot_busy[slot] = True
         self.slot_claims.add(slot)
         self._orphan_seen.pop(slot, None)
+        active_prompts = self.__dict__.get("slot_active_prompt")
+        if active_prompts is not None and slot < len(active_prompts):
+            active_prompts[slot] = []
+        co_ok_slots = self.__dict__.get("slot_co_ok")
+        co_ok_ts = self.__dict__.get("slot_co_ok_ts")
+        if co_ok_ts is not None:
+            co_ok_ts.pop(slot, None)
+        if co_ok_slots is not None and slot in co_ok_slots:
+            co_ok_slots.discard(slot)
+            self.slot_cv.notify_all()
 
     BGEN_REFUSALS_MAX = 16   # #1994: how often one request tries another slot after the engine refused a BGEN
     SLOT_PARK_S = 2.0        # ... and default park duration when delay_s is not specified
@@ -3724,6 +4036,15 @@ class StrataEngine:
                 active_decode.discard(slot)
             if paused_slots is not None:
                 paused_slots.discard(slot)
+            active_prompts = self.__dict__.get("slot_active_prompt")
+            if active_prompts is not None and slot < len(active_prompts):
+                active_prompts[slot] = []
+            co_ok_slots = self.__dict__.get("slot_co_ok")
+            if co_ok_slots is not None:
+                co_ok_slots.discard(slot)
+            co_ok_ts = self.__dict__.get("slot_co_ok_ts")
+            if co_ok_ts is not None:
+                co_ok_ts.pop(slot, None)
             self.slot_busy[slot] = True
             parked.add(slot)
             self._orphan_seen.pop(slot, None)
@@ -3759,6 +4080,15 @@ class StrataEngine:
                         active_decode.discard(b)
                     if paused_slots is not None:
                         paused_slots.discard(b)
+                    active_prompts = self.__dict__.get("slot_active_prompt")
+                    if active_prompts is not None and b < len(active_prompts):
+                        active_prompts[b] = []
+                    co_ok_slots = self.__dict__.get("slot_co_ok")
+                    if co_ok_slots is not None:
+                        co_ok_slots.discard(b)
+                    co_ok_ts = self.__dict__.get("slot_co_ok_ts")
+                    if co_ok_ts is not None:
+                        co_ok_ts.pop(b, None)
                     self._orphan_seen.pop(b, None)
                     freed.append(b)
             else:
@@ -3771,15 +4101,195 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
+    def _tokenizing_active_locked(self) -> int:
+        """Count non-cancelled in-flight tokenizing requests (caller holds self.slot_cv)."""
+        tokens = self.__dict__.get("_tokenizing_tokens")
+        if tokens:
+            return sum(1 for t in tokens if not (callable(getattr(t, "is_set", None)) and t.is_set()))
+        return int(getattr(self, "_tokenizing_reqs", 0) or 0)
+
+    def _tokenizing_should_wait_locked(self, exclude_token, lead_prefix_sig) -> bool:
+        """True if another in-flight tokenizing request could plausibly coalesce with this leader
+        (matching 4 KiB prefix signature, or short/unknown length <= COALESCE_TOKENS // 2). Caller holds slot_cv."""
+        tokens = self.__dict__.get("_tokenizing_tokens")
+        if not tokens:
+            return int(getattr(self, "_tokenizing_reqs", 0) or 0) > 0
+        half_cap = COALESCE_TOKENS // 2
+        if isinstance(tokens, dict):
+            for tok, meta in tokens.items():
+                if tok is exclude_token:
+                    continue
+                if callable(getattr(tok, "is_set", None)) and tok.is_set():
+                    continue
+                sig, est_tokens = meta if isinstance(meta, tuple) and len(meta) == 2 else (None, None)
+                if (sig is not None and sig == lead_prefix_sig) or (est_tokens is None or est_tokens <= half_cap):
+                    return True
+            return False
+        for tok in tokens:
+            if tok is exclude_token:
+                continue
+            if not (callable(getattr(tok, "is_set", None)) and tok.is_set()):
+                return True
+        return False
+
+    def begin_tokenizing(self, token=None, prefix_sig=None, est_tokens=None):
+        """Register an in-flight HTTP request currently tokenizing its prompt so a sibling leader can coalesce it."""
+        tok = object() if token is None else token
+        if prefix_sig is not None:
+            try:
+                tok._strata_prefix_sig = prefix_sig
+            except AttributeError:
+                pass
+        cv = self.__dict__.get("slot_cv")
+        if cv is None:
+            return tok
+        with cv:
+            tokens = self.__dict__.get("_tokenizing_tokens")
+            if not isinstance(tokens, dict):
+                tokens = {t: (None, None) for t in (tokens or ())}
+                self._tokenizing_tokens = tokens
+            meta = (prefix_sig, est_tokens)
+            prev = tokens.get(tok)
+            if tok not in tokens or prev != meta:
+                tokens[tok] = meta
+                self._tokenizing_reqs = len(tokens)
+                cv.notify_all()
+        return tok
+
+    def update_tokenizing(self, token, prefix_sig=None, est_tokens=None) -> None:
+        """Update an already-registered tokenizing request's (prefix_sig, est_tokens) and wake any waiting leader."""
+        if token is None:
+            return
+        if prefix_sig is not None:
+            try:
+                token._strata_prefix_sig = prefix_sig
+            except AttributeError:
+                pass
+        cv = self.__dict__.get("slot_cv")
+        if cv is None:
+            return
+        with cv:
+            tokens = self.__dict__.get("_tokenizing_tokens")
+            if isinstance(tokens, dict) and token in tokens:
+                meta = (prefix_sig, est_tokens)
+                if tokens[token] != meta:
+                    tokens[token] = meta
+                    cv.notify_all()
+
+    def _end_tokenizing_locked(self, token) -> None:
+        """Release a tokenizing registration (caller holds self.slot_cv)."""
+        if token is None:
+            return
+        tokens = self.__dict__.get("_tokenizing_tokens")
+        if tokens is not None and token in tokens:
+            if isinstance(tokens, dict):
+                tokens.pop(token, None)
+            else:
+                tokens.discard(token)
+            self._tokenizing_reqs = len(tokens)
+            self.slot_cv.notify_all()
+
+    def end_tokenizing(self, token) -> None:
+        """Idempotently release a tokenizing registration and wake any waiting leader."""
+        if token is None:
+            return
+        cv = self.__dict__.get("slot_cv")
+        if cv is None:
+            return
+        with cv:
+            self._end_tokenizing_locked(token)
+
+    @contextlib.contextmanager
+    def track_tokenizing(self, token=None, prefix_sig=None, est_tokens=None):
+        """Track an in-flight tokenizing request until it enters _take_control() or exits."""
+        tok = self.begin_tokenizing(token, prefix_sig=prefix_sig, est_tokens=est_tokens)
+        try:
+            yield tok
+        finally:
+            self.end_tokenizing(tok)
+
+    CO_OK_PRIORITY_TTL_S = 0.25   # bounded TTL on BCOK follower ctl priority (prevents stalled-client ctl freeze)
+
+    @staticmethod
+    def _coalesce_wave_size_for(eng) -> int:
+        """STRATA_COALESCE_WAVE_SIZE (>= 2) when engine advertises co_wave=1 and shared-prefix coalescing is enabled; 0 otherwise."""
+        raw = os.environ.get("STRATA_COALESCE_WAVE_SIZE")
+        if raw is not None and raw.strip() != "":
+            try:
+                v = max(0, int(raw.strip()))
+            except ValueError:
+                v = 0
+        else:
+            v = COALESCE_WAVE_SIZE
+        if v < 2:
+            return 0
+        info = getattr(eng, "info", None) or {}
+        if info.get("co_wave") != 1:
+            return 0
+        sp_fn = getattr(eng, "_coalesce_shared_prefix_enabled", None)
+        if sp_fn is not None:
+            if not sp_fn():
+                return 0
+        else:
+            if int(getattr(eng, "batch", info.get("batch_slots") or 0)) <= 1 or info.get("co_read") != 1:
+                return 0
+            sp_raw = os.environ.get("STRATA_COALESCE_SHARED_PREFIX")
+            if sp_raw is None or sp_raw.strip().lower() not in ("1", "true", "on", "yes"):
+                return 0
+            if not (int(info.get("shared_prefix_mib") or 0) > 0 or info.get("radix_prefix") == 1):
+                return 0
+        return v
+
+    @staticmethod
+    def _co_ok_state_locked(eng, cancel) -> tuple[bool, bool, float | None]:
+        """Caller holds eng.slot_cv. Returns (must_yield, is_co_ok_follower, ttl_wait_s) for wave-coalesced BCOK priority."""
+        if StrataEngine._coalesce_wave_size_for(eng) < 2:
+            return False, False, None
+        co_ok = eng.__dict__.get("slot_co_ok")
+        if not co_ok:
+            return False, False, None
+        co_ok_ts = eng.__dict__.get("slot_co_ok_ts")
+        busy = eng.__dict__.get("slot_busy")
+        if busy is not None:
+            stale = [b for b in co_ok if not (0 <= b < len(busy) and busy[b])]
+            for b in stale:
+                co_ok.discard(b)
+                if co_ok_ts is not None:
+                    co_ok_ts.pop(b, None)
+            if not co_ok:
+                return False, False, None
+        now = time.monotonic()
+        ttl = float(getattr(eng, "CO_OK_PRIORITY_TTL_S", StrataEngine.CO_OK_PRIORITY_TTL_S))
+        active_priority = set()
+        min_rem: float | None = None
+        for b in list(co_ok):
+            ts = co_ok_ts.get(b) if co_ok_ts is not None else None
+            if ts is None:
+                active_priority.add(b)
+                min_rem = ttl if min_rem is None else min(min_rem, ttl)
+            else:
+                rem = ttl - (now - ts)
+                if rem > 0.0:
+                    active_priority.add(b)
+                    min_rem = rem if min_rem is None else min(min_rem, rem)
+        if not active_priority:
+            return False, False, None
+        preslot = getattr(cancel, "_strata_preslot", None)
+        if preslot is not None and preslot in active_priority:
+            return False, True, None
+        return True, False, min_rem
+
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
         entry = [plen, time.monotonic(), new, prompt, cancel]           # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST; the prompt and request, for STRATA_COALESCE_PREFILL)
         with self.slot_cv:
+            self._end_tokenizing_locked(cancel)
             self.waiting += 1
             self.wait_lens.append(entry)
             self.arrivals.append(entry[1])
+            self.slot_cv.notify_all()
         beat = time.monotonic()
         tracker = getattr(cancel, "_strata_progress", None)
         acquired_ctl = False
@@ -3795,7 +4305,10 @@ class StrataEngine:
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                    if turn and new and ADMIT_SHORT_FIRST > 0:
+                    co_yield, co_mine, _ = StrataEngine._co_ok_state_locked(self, cancel)
+                    if co_yield:
+                        turn = False
+                    elif turn and new and ADMIT_SHORT_FIRST > 0 and not co_mine:
                         turn = self._admit_next() is entry
                 left = deadline - time.monotonic() if deadline is not None else 0.5
                 acquired = False
@@ -3822,14 +4335,14 @@ class StrataEngine:
                     if cancel.is_set():
                         self.ctl.release()
                         return False
-                    if new and ADMIT_SHORT_FIRST > 0:
-                        with self.slot_cv:              # a shorter one came while this one waited in acquire()
-                            first = self._admit_next() is entry
-                        if not first:
-                            self.ctl.release()
-                            with self.slot_cv:
-                                self.slot_cv.notify_all()
-                            continue
+                    with self.slot_cv:
+                        co_yield, co_mine, _ = StrataEngine._co_ok_state_locked(self, cancel)
+                        first = True if (co_yield or not (new and ADMIT_SHORT_FIRST > 0) or co_mine) else (self._admit_next() is entry)
+                    if co_yield or not first:
+                        self.ctl.release()
+                        with self.slot_cv:
+                            self.slot_cv.notify_all()
+                        continue
                     if self.alive():
                         if deadline is not None and time.monotonic() >= deadline:
                             self.ctl.release()
@@ -3852,10 +4365,16 @@ class StrataEngine:
                         # notification sent in between is gone.  Read it again under the lock and only wait when this
                         # request still has to.
                         eligible = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                        if eligible and new and ADMIT_SHORT_FIRST > 0:
+                        co_yield, co_mine, co_wait_rem = StrataEngine._co_ok_state_locked(self, cancel)
+                        if co_yield:
+                            eligible = False
+                        elif eligible and new and ADMIT_SHORT_FIRST > 0 and not co_mine:
                             eligible = self._admit_next() is entry
                         if not eligible or not self.alive():
-                            self.slot_cv.wait(timeout=min(0.5, max(0, left)))
+                            wait_to = min(0.5, max(0, left))
+                            if co_yield and co_wait_rem is not None:
+                                wait_to = min(wait_to, max(0.005, co_wait_rem))
+                            self.slot_cv.wait(timeout=wait_to)
                     if tracker is not None and tracker.pending_event is not None:
                         yield None
                 if cancel.is_set():
@@ -3875,7 +4394,8 @@ class StrataEngine:
                     rel = getattr(self, "_release_preslot_locked", None)
                     if rel is not None:
                         rel(cancel)
-                if (previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0):
+                if ((previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0)
+                        or StrataEngine._coalesce_wave_size_for(self) >= 2):
                     # a waiter that leaves (cancelled, closed) can make another one the next in turn: tell it
                     self.slot_cv.notify_all()
         with self.slot_cv:
@@ -3960,6 +4480,7 @@ class StrataEngine:
                         claimed_gen = gen_now
                     if ok:
                         return True
+                    self._end_tokenizing_locked(cancel)
                     if tracker is not None and tracker.last_stage != "queued":
                         wait_needed = True
                     else:
@@ -4001,6 +4522,7 @@ class StrataEngine:
         preslot_gen = getattr(cancel, "_strata_preslot_gen", None)
         cancel._strata_preslot = None
         cancel._strata_preslot_gen = None
+        cancel._strata_co = False
         if preslot_gen is not None and preslot_gen != self.gen:
             return
         if 0 <= slot < len(self.slot_busy):
@@ -4008,6 +4530,9 @@ class StrataEngine:
         slot_live = getattr(self, "slot_live", None)
         if slot_live is not None and 0 <= slot < len(slot_live):
             slot_live[slot] = None
+        active_prompts = self.__dict__.get("slot_active_prompt")
+        if active_prompts is not None and 0 <= slot < len(active_prompts):
+            active_prompts[slot] = []
         self.slot_claims.discard(slot)
         active_decode = self.__dict__.get("active_decode_slots")
         if active_decode is not None:
@@ -4015,6 +4540,12 @@ class StrataEngine:
         paused_slots = self.__dict__.get("slot_paused")
         if paused_slots is not None:
             paused_slots.discard(slot)
+        co_ok_slots = self.__dict__.get("slot_co_ok")
+        if co_ok_slots is not None:
+            co_ok_slots.discard(slot)
+        co_ok_ts = self.__dict__.get("slot_co_ok_ts")
+        if co_ok_ts is not None:
+            co_ok_ts.pop(slot, None)
         self.slot_cv.notify_all()
 
     def _release_preslot(self, cancel):
@@ -4023,6 +4554,30 @@ class StrataEngine:
             return
         with self.slot_cv:
             self._release_preslot_locked(cancel)
+
+    @staticmethod
+    def _lcp_len(a, b) -> int:
+        """Longest common prefix length of two token id lists (256-token slice steps for <0.05 ms at 32K)."""
+        lim = min(len(a), len(b))
+        i = 0
+        while i + 256 <= lim and a[i:i + 256] == b[i:i + 256]:
+            i += 256
+        while i < lim and a[i] == b[i]:
+            i += 1
+        return i
+
+    def _coalesce_shared_prefix_enabled(self) -> bool:
+        """Opt-in STRATA_COALESCE_SHARED_PREFIX toggle (default off; 1/true/on/yes enables when
+        batch>1, co_read=1, and shared_prefix_mib>0 or radix_prefix=1)."""
+        info = self.info or {}
+        if self.batch <= 1 or info.get("co_read") != 1:
+            return False
+        raw = os.environ.get("STRATA_COALESCE_SHARED_PREFIX")
+        if raw is None or raw.strip() == "":
+            return False
+        if raw.strip().lower() not in ("1", "true", "on", "yes"):
+            return False
+        return int(info.get("shared_prefix_mib") or 0) > 0 or info.get("radix_prefix") == 1
 
     def _co_n(self) -> int:
         """The prompts one read takes together (STRATA_COALESCE_PREFILL).  Unset: an engine that says co_read=1
@@ -4033,13 +4588,15 @@ class StrataEngine:
         info = self.info or {}
         return int(info.get("batch_slots") or 0) if info.get("co_read") == 1 else 0
 
-    def _coalesce(self, cancel, lead_prompt):
+    def _coalesce(self, cancel, lead_prompt, skip_wait: bool = False):
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
-        same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
+        same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot.
+        When STRATA_COALESCE_SHARED_PREFIX is active, followers sharing >= 1024 prefix tokens with `lead_prompt` are
+        budgeted against COALESCE_TOKENS by uncached suffix length instead of full prompt length."""
         co_n = self._co_n()
         if co_n <= 1:
-            return
+            return 0
         co_tok_lim = COALESCE_TOKENS
         if COALESCE_DECODE_CAP > 0:
             with self.slot_cv:
@@ -4047,63 +4604,189 @@ class StrataEngine:
             if has_active_decode:
                 co_tok_lim = min(COALESCE_TOKENS, COALESCE_DECODE_CAP)
                 if len(lead_prompt) >= COALESCE_DECODE_CAP // 2:
-                    return
+                    return 0
+        shared_sp = self._coalesce_shared_prefix_enabled()
+        wave_n = StrataEngine._coalesce_wave_size_for(self) if shared_sp else 0
+        want_followers = min(co_n - 1, wave_n - 1) if wave_n >= 2 else (co_n - 1)
+        lead_prefix_sig = getattr(cancel, "_strata_prefix_sig", None)
+        lead_cvec = getattr(cancel, "_strata_cvec", None)
+        if shared_sp:
+            tok_until = time.monotonic() + 0.150
+            with self.slot_cv:
+                while (self._tokenizing_should_wait_locked(cancel, lead_prefix_sig)
+                       and len(self.wait_lens) < want_followers
+                       and not cancel.is_set()):
+                    rem_tok = tok_until - time.monotonic()
+                    if rem_tok <= 0:
+                        break
+                    self.slot_cv.wait(timeout=rem_tok)
+            if cancel.is_set():
+                return 0
         picked = []
         total = len(lead_prompt)
+
         def seen() -> int:
             now = time.monotonic()
             with self.slot_cv:
                 return max(sum(1 for t in self.arrivals if now - t <= COALESCE_BURST_MS / 1000.0), 1 + len(self.wait_lens))
+
+        def can_retry_preslot(rq, co_ok_slots) -> int | None:
+            if not shared_sp:
+                return None
+            prev = getattr(rq, "_strata_preslot", None)
+            if prev is None:
+                return None
+            prev_gen = getattr(rq, "_strata_preslot_gen", None)
+            if prev_gen is not None and prev_gen != self.gen:
+                return None
+            if (0 <= prev < len(self.slot_busy) and self.slot_busy[prev]
+                    and prev in self.slot_claims and prev not in co_ok_slots):
+                return prev
+            return None
+
+        def has_shared_waiter() -> bool:
+            if not shared_sp or len(lead_prompt) < COALESCE_SHARED_PREFIX_MIN_LCP:
+                return False
+            with self.slot_cv:
+                co_ok_slots = self.__dict__.setdefault("slot_co_ok", set())
+                snap = []
+                for e in self.wait_lens:
+                    if len(e) <= 4:
+                        continue
+                    prompt, rq = e[3], e[4]
+                    if prompt is None or rq is None or rq is cancel or rq.is_set():
+                        continue
+                    rq_cvec = getattr(rq, "_strata_cvec", None)
+                    if lead_cvec is not None and rq_cvec is not None and rq_cvec != lead_cvec:
+                        continue
+                    if len(prompt) < COALESCE_SHARED_PREFIX_MIN_LCP:
+                        continue
+                    if getattr(rq, "_strata_preslot", None) is not None:
+                        if can_retry_preslot(rq, co_ok_slots) is None:
+                            continue
+                    elif getattr(rq, "_strata_co", False):
+                        continue
+                    snap.append(prompt)
+            for prompt in snap:
+                if self._lcp_len(lead_prompt, prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP:
+                    return True
+            return False
+
         recent = seen()
-        if recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
+        if not skip_wait and recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
             time.sleep(0.010)                        # (the first request of a burst holds the lines before its neighbours have arrived)
             recent = seen()
+        shared_only = False
         if recent < COALESCE_MIN_REQS:
-            return                                   # one or two requests on this engine: a plain read, at most 10 ms lost
-        if COALESCE_WAIT_MS > 0:
+            if not has_shared_waiter():
+                return 0                             # one or two requests on this engine: a plain read, at most 10 ms lost
+            shared_only = True
+        elif not skip_wait and COALESCE_WAIT_MS > 0 and len(self.wait_lens) < want_followers:
             time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
+        shared_min_lcp: int | None = None
+        shared_followers_suffix = 0
+        non_shared_followers = 0
         with self.slot_cv:
             cap = self._effective_max_active_decode()
             active_decode = self.__dict__.setdefault("active_decode_slots", set())
+            co_ok_slots = self.__dict__.setdefault("slot_co_ok", set())
+            co_ok_ts = self.__dict__.setdefault("slot_co_ok_ts", {})
             decode_room = max(0, cap - len(active_decode))
-            max_pick = min(co_n - 1, decode_room)
+            total_cap = want_followers
+            new_picked = 0
             for e in list(self.wait_lens):
-                if len(picked) >= max_pick:
+                if len(picked) >= total_cap:
                     break
                 prompt = e[3] if len(e) > 4 else None
                 rq = e[4] if len(e) > 4 else None
-                if prompt is None or rq is None or rq is cancel or getattr(rq, "_strata_preslot", None) is not None:
+                if prompt is None or rq is None or rq is cancel or rq.is_set() or len(prompt) < 32:
                     continue
-                if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > co_tok_lim:
+                rq_cvec = getattr(rq, "_strata_cvec", None)
+                if lead_cvec is not None and rq_cvec is not None and rq_cvec != lead_cvec:
                     continue
-                slot = self.pick_slot(prompt)
-                if slot is None:
-                    break
-                self.slot_busy[slot] = True
-                self.slot_claims.add(slot)
-                active_decode.add(slot)
-                self.slot_held[slot] = []
-                if slot < len(self.slot_live):
-                    self.slot_live[slot] = {
-                        "slot": slot, "request_id": getattr(rq, "_strata_request_id", None),
-                        "state": "reading", "prefill_started": True,
-                        "prompt_tokens": len(prompt), "prompt_total": len(prompt),
-                        "prompt_read": 0, "prompt_reused": 0, "initial_reused": None,
-                        "generated": 0, "started": time.time(), "first_token": None,
-                    }
-                rq._strata_preslot = slot
-                rq._strata_preslot_gen = self.gen
-                rq._strata_co = True
-                f_tracker = getattr(rq, "_strata_progress", None)
-                if f_tracker is not None:
-                    f_tracker.mark_prefilling_unknown()
+                retry_slot = None
+                if getattr(rq, "_strata_preslot", None) is not None:
+                    retry_slot = can_retry_preslot(rq, co_ok_slots)
+                    if retry_slot is None:
+                        continue
+                elif getattr(rq, "_strata_co", False):
+                    continue
+                if retry_slot is None and new_picked >= decode_room:
+                    continue
+                lcp = (
+                    self._lcp_len(lead_prompt, prompt)
+                    if (shared_sp and len(lead_prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP
+                        and len(prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP)
+                    else 0
+                )
+                is_shared = lcp >= COALESCE_SHARED_PREFIX_MIN_LCP
+                if is_shared:
+                    cand_min_lcp = lcp if shared_min_lcp is None else min(shared_min_lcp, lcp)
+                    eff_lead = max(0, len(lead_prompt) - cand_min_lcp)
+                    eff_follower = max(1, len(prompt) - lcp)
+                    if eff_lead + shared_followers_suffix + eff_follower + non_shared_followers > co_tok_lim:
+                        continue
+                else:
+                    if shared_only or retry_slot is not None:
+                        continue
+                    eff_lead = max(0, len(lead_prompt) - shared_min_lcp) if shared_min_lcp is not None else len(lead_prompt)
+                    if eff_lead + shared_followers_suffix + non_shared_followers + len(prompt) > co_tok_lim:
+                        continue
+                if retry_slot is not None:
+                    slot = retry_slot
+                    co_ok_ts.pop(slot, None)
+                    if slot in co_ok_slots:
+                        co_ok_slots.discard(slot)
+                        self.slot_cv.notify_all()
+                else:
+                    slot = self.pick_slot(prompt)
+                    if slot is None:
+                        continue
+                    self.slot_busy[slot] = True
+                    self.slot_claims.add(slot)
+                    active_decode.add(slot)
+                    co_ok_ts.pop(slot, None)
+                    if slot in co_ok_slots:
+                        co_ok_slots.discard(slot)
+                        self.slot_cv.notify_all()
+                    self.slot_held[slot] = []
+                    active_prompts = self.__dict__.get("slot_active_prompt")
+                    if active_prompts is not None and slot < len(active_prompts):
+                        active_prompts[slot] = []
+                    if slot < len(self.slot_live):
+                        self.slot_live[slot] = {
+                            "slot": slot, "request_id": getattr(rq, "_strata_request_id", None),
+                            "state": "reading", "prefill_started": True,
+                            "prompt_tokens": len(prompt), "prompt_total": len(prompt),
+                            "prompt_read": 0, "prompt_reused": 0, "initial_reused": None,
+                            "generated": 0, "started": time.time(), "first_token": None,
+                        }
+                    rq._strata_preslot = slot
+                    rq._strata_preslot_gen = self.gen
+                    rq._strata_co = True
+                    f_tracker = getattr(rq, "_strata_progress", None)
+                    if f_tracker is not None:
+                        f_tracker.mark_prefilling_unknown()
+                    new_picked += 1
+                if is_shared:
+                    shared_min_lcp = cand_min_lcp
+                    shared_followers_suffix += eff_follower
+                else:
+                    non_shared_followers += len(prompt)
                 total += len(prompt)
                 picked.append((slot, prompt, getattr(rq, "_strata_prompt_bytes", None)))
         for slot, prompt, payload_bytes in picked:
             self._send_bco(slot, prompt, payload_bytes=payload_bytes)
         if picked:
-            print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
-                  f"request's {len(lead_prompt)}", flush=True)
+            if shared_min_lcp is not None:
+                eff_lead = max(0, len(lead_prompt) - shared_min_lcp)
+                print(f"[strata] coalesce: {len(picked)} waiting prompt(s) "
+                      f"({shared_followers_suffix + non_shared_followers} suffix tokens, shared_lcp={shared_min_lcp}) "
+                      f"read with this request's {eff_lead} suffix/{len(lead_prompt)} total", flush=True)
+            else:
+                print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
+                      f"request's {len(lead_prompt)}", flush=True)
+        return len(picked)
 
     def _admit_next(self):
         """STRATA_ADMIT_SHORT_FIRST=<tokens> (the caller holds slot_cv): opt-in SRTF + Aging admission for new requests.
@@ -4503,6 +5186,7 @@ class StrataEngine:
         # cvec batch gate: requests with a different cvec value decode in separate batches. Wait for a matching
         # (or empty) batch before taking the control lines, so we never hold ctl or a slot while parked.
         my_cvec = 0 if " cvec=0" in keys0 else 1
+        cancel._strata_cvec = my_cvec
         with self.slot_cv:
             self._cvec_next_id = getattr(self, "_cvec_next_id", 0) + 1
             cvec_gen_id = self._cvec_next_id             # monotonic, never reused
@@ -4526,6 +5210,7 @@ class StrataEngine:
                     return
                 born = self.gen
                 if not self._cvec_try(my_cvec, born, cvec_gen_id):   # different batch slipped in between wait and ctl
+                    self._release_preslot(cancel)
                     self.ctl.release()
                     continue                                # back to _cvec_wait, without ctl or slot
                 self._note_cvec(my_cvec)
@@ -4533,6 +5218,7 @@ class StrataEngine:
                 break
         finally:
             if not cvec_entered:
+                self.end_tokenizing(cancel)
                 self._cvec_unwait(self.gen, cvec_gen_id)
                 self._release_preslot(cancel)
         holding = True                                  # (the engine it now has the control lines of)
@@ -4567,6 +5253,7 @@ class StrataEngine:
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path, or resumes after a quantum pause
+                already_waited_co = False
                 if not resuming_slot:
                     if not holding:
                         ok = yield from self._take_control(
@@ -4581,8 +5268,31 @@ class StrataEngine:
                         lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
                         active_decode, paused_slots, waiters = self._decode_permit_state()
                     with self.slot_cv:
+                        shared_sp_on = (not out and not embeddings and slot is None
+                                        and self._co_n() > 1 and self._coalesce_shared_prefix_enabled())
+                        tok_inflight = self._tokenizing_active_locked() if shared_sp_on else 0
                         alone = (not any(self.slot_busy) and self.waiting == 0
-                                 and getattr(self, "ctl_waiters", 0) == 0)
+                                 and not getattr(self, "wait_lens", ())
+                                 and getattr(self, "ctl_waiters", 0) == 0
+                                 and tok_inflight == 0)
+                        if alone and shared_sp_on and COALESCE_WAIT_MS > 0:
+                            already_waited_co = True
+                            co_until = time.monotonic() + COALESCE_WAIT_MS / 1000.0
+                            while (not any(self.slot_busy) and self.waiting == 0
+                                   and not getattr(self, "wait_lens", ())
+                                   and getattr(self, "ctl_waiters", 0) == 0
+                                   and self._tokenizing_active_locked() == 0
+                                   and not cancel.is_set()):
+                                rem_co = co_until - time.monotonic()
+                                if rem_co <= 0:
+                                    break
+                                self.slot_cv.wait(timeout=rem_co)
+                            alone = (not any(self.slot_busy) and self.waiting == 0
+                                     and not getattr(self, "wait_lens", ())
+                                     and getattr(self, "ctl_waiters", 0) == 0
+                                     and self._tokenizing_active_locked() == 0)
+                    if cancel.is_set():
+                        return
                 else:
                     alone = False
                 if alone and left > 1 and not (has_grammar and not can_grammar_replay) and not (not embeddings and self._turn_in_slot(prompt)):
@@ -4986,9 +5696,59 @@ class StrataEngine:
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     # Reset only while holding self.ctl (and before coalesce wait) so /metrics never sees stale progress.
                     self.progress, self.progress_ms, self.reused = None, 0, 0
-                    if self._co_n() > 1 and not embeddings and not out:
-                        self._coalesce(cancel, prompt)
-                    self._send_gen("BGEN", left, f"{leg_keys()}{pf}" if embeddings else f"{leg_keys()}{pf}{sr}",
+                    with self.slot_cv:
+                        co_ok_slots = self.__dict__.setdefault("slot_co_ok", set())
+                        co_ok_ts = self.__dict__.setdefault("slot_co_ok_ts", {})
+                        co_confirmed = slot in co_ok_slots
+                        co_ok_slots.discard(slot)
+                        co_ok_ts.pop(slot, None)
+                        if co_confirmed:
+                            self.slot_cv.notify_all()
+                        other_slot_busy = any(b != slot and v for b, v in enumerate(self.slot_busy))
+                        held_snap = [h for b, h in enumerate(self.slot_held) if b != slot and h]
+                        active_prompts = self.__dict__.get("slot_active_prompt")
+                        if active_prompts is not None:
+                            held_snap.extend(p for b, p in enumerate(active_prompts) if b != slot and p)
+                    if self._co_n() > 1 and not embeddings and not out and not co_confirmed:
+                        self._coalesce(cancel, prompt, skip_wait=already_waited_co)
+                    already_waited_co = False
+                    if cancel.is_set():
+                        return
+                    wave_opts = ""
+                    wave_n = StrataEngine._coalesce_wave_size_for(self)
+                    if wave_n >= 2 and not embeddings:
+                        with self.slot_cv:
+                            cap = self._effective_max_active_decode()
+                            active_decode = self.__dict__.setdefault("active_decode_slots", set())
+                            co_ok_slots = self.__dict__.setdefault("slot_co_ok", set())
+                            unprefilled_waiters = 0
+                            if len(active_decode) < cap:
+                                for e in self.wait_lens:
+                                    rq = e[4] if len(e) > 4 else None
+                                    if rq is None or rq is cancel or rq.is_set():
+                                        continue
+                                    if getattr(rq, "_strata_preslot", None) is None:
+                                        unprefilled_waiters += 1
+                            now_w = time.monotonic()
+                            ttl_w = float(getattr(self, "CO_OK_PRIORITY_TTL_S", StrataEngine.CO_OK_PRIORITY_TTL_S))
+                            co_ok_ts_w = self.__dict__.get("slot_co_ok_ts")
+                            fresh_co_ok = any(
+                                (co_ok_ts_w is None or co_ok_ts_w.get(b) is None or (now_w - co_ok_ts_w[b]) < ttl_w)
+                                for b in co_ok_slots
+                            )
+                            need_co_wait = fresh_co_ok or unprefilled_waiters > 0
+                        if need_co_wait:
+                            wave_opts += " co_wait=1"
+                        if other_slot_busy and not co_confirmed and not out:
+                            max_lcp = max((self._lcp_len(prompt, h) for h in held_snap), default=0)
+                            est_uncached = (
+                                max(0, len(prompt) - max_lcp)
+                                if max_lcp >= COALESCE_SHARED_PREFIX_MIN_LCP
+                                else len(prompt)
+                            )
+                            if est_uncached <= 4096:
+                                wave_opts += " no_preempt=1"
+                    self._send_gen("BGEN", left, f"{leg_keys()}{pf}" if embeddings else f"{leg_keys()}{pf}{sr}{wave_opts}",
                                    prompt, embeddings=embeddings, slot=slot, payload_bytes=prompt_bytes)
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
@@ -4996,6 +5756,10 @@ class StrataEngine:
                     if started is not None:
                         started()
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
+                    with self.slot_cv:
+                        active_prompts = self.__dict__.get("slot_active_prompt")
+                        if active_prompts is not None and slot < len(active_prompts):
+                            active_prompts[slot] = list(prompt)
                     adm_from = len(out)                     # (the admission's own token comes after these)
                     admission_pending, admission_before = True, self.last
                     phase = "admit"
@@ -5033,6 +5797,10 @@ class StrataEngine:
                             admission_pending = False
                             self.slot_live[slot] = None
                             self.slot_held[slot] = []
+                            with self.slot_cv:
+                                active_prompts = self.__dict__.get("slot_active_prompt")
+                                if active_prompts is not None and slot < len(active_prompts):
+                                    active_prompts[slot] = []
                             self._evict_grammar(grammar_spec[0])
                             prev_ctl_held = self._ctl_held
                             self._ctl_held = True
@@ -5065,6 +5833,10 @@ class StrataEngine:
                             admission_pending = False
                             self.slot_live[slot] = None
                             self.slot_held[slot] = []
+                            with self.slot_cv:
+                                active_prompts = self.__dict__.get("slot_active_prompt")
+                                if active_prompts is not None and slot < len(active_prompts):
+                                    active_prompts[slot] = []
                             grammar_spec = None
                             is_tool_grammar = False
                             has_grammar = False
@@ -5086,6 +5858,10 @@ class StrataEngine:
                                       retry_after=5) from e
                         self.slot_live[slot] = None
                         self.slot_held[slot] = []
+                        with self.slot_cv:
+                            active_prompts = self.__dict__.get("slot_active_prompt")
+                            if active_prompts is not None and slot < len(active_prompts):
+                                active_prompts[slot] = []
                         phase = "none"
                         self._ctl_erred = False
                         scale = float(self.SLOT_PARK_S) / 2.0
@@ -5102,6 +5878,11 @@ class StrataEngine:
                     cont = bool(self._ctl_result and self._ctl_result[1])
                     admission_pending = cont
                     phase = "slot" if cont else "none"
+                    if not cont and self.gen == born:
+                        with self.slot_cv:
+                            active_prompts = self.__dict__.get("slot_active_prompt")
+                            if active_prompts is not None and slot < len(active_prompts):
+                                active_prompts[slot] = []
                     if not cont and has_decode_permit and self.gen == born:
                         with self.slot_cv:
                             active_decode.discard(slot)
@@ -5250,6 +6031,11 @@ class StrataEngine:
                         admission_pending = False
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
                         self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
+                        if self.gen == born:
+                            with self.slot_cv:
+                                active_prompts = self.__dict__.get("slot_active_prompt")
+                                if active_prompts is not None and slot < len(active_prompts):
+                                    active_prompts[slot] = []
                         if has_decode_permit and self.gen == born:
                             with self.slot_cv:
                                 active_decode.discard(slot)
@@ -5292,6 +6078,9 @@ class StrataEngine:
                             self.slot_used[slot] = time.time()
                             with self.slot_cv:
                                 self.slot_busy[slot] = False
+                                active_prompts = self.__dict__.get("slot_active_prompt")
+                                if active_prompts is not None and slot < len(active_prompts):
+                                    active_prompts[slot] = []
                                 self.slot_claims.discard(slot)
                                 paused_slots.discard(slot)
                                 self.slot_cv.notify_all()
@@ -5378,6 +6167,8 @@ class StrataEngine:
             busy, claims, held, used, live_slots = (
                 self.slot_busy, self.slot_claims, self.slot_held, self.slot_used, self.slot_live,
             )
+            active_prompts = self.__dict__.get("slot_active_prompt")
+            co_ok_ts_tbl = self.__dict__.get("slot_co_ok_ts")
             same = self.gen == born
             if reserved is not None and same and reserved < len(busy):
                 with self.slot_cv:
@@ -5401,15 +6192,25 @@ class StrataEngine:
                         self._record_recent_seq(held[slot] or prompt, orig_len, born=born)
                     with self.slot_cv:
                         busy[slot] = False
+                        if active_prompts is not None and slot < len(active_prompts):
+                            active_prompts[slot] = []
                         claims.discard(slot)
                         active_decode.discard(slot)
                         paused_slots.discard(slot)
+                        co_ok_slots = self.__dict__.get("slot_co_ok")
+                        if co_ok_slots is not None:
+                            co_ok_slots.discard(slot)
+                        if co_ok_ts_tbl is not None:
+                            co_ok_ts_tbl.pop(slot, None)
                         self.slot_cv.notify_all()
                     if cvec_done_cb is not None and not cvec_gate_handled:
                         cvec_done_cb()                  # slot freed here: release the cvec gate now
                         cvec_gate_handled = True
                 elif phase == "slot":
                     held[slot] = []
+                    if active_prompts is not None and slot < len(active_prompts):
+                        with self.slot_cv:
+                            active_prompts[slot] = []
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
                     self._release_slot_when_done(
                         slot, stream, born, done=cvec_done_cb, prompt_len=orig_len if not embeddings else 0,
@@ -5419,9 +6220,16 @@ class StrataEngine:
                 else:
                     with self.slot_cv:
                         busy[slot] = False
+                        if active_prompts is not None and slot < len(active_prompts):
+                            active_prompts[slot] = []
                         claims.discard(slot)
                         active_decode.discard(slot)
                         paused_slots.discard(slot)
+                        co_ok_slots = self.__dict__.get("slot_co_ok")
+                        if co_ok_slots is not None:
+                            co_ok_slots.discard(slot)
+                        if co_ok_ts_tbl is not None:
+                            co_ok_ts_tbl.pop(slot, None)
                         self.slot_cv.notify_all()
                     if cvec_done_cb is not None and not cvec_gate_handled:
                         cvec_done_cb()
@@ -5574,6 +6382,7 @@ class StrataEngine:
         if getattr(self, "batch", 0) and not prefill_only:
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
+        self.end_tokenizing(cancel)
         if prefill_only and getattr(self, "batch", 0) and hasattr(self, "_exclusive_control"):
             with self._exclusive_control():
                 yield from self._generate_solo(ids, max_new, sampling, cancel,
@@ -8566,6 +9375,11 @@ class Service:
         self.family = None                              # the model family: set_family() below (None: the Qwen form)
         self._prompt_cache_lock = threading.Lock()
         self._exact_prompt_cache: collections.OrderedDict = collections.OrderedDict()
+        self._shared_prefix_tok_cache: collections.OrderedDict = collections.OrderedDict()
+        self._shared_prefix_tok_bytes: int = 0
+        self._shared_prefix_tok_hits: int = 0
+        self._shared_prefix_tok_gen: int = 0
+        self._shared_prefix_inflight: dict[tuple, threading.Event] = {}
         self._render_inc_cache: collections.OrderedDict = collections.OrderedDict()
         self._tpl_const_cache: dict = {}
         self._read_tokenizer(tokenizer)
@@ -8575,8 +9389,14 @@ class Service:
         end a reply, and how it writes a tool call."""
         with self._prompt_cache_lock:
             self._exact_prompt_cache.clear()
+            self._shared_prefix_tok_cache.clear()
+            self._shared_prefix_tok_bytes = 0
+            stale_inflight = list(self._shared_prefix_inflight.values())
+            self._shared_prefix_inflight.clear()
             self._render_inc_cache.clear()
             self._tpl_const_cache.clear()
+        for ev in stale_inflight:
+            ev.set()
         self.parser_cls = parser_for_template(getattr(self.template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))
         im_end = tokenizer.encode(IM_END, parse_special=True)
@@ -9551,6 +10371,9 @@ class Service:
                 cancel.set()
                 if active:
                     self.client_disconnect_cancels += 1
+        end_tok = getattr(self.engine, "end_tokenizing", None)
+        if end_tok is not None:
+            end_tok(cancel)
 
     @contextlib.contextmanager
     def _inference_fifo(self, deadline: float | None, cancel: threading.Event | None = None):
@@ -11694,7 +12517,261 @@ class Service:
             return self.tok.encode(text, parse_special=True, prepend_space=False)
         return self.tok.encode(text, parse_special=True)
 
-    def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
+    def _shared_prefix_tok_cache_put(self, prompt: str, plain, ids: list[int], head_hash: int | None = None,
+                                     hit_meta: tuple[int, int, bool] | None = None) -> None:
+        cache = getattr(self, "_shared_prefix_tok_cache", None)
+        if cache is None:
+            return
+        text_bytes = sys.getsizeof(prompt)
+        if text_bytes > _PREFIX_TOK_CACHE_MAX_BYTES:
+            return
+        scope = self._prompt_cache_scope()
+        if head_hash is None:
+            head_hash = hash(prompt[:_PREFIX_TOK_CACHE_MIN_CHARS])
+        plain_t = tuple(sorted(plain)) if plain else ()
+        key = (scope, head_hash, len(prompt), hash(prompt), plain_t)
+        entry = _SharedPrefixTokEntry(scope, head_hash, prompt, plain_t, list(ids), text_bytes)
+        with self._prompt_cache_lock:
+            if hit_meta is not None and key not in cache:
+                reused_chars, base_len, base_indexed = hit_meta
+                if (base_indexed
+                        and reused_chars * 4 >= len(prompt) * 3
+                        and len(prompt) <= base_len + 16384
+                        and self._shared_prefix_tok_bytes + text_bytes > _PREFIX_TOK_CACHE_MAX_BYTES):
+                    return
+            prev = cache.pop(key, None)
+            if prev is not None:
+                self._shared_prefix_tok_bytes -= prev.text_bytes
+                if prev.text == prompt and prev.plain == plain_t and prev.ids == entry.ids:
+                    entry = prev
+            cache[key] = entry
+            cache.move_to_end(key)
+            self._shared_prefix_tok_bytes += entry.text_bytes
+            self._shared_prefix_tok_gen += 1
+            while (len(cache) > _PREFIX_TOK_CACHE_MAX_ENTRIES
+                   or self._shared_prefix_tok_bytes > _PREFIX_TOK_CACHE_MAX_BYTES):
+                _, evicted = cache.popitem(last=False)
+                self._shared_prefix_tok_bytes -= evicted.text_bytes
+            if self._shared_prefix_tok_bytes < 0:
+                self._shared_prefix_tok_bytes = sum(e.text_bytes for e in cache.values())
+
+    def _try_shared_prefix_encode(
+        self, prompt: str, plain, head_hash: int | None = None
+    ) -> tuple[list[int] | None, tuple[int, int, bool] | None]:
+        """Incrementally tokenize `prompt` from a cached shared-prefix entry with provably bit-exact overlap check.
+
+        Never holds `_prompt_cache_lock` while decoding or encoding. Returns `(None, None)` on any miss or boundary
+        uncertainty so `encode_prompt()` falls back cleanly to `PromptEncoder` / full `tok.encode()`.
+        """
+        cache = getattr(self, "_shared_prefix_tok_cache", None)
+        if cache is None or len(prompt) < _PREFIX_TOK_CACHE_MIN_CHARS:
+            return None, None
+        scope = self._prompt_cache_scope()
+        if head_hash is None:
+            head_hash = hash(prompt[:_PREFIX_TOK_CACHE_MIN_CHARS])
+        with self._prompt_cache_lock:
+            candidates = [(k, e) for k, e in reversed(cache.items()) if e.scope == scope and e.head_hash == head_hash]
+        if not candidates:
+            return None, None
+
+        plain_t = tuple(sorted(plain)) if plain else ()
+        best_key = None
+        best_entry: _SharedPrefixTokEntry | None = None
+        best_lcp = 0
+        best_indexed = False
+        for key, entry in candidates:
+            if entry.text == prompt and entry.plain == plain_t:
+                with self._prompt_cache_lock:
+                    if key in cache:
+                        cache.move_to_end(key)
+                    self._shared_prefix_tok_hits += 1
+                if self.prompts is not None:
+                    self.prompts.last_reused = len(prompt)
+                return list(entry.ids), (len(prompt), len(entry.text), entry.cum_bytes is not None)
+            lcp = _lcp_chars(entry.text, prompt)
+            safe_lcp = _plain_spans_agree_until(entry.plain, plain_t, lcp)
+            if safe_lcp < _PREFIX_TOK_CACHE_MIN_CHARS:
+                continue
+            indexed = entry.cum_bytes is not None
+            if (best_entry is None
+                    or safe_lcp > best_lcp + 512
+                    or (safe_lcp >= best_lcp - 512 and indexed and not best_indexed)
+                    or (indexed == best_indexed and safe_lcp > best_lcp)):
+                best_key, best_entry, best_lcp, best_indexed = key, entry, safe_lcp, indexed
+        if best_entry is None:
+            return None, None
+
+        # When PromptEncoder already has an exact special-token cut close to `best_lcp`, let PromptEncoder handle
+        # the turn so its conversation slot table and `last_reused` stay directly updated.
+        tok = self.tok
+        if self.prompts is not None:
+            try:
+                with self.prompts.lock:
+                    pe_entries = self.prompts.entries
+                pe_margin = max(int(getattr(tok, "max_special_len", 1) or 1) - 1, 0)
+                pe_best_c = 0
+                for pe_e in pe_entries:
+                    pe_same = _plain_spans_agree_until(pe_e[1], plain_t, _lcp_chars(pe_e[0], prompt))
+                    pe_k = bisect.bisect_right(pe_e[3], pe_same - pe_margin) - 1
+                    if pe_k >= 0 and pe_e[3][pe_k] > pe_best_c:
+                        pe_best_c = pe_e[3][pe_k]
+                if pe_best_c >= best_lcp - _PREFIX_TOK_CACHE_PE_GAP_CHARS:
+                    return None, None
+            except Exception:
+                pass
+
+        cached_str = best_entry.text
+        cached_ids = best_entry.ids
+        cached_plain = best_entry.plain
+        n_ids = len(cached_ids)
+        w_toks = _PREFIX_TOK_CACHE_OVERLAP_TOKS
+        anchor_toks = _PREFIX_TOK_CACHE_ANCHOR_TOKS
+        if n_ids < w_toks + 4:
+            return None, None
+
+        sp_margin = max(int(getattr(tok, "max_special_len", 0) or 0), 32)
+        min_margin = max(_PREFIX_TOK_CACHE_MIN_MARGIN_CHARS, sp_margin * 2)
+        safe_end_chars = best_lcp - max(64, sp_margin)
+        hi_start = best_lcp - min_margin - 96
+        if hi_start <= 64 or safe_end_chars <= hi_start:
+            return None, None
+        lo_start = max(64, hi_start - 2048)
+        lo_wide = max(64, hi_start - 4096)
+        is_raw = bool(getattr(tok, "raw", False))
+        cands_primary = _find_tok_split_candidates(prompt, lo_start, hi_start, is_raw, limit=16)
+        cands_wide: list[int] | None = None
+        if not cands_primary:
+            cands_wide = _find_tok_split_candidates(prompt, lo_wide, lo_start, is_raw, limit=8) if lo_wide < lo_start else []
+            if not cands_wide:
+                return None, None
+
+        cum_bytes, utf8_bytes, is_ascii = _ensure_entry_byte_index(tok, best_entry)
+
+        _ANCHOR_MISMATCH = object()
+
+        def _verify_and_encode(cand: int, k_start: int, k: int, overlap_str: str):
+            k_chars = cand + len(overlap_str)
+            if not overlap_str or k_chars > safe_end_chars or prompt[cand:k_chars] != overlap_str:
+                return None
+            if _tok_has_special_near(tok, prompt, cand - sp_margin, k_chars + sp_margin):
+                return None
+            win_lo = cand - sp_margin
+            win_hi = k_chars + sp_margin
+            if plain_t and any(a < win_hi and b > win_lo for a, b in plain_t):
+                return None
+            if cached_plain and any(a < win_hi and b > win_lo for a, b in cached_plain):
+                return None
+            tail_str = overlap_str + prompt[k_chars:]
+            tail_plain = tuple((a - cand, b - cand) for a, b in plain_t if b > cand) if plain_t else ()
+            tail_ids = tok.encode(tail_str, parse_special=True, plain=tail_plain) if tail_plain else \
+                tok.encode(tail_str, parse_special=True)
+            if len(tail_ids) < (k - k_start):
+                return _ANCHOR_MISMATCH
+            if tail_ids[:anchor_toks] != cached_ids[k_start:k_start + anchor_toks]:
+                return _ANCHOR_MISMATCH
+            with self._prompt_cache_lock:
+                if best_key in cache:
+                    cache.move_to_end(best_key)
+                self._shared_prefix_tok_hits += 1
+            if self.prompts is not None:
+                self.prompts.last_reused = cand
+            return cached_ids[:k_start] + tail_ids, (cand, len(cached_str), cum_bytes is not None)
+
+        if cum_bytes is not None:
+            hi_byte = hi_start if is_ascii else len(prompt[:hi_start].encode("utf-8"))
+            safe_end_byte = safe_end_chars if is_ascii else (
+                hi_byte + len(prompt[hi_start:safe_end_chars].encode("utf-8"))
+            )
+            utf8_len = len(cached_str) if is_ascii else len(utf8_bytes)
+
+            def _try_cands_fast(cand_list: list[int]):
+                for cand in cand_list:
+                    cand_byte = cand if is_ascii else (hi_byte - len(prompt[cand:hi_start].encode("utf-8")))
+                    k_start = bisect.bisect_left(cum_bytes, cand_byte)
+                    if k_start <= 0 or k_start >= n_ids or cum_bytes[k_start] != cand_byte:
+                        continue
+                    k = k_start + w_toks
+                    if k > n_ids:
+                        continue
+                    if not is_ascii:
+                        steps = 0
+                        while (k < n_ids and steps < 3 and cum_bytes[k] < utf8_len
+                               and (utf8_bytes[cum_bytes[k]] & 0xC0) == 0x80):
+                            k += 1
+                            steps += 1
+                        b_end = cum_bytes[k]
+                        if b_end > safe_end_byte or (b_end < utf8_len and (utf8_bytes[b_end] & 0xC0) == 0x80):
+                            continue
+                    else:
+                        if cum_bytes[k] > safe_end_byte:
+                            continue
+                    overlap_str = _safe_tok_decode(tok, cached_ids[k_start:k])
+                    if not overlap_str:
+                        continue
+                    got = _verify_and_encode(cand, k_start, k, overlap_str)
+                    if got is _ANCHOR_MISMATCH:
+                        return _ANCHOR_MISMATCH
+                    if got is not None:
+                        return got
+                return None
+
+            if cands_primary:
+                got = _try_cands_fast(cands_primary)
+                if got is _ANCHOR_MISMATCH:
+                    return None, None
+                if got is not None:
+                    return got
+            if cands_wide is None and lo_wide < lo_start:
+                cands_wide = _find_tok_split_candidates(prompt, lo_wide, lo_start, is_raw, limit=8)
+            if cands_wide:
+                got = _try_cands_fast(cands_wide)
+                if got is not None and got is not _ANCHOR_MISMATCH:
+                    return got
+            return None, None
+
+        # Generic tokenizer fallback (no `token_bytes` or non-byte-exact round-trip): bounded interpolated search
+        # using `decode()` with exact prefix & overlap verification.
+        max_k = n_ids - w_toks
+
+        def _try_cands_generic(cand_list: list[int]):
+            for cand in cand_list[:4]:
+                found = _find_generic_cut_index(tok, cached_str, cached_ids, prompt, cand, max_k)
+                if found is None:
+                    continue
+                k_start, decoded_start = found
+                for extra in range(4):
+                    k = k_start + w_toks + extra
+                    if k > n_ids:
+                        break
+                    decoded_k = _safe_tok_decode(tok, cached_ids[:k])
+                    overlap_str = _safe_tok_decode(tok, cached_ids[k_start:k])
+                    if decoded_k is None or overlap_str is None:
+                        continue
+                    if decoded_start + overlap_str != decoded_k or not prompt.startswith(decoded_k):
+                        break
+                    got = _verify_and_encode(cand, k_start, k, overlap_str)
+                    if got is _ANCHOR_MISMATCH:
+                        return _ANCHOR_MISMATCH
+                    if got is not None:
+                        return got
+                    break
+            return None
+
+        if cands_primary:
+            got = _try_cands_generic(cands_primary)
+            if got is _ANCHOR_MISMATCH:
+                return None, None
+            if got is not None:
+                return got
+        if cands_wide is None and lo_wide < lo_start:
+            cands_wide = _find_tok_split_candidates(prompt, lo_wide, lo_start, is_raw, limit=8)
+        if cands_wide:
+            got = _try_cands_generic(cands_wide)
+            if got is not None and got is not _ANCHOR_MISMATCH:
+                return got
+        return None, None
+
+    def encode_prompt(self, messages, tools, kwargs, store: bool = True, cancel=None) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
@@ -11702,27 +12779,99 @@ class Service:
         prompts without adding or replacing one."""
         exact_key = (self._prompt_cache_scope(), _freeze_val(messages), _freeze_val(tools), _freeze_val(kwargs),
                      bool(self.effort_end and not self.qwen4), bool(self.preserve_thinking))
+        hit_ids = None
+        hit_sig = None
         with self._prompt_cache_lock:
             hit = self._exact_prompt_cache.get(exact_key)
             if hit is not None:
                 self._exact_prompt_cache.move_to_end(exact_key)
                 if self.prompts is not None:
                     self.prompts.last_reused = hit[1]
-                return list(hit[0])
+                hit_ids = list(hit[0])
+                hit_sig = hit[2] if len(hit) > 2 else None
+        if hit_ids is not None:
+            if cancel is not None:
+                try:
+                    cancel._strata_prefix_sig = hit_sig
+                except AttributeError:
+                    pass
+                upd = getattr(getattr(self, "engine", None), "update_tokenizing", None)
+                if upd is not None:
+                    upd(cancel, prefix_sig=hit_sig, est_tokens=len(hit_ids))
+            return hit_ids
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals,
                                                             keep_tool_wrap=not self.qwen4)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
-        if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
-            ids = self.prompts.encode(prompt, plain, store)
-        else:
-            ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
-                self.tok.encode(prompt, parse_special=True)
-        ids = self._maybe_prepend_bos(ids)
-        if store:
-            self._tpl_cache_put(self._exact_prompt_cache, exact_key, (list(ids), len(prompt)))
+        prefix_sig = hash(prompt[:4096]) if len(prompt) >= 2048 else None
+        est_tokens = len(prompt) // 4
+        if cancel is not None:
+            try:
+                cancel._strata_prefix_sig = prefix_sig
+            except AttributeError:
+                pass
+            upd = getattr(getattr(self, "engine", None), "update_tokenizing", None)
+            if upd is not None:
+                upd(cancel, prefix_sig=prefix_sig, est_tokens=est_tokens)
+        use_sp_cache = len(prompt) >= _PREFIX_TOK_CACHE_MIN_CHARS and _shared_prefix_tok_cache_enabled()
+        ids = None
+        hit_meta = None
+        gen_before = getattr(self, "_shared_prefix_tok_gen", 0) if use_sp_cache else 0
+        if use_sp_cache:
+            ids, hit_meta = self._try_shared_prefix_encode(prompt, plain, head_hash=prefix_sig)
+        leader_ev = None
+        sf_key = None
+        if ids is None and use_sp_cache:
+            inflight = getattr(self, "_shared_prefix_inflight", None)
+            if inflight is not None:
+                sf_key = (self._prompt_cache_scope(), prefix_sig)
+                existing_ev = None
+                cache_grew = False
+                with self._prompt_cache_lock:
+                    existing_ev = inflight.get(sf_key)
+                    if existing_ev is None:
+                        if getattr(self, "_shared_prefix_tok_gen", 0) != gen_before:
+                            cache_grew = True
+                        elif store:
+                            leader_ev = threading.Event()
+                            inflight[sf_key] = leader_ev
+                if existing_ev is not None:
+                    deadline = time.monotonic() + _PREFIX_TOK_CACHE_INFLIGHT_WAIT_S
+                    while not existing_ev.is_set():
+                        if cancel is not None and cancel.is_set():
+                            raise ClientGone()
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        existing_ev.wait(min(0.02, rem))
+                    if cancel is not None and cancel.is_set():
+                        raise ClientGone()
+                    ids, hit_meta = self._try_shared_prefix_encode(prompt, plain, head_hash=prefix_sig)
+                elif cache_grew:
+                    ids, hit_meta = self._try_shared_prefix_encode(prompt, plain, head_hash=prefix_sig)
+        try:
+            if ids is None:
+                if self.prompts is not None:    # #567: only what follows the last special shared with a recent prompt
+                    ids = self.prompts.encode(prompt, plain, store)
+                else:
+                    ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
+                        self.tok.encode(prompt, parse_special=True)
+            raw_ids = ids
+            ids = self._maybe_prepend_bos(raw_ids)
+            if store:
+                self._tpl_cache_put(self._exact_prompt_cache, exact_key, (list(ids), len(prompt), prefix_sig))
+                if use_sp_cache:
+                    self._shared_prefix_tok_cache_put(prompt, plain, raw_ids, head_hash=prefix_sig, hit_meta=hit_meta)
+        finally:
+            if leader_ev is not None:
+                inflight = getattr(self, "_shared_prefix_inflight", None)
+                if inflight is not None:
+                    with self._prompt_cache_lock:
+                        if inflight.get(sf_key) is leader_ev:
+                            del inflight[sf_key]
+                leader_ev.set()
         return ids
 
     @contextlib.contextmanager
@@ -11850,19 +12999,32 @@ class Service:
         return ids[:keep_start] + (ids[-keep_end:] if keep_end else [])
 
     def forget_prompt(self, ids):
+        bos_stripped = None
+        if getattr(self.tok, "add_bos_token", False) and ids:
+            special = getattr(self.tok, "special_ids", None) or {}
+            bos = special.get("tokenizer.ggml.bos_token_id")
+            if bos is None:
+                bos = special.get("bos")
+            if bos is not None and ids[0] == int(bos):
+                bos_stripped = ids[1:]
         with self._prompt_cache_lock:
             stale = [k for k, v in self._exact_prompt_cache.items() if v[0] == ids]
             for k in stale:
                 del self._exact_prompt_cache[k]
+            sp_cache = getattr(self, "_shared_prefix_tok_cache", None)
+            if sp_cache is not None:
+                stale_sp = [
+                    k for k, e in sp_cache.items()
+                    if e.ids == ids or (bos_stripped is not None and e.ids == bos_stripped)
+                ]
+                for k in stale_sp:
+                    self._shared_prefix_tok_bytes -= sp_cache.pop(k).text_bytes
+                if self._shared_prefix_tok_bytes < 0:
+                    self._shared_prefix_tok_bytes = sum(e.text_bytes for e in sp_cache.values())
         if self.prompts is not None:
             self.prompts.forget(ids)
-            if getattr(self.tok, "add_bos_token", False) and ids:
-                special = getattr(self.tok, "special_ids", None) or {}
-                bos = special.get("tokenizer.ggml.bos_token_id")
-                if bos is None:
-                    bos = special.get("bos")
-                if bos is not None and ids[0] == int(bos):
-                    self.prompts.forget(ids[1:])
+            if bos_stripped is not None:
+                self.prompts.forget(bos_stripped)
 
 
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None,
@@ -11910,7 +13072,7 @@ class Service:
                 messages, conv_digest = self._restore_reasoning_and_digest(messages)
         if self.preserve_thinking and kwargs.get("preserve_thinking") is not False:
             messages = self.restore_reasoning(messages)
-        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs, cancel=cancel)
         if self.drop_oldest:
             pre_drop_messages = messages
             messages, ids = self.drop_oldest_turns(messages, tools, kwargs, ids, max_new)
@@ -13345,6 +14507,9 @@ class Service:
             # --batch: the engine runs several requests at once (StrataEngine.generate_batched orders them)
             turn = contextlib.ExitStack()
             if not par:
+                end_tok = getattr(self.engine, "end_tokenizing", None)
+                if end_tok is not None:
+                    end_tok(cancel)
                 # #1619: a request waiting for the single turn sends a keep-alive every QUEUE_BEAT_S, so a client with
                 # a stream idle timeout does not abort a healthy queued request (and its retry read the prompt again);
                 # a client that left while queued gives its place up instead of taking the turn only to cancel there
@@ -14843,6 +16008,7 @@ def make_handler(svc: Service):
             self.watch_done = None
             self.cancel = None
             self.cancel_event = None
+            self._tok_tracked = set()
             self.held = contextlib.ExitStack()
             self._sse_chunked = False
             self._conn_header_sent = False
@@ -15127,6 +16293,26 @@ def make_handler(svc: Service):
             if self.record is not None:
                 with svc.status_lock:
                     self.record.update(values)
+
+        def _begin_tokenizing(self, cancel) -> None:
+            eng = getattr(svc, "engine", None)
+            begin = getattr(eng, "begin_tokenizing", None)
+            if begin is None or cancel is None:
+                return
+            tracked = self.__dict__.setdefault("_tok_tracked", set())
+            key = (id(eng), id(cancel))
+            if key in tracked:
+                return
+            tracked.add(key)
+            begin(cancel)
+            if self.held is not None:
+                self.held.callback(eng.end_tokenizing, cancel)
+
+        def _end_tokenizing(self, cancel) -> None:
+            eng = getattr(svc, "engine", None)
+            end = getattr(eng, "end_tokenizing", None)
+            if end is not None and cancel is not None:
+                end(cancel)
 
         def _cors(self):
             """#321: CORS headers for an API path (/v1/*) and an origin the config lists in cors_origins - nothing
@@ -15825,6 +17011,7 @@ def make_handler(svc: Service):
                             self._ephemeral_skip = (skip_reason, ephemeral_pin["name"])
                     else:
                         self.held.enter_context(svc.use_model(req.get("model"), self.cancel))
+                        self._begin_tokenizing(self.cancel)
                 if path == "/v1/responses":
                     self._responses(req)
                 elif path.startswith("/slots/"):
@@ -16346,6 +17533,7 @@ def make_handler(svc: Service):
                         })
                 else:
                     svc.load()
+                    self._begin_tokenizing(self.cancel)
             if chunks is None:
                 limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
                 limit_old = token_limit(req.get("max_tokens"), "max_tokens")      # (both checked, whichever is used)
@@ -16389,6 +17577,8 @@ def make_handler(svc: Service):
                 check_request_sampling(req)                       # ... and a sampling field of the wrong type
                 ids, thinking, max_new = svc.prepare(messages, prompt_tools, kw, max_new, force=force, req=req, cancel=cancel)
                 pin_resolved = req.pop("_strata_pin_resolved", None)
+                if pin_resolved is not None:
+                    self._end_tokenizing(cancel)
                 _debug_req("openai", req, messages, prompt_tools, max_new, thinking, len(ids))
                 if pin_resolved is not None and pin_resolved["prefill_only"]:
                     pin_info = svc.pin_prefix(
@@ -16749,19 +17939,21 @@ def make_handler(svc: Service):
             except ValueError as e:                           # its message starts with the field's name: the param
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             svc.load()
+            tok_cancel = cancel or self.cancel
+            self._begin_tokenizing(tok_cancel)
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
             shown = responses_api.prompt_tools(req, prompt_tools) if svc.codex_compaction_cache else prompt_tools
             try:
                 try:
                     ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
-                                                          req=req, cancel=cancel)
+                                                          req=req, cancel=tok_cancel)
                 except ValueError:
                     if shown is prompt_tools:
                         raise
                     shown = prompt_tools                     # too long with the kept tools: the request as sent
                     ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
-                                                          req=req, cancel=cancel)
+                                                          req=req, cancel=tok_cancel)
             except ResponsesError:
                 raise
             except ValueError as e:                          # too long for the context, an image without vision
@@ -16809,6 +18001,7 @@ def make_handler(svc: Service):
 
         def _anthropic(self, req):
             svc.load()
+            self._begin_tokenizing(self.cancel)
             req = svc.with_shared(req, "anthropic")
             if isinstance(req, dict) and any(k in req for k in (*_GRAMMAR_KEYS, THINK_BUDGET_KEY)):
                 req = {k: v for k, v in req.items() if k not in (*_GRAMMAR_KEYS, THINK_BUDGET_KEY)}

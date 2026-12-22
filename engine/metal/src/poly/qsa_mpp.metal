@@ -14,6 +14,7 @@ using namespace mpp::tensor_ops;
 
 struct Q4Args {
     device void* p[15];
+    device const void* pfx_p[4];
     long pos;
     long turn0;
     ulong stride;
@@ -22,8 +23,11 @@ struct Q4Args {
     int n[12];
     uint snaps;
     float f[4];
+    int pfx_len;
+    int pfx_blocks;
     int pad;
 };
+static_assert(sizeof(Q4Args) == 272, "Q4Args size mismatch");
 
 constant float kQsaHalfMax = 65504.0f;
 
@@ -59,8 +63,10 @@ kernel void q4_qsa_score_mpp_kernel(constant Q4Args& a [[buffer(0)]],
     const long base_pos = at ? at[0] : a.pos;
     device float* score = static_cast<device float*>(a.p[2]);
 
+    const bool uniform_committed = (a.n[7] != 0);
     const int t_last = min(t0 + TM, rows) - 1;
-    const long nv_max = (base_pos + long(t_last) + 1l) / long(idx_block);
+    const long nv_max = uniform_committed ? (base_pos / long(idx_block))
+                                          : ((base_pos + long(t_last) + 1l) / long(idx_block));
 
     if (long(b0) >= nv_max) {
         for (int idx = int(tid); idx < TM * TN; idx += NTH) {
@@ -77,6 +83,8 @@ kernel void q4_qsa_score_mpp_kernel(constant Q4Args& a [[buffer(0)]],
 
     device const float* q_ptr = static_cast<device const float*>(a.p[0]);
     device const PoolT* k_pool = static_cast<device const PoolT*>(a.p[1]);
+    device const PoolT* pfx_k_pool = static_cast<device const PoolT*>(a.pfx_p[0]);
+    const int pfx_blocks = a.pfx_blocks;
 
     for (int idx4 = int(tid); idx4 < TN * 32; idx4 += NTH) {
         const int b_loc = idx4 >> 5;
@@ -84,7 +92,11 @@ kernel void q4_qsa_score_mpp_kernel(constant Q4Args& a [[buffer(0)]],
         const int b = b0 + b_loc;
         half4 kh = half4(0.0h);
         if (b < max_blocks && long(b) < nv_max) {
-            kh = qsa_mpp_load_k_h4(k_pool, ulong(b), d4);
+            if (pfx_blocks > 0 && b < pfx_blocks) {
+                kh = qsa_mpp_load_k_h4(pfx_k_pool, ulong(b), d4);
+            } else {
+                kh = qsa_mpp_load_k_h4(k_pool, ulong(b - pfx_blocks), d4);
+            }
         }
         *reinterpret_cast<threadgroup half4*>(sK + idx4 * 4) = kh;
     }
@@ -137,7 +149,8 @@ kernel void q4_qsa_score_mpp_kernel(constant Q4Args& a [[buffer(0)]],
             const int b = b0 + int(ids[0]);
             const int t = t0 + int(ids[1]);
             if (t < rows && b < max_blocks) {
-                const long nv = (base_pos + long(t) + 1l) / long(idx_block);
+                const long nv = uniform_committed ? (base_pos / long(idx_block))
+                                                  : ((base_pos + long(t) + 1l) / long(idx_block));
                 score[ulong(t) * ulong(score_stride) + ulong(b)] = (long(b) >= nv) ? -INFINITY : (cTot[i] * inv_sqrt_d);
             }
         }
@@ -153,25 +166,30 @@ kernel decltype(q4_qsa_score_mpp_kernel<32, 64, 4, half>) q4_qsa_score_mpp_kerne
 template [[host_name("q4_qsa_score_mpp_16x32_f16")]]
 kernel decltype(q4_qsa_score_mpp_kernel<16, 32, 2, half>) q4_qsa_score_mpp_kernel<16, 32, 2, half>;
 
-// Pack k_pool[max_blocks, 128] float -> contiguous k_pool_h[blocks_pad64, 128] half once per score call.
+// Pack k_pool[max_blocks, 128] (with optional 2-segment CoW prefix) -> contiguous k_pool_h[blocks_pad64, 128] half.
 // Zero-pads b >= min(max_blocks, nv_max) so tK never reads OOB or unwritten future causal slots.
 // Grid: {ceil(blocks_pad64 / 64), 1, 1}, Threads: 256.
-kernel void q4_qsa_pack_k(constant Q4Args& a [[buffer(0)]],
-                          uint group [[threadgroup_position_in_grid]],
-                          ushort tid [[thread_index_in_threadgroup]]) {
+template <typename PoolT>
+kernel void q4_qsa_pack_k_kernel(constant Q4Args& a [[buffer(0)]],
+                                 uint group [[threadgroup_position_in_grid]],
+                                 ushort tid [[thread_index_in_threadgroup]]) {
     const int max_blocks = a.n[1];
     const int idx_block = a.n[4];
     const int rows = a.n[5];
     const int blocks_pad64 = a.n[6];
+    const bool uniform_committed = (a.n[7] != 0);
+    const int pfx_blocks = a.pfx_blocks;
     const int b0 = int(group) * 64;
     if (b0 >= blocks_pad64) return;
 
     device const long* at = static_cast<device const long*>(a.p[3]);
     const long base_pos = at ? at[0] : a.pos;
-    const long nv_max = (base_pos + long(rows - 1) + 1l) / long(idx_block);
+    const long nv_max = uniform_committed ? (base_pos / long(idx_block))
+                                          : ((base_pos + long(rows - 1) + 1l) / long(idx_block));
     if (long(b0) >= nv_max) return;
 
-    device const float* k_pool = static_cast<device const float*>(a.p[1]);
+    device const PoolT* k_pool = static_cast<device const PoolT*>(a.p[1]);
+    device const PoolT* pfx_k_pool = static_cast<device const PoolT*>(a.pfx_p[0]);
     device half* k_pool_h = static_cast<device half*>(a.p[4]);
     for (int idx4 = int(tid); idx4 < 64 * 32; idx4 += 256) {
         const int b_loc = idx4 >> 5;
@@ -179,12 +197,20 @@ kernel void q4_qsa_pack_k(constant Q4Args& a [[buffer(0)]],
         const int b = b0 + b_loc;
         half4 kh = half4(0.0h);
         if (b < max_blocks && long(b) < nv_max) {
-            const float4 kv = *reinterpret_cast<device const float4*>(k_pool + ulong(b) * 128ul + ulong(d4 * 4));
-            kh = half4(clamp(kv, float4(-kQsaHalfMax), float4(kQsaHalfMax)));
+            if (pfx_blocks > 0 && b < pfx_blocks) {
+                kh = qsa_mpp_load_k_h4(pfx_k_pool, ulong(b), d4);
+            } else {
+                kh = qsa_mpp_load_k_h4(k_pool, ulong(b - pfx_blocks), d4);
+            }
         }
         *reinterpret_cast<device half4*>(k_pool_h + ulong(b) * 128ul + ulong(d4 * 4)) = kh;
     }
 }
+
+template [[host_name("q4_qsa_pack_k")]]
+kernel decltype(q4_qsa_pack_k_kernel<float>) q4_qsa_pack_k_kernel<float>;
+template [[host_name("q4_qsa_pack_k_f16")]]
+kernel decltype(q4_qsa_pack_k_kernel<half>) q4_qsa_pack_k_kernel<half>;
 
 // 64x64 8-SG Metal 4 matmul2d QSA indexer scoring reading pre-packed device half k_pool_h directly
 // (0 TG memory for sK, 16 KiB sQ, avoids redundant FP32 k_pool DRAM reloads across t0 row tiles).
@@ -212,8 +238,10 @@ kernel void q4_qsa_score_mpp_64x64_f16k(constant Q4Args& a [[buffer(0)]],
     const long base_pos = at ? at[0] : a.pos;
     device float* score = static_cast<device float*>(a.p[2]);
 
+    const bool uniform_committed = (a.n[7] != 0);
     const int t_last = min(t0 + TM, rows) - 1;
-    const long nv_max = (base_pos + long(t_last) + 1l) / long(idx_block);
+    const long nv_max = uniform_committed ? (base_pos / long(idx_block))
+                                          : ((base_pos + long(t_last) + 1l) / long(idx_block));
 
     if (long(b0) >= nv_max) {
         for (int idx = int(tid); idx < TM * TN; idx += NTH) {
@@ -282,7 +310,8 @@ kernel void q4_qsa_score_mpp_64x64_f16k(constant Q4Args& a [[buffer(0)]],
             const int b = b0 + int(ids[0]);
             const int t = t0 + int(ids[1]);
             if (t < rows && b < max_blocks) {
-                const long nv = (base_pos + long(t) + 1l) / long(idx_block);
+                const long nv = uniform_committed ? (base_pos / long(idx_block))
+                                                  : ((base_pos + long(t) + 1l) / long(idx_block));
                 score[ulong(t) * ulong(score_stride) + ulong(b)] = (long(b) >= nv) ? -INFINITY : (cTot[i] * inv_sqrt_d);
             }
         }
@@ -349,10 +378,12 @@ struct Nvfp4HalfRow {
     uchar sc_raw;
 };
 
-// KV_FMT: 0 = F16, 1 = Q8_0, 2 = NVFP4-G16 (144 B/head at dim == 256).
+// KV_FMT: 0 = F16, 1 = Q8_0 (with optional 2-segment CoW prefix), 2 = NVFP4-G16 (144 B/head at dim == 256).
 template <int KV_FMT>
 inline void prefetch_kv32x256_cells(device const half* f16_ptr, ulong f16_rs,
                                     device const char* q8_codes, device const half* q8_scales,
+                                    device const char* pfx_q8_codes, device const half* pfx_q8_scales,
+                                    int pfx_len, int sfx_ring,
                                     ulong cs, ulong ss,
                                     device const uchar* nv4_ptr, int n_kv,
                                     threadgroup const int* cells, int n_sub,
@@ -369,15 +400,22 @@ inline void prefetch_kv32x256_cells(device const half* f16_ptr, ulong f16_rs,
         const int r_loc = int(warp) * 4 + rr;
         const int cell = (r_loc < n_sub) ? cells[r_loc] : -1;
         if (cell >= 0) {
-            const ulong row = ulong(cell);
             if (KV_FMT == 1) {
-                q8_buf[rr].raw = *reinterpret_cast<device const uint2*>(q8_codes + row * cs + col_off);
-                q8_buf[rr].sc = q8_scales[row * ss + sc_off];
+                const bool in_pfx = (pfx_len > 0 && cell < pfx_len);
+                int r_idx = in_pfx ? cell : (cell - pfx_len);
+                if (pfx_len > 0 && !in_pfx && sfx_ring > 0) r_idx %= sfx_ring;
+                const ulong row = ulong(r_idx);
+                device const char* kc = in_pfx ? pfx_q8_codes : q8_codes;
+                device const half* ks = in_pfx ? pfx_q8_scales : q8_scales;
+                q8_buf[rr].raw = *reinterpret_cast<device const uint2*>(kc + row * cs + col_off);
+                q8_buf[rr].sc = ks[row * ss + sc_off];
             } else if (KV_FMT == 2) {
+                const ulong row = ulong(cell);
                 device const uchar* base = nv4_ptr + (row * ulong(n_kv) + ulong(kvh)) * 144ul;
                 nv4_buf[rr].packed = *reinterpret_cast<device const uint*>(base + ulong(lane * 4u));
                 nv4_buf[rr].sc_raw = base[128ul + ulong(lane >> 1u)];
             } else {
+                const ulong row = ulong(cell);
                 f16_buf[rr] = *reinterpret_cast<device const uint4*>(f16_ptr + row * f16_rs + col_off);
             }
         } else {
@@ -542,6 +580,13 @@ kernel void q4_qsa_attend_union_mpp_kernel(constant Q4Args& a [[buffer(0)]],
     device const half* k_scales = static_cast<device const half*>(a.p[4]);
     device const char* v_codes = static_cast<device const char*>(a.p[5]);
     device const half* v_scales = static_cast<device const half*>(a.p[6]);
+    device const char* pfx_k_codes = static_cast<device const char*>(a.pfx_p[0]);
+    device const half* pfx_k_scales = static_cast<device const half*>(a.pfx_p[1]);
+    device const char* pfx_v_codes = static_cast<device const char*>(a.pfx_p[2]);
+    device const half* pfx_v_scales = static_cast<device const half*>(a.pfx_p[3]);
+    const int pfx_len = (KV_FMT == 1 && a.pfx_len > 0) ? a.pfx_len : 0;
+    const int eff_ring = (pfx_len > 0) ? 0 : ring;
+    const int sfx_ring = (pfx_len > 0) ? ring : 0;
     device const int* sel_ids = static_cast<device const int*>(a.p[7]);
     device const int* sel_count = static_cast<device const int*>(a.p[8]);
     device half* q_h_base = static_cast<device half*>(a.p[13]) +
@@ -658,7 +703,7 @@ kernel void q4_qsa_attend_union_mpp_kernel(constant Q4Args& a [[buffer(0)]],
             if (lane < 4u) {
                 refill_lane_buf(my_ids, ptr, end, buf, b_idx, b_cnt, aligned4);
             }
-            const int n0 = merge_tile32_warp0(my_ids, ptr, end, buf, b_idx, b_cnt, aligned4, ring, lane,
+            const int n0 = merge_tile32_warp0(my_ids, ptr, end, buf, b_idx, b_cnt, aligned4, eff_ring, lane,
                                               s_cells, s_qmask);
             if (lane == 0u) s_n_sub = n0;
         }
@@ -669,13 +714,15 @@ kernel void q4_qsa_attend_union_mpp_kernel(constant Q4Args& a [[buffer(0)]],
             if (n_sub == 0) break;
 
             // 1) Load & dequant K[32, 256] -> sKV, ONE full-dim matmul2d(kQR, 32, 256), overlap V prefetch!
-            prefetch_kv32x256_cells<KV_FMT>(k_f16, kv_f16_rs, k_codes, k_scales, k_cs, k_ss,
+            prefetch_kv32x256_cells<KV_FMT>(k_f16, kv_f16_rs, k_codes, k_scales, pfx_k_codes, pfx_k_scales,
+                                            pfx_len, sfx_ring, k_cs, k_ss,
                                             k_nv4, n_kv, s_cells, n_sub, kvh, tid, q8_buf, f16_buf, nv4_buf);
             store_kv32x256<KV_FMT>(q8_buf, f16_buf, nv4_buf, sKV, tid);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             op_qk.run(tQ, tKV, cS);
-            prefetch_kv32x256_cells<KV_FMT>(v_f16, kv_f16_rs, v_codes, v_scales, v_cs, v_ss,
+            prefetch_kv32x256_cells<KV_FMT>(v_f16, kv_f16_rs, v_codes, v_scales, pfx_v_codes, pfx_v_scales,
+                                            pfx_len, sfx_ring, v_cs, v_ss,
                                             v_nv4, n_kv, s_cells, n_sub, kvh, tid, q8_buf, f16_buf, nv4_buf);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -726,7 +773,7 @@ kernel void q4_qsa_attend_union_mpp_kernel(constant Q4Args& a [[buffer(0)]],
             op_pv.run(tP, tKV, cO);
             // Prepare next 32-token union tile in Warp 0 before the shared bottom barrier!
             if (warp == 0u) {
-                const int nn = merge_tile32_warp0(my_ids, ptr, end, buf, b_idx, b_cnt, aligned4, ring, lane,
+                const int nn = merge_tile32_warp0(my_ids, ptr, end, buf, b_idx, b_cnt, aligned4, eff_ring, lane,
                                                   s_cells, s_qmask);
                 if (lane == 0u) s_n_sub = nn;
             }
@@ -746,18 +793,20 @@ kernel void q4_qsa_attend_union_mpp_kernel(constant Q4Args& a [[buffer(0)]],
                 const int n_sub = min(32, ni - c0);
                 if (tid < 32u) {
                     int cell = (int(tid) < n_sub) ? ids_q[c0 + int(tid)] : -1;
-                    if (cell >= 0 && ring > 0) cell %= ring;
+                    if (cell >= 0 && eff_ring > 0) cell %= eff_ring;
                     s_cells[tid] = cell;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                prefetch_kv32x256_cells<KV_FMT>(k_f16, kv_f16_rs, k_codes, k_scales, k_cs, k_ss,
+                prefetch_kv32x256_cells<KV_FMT>(k_f16, kv_f16_rs, k_codes, k_scales, pfx_k_codes, pfx_k_scales,
+                                                pfx_len, sfx_ring, k_cs, k_ss,
                                                 k_nv4, n_kv, s_cells, n_sub, kvh, tid, q8_buf, f16_buf, nv4_buf);
                 store_kv32x256<KV_FMT>(q8_buf, f16_buf, nv4_buf, sKV, tid);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
                 op_qk.run(tQ, tKV, cS);
-                prefetch_kv32x256_cells<KV_FMT>(v_f16, kv_f16_rs, v_codes, v_scales, v_cs, v_ss,
+                prefetch_kv32x256_cells<KV_FMT>(v_f16, kv_f16_rs, v_codes, v_scales, pfx_v_codes, pfx_v_scales,
+                                                pfx_len, sfx_ring, v_cs, v_ss,
                                                 v_nv4, n_kv, s_cells, n_sub, kvh, tid, q8_buf, f16_buf, nv4_buf);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 

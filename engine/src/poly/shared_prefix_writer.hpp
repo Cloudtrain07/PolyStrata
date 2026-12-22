@@ -13,9 +13,11 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -71,6 +74,12 @@ struct SharedPrefixSavedHeader {
     uint64_t piece_rows = 0;
 };
 
+struct SharedPrefixRawSpan {
+    const uint8_t* ptr = nullptr;  // nullptr means `len` zero bytes (unless aux_off != SIZE_MAX)
+    size_t len = 0;
+    size_t aux_off = SIZE_MAX;     // when != SIZE_MAX, reads payload.raw_spans_aux.data() + aux_off
+};
+
 struct SharedPrefixPayload {
     SharedPrefixSavedHeader head{};
     uint64_t body_bytes = 0;
@@ -86,6 +95,8 @@ struct SharedPrefixPayload {
     };
     std::vector<MarkSlice> marks;
     std::vector<RowSlice> row_slices;
+    std::vector<SharedPrefixRawSpan> raw_spans;
+    std::vector<uint8_t> raw_spans_aux;
     std::vector<uint8_t> copied_rows;
 
     bool valid() const noexcept {
@@ -99,12 +110,30 @@ struct SharedPrefixPayload {
                 (!rs.blob || rs.byte_offset > rs.blob->bytes() || rs.byte_len > rs.blob->bytes() - rs.byte_offset))
                 return false;
         }
+        if (row_slices.empty() && !raw_spans.empty()) {
+            if (head.row_bytes != 0 && head.tokens > std::numeric_limits<uint64_t>::max() / head.row_bytes)
+                return false;
+            const uint64_t expect = head.tokens * head.row_bytes;
+            uint64_t sum = 0;
+            for (const auto& sp : raw_spans) {
+                if (sp.aux_off != SIZE_MAX) {
+                    if (sp.ptr != nullptr || sp.aux_off > raw_spans_aux.size() ||
+                        sp.len > raw_spans_aux.size() - sp.aux_off)
+                        return false;
+                }
+                if (sp.len > std::numeric_limits<uint64_t>::max() - sum) return false;
+                sum += static_cast<uint64_t>(sp.len);
+            }
+            if (sum != expect) return false;
+        }
         return true;
     }
 
     void release_buffers() noexcept {
         marks.clear();
         row_slices.clear();
+        std::vector<SharedPrefixRawSpan>().swap(raw_spans);
+        std::vector<uint8_t>().swap(raw_spans_aux);
         std::vector<uint8_t>().swap(copied_rows);
     }
 };
@@ -139,6 +168,8 @@ public:
         /// Conversations from the worker thread).
         std::vector<std::filesystem::path> protected_paths;
         SharedPrefixPayload payload;
+        /// Opaque main-thread ref token returned via take_completed_releases() once worker finishes reading payload.
+        uint64_t retained_ref_id = 0;
         /// Optional hook invoked on worker thread after atomic rename succeeds (or verified intact on disk).
         /// Caller must ensure thread safety if provided; production callers prefer take_completed() on the main thread.
         std::function<std::vector<std::filesystem::path>(int64_t at, const std::vector<int32_t>& tokens,
@@ -306,6 +337,14 @@ public:
         return out;
     }
 
+    /// Drain opaque ref tokens of finished jobs for main-thread release (e.g. Engine::release_kv_cow_prefix).
+    std::vector<uint64_t> take_completed_releases() {
+        std::vector<uint64_t> out;
+        std::lock_guard<std::mutex> lk(mu_);
+        out.swap(completed_releases_);
+        return out;
+    }
+
     Stats stats() const {
         std::lock_guard<std::mutex> lk(mu_);
         return stats_;
@@ -413,6 +452,10 @@ private:
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 in_flight_keys_.erase(job.key);
+                if (job.retained_ref_id != 0) {
+                    completed_releases_.push_back(job.retained_ref_id);
+                    job.retained_ref_id = 0;
+                }
                 if (saved_ok) {
                     saved_keys_.insert(job.key);
                     completed_.push_back({job.at, std::move(job.payload.tokens), std::move(job.final_utf8)});
@@ -556,6 +599,41 @@ private:
                     }
                     if (!put(pin.data() + rs.byte_offset, rs.byte_len)) return false;
                 }
+            } else if (!job.payload.raw_spans.empty()) {
+                constexpr size_t kStageBytes = 65536;
+                std::array<uint8_t, kStageBytes> stage;
+                size_t stage_used = 0;
+                const auto flush_stage = [&]() -> bool {
+                    if (stage_used == 0) return true;
+                    const bool ok_w = put(stage.data(), stage_used);
+                    stage_used = 0;
+                    return ok_w;
+                };
+                for (const auto& sp : job.payload.raw_spans) {
+                    if (sp.len == 0) continue;
+                    const uint8_t* src =
+                        (sp.aux_off != SIZE_MAX) ? (job.payload.raw_spans_aux.data() + sp.aux_off) : sp.ptr;
+                    if (src == nullptr) {
+                        size_t left = sp.len;
+                        while (left > 0) {
+                            if (stage_used == kStageBytes && !flush_stage()) return false;
+                            const size_t n = std::min(left, kStageBytes - stage_used);
+                            std::memset(stage.data() + stage_used, 0, n);
+                            stage_used += n;
+                            left -= n;
+                        }
+                        continue;
+                    }
+                    if (sp.len >= kStageBytes) {
+                        if (!flush_stage()) return false;
+                        if (!put(src, sp.len)) return false;
+                    } else {
+                        if (stage_used + sp.len > kStageBytes && !flush_stage()) return false;
+                        std::memcpy(stage.data() + stage_used, src, sp.len);
+                        stage_used += sp.len;
+                    }
+                }
+                if (!flush_stage()) return false;
             } else if (!job.payload.copied_rows.empty()) {
                 if (!put(job.payload.copied_rows.data(), job.payload.copied_rows.size())) return false;
             }
@@ -575,7 +653,7 @@ private:
                 const uint8_t* src = static_cast<const uint8_t*>(p);
                 size_t left = n;
                 while (left > 0) {
-                    const ssize_t w = ::write(fd, src, left);
+                    const ssize_t w = ::write(fd, src, std::min<size_t>(left, 1u << 24));
                     if (w < 0) {
                         if (errno == EINTR) continue;
                         why = std::strerror(errno);
@@ -702,6 +780,7 @@ private:
     std::condition_variable drain_cv_;
     std::deque<Job> queue_;
     std::vector<CompletedSave> completed_;
+    std::vector<uint64_t> completed_releases_;
     std::unordered_set<SharedPrefixKey, SharedPrefixKeyHash> in_flight_keys_;
     std::unordered_set<SharedPrefixKey, SharedPrefixKeyHash> saved_keys_;
     std::thread worker_;

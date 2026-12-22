@@ -5,6 +5,7 @@ using namespace metal;
 
 struct Q4Args {
     device void* p[15];
+    device const void* pfx_p[4];
     long pos;
     long turn0;
     ulong stride;
@@ -13,17 +14,19 @@ struct Q4Args {
     int n[12];
     uint snaps;
     float f[4];
+    int pfx_len;
+    int pfx_blocks;
     int pad;
 };
-static_assert(sizeof(Q4Args) == 232, "Q4Args size mismatch");
+static_assert(sizeof(Q4Args) == 272, "Q4Args size mismatch");
 
 struct Q4GdnSeqsArgs {
     device void* p[10];
-    device void* state[16];
-    device void* snap[16];
+    device void* state[64];
+    device void* snap[64];
     ulong stride;
-    int first[16];
-    int rows[16];
+    int first[64];
+    int rows[64];
     int s_dim;
     int v_heads;
     int k_heads;
@@ -33,7 +36,7 @@ struct Q4GdnSeqsArgs {
     float eps;
     int snap_fmt;
 };
-static_assert(sizeof(Q4GdnSeqsArgs) == 504, "Q4GdnSeqsArgs size mismatch");
+static_assert(sizeof(Q4GdnSeqsArgs) == 1656, "Q4GdnSeqsArgs size mismatch");
 
 constant int kIdxRawRing = 128;
 constant int kQsaChunk = 64;
@@ -810,12 +813,14 @@ kernel void q4_idx_store_pool_small_tmpl(constant Q4Args& a [[buffer(0)]],
     const long p0 = at ? at[0] : a.pos;
     const long t0 = at ? at[1] : a.turn0;
     const long p = p0 + long(t);
+    const long pfx_b = long(a.pfx_blocks);
+    if (pfx_b > 0 && p < pfx_b * long(idx_block)) return;
 
     if (p % long(idx_block) == long(idx_block - 1)) {
         const long b = p / long(idx_block);
         const long turn_first = t0 + long(t) - long(idx_block - 1);
         device const int* ax = block_axes ? (block_axes + ulong(t) * 3ul) : nullptr;
-        pool_and_rope_block(idx_kraw, idx_raw_ring, w_k_norm, idx_pool + ulong(b) * ulong(idx_dim),
+        pool_and_rope_block(idx_kraw, idx_raw_ring, w_k_norm, idx_pool + ulong(b - pfx_b) * ulong(idx_dim),
                             idx_dim, idx_block, n_rot, theta_scale, sections,
                             p, p0, turn_first, ax, eps, d, s_vec, s_part);
     }
@@ -842,6 +847,8 @@ kernel void q4_idx_pool_only_tmpl(constant Q4Args& a [[buffer(0)]],
     const long p = a.pos + long(t);
     if (p % long(idx_block) != long(idx_block - 1)) return;
     const long b = p / long(idx_block);
+    const long pfx_b = long(a.pfx_blocks);
+    if (b < pfx_b) return;
     const long turn_first = a.turn0 + long(t) - long(idx_block - 1);
     device const float* idx_kraw = static_cast<device const float*>(a.p[0]);
     device const float* w_k_norm = static_cast<device const float*>(a.p[1]);
@@ -850,7 +857,7 @@ kernel void q4_idx_pool_only_tmpl(constant Q4Args& a [[buffer(0)]],
     device const int* block_axes = static_cast<device const int*>(a.p[5]);
     device const int* ax = block_axes ? (block_axes + ulong(t) * 3ul) : nullptr;
 
-    pool_and_rope_block(idx_kraw, idx_raw_ring, w_k_norm, idx_pool + ulong(b) * ulong(idx_dim),
+    pool_and_rope_block(idx_kraw, idx_raw_ring, w_k_norm, idx_pool + ulong(b - pfx_b) * ulong(idx_dim),
                         idx_dim, idx_block, n_rot, theta_scale, sections,
                         p, a.pos, turn_first, ax, eps, d, s_vec, s_part);
 }
@@ -894,8 +901,10 @@ kernel void q4_qsa_score_tmpl(constant Q4Args& a [[buffer(0)]],
 
     device const long* at = static_cast<device const long*>(a.p[3]);
     device float* score = static_cast<device float*>(a.p[2]);
-    const long p = (at ? at[0] : a.pos) + long(t);
-    const long nv = (p + 1l) / long(idx_block);
+    const long base_pos = at ? at[0] : a.pos;
+    const bool uniform_committed = (a.n[7] != 0);
+    const long nv = uniform_committed ? (base_pos / long(idx_block))
+                                      : ((base_pos + long(t) + 1l) / long(idx_block));
 
     device const float* qt = static_cast<device const float*>(a.p[0]) + ulong(t) * ulong(idx_heads * idx_dim);
     const bool use_sq = (idx_dim == 128 && idx_heads <= 16);
@@ -910,6 +919,8 @@ kernel void q4_qsa_score_tmpl(constant Q4Args& a [[buffer(0)]],
 
     const float inv_sqrt_d = rsqrt(float(idx_dim));
     device const PoolT* k_pool = static_cast<device const PoolT*>(a.p[1]);
+    device const PoolT* pfx_k_pool = static_cast<device const PoolT*>(a.pfx_p[0]);
+    const int pfx_blocks = a.pfx_blocks;
     for (int bk = 0; bk < bpw; ++bk) {
         const int b = b_base + bk * 8;
         if (b >= max_blocks) return;
@@ -917,7 +928,9 @@ kernel void q4_qsa_score_tmpl(constant Q4Args& a [[buffer(0)]],
             if (lane == 0u) score[ulong(t) * ulong(score_stride) + ulong(b)] = -INFINITY;
             continue;
         }
-        device const PoolT* kb = k_pool + ulong(b) * ulong(idx_dim);
+        device const PoolT* kb = (pfx_blocks > 0 && b < pfx_blocks)
+            ? (pfx_k_pool + ulong(b) * ulong(idx_dim))
+            : (k_pool + ulong(b - pfx_blocks) * ulong(idx_dim));
         float total = 0.0f;
         if (use_sq) {
             const float4 k4 = load_pool_f4(kb, lane * 4u);
@@ -985,8 +998,10 @@ kernel void q4_qsa_score_batch_mma_tmpl(constant Q4Args& a [[buffer(0)]],
     device const long* at = static_cast<device const long*>(a.p[3]);
     const long base_pos = at ? at[0] : a.pos;
     device float* score = static_cast<device float*>(a.p[2]);
+    const bool uniform_committed = (a.n[7] != 0);
     const int t_last = min(t0 + 16, rows) - 1;
-    const long nv_max = (base_pos + long(t_last) + 1l) / long(idx_block);
+    const long nv_max = uniform_committed ? (base_pos / long(idx_block))
+                                          : ((base_pos + long(t_last) + 1l) / long(idx_block));
 
     // Causal early-out: entire tile lies beyond the last valid block for all rows in this tile.
     if (long(b0) >= nv_max) {
@@ -1008,6 +1023,8 @@ kernel void q4_qsa_score_batch_mma_tmpl(constant Q4Args& a [[buffer(0)]],
 
     device const float* q_ptr = static_cast<device const float*>(a.p[0]);
     device const PoolT* k_pool = static_cast<device const PoolT*>(a.p[1]);
+    device const PoolT* pfx_k_pool = static_cast<device const PoolT*>(a.pfx_p[0]);
+    const int pfx_blocks = a.pfx_blocks;
 
     // Cooperative coalesced load of K_tile [32, 128] once across all heads (8 rows per warp, 4 elems per lane).
     // Zero-pad out-of-range or future causal blocks (b >= nv_max) so unwritten pool slots never inject NaN/Inf.
@@ -1017,7 +1034,10 @@ kernel void q4_qsa_score_batch_mma_tmpl(constant Q4Args& a [[buffer(0)]],
         const int b = b0 + int(b_loc);
         half4 kh = half4(0.0h);
         if (b < max_blocks && long(b) < nv_max) {
-            kh = load_pool_h4(k_pool + ulong(b) * 128ul, lane * 4u);
+            device const PoolT* kb = (pfx_blocks > 0 && b < pfx_blocks)
+                ? (pfx_k_pool + ulong(b) * 128ul)
+                : (k_pool + ulong(b - pfx_blocks) * 128ul);
+            kh = load_pool_h4(kb, lane * 4u);
         }
         *reinterpret_cast<threadgroup half4*>(sK + b_loc * uint(kStride) + lane * 4u) = kh;
     }
@@ -1072,7 +1092,8 @@ kernel void q4_qsa_score_batch_mma_tmpl(constant Q4Args& a [[buffer(0)]],
     const int t = t0 + int(ti);
     if (t < rows) {
         const float inv_sqrt_d = rsqrt(128.0f);
-        const long nv = (base_pos + long(t) + 1l) / long(idx_block);
+        const long nv = uniform_committed ? (base_pos / long(idx_block))
+                                          : ((base_pos + long(t) + 1l) / long(idx_block));
         const ulong row_off = ulong(t) * ulong(score_stride);
         const float4 vals = tot * inv_sqrt_d;
 #pragma clang loop unroll(full)
@@ -2198,8 +2219,16 @@ inline void load_k8(constant Q4Args& a, ulong row, int kvh, int n_kv, int dim, i
     if (KV_FMT == 1) {
         const ulong cs = a.kv_rs;
         const ulong ss = cs >> 5;
-        device const char* cp = static_cast<device const char*>(a.p[3]) + row * cs + ulong(kvh * dim + d0);
-        const float sc = float(static_cast<device const half*>(a.p[4])[row * ss + ulong(kvh * (dim >> 5) + (d0 >> 5))]);
+        const int pfx_len = a.pfx_len;
+        const int ring = a.n[5];
+        const bool in_pfx = (pfx_len > 0 && int(row) < pfx_len);
+        int r_idx = in_pfx ? int(row) : (int(row) - pfx_len);
+        if (pfx_len > 0 && !in_pfx && ring > 0) r_idx %= ring;
+        const ulong r = ulong(r_idx);
+        device const char* codes = static_cast<device const char*>(in_pfx ? a.pfx_p[0] : a.p[3]);
+        device const half* scales = static_cast<device const half*>(in_pfx ? a.pfx_p[1] : a.p[4]);
+        device const char* cp = codes + r * cs + ulong(kvh * dim + d0);
+        const float sc = float(scales[r * ss + ulong(kvh * (dim >> 5) + (d0 >> 5))]);
         const char4 c0 = *reinterpret_cast<device const char4*>(cp);
         const char4 c1 = *reinterpret_cast<device const char4*>(cp + 4);
         out8[0] = float(c0.x) * sc; out8[1] = float(c0.y) * sc; out8[2] = float(c0.z) * sc; out8[3] = float(c0.w) * sc;
@@ -2235,8 +2264,16 @@ inline float load_v1(constant Q4Args& a, ulong row, int kvh, int n_kv, int dim, 
     if (KV_FMT == 1) {
         const ulong cs = a.v_rs;
         const ulong ss = cs >> 5;
-        const char code = static_cast<device const char*>(a.p[5])[row * cs + ulong(kvh * dim + d)];
-        const float sc = float(static_cast<device const half*>(a.p[6])[row * ss + ulong(kvh * (dim >> 5) + (d >> 5))]);
+        const int pfx_len = a.pfx_len;
+        const int ring = a.n[5];
+        const bool in_pfx = (pfx_len > 0 && int(row) < pfx_len);
+        int r_idx = in_pfx ? int(row) : (int(row) - pfx_len);
+        if (pfx_len > 0 && !in_pfx && ring > 0) r_idx %= ring;
+        const ulong r = ulong(r_idx);
+        device const char* codes = static_cast<device const char*>(in_pfx ? a.pfx_p[2] : a.p[5]);
+        device const half* scales = static_cast<device const half*>(in_pfx ? a.pfx_p[3] : a.p[6]);
+        const char code = codes[r * cs + ulong(kvh * dim + d)];
+        const float sc = float(scales[r * ss + ulong(kvh * (dim >> 5) + (d >> 5))]);
         return float(code) * sc;
     } else if (KV_FMT == 2) {
         const ulong packed_bytes = ulong(dim >> 1);
@@ -2302,7 +2339,7 @@ kernel void q4_qsa_attend_split_kernel(constant Q4Args& a [[buffer(0)]],
     }
     if (int(tid) < kQsaChunk) {
         int cell = (int(tid) < n_here) ? sel_ids[ulong(qi) * ulong(sel_cap) + ulong(c0 + int(tid))] : -1;
-        if (cell >= 0 && ring > 0) cell %= ring;
+        if (cell >= 0 && ring > 0 && !(KV_FMT == 1 && a.pfx_len > 0)) cell %= ring;
         scell[tid] = cell;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2502,7 +2539,7 @@ kernel void q4_qsa_attend_batch_kernel(constant Q4Args& a [[buffer(0)]],
         const int n_here = min(kQsaChunk, n_ids - c0);
         if (int(tid) < kQsaChunk) {
             int cell = (int(tid) < n_here) ? sel_ids[ulong(qi) * ulong(sel_cap) + ulong(c0 + int(tid))] : -1;
-            if (cell >= 0 && ring > 0) cell %= ring;
+            if (cell >= 0 && ring > 0 && !(KV_FMT == 1 && a.pfx_len > 0)) cell %= ring;
             scell[tid] = cell;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2639,6 +2676,11 @@ kernel void q4_qsa_attend_batch_256_kernel(constant Q4Args& a [[buffer(0)]],
     device const half* ks = IS_Q8 ? static_cast<device const half*>(a.p[4]) : nullptr;
     device const char* vc = IS_Q8 ? static_cast<device const char*>(a.p[5]) : nullptr;
     device const half* vs = IS_Q8 ? static_cast<device const half*>(a.p[6]) : nullptr;
+    device const char* pfx_kc = IS_Q8 ? static_cast<device const char*>(a.pfx_p[0]) : nullptr;
+    device const half* pfx_ks = IS_Q8 ? static_cast<device const half*>(a.pfx_p[1]) : nullptr;
+    device const char* pfx_vc = IS_Q8 ? static_cast<device const char*>(a.pfx_p[2]) : nullptr;
+    device const half* pfx_vs = IS_Q8 ? static_cast<device const half*>(a.pfx_p[3]) : nullptr;
+    const int pfx_len = (IS_Q8 && a.pfx_len > 0) ? a.pfx_len : 0;
     device const half* k16 = IS_Q8 ? nullptr : static_cast<device const half*>(a.p[1]);
     device const half* v16 = IS_Q8 ? nullptr : static_cast<device const half*>(a.p[2]);
     const ulong k_cs = IS_Q8 ? a.kv_rs : 0ul;
@@ -2668,13 +2710,23 @@ kernel void q4_qsa_attend_batch_256_kernel(constant Q4Args& a [[buffer(0)]],
     device const int* ids_row = sel_ids + ulong(qi) * ulong(sel_cap);
     for (int c = int(sg); sg < used && c < n_ids; c += int(used)) {
         int icell = ids_row[c];
-        if (ring > 0) icell %= ring;
+        const bool in_pfx = (IS_Q8 && pfx_len > 0 && icell < pfx_len);
+        if (IS_Q8 && pfx_len > 0) {
+            if (!in_pfx) {
+                icell -= pfx_len;
+                if (ring > 0) icell %= ring;
+            }
+        } else if (ring > 0) {
+            icell %= ring;
+        }
         const ulong cell = ulong(icell);
         float4 k0, k1;
         if (IS_Q8) {
+            device const char* kc_src = in_pfx ? pfx_kc : kc;
+            device const half* ks_src = in_pfx ? pfx_ks : ks;
             const ulong koff = cell * k_cs + ulong(kh) * 256ul + ulong(d0);
-            const uint2 kw = *reinterpret_cast<device const uint2*>(kc + koff);
-            const float ksc = float(ks[cell * k_ss + ulong(kh) * 8ul + ulong(sb)]);
+            const uint2 kw = *reinterpret_cast<device const uint2*>(kc_src + koff);
+            const float ksc = float(ks_src[cell * k_ss + ulong(kh) * 8ul + ulong(sb)]);
             k0 = float4(as_type<char4>(kw.x)) * ksc;
             k1 = float4(as_type<char4>(kw.y)) * ksc;
         } else {
@@ -2697,9 +2749,11 @@ kernel void q4_qsa_attend_batch_256_kernel(constant Q4Args& a [[buffer(0)]],
 
         float4 v0, v1;
         if (IS_Q8) {
+            device const char* vc_src = in_pfx ? pfx_vc : vc;
+            device const half* vs_src = in_pfx ? pfx_vs : vs;
             const ulong voff = cell * v_cs + ulong(kh) * 256ul + ulong(d0);
-            const uint2 vw = *reinterpret_cast<device const uint2*>(vc + voff);
-            const float vsc = float(vs[cell * v_ss + ulong(kh) * 8ul + ulong(sb)]);
+            const uint2 vw = *reinterpret_cast<device const uint2*>(vc_src + voff);
+            const float vsc = float(vs_src[cell * v_ss + ulong(kh) * 8ul + ulong(sb)]);
             v0 = float4(as_type<char4>(vw.x)) * vsc;
             v1 = float4(as_type<char4>(vw.y)) * vsc;
         } else {
@@ -2767,15 +2821,17 @@ kernel void q4_qsa_attend_batch_256_kernel(constant Q4Args& a [[buffer(0)]],
 template [[host_name("q4_qsa_attend_batch_256_f16")]] kernel decltype(q4_qsa_attend_batch_256_kernel<false>) q4_qsa_attend_batch_256_kernel<false>;
 template [[host_name("q4_qsa_attend_batch_256_q8")]]  kernel decltype(q4_qsa_attend_batch_256_kernel<true>)  q4_qsa_attend_batch_256_kernel<true>;
 
-// Single-launch multi-sequence indexer store + pool (up to 32 rows across sequences, race-free for m <= kIdxRawRing - idx_block).
+// Single-launch multi-sequence indexer store + pool (up to 64 rows across sequences, race-free for m <= kIdxRawRing - idx_block).
 struct Q4IdxSeqsArgs {
     device void* p[4];        // [0]: idx_kraw, [1]: w_k_norm, [2]: at, [3]: unused
-    device void* raw_ring[32];
-    device void* pool[32];
-    uchar seq_first[32];
+    device void* raw_ring[64];
+    device void* pool[64];
+    int pfx_blocks[64];
+    uchar seq_first[64];
     int idx_dim, idx_block, n_rot, sections, rows, pad0;
     float theta_scale, eps;
 };
+static_assert(sizeof(Q4IdxSeqsArgs) == 1408, "Q4IdxSeqsArgs size mismatch");
 
 template <typename PoolT>
 kernel void q4_idx_store_pool_seqs_tmpl(constant Q4IdxSeqsArgs& a [[buffer(0)]],
@@ -2801,12 +2857,14 @@ kernel void q4_idx_store_pool_seqs_tmpl(constant Q4IdxSeqsArgs& a [[buffer(0)]],
     const long p0 = at[2 * rf];
     const long p = at[2 * int(t)];
     const long trn = at[2 * int(t) + 1];
+    const long pfx_b = long(a.pfx_blocks[t]);
+    if (pfx_b > 0 && p < pfx_b * long(idx_block)) return;
 
     if (p % long(idx_block) == long(idx_block - 1)) {
         const long b = p / long(idx_block);
         const long turn_first = trn - long(idx_block - 1);
         device const float* kraw_seq = idx_kraw + ulong(rf) * ulong(idx_dim);
-        pool_and_rope_block(kraw_seq, ring_r, w_k_norm, pool_r + ulong(b) * ulong(idx_dim),
+        pool_and_rope_block(kraw_seq, ring_r, w_k_norm, pool_r + ulong(b - pfx_b) * ulong(idx_dim),
                             idx_dim, idx_block, n_rot, theta_scale, sections,
                             p, p0, turn_first, nullptr, eps, d, s_vec, s_part);
     }
@@ -2821,8 +2879,12 @@ kernel decltype(q4_idx_store_pool_seqs_tmpl<half>) q4_idx_store_pool_seqs_tmpl<h
 struct Q4QsaScoreSeqsArgs {
     device void* p[4];        // [0]: idx_q, [1]: score, [2]: at, [3]: unused
     device const void* pool[32];
+    device const void* pfx_pool[32];
+    int pfx_blocks[32];
+    int max_blocks_row[32];
     int score_stride, max_blocks, idx_heads, idx_dim, idx_block, rows, bpw, pad;
 };
+static_assert(sizeof(Q4QsaScoreSeqsArgs) == 832, "Q4QsaScoreSeqsArgs size mismatch");
 
 template <typename PoolT>
 kernel void q4_qsa_score_seqs_tmpl(constant Q4QsaScoreSeqsArgs& a [[buffer(0)]],
@@ -2846,7 +2908,9 @@ kernel void q4_qsa_score_seqs_tmpl(constant Q4QsaScoreSeqsArgs& a [[buffer(0)]],
     device const long* at = static_cast<device const long*>(a.p[2]);
     device float* score = static_cast<device float*>(a.p[1]);
     const long p = at[2 * t];
-    const long nv = (p + 1l) / long(idx_block);
+    const long nv_raw = (p + 1l) / long(idx_block);
+    const int mb_row = a.max_blocks_row[t];
+    const long nv = (mb_row >= 0) ? min(nv_raw, long(mb_row)) : nv_raw;
 
     device const float* qt = static_cast<device const float*>(a.p[0]) + ulong(t) * ulong(idx_heads * idx_dim);
     const bool use_sq = (idx_dim == 128 && idx_heads <= 16);
@@ -2861,6 +2925,8 @@ kernel void q4_qsa_score_seqs_tmpl(constant Q4QsaScoreSeqsArgs& a [[buffer(0)]],
 
     const float inv_sqrt_d = rsqrt(float(idx_dim));
     device const PoolT* k_pool = static_cast<device const PoolT*>(a.pool[t]);
+    device const PoolT* pfx_k_pool = static_cast<device const PoolT*>(a.pfx_pool[t]);
+    const int pfx_b = a.pfx_blocks[t];
     for (int bk = 0; bk < bpw; ++bk) {
         const int b = b_base + bk * 8;
         if (b >= max_blocks) return;
@@ -2868,7 +2934,9 @@ kernel void q4_qsa_score_seqs_tmpl(constant Q4QsaScoreSeqsArgs& a [[buffer(0)]],
             if (lane == 0u) score[ulong(t) * ulong(score_stride) + ulong(b)] = -INFINITY;
             continue;
         }
-        device const PoolT* kb = k_pool + ulong(b) * ulong(idx_dim);
+        device const PoolT* kb = (pfx_b > 0 && b < pfx_b)
+            ? (pfx_k_pool + ulong(b) * ulong(idx_dim))
+            : (k_pool + ulong(b - pfx_b) * ulong(idx_dim));
         float total = 0.0f;
         if (use_sq) {
             const float4 k4 = load_pool_f4(kb, lane * 4u);
@@ -2913,14 +2981,22 @@ struct Row256Nvfp4 {
 
 inline Row256Q8 prefetch_row256_q8(device const char* q8_codes,
                                    device const half* q8_scales,
+                                   device const char* pfx_q8_codes,
+                                   device const half* pfx_q8_scales,
+                                   int pfx_len, int sfx_ring,
                                    ulong cs, ulong ss,
                                    int cell, int kvh, uint lane) {
     if (cell < 0) return {uint2(0u), half(0.0h)};
-    const ulong row = ulong(cell);
+    const bool in_pfx = (pfx_len > 0 && cell < pfx_len);
+    int r_idx = in_pfx ? cell : (cell - pfx_len);
+    if (pfx_len > 0 && !in_pfx && sfx_ring > 0) r_idx %= sfx_ring;
+    const ulong row = ulong(r_idx);
+    device const char* kc = in_pfx ? pfx_q8_codes : q8_codes;
+    device const half* ks = in_pfx ? pfx_q8_scales : q8_scales;
     const ulong col_off = ulong(kvh * 256) + ulong(lane * 8u);
     return {
-        *reinterpret_cast<device const uint2*>(q8_codes + row * cs + col_off),
-        q8_scales[row * ss + ulong(kvh * 8) + ulong(lane >> 2u)]
+        *reinterpret_cast<device const uint2*>(kc + row * cs + col_off),
+        ks[row * ss + ulong(kvh * 8) + ulong(lane >> 2u)]
     };
 }
 
@@ -2970,7 +3046,9 @@ inline void store_row256_f16(uint4 raw, threadgroup half* dst_row, uint lane) {
 template <int KV_FMT> struct Row256Buf;
 template <> struct Row256Buf<0> {
     using Type = uint4;
-    static inline Type prefetch(device const void* p0, device const void*, ulong rs, ulong, int cell, int kvh, uint lane) {
+    static inline Type prefetch(device const void* p0, device const void*,
+                                device const void*, device const void*, int, int,
+                                ulong rs, ulong, int cell, int kvh, uint lane) {
         return prefetch_row256_f16(static_cast<device const half*>(p0), rs, cell, kvh, lane);
     }
     static inline void store(Type b, threadgroup half* dst_row, uint lane) {
@@ -2979,8 +3057,13 @@ template <> struct Row256Buf<0> {
 };
 template <> struct Row256Buf<1> {
     using Type = Row256Q8;
-    static inline Type prefetch(device const void* p0, device const void* p1, ulong cs, ulong ss, int cell, int kvh, uint lane) {
-        return prefetch_row256_q8(static_cast<device const char*>(p0), static_cast<device const half*>(p1), cs, ss, cell, kvh, lane);
+    static inline Type prefetch(device const void* p0, device const void* p1,
+                                device const void* pfx_p0, device const void* pfx_p1,
+                                int pfx_len, int sfx_ring,
+                                ulong cs, ulong ss, int cell, int kvh, uint lane) {
+        return prefetch_row256_q8(static_cast<device const char*>(p0), static_cast<device const half*>(p1),
+                                  static_cast<device const char*>(pfx_p0), static_cast<device const half*>(pfx_p1),
+                                  pfx_len, sfx_ring, cs, ss, cell, kvh, lane);
     }
     static inline void store(Type b, threadgroup half* dst_row, uint lane) {
         store_row256_q8(b, dst_row, lane);
@@ -2988,7 +3071,9 @@ template <> struct Row256Buf<1> {
 };
 template <> struct Row256Buf<2> {
     using Type = Row256Nvfp4;
-    static inline Type prefetch(device const void* p0, device const void*, ulong rb, ulong, int cell, int kvh, uint lane) {
+    static inline Type prefetch(device const void* p0, device const void*,
+                                device const void*, device const void*, int, int,
+                                ulong rb, ulong, int cell, int kvh, uint lane) {
         return prefetch_row256_nvfp4(static_cast<device const uchar*>(p0), rb, cell, kvh, lane);
     }
     static inline void store(Type b, threadgroup half* dst_row, uint lane) {
@@ -3078,6 +3163,13 @@ kernel void q4_qsa_attend_batch_mma_kernel(constant Q4Args& a [[buffer(0)]],
     device const void* k_p1 = (KV_FMT == 1) ? a.p[4] : nullptr;
     device const void* v_p0 = (KV_FMT == 1) ? a.p[5] : a.p[2];
     device const void* v_p1 = (KV_FMT == 1) ? a.p[6] : nullptr;
+    device const void* pfx_k_p0 = (KV_FMT == 1) ? a.pfx_p[0] : nullptr;
+    device const void* pfx_k_p1 = (KV_FMT == 1) ? a.pfx_p[1] : nullptr;
+    device const void* pfx_v_p0 = (KV_FMT == 1) ? a.pfx_p[2] : nullptr;
+    device const void* pfx_v_p1 = (KV_FMT == 1) ? a.pfx_p[3] : nullptr;
+    const int pfx_len = (KV_FMT == 1 && a.pfx_len > 0) ? a.pfx_len : 0;
+    const int eff_ring = (pfx_len > 0) ? 0 : ring;
+    const int sfx_ring = (pfx_len > 0) ? ring : 0;
     const ulong k_rs0 = (KV_FMT == 1) ? a.kv_rs : ((KV_FMT == 2) ? (ulong(n_kv) * 144ul) : (ulong(n_kv) * 256ul));
     const ulong k_rs1 = (KV_FMT == 1) ? (a.kv_rs >> 5) : 0ul;
     const ulong v_rs0 = (KV_FMT == 1) ? a.v_rs : ((KV_FMT == 2) ? (ulong(n_kv) * 144ul) : (ulong(n_kv) * 256ul));
@@ -3099,11 +3191,11 @@ kernel void q4_qsa_attend_batch_mma_kernel(constant Q4Args& a [[buffer(0)]],
         if (int(tid) < kQsaChunk) {
             if (IS_DENSE) {
                 long cell = (int(tid) < n_here) ? (c0 + long(tid)) : -1l;
-                if (cell >= 0l && ring > 0) cell %= long(ring);
+                if (cell >= 0l && eff_ring > 0) cell %= long(eff_ring);
                 scell[tid] = int(cell);
             } else {
                 int cell = (int(tid) < n_here) ? sel_ids[ulong(qi) * ulong(n0) + ulong(c0 + long(tid))] : -1;
-                if (cell >= 0 && ring > 0) cell %= ring;
+                if (cell >= 0 && eff_ring > 0) cell %= eff_ring;
                 scell[tid] = cell;
             }
         }
@@ -3115,7 +3207,8 @@ kernel void q4_qsa_attend_batch_mma_kernel(constant Q4Args& a [[buffer(0)]],
 #pragma clang loop unroll(full)
             for (uint r = 0u; r < 4u; ++r) {
                 const int cell = scell[warp * 4u + r];
-                k_buf[r] = Row256Buf<KV_FMT>::prefetch(k_p0, k_p1, k_rs0, k_rs1, cell, kvh, lane);
+                k_buf[r] = Row256Buf<KV_FMT>::prefetch(k_p0, k_p1, pfx_k_p0, pfx_k_p1, pfx_len, sfx_ring,
+                                                       k_rs0, k_rs1, cell, kvh, lane);
             }
 
             for (int c_tile = 0; c_tile < n_here; c_tile += 16) {
@@ -3129,7 +3222,8 @@ kernel void q4_qsa_attend_batch_mma_kernel(constant Q4Args& a [[buffer(0)]],
 #pragma clang loop unroll(full)
                     for (uint r = 0u; r < 4u; ++r) {
                         const int cell = scell[uint(c_tile + 16) + warp * 4u + r];
-                        k_buf[r] = Row256Buf<KV_FMT>::prefetch(k_p0, k_p1, k_rs0, k_rs1, cell, kvh, lane);
+                        k_buf[r] = Row256Buf<KV_FMT>::prefetch(k_p0, k_p1, pfx_k_p0, pfx_k_p1, pfx_len, sfx_ring,
+                                                               k_rs0, k_rs1, cell, kvh, lane);
                     }
                 }
 
@@ -3227,7 +3321,8 @@ kernel void q4_qsa_attend_batch_mma_kernel(constant Q4Args& a [[buffer(0)]],
 #pragma clang loop unroll(full)
             for (uint r = 0u; r < 4u; ++r) {
                 const int cell = scell[warp * 4u + r];
-                v_buf[r] = Row256Buf<KV_FMT>::prefetch(v_p0, v_p1, v_rs0, v_rs1, cell, kvh, lane);
+                v_buf[r] = Row256Buf<KV_FMT>::prefetch(v_p0, v_p1, pfx_v_p0, pfx_v_p1, pfx_len, sfx_ring,
+                                                       v_rs0, v_rs1, cell, kvh, lane);
             }
 
             const uint d_warp = warp * 64u;
@@ -3242,7 +3337,8 @@ kernel void q4_qsa_attend_batch_mma_kernel(constant Q4Args& a [[buffer(0)]],
 #pragma clang loop unroll(full)
                     for (uint r = 0u; r < 4u; ++r) {
                         const int cell = scell[uint(k0 + 16) + warp * 4u + r];
-                        v_buf[r] = Row256Buf<KV_FMT>::prefetch(v_p0, v_p1, v_rs0, v_rs1, cell, kvh, lane);
+                        v_buf[r] = Row256Buf<KV_FMT>::prefetch(v_p0, v_p1, pfx_v_p0, pfx_v_p1, pfx_len, sfx_ring,
+                                                               v_rs0, v_rs1, cell, kvh, lane);
                     }
                 }
 
@@ -3827,7 +3923,6 @@ kernel void q4_gdn_state_reg_128_kernel(constant Q4Args& a [[buffer(0)]],
 #pragma clang loop unroll(full)
     for (int k = 0; k < 4; ++k) col[lane + uint(k) * 32u] = c[k];
 }
-
 template <bool QUANT>
 kernel void q4_gdn_out_sigmoid_quant_kernel(constant Q4Args& a [[buffer(0)]],
                                             uint bh [[threadgroup_position_in_grid]],
@@ -4040,7 +4135,6 @@ kernel void q4_gdn_state_reg_128_seqs_kernel(constant Q4GdnSeqsArgs& a [[buffer(
 #pragma clang loop unroll(full)
     for (int k = 0; k < 4; ++k) col[lane + uint(k) * 32u] = c[k];
 }
-
 // ---- 6. Fused Shared-Expert Scalar Gate + In-Place Multiply ----
 
 kernel void q4_shexp_gate_mul_kernel(constant Q4Args& a [[buffer(0)]],
@@ -6575,9 +6669,15 @@ struct Q4KvSeqsArgs {
     device void* k_scales[32];
     device void* v_data[32];
     device void* v_scales[32];
+    device const void* pfx_k_data[32];
+    device const void* pfx_k_scales[32];
+    device const void* pfx_v_data[32];
+    device const void* pfx_v_scales[32];
+    int pfx_len[32];
     int n_rows, kv_elems, n_head, n_kv, splits, is_q8, sel_cap, pad0;
     float scale, pad1;
 };
+static_assert(sizeof(Q4KvSeqsArgs) == 2280, "Q4KvSeqsArgs size mismatch");
 
 // Grid: {kv_elems / 32, n_rows, 2} (z=0: K, z=1: V), Threads: 32.
 kernel void q4_kv_store_seqs_kernel(constant Q4KvSeqsArgs& a [[buffer(0)]],
@@ -6589,7 +6689,11 @@ kernel void q4_kv_store_seqs_kernel(constant Q4KvSeqsArgs& a [[buffer(0)]],
     const uint col = blk * 32u + lane;
     if (int(col) >= a.kv_elems) return;
     const bool is_v = (group.z != 0u);
-    const long pos = static_cast<device const long*>(a.p[2])[2 * r];
+    long pos = static_cast<device const long*>(a.p[2])[2 * r];
+    if (a.is_q8 && a.pfx_len[r] > 0) {
+        if (pos < long(a.pfx_len[r])) return;
+        pos -= long(a.pfx_len[r]);
+    }
     device const float* src = static_cast<device const float*>(is_v ? a.p[1] : a.p[0]);
     const float x = src[ulong(r) * ulong(a.kv_elems) + ulong(col)];
     const ulong j = ulong(pos) * ulong(a.kv_elems) + ulong(col);
@@ -6660,6 +6764,11 @@ kernel void q4_attend_seqs_256_kernel(constant Q4KvSeqsArgs& a [[buffer(0)]],
     device const half* ks = IS_Q8 ? static_cast<device const half*>(a.k_scales[t]) : nullptr;
     device const char* vc = IS_Q8 ? static_cast<device const char*>(a.v_data[t]) : nullptr;
     device const half* vs = IS_Q8 ? static_cast<device const half*>(a.v_scales[t]) : nullptr;
+    device const char* pfx_kc = IS_Q8 ? static_cast<device const char*>(a.pfx_k_data[t]) : nullptr;
+    device const half* pfx_ks = IS_Q8 ? static_cast<device const half*>(a.pfx_k_scales[t]) : nullptr;
+    device const char* pfx_vc = IS_Q8 ? static_cast<device const char*>(a.pfx_v_data[t]) : nullptr;
+    device const half* pfx_vs = IS_Q8 ? static_cast<device const half*>(a.pfx_v_scales[t]) : nullptr;
+    const long pfx_len = (IS_Q8 && a.pfx_len[t] > 0) ? long(a.pfx_len[t]) : 0l;
     device const half* k16 = IS_Q8 ? nullptr : static_cast<device const half*>(a.k_data[t]);
     device const half* v16 = IS_Q8 ? nullptr : static_cast<device const half*>(a.v_data[t]);
 
@@ -6684,12 +6793,16 @@ kernel void q4_attend_seqs_256_kernel(constant Q4KvSeqsArgs& a [[buffer(0)]],
     }
 
     for (long p = lo + long(sg); sg < used && p <= hi; p += long(used)) {
-        const ulong row_kv = ulong(p) * ulong(a.n_kv) + ulong(kh);
+        const bool in_pfx = (IS_Q8 && pfx_len > 0l && p < pfx_len);
+        const ulong row_i = ulong((IS_Q8 && pfx_len > 0l && !in_pfx) ? (p - pfx_len) : p);
+        const ulong row_kv = row_i * ulong(a.n_kv) + ulong(kh);
         const ulong off_c = row_kv * 256ul + ulong(d0);
         float4 k0, k1;
         if (IS_Q8) {
-            const uint2 kw = *reinterpret_cast<device const uint2*>(kc + off_c);
-            const float ksc = float(ks[row_kv * 8ul + ulong(sb)]);
+            device const char* kc_src = in_pfx ? pfx_kc : kc;
+            device const half* ks_src = in_pfx ? pfx_ks : ks;
+            const uint2 kw = *reinterpret_cast<device const uint2*>(kc_src + off_c);
+            const float ksc = float(ks_src[row_kv * 8ul + ulong(sb)]);
             k0 = float4(as_type<char4>(kw.x)) * ksc;
             k1 = float4(as_type<char4>(kw.y)) * ksc;
         } else {
@@ -6711,8 +6824,10 @@ kernel void q4_attend_seqs_256_kernel(constant Q4KvSeqsArgs& a [[buffer(0)]],
 
         float4 v0, v1;
         if (IS_Q8) {
-            const uint2 vw = *reinterpret_cast<device const uint2*>(vc + off_c);
-            const float vsc = float(vs[row_kv * 8ul + ulong(sb)]);
+            device const char* vc_src = in_pfx ? pfx_vc : vc;
+            device const half* vs_src = in_pfx ? pfx_vs : vs;
+            const uint2 vw = *reinterpret_cast<device const uint2*>(vc_src + off_c);
+            const float vsc = float(vs_src[row_kv * 8ul + ulong(sb)]);
             v0 = float4(as_type<char4>(vw.x)) * vsc;
             v1 = float4(as_type<char4>(vw.y)) * vsc;
         } else {
@@ -6832,6 +6947,11 @@ kernel void q4_attend_seqs_256_qsa_kernel(constant Q4KvSeqsArgs& a [[buffer(0)]]
     device const half* ks = IS_Q8 ? static_cast<device const half*>(a.k_scales[t]) : nullptr;
     device const char* vc = IS_Q8 ? static_cast<device const char*>(a.v_data[t]) : nullptr;
     device const half* vs = IS_Q8 ? static_cast<device const half*>(a.v_scales[t]) : nullptr;
+    device const char* pfx_kc = IS_Q8 ? static_cast<device const char*>(a.pfx_k_data[t]) : nullptr;
+    device const half* pfx_ks = IS_Q8 ? static_cast<device const half*>(a.pfx_k_scales[t]) : nullptr;
+    device const char* pfx_vc = IS_Q8 ? static_cast<device const char*>(a.pfx_v_data[t]) : nullptr;
+    device const half* pfx_vs = IS_Q8 ? static_cast<device const half*>(a.pfx_v_scales[t]) : nullptr;
+    const int pfx_len = (IS_Q8 && a.pfx_len[t] > 0) ? a.pfx_len[t] : 0;
     device const half* k16 = IS_Q8 ? nullptr : static_cast<device const half*>(a.k_data[t]);
     device const half* v16 = IS_Q8 ? nullptr : static_cast<device const half*>(a.v_data[t]);
     device const int* ids_row = static_cast<device const int*>(a.p[6]) + ulong(t) * ulong(a.sel_cap);
@@ -6857,13 +6977,17 @@ kernel void q4_attend_seqs_256_qsa_kernel(constant Q4KvSeqsArgs& a [[buffer(0)]]
     }
 
     for (long p = lo + long(sg); sg < used && p <= hi; p += long(used)) {
-        const ulong cell = ulong(ids_row[p]);
+        const int icell = ids_row[p];
+        const bool in_pfx = (IS_Q8 && pfx_len > 0 && icell < pfx_len);
+        const ulong cell = ulong((IS_Q8 && pfx_len > 0 && !in_pfx) ? (icell - pfx_len) : icell);
         const ulong row_kv = cell * ulong(a.n_kv) + ulong(kh);
         const ulong off_c = row_kv * 256ul + ulong(d0);
         float4 k0, k1;
         if (IS_Q8) {
-            const uint2 kw = *reinterpret_cast<device const uint2*>(kc + off_c);
-            const float ksc = float(ks[row_kv * 8ul + ulong(sb)]);
+            device const char* kc_src = in_pfx ? pfx_kc : kc;
+            device const half* ks_src = in_pfx ? pfx_ks : ks;
+            const uint2 kw = *reinterpret_cast<device const uint2*>(kc_src + off_c);
+            const float ksc = float(ks_src[row_kv * 8ul + ulong(sb)]);
             k0 = float4(as_type<char4>(kw.x)) * ksc;
             k1 = float4(as_type<char4>(kw.y)) * ksc;
         } else {
@@ -6885,8 +7009,10 @@ kernel void q4_attend_seqs_256_qsa_kernel(constant Q4KvSeqsArgs& a [[buffer(0)]]
 
         float4 v0, v1;
         if (IS_Q8) {
-            const uint2 vw = *reinterpret_cast<device const uint2*>(vc + off_c);
-            const float vsc = float(vs[row_kv * 8ul + ulong(sb)]);
+            device const char* vc_src = in_pfx ? pfx_vc : vc;
+            device const half* vs_src = in_pfx ? pfx_vs : vs;
+            const uint2 vw = *reinterpret_cast<device const uint2*>(vc_src + off_c);
+            const float vsc = float(vs_src[row_kv * 8ul + ulong(sb)]);
             v0 = float4(as_type<char4>(vw.x)) * vsc;
             v1 = float4(as_type<char4>(vw.y)) * vsc;
         } else {
@@ -7258,7 +7384,6 @@ kernel void q4_gdn_commit_all_layers_kernel(constant Q4Args& a [[buffer(0)]],
 #pragma clang loop unroll(full)
     for (int k = 0; k < 4; ++k) col[lane + uint(k) * 32u] = c[k];
 }
-
 // ---- Lattice-DDTree (B <= 8) Native Metal Kernels (unified with Track 2) ----
 
 struct MetalPolyTreeSpec {
@@ -7355,7 +7480,9 @@ kernel void q4_kv_compact_all_layers_kernel(constant Q4Args& a [[buffer(0)]],
     const int kv_mode = a.n[0], n_kv = a.n[1], head_dim = a.n[2], n_keep = a.n[3];
     const ulong tid = ulong(gid.x);
     const ulong stride = ulong(n_kv) * ulong(head_dim);
-    const long pos0 = a.pos;
+    const long pfx_len = long(a.pfx_len);
+    if (pfx_len > 0l && a.pos < pfx_len) return;
+    const long pos0 = (pfx_len > 0l) ? (a.pos - pfx_len) : a.pos;
 
     if (kv_mode == 0) {
         if (tid >= stride) return;
@@ -7799,4 +7926,944 @@ kernel void q4_gdn_commit_seqs_all_layers_kernel(constant Q4GdnCommitSeqsArgs& a
     }
 #pragma clang loop unroll(full)
     for (int k = 0; k < 4; ++k) col[lane + uint(k) * 32u] = c[k];
+}
+
+// ---- 15. Multi-Sequence 64-Way RO-PLE / RO-GDN Commit & Generic Metal Mini-Tree (B <= 8) ----
+
+struct Q4PleRoSeqsArgs {
+    device void* p[5];       // [0] conv_in, [1] gated, [2] w_conv, [3] ro_in, [4] hidden
+    device void* hist[64];
+    int first[64];
+    int rows[64];
+    int channels;
+    int conv_k;
+    int dil;
+    int n_seqs;
+    int total_rows;
+    int _pad;
+};
+static_assert(sizeof(Q4PleRoSeqsArgs) == 1088, "Q4PleRoSeqsArgs size mismatch");
+
+struct Q4PleCommitItemMetal {
+    device float* hist;
+    device const float* ro_in;
+    int n_keep;
+    int _pad;
+};
+static_assert(sizeof(Q4PleCommitItemMetal) == 24, "Q4PleCommitItemMetal size mismatch");
+
+struct Q4GdnRoCommitItemMetal {
+    device float* past;
+    device float* state;
+    device const float* raw_qkv;
+    device const float* qkv;
+    device const float* alpha;
+    device const float* beta;
+    int n_keep;
+    int _pad;
+};
+static_assert(sizeof(Q4GdnRoCommitItemMetal) == 56, "Q4GdnRoCommitItemMetal size mismatch");
+
+kernel void q4_ple_conv_res_ro_seqs_kernel(constant Q4PleRoSeqsArgs& a [[buffer(0)]],
+                                           uint2 gid [[thread_position_in_grid]]) {
+    const int c = int(gid.x);
+    const int si = int(gid.y);
+    const int channels = a.channels;
+    if (c >= channels || si >= a.n_seqs) return;
+    const int conv_k = a.conv_k;
+    const int dil = a.dil;
+    const int hlen = (conv_k - 1) * dil;
+    const int first = a.first[si];
+    const int srows = a.rows[si];
+
+    device const float* conv_in = static_cast<device const float*>(a.p[0]);
+    device const float* gated   = static_cast<device const float*>(a.p[1]);
+    device const float* w_conv  = static_cast<device const float*>(a.p[2]);
+    device float* ro_in         = static_cast<device float*>(a.p[3]);
+    device float* hidden        = static_cast<device float*>(a.p[4]);
+    device const float* hist    = static_cast<device const float*>(a.hist[si]);
+
+    float h[16];
+    device const float* hc_ptr = hist + ulong(c) * ulong(hlen);
+    for (int r = 0; r < hlen; ++r) h[r] = hc_ptr[r];
+
+    device const float* wc = w_conv + ulong(c) * ulong(conv_k);
+    for (int t_loc = 0; t_loc < srows; ++t_loc) {
+        const int t = first + t_loc;
+        const ulong idx = ulong(t) * ulong(channels) + ulong(c);
+        const float x_cur = conv_in[idx];
+        ro_in[idx] = x_cur;
+        float sum = 0.0f;
+        for (int k = 0; k < conv_k - 1; ++k) sum = fma(h[k * dil], wc[k], sum);
+        sum = fma(x_cur, wc[conv_k - 1], sum);
+        const float act = sum * q4_sig(sum);
+        hidden[idx] += gated[idx] + act;
+        for (int r = 0; r < hlen - 1; ++r) h[r] = h[r + 1];
+        h[hlen - 1] = x_cur;
+    }
+}
+
+kernel void q4_ple_hist_commit_seqs_kernel(constant Q4Args& a [[buffer(0)]],
+                                           uint2 gid [[thread_position_in_grid]]) {
+    const int c = int(gid.x);
+    const int channels = a.n[0];
+    if (c >= channels) return;
+    const int hlen = a.n[1];
+    device const Q4PleCommitItemMetal* items = static_cast<device const Q4PleCommitItemMetal*>(a.p[0]);
+    const Q4PleCommitItemMetal info = items[gid.y];
+    const int n_keep = info.n_keep;
+    if (n_keep <= 0) return;
+
+    float h[16];
+    device float* hc_ptr = info.hist + ulong(c) * ulong(hlen);
+    for (int r = 0; r < hlen; ++r) h[r] = hc_ptr[r];
+    for (int step = 0; step < n_keep; ++step) {
+        for (int r = 0; r < hlen - 1; ++r) h[r] = h[r + 1];
+        h[hlen - 1] = info.ro_in[ulong(step) * ulong(channels) + ulong(c)];
+    }
+    for (int r = 0; r < hlen; ++r) hc_ptr[r] = h[r];
+}
+
+kernel void q4_gdn_commit_all_layers_seqs_kernel(constant Q4Args& a [[buffer(0)]],
+                                                 uint2 tg [[threadgroup_position_in_grid]],
+                                                 uint tid [[thread_index_in_threadgroup]]) {
+    device const Q4GdnRoCommitItemMetal* items = static_cast<device const Q4GdnRoCommitItemMetal*>(a.p[0]);
+    const Q4GdnRoCommitItemMetal info = items[tg.y];
+    const int n_keep = info.n_keep;
+    if (n_keep <= 0) return;
+
+    const int dim = 128;
+    const int n_head = a.n[1];
+    const int k_heads = a.n[2];
+    const int state_blocks = a.n[4];
+
+    const int bx = int(tg.x);
+    if (bx >= state_blocks) {
+        const int conv_heads = 2 * k_heads + n_head;
+        const int conv_dim = conv_heads * dim;
+        const int cb = bx - state_blocks;
+        if (cb >= conv_heads) return;
+        const int c = cb * dim + int(tid);
+        device float* st = info.past + ulong(c) * 3ul;
+        float s0 = st[0], s1 = st[1], s2 = st[2];
+        for (int step = 0; step < n_keep; ++step) {
+            const float v = info.raw_qkv[ulong(step) * ulong(conv_dim) + ulong(c)];
+            s0 = s1;
+            s1 = s2;
+            s2 = v;
+        }
+        st[0] = s0;
+        st[1] = s1;
+        st[2] = s2;
+        return;
+    }
+
+    const int per_head = 32;
+    const int h = bx / per_head;
+    const int hk = h % k_heads;
+    const int j = (bx % per_head) * 4 + int(tid >> 5u);
+    const uint lane = tid & 31u;
+    if (j >= dim) return;
+
+    const ulong keys = ulong(dim) * ulong(k_heads);
+    const ulong d_inner = ulong(dim) * ulong(n_head);
+    const ulong row_n = 2ul * keys + d_inner;
+    const ulong mine = (ulong(h) * ulong(dim) + ulong(j)) * ulong(dim);
+
+    float c[4];
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 4; ++k) c[k] = info.state[mine + lane + uint(k) * 32u];
+
+    for (int step = 0; step < n_keep; ++step) {
+        device const float* x = info.qkv + ulong(step) * row_n;
+        float ka[4];
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 4; ++k) ka[k] = x[keys + ulong(hk) * ulong(dim) + lane + uint(k) * 32u];
+        const float va = x[2ul * keys + ulong(h) * ulong(dim) + ulong(j)];
+        const float da = info.alpha[ulong(step) * ulong(n_head) + ulong(h)];
+        const float sa = info.beta[ulong(step) * ulong(n_head) + ulong(h)];
+        float sk = 0.0f;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 4; ++k) sk = fma(da * c[k], ka[k], sk);
+        sk = simd_sum(sk);
+        const float delta = (va - sk) * sa;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 4; ++k) c[k] = fma(da, c[k], ka[k] * delta);
+    }
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 4; ++k) info.state[mine + lane + uint(k) * 32u] = c[k];
+}
+
+static inline int q4_path8_at(ulong path_packed, int step) {
+    return int((path_packed >> ulong(step * 8)) & 0xFFul);
+}
+
+struct Q4PleRoSeqsTreeArgs {
+    device void* p[5];       // [0] conv_in, [1] gated, [2] w_conv, [3] ro_in, [4] hidden
+    device const MetalPolyTreeSpec* d_trees;
+    device void* hist[64];
+    int first[64];
+    int rows[64];
+    int tree_idx[64];
+    int channels;
+    int conv_k;
+    int dil;
+    int n_seqs;
+    int total_rows;
+    int _pad;
+};
+static_assert(sizeof(Q4PleRoSeqsTreeArgs) == 1352, "Q4PleRoSeqsTreeArgs size mismatch");
+
+struct Q4GdnRoSeqsTreeArgs {
+    device void* p[10];      // [0] qkv_gate, [1] beta_alpha, [2] conv_w, [3] ro_qkv, [4] ro_alpha, [5] ro_beta, [6] dt, [7] a_vec, [8] out, [9] ro_raw_qkv
+    device const MetalPolyTreeSpec* d_trees;
+    device void* state[64];  // past in stage 1, state in stage 2
+    int first[64];
+    int rows[64];
+    int tree_idx[64];
+    int s_dim;
+    int v_heads;
+    int k_heads;
+    int total_rows;
+    int n_seqs;
+    int conv_dim;
+    float eps;
+    int _pad;
+};
+static_assert(sizeof(Q4GdnRoSeqsTreeArgs) == 1400, "Q4GdnRoSeqsTreeArgs size mismatch");
+
+struct Q4TreeSeqsArgs {
+    device void* p[5];
+    device const MetalPolyTreeSpec* d_trees;
+    device void* rings[64];
+    device const long* at;
+    int first[64];
+    int rows[64];
+    int tree_idx[64];
+    int n_seqs;
+    int total_rows;
+    int n[6];
+    float f[2];
+};
+static_assert(sizeof(Q4TreeSeqsArgs) == 1376, "Q4TreeSeqsArgs size mismatch");
+
+static inline bool q4_tree_find_seg(constant Q4TreeSeqsArgs& a, int r, thread int& out_si, thread int& out_u) {
+    for (int si = 0; si < a.n_seqs; ++si) {
+        const int f = a.first[si];
+        const int srows = a.rows[si];
+        if (r >= f && r < f + srows) {
+            out_si = si;
+            out_u = r - f;
+            return true;
+        }
+    }
+    return false;
+}
+
+struct Q4GdnRoCommitPathItemMetal {
+    device float* past;
+    device float* state;
+    device const float* raw_qkv;
+    device const float* qkv;
+    device const float* alpha;
+    device const float* beta;
+    ulong path_packed;
+    int n_keep;
+    int _pad;
+};
+static_assert(sizeof(Q4GdnRoCommitPathItemMetal) == 64, "Q4GdnRoCommitPathItemMetal size mismatch");
+
+struct Q4PleCommitPathItemMetal {
+    device float* hist;
+    device const float* ro_in;
+    ulong path_packed;
+    int n_keep;
+    int _pad;
+};
+static_assert(sizeof(Q4PleCommitPathItemMetal) == 32, "Q4PleCommitPathItemMetal size mismatch");
+
+struct Q4KvCompactSeqItemMetal {
+    device void* k_primary;
+    device void* v_primary;
+    device void* k_aux;
+    device void* v_aux;
+    device void* k_q4;
+    device void* v_q4;
+    long pos0;
+    long pfx_len;
+    ulong path_packed;
+    int n_keep;
+    int _pad;
+};
+static_assert(sizeof(Q4KvCompactSeqItemMetal) == 80, "Q4KvCompactSeqItemMetal size mismatch");
+
+struct Q4QsaCommitSeqPathItemMetal {
+    device const float* kraw_src;
+    device const float* w_k_norm;
+    device float* idx_raw_ring;
+    device void* idx_pool;
+    long pos0;
+    long turn0;
+    ulong path_packed;
+    int idx_block;
+    int pfx_blocks;
+    int n_keep;
+    int _pad;
+};
+static_assert(sizeof(Q4QsaCommitSeqPathItemMetal) == 72, "Q4QsaCommitSeqPathItemMetal size mismatch");
+
+struct Q4RowCompactSeqItemMetal {
+    device float* row_base;
+    ulong path_packed;
+    int n_keep;
+    int _pad;
+};
+static_assert(sizeof(Q4RowCompactSeqItemMetal) == 24, "Q4RowCompactSeqItemMetal size mismatch");
+
+kernel void q4_ple_conv_res_ro_seqs_tree_kernel(constant Q4PleRoSeqsTreeArgs& a [[buffer(0)]],
+                                                uint2 gid [[thread_position_in_grid]]) {
+    const int c = int(gid.x);
+    const int si = int(gid.y);
+    const int channels = a.channels;
+    if (c >= channels || si >= a.n_seqs) return;
+    const int conv_k = a.conv_k;
+    const int dil = a.dil;
+    const int hlen = (conv_k - 1) * dil;
+    const int first = a.first[si];
+    const int srows = a.rows[si];
+    if (srows <= 0 || srows > 8 || hlen <= 0 || hlen > 16 || first < 0 || first + srows > a.total_rows) return;
+
+    device const float* conv_in = static_cast<device const float*>(a.p[0]);
+    device const float* gated   = static_cast<device const float*>(a.p[1]);
+    device const float* w_conv  = static_cast<device const float*>(a.p[2]);
+    device float* ro_in         = static_cast<device float*>(a.p[3]);
+    device float* hidden        = static_cast<device float*>(a.p[4]);
+    device const float* hist    = static_cast<device const float*>(a.hist[si]);
+    device const MetalPolyTreeSpec* d_tree = a.d_trees + a.tree_idx[si];
+
+    float h[16];
+    float xv[8];
+    device const float* hc_ptr = hist + ulong(c) * ulong(hlen);
+    for (int r = 0; r < hlen; ++r) h[r] = hc_ptr[r];
+    for (int t_loc = 0; t_loc < srows; ++t_loc) {
+        const ulong idx = ulong(first + t_loc) * ulong(channels) + ulong(c);
+        const float x_cur = conv_in[idx];
+        xv[t_loc] = x_cur;
+        ro_in[idx] = x_cur;
+    }
+
+    const bool is_lin = (d_tree->is_linear != 0);
+    device const float* wc = w_conv + ulong(c) * ulong(conv_k);
+    for (int t_loc = 0; t_loc < srows; ++t_loc) {
+        const int dep = is_lin ? t_loc : int(d_tree->depth[t_loc]);
+        float sum = 0.0f;
+        for (int k = 0; k < conv_k - 1; ++k) {
+            const int lag = (conv_k - 1 - k) * dil;
+            const float tap = (dep >= lag)
+                ? xv[is_lin ? (t_loc - lag) : int(d_tree->anc[t_loc][dep - lag])]
+                : h[hlen + dep - lag];
+            sum = fma(tap, wc[k], sum);
+        }
+        sum = fma(xv[t_loc], wc[conv_k - 1], sum);
+        const ulong idx = ulong(first + t_loc) * ulong(channels) + ulong(c);
+        const float act = sum * q4_sig(sum);
+        hidden[idx] += gated[idx] + act;
+    }
+}
+
+kernel void q4_gdn_conv_l2_gates_ro_seqs_tree_kernel(constant Q4GdnRoSeqsTreeArgs& a [[buffer(0)]],
+                                                     uint2 group [[threadgroup_position_in_grid]],
+                                                     uint d [[thread_index_in_threadgroup]]) {
+    const int s_dim = a.s_dim;
+    const int v_heads = a.v_heads;
+    const int k_heads = a.k_heads;
+    const int total_rows = a.total_rows;
+    const float eps = a.eps;
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int b = int(group.x);
+    const int si = int(group.y);
+
+    if (b == conv_heads) {
+        if (si != 0) return;
+        device const float* beta_alpha = static_cast<device const float*>(a.p[1]);
+        device float* alpha_out = static_cast<device float*>(a.p[4]);
+        device float* beta_out = static_cast<device float*>(a.p[5]);
+        device const float* dt = static_cast<device const float*>(a.p[6]);
+        device const float* a_vec = static_cast<device const float*>(a.p[7]);
+        const int total = total_rows * v_heads;
+        for (int at = int(d); at < total; at += s_dim) {
+            const int t = at / v_heads;
+            const int h = at - t * v_heads;
+            device const float* ba = beta_alpha + ulong(t) * ulong(2 * v_heads);
+            const float raw_b = ba[h];
+            const float raw_a = ba[v_heads + h];
+            const float g = raw_a + dt[h];
+            alpha_out[at] = exp((g > 20.0f ? g : log(1.0f + exp(g))) * a_vec[h]);
+            beta_out[at] = q4_sig(raw_b);
+        }
+        return;
+    }
+
+    if (si >= a.n_seqs) return;
+    const int first = a.first[si];
+    const int srows = a.rows[si];
+    if (srows <= 0 || srows > 8 || first < 0 || first + srows > total_rows) return;
+
+    threadgroup float part[4];
+    const int conv_dim = a.conv_dim;
+    const int d_inner = v_heads * s_dim;
+    const ulong qg_stride = ulong(conv_dim + d_inner);
+    const int c = b * s_dim + int(d);
+    const bool is_q = (b < k_heads);
+    const bool is_qk = (b < 2 * k_heads);
+    const float q_scale = 1.0f / sqrt(float(s_dim));
+
+    device const float* qkv_gate = static_cast<device const float*>(a.p[0]);
+    device const float* wc = static_cast<device const float*>(a.p[2]) + ulong(c) * 4ul;
+    device const float* st = static_cast<device const float*>(a.state[si]) + ulong(c) * 3ul;
+    device float* qkv_out = static_cast<device float*>(a.p[3]);
+    device float* ro_raw_qkv = static_cast<device float*>(a.p[9]);
+    device const MetalPolyTreeSpec* d_tree = a.d_trees + a.tree_idx[si];
+
+    const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+    const float st0 = st[0], st1 = st[1], st2 = st[2];
+
+    float vr[8];
+    for (int t_loc = 0; t_loc < srows; ++t_loc) {
+        const int row = first + t_loc;
+        const float v = qkv_gate[ulong(row) * qg_stride + ulong(c)];
+        vr[t_loc] = v;
+        ro_raw_qkv[ulong(row) * ulong(conv_dim) + ulong(c)] = v;
+    }
+
+    for (int t_loc = 0; t_loc < srows; ++t_loc) {
+        const int a0 = int(d_tree->gdn_anc[t_loc][0]);
+        const int a1 = int(d_tree->gdn_anc[t_loc][1]);
+        const int a2 = int(d_tree->gdn_anc[t_loc][2]);
+        const float x0 = (a0 >= 0) ? vr[a0] : (a0 == -3 ? st0 : (a0 == -2 ? st1 : st2));
+        const float x1 = (a1 >= 0) ? vr[a1] : (a1 == -2 ? st1 : st2);
+        const float x2 = (a2 >= 0) ? vr[a2] : st2;
+        const float sum = x0 * w0 + x1 * w1 + x2 * w2 + vr[t_loc] * w3;
+        float y = sum * q4_sig(sum);
+        if (is_qk) {
+            const float ss = block_sum_128(y * y, part, d);
+            y = y / sqrt(ss + eps);
+            if (is_q) y *= q_scale;
+        }
+        qkv_out[ulong(first + t_loc) * ulong(conv_dim) + ulong(c)] = y;
+    }
+}
+
+kernel void q4_gdn_state_reg_ro_seqs_tree_128_kernel(constant Q4GdnRoSeqsTreeArgs& a [[buffer(0)]],
+                                                     uint2 group [[threadgroup_position_in_grid]],
+                                                     uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_branch_c[3][4][128];
+    const int dim = 128;
+    const int n_head = a.v_heads;
+    const int k_heads = a.k_heads;
+    const int si = int(group.y);
+    if (si >= a.n_seqs) return;
+    const int first = a.first[si];
+    const int srows = a.rows[si];
+    if (srows <= 0 || srows > 8) return;
+
+    const int bx = int(group.x);
+    const int per_head = dim / 4;
+    const int h = bx / per_head;
+    const int hk = h % k_heads;
+    const int j = (bx % per_head) * 4 + int(tid >> 5u);
+    const int lane = int(tid & 31u);
+    if (j >= dim) return;
+
+    device const float* qkv = static_cast<device const float*>(a.p[3]);
+    device const float* decay = static_cast<device const float*>(a.p[4]);
+    device const float* share = static_cast<device const float*>(a.p[5]);
+    device const float* s = static_cast<device const float*>(a.state[si]);
+    device float* out = static_cast<device float*>(a.p[8]);
+    device const MetalPolyTreeSpec* d_tree = a.d_trees + a.tree_idx[si];
+
+    const ulong keys = ulong(dim) * ulong(k_heads);
+    const ulong d_inner = ulong(dim) * ulong(n_head);
+    const ulong row_n = 2ul * keys + d_inner;
+    device const float* col = s + (ulong(h) * ulong(dim) + ulong(j)) * ulong(dim);
+
+    float c[4];
+    for (int k = 0; k < 4; ++k) c[k] = col[lane + k * 32];
+
+    const bool is_tree = (d_tree != nullptr && d_tree->is_linear == 0);
+    for (int t_loc = 0; t_loc < srows; ++t_loc) {
+        if (is_tree && t_loc > 0) {
+            const int par = int(d_tree->parent[t_loc]);
+            if (par != t_loc - 1) {
+                const int slot = int(d_tree->branch_slot[par]);
+                for (int k = 0; k < 4; ++k) c[k] = s_branch_c[slot][k][tid];
+            }
+        }
+        const int row = first + t_loc;
+        device const float* x = qkv + ulong(row) * row_n;
+        float qa[4], ka[4];
+        for (int k = 0; k < 4; ++k) {
+            qa[k] = x[ulong(hk) * ulong(dim) + ulong(lane + k * 32)];
+            ka[k] = x[keys + ulong(hk) * ulong(dim) + ulong(lane + k * 32)];
+        }
+        const float va = x[2ul * keys + ulong(h) * ulong(dim) + ulong(j)];
+        const float da = decay[ulong(row) * ulong(n_head) + ulong(h)];
+        const float sa = share[ulong(row) * ulong(n_head) + ulong(h)];
+        float sk = 0.0f;
+        for (int k = 0; k < 4; ++k) sk = fma(da * c[k], ka[k], sk);
+        sk = simd_sum(sk);
+        const float delta = (va - sk) * sa;
+        float o = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            const float nv = fma(da, c[k], ka[k] * delta);
+            c[k] = nv;
+            o = fma(nv, qa[k], o);
+        }
+        o = simd_sum(o);
+        if (lane == 0) out[ulong(row) * d_inner + ulong(h) * ulong(dim) + ulong(j)] = o;
+        if (is_tree) {
+            const int bslot = int(d_tree->branch_slot[t_loc]);
+            if (bslot >= 0) {
+                for (int k = 0; k < 4; ++k) s_branch_c[bslot][k][tid] = c[k];
+            }
+        }
+    }
+}
+
+kernel void q4_tree_build_dense_sel_seqs_kernel(constant Q4TreeSeqsArgs& a [[buffer(0)]],
+                                                uint b [[threadgroup_position_in_grid]],
+                                                uint tid [[thread_index_in_threadgroup]]) {
+    const int r = int(b);
+    if (r >= a.total_rows) return;
+    int si = 0, u = 0;
+    if (!q4_tree_find_seg(a, r, si, u)) return;
+
+    device int* sel_ids = static_cast<device int*>(a.p[0]);
+    device int* sel_count = static_cast<device int*>(a.p[1]);
+    device const MetalPolyTreeSpec* d_tree = a.d_trees + a.tree_idx[si];
+    const long cap = long(a.n[0]);
+    const long p0 = a.at[2 * a.first[si]];
+    const int dep = int(d_tree->depth[u]);
+    const long lim0 = (p0 < cap) ? p0 : cap;
+    device int* dst = sel_ids + ulong(r) * ulong(a.n[0]);
+    for (long k = long(tid); k < lim0; k += 256l) dst[k] = int(k);
+    if (int(tid) <= dep && p0 + long(tid) < cap) {
+        dst[p0 + long(tid)] = int(p0 + long(int(d_tree->anc[u][tid])));
+    }
+    if (tid == 0u) {
+        const long cnt = p0 + long(dep) + 1l;
+        sel_count[r] = int((cnt < cap) ? cnt : cap);
+    }
+}
+
+kernel void q4_tree_idx_stash_pool_seqs_kernel(constant Q4TreeSeqsArgs& a [[buffer(0)]],
+                                               uint u_row [[threadgroup_position_in_grid]],
+                                               uint d [[thread_index_in_threadgroup]]) {
+    threadgroup float s_vec[256];
+    threadgroup float s_part[8];
+    const int r = int(u_row);
+    const int idx_dim = a.n[0];
+    const int idx_block = a.n[1];
+    const int n_rot = a.n[2];
+    const float theta_scale = a.f[0];
+    const float eps = a.f[1];
+    if (r >= a.total_rows || int(d) >= idx_dim) return;
+
+    device const float* idx_kraw = static_cast<device const float*>(a.p[0]);
+    device const float* w_k_norm = static_cast<device const float*>(a.p[1]);
+    device float* ro_kraw_dst = static_cast<device float*>(a.p[2]);
+    device float* spec_pool_dst = static_cast<device float*>(a.p[3]);
+
+    ro_kraw_dst[ulong(r) * ulong(idx_dim) + ulong(d)] = idx_kraw[ulong(r) * ulong(idx_dim) + ulong(d)];
+    if (!spec_pool_dst) return;
+
+    int si = 0, u = 0;
+    if (!q4_tree_find_seg(a, r, si, u)) return;
+
+    device const MetalPolyTreeSpec* d_tree = a.d_trees + a.tree_idx[si];
+    device const float* ring = static_cast<device const float*>(a.rings[si]);
+    device const float* idx_kraw_seg = idx_kraw + ulong(a.first[si]) * ulong(idx_dim);
+    const long p0 = a.at[2 * a.first[si]];
+    const long t0 = a.at[2 * a.first[si] + 1];
+    const int dep = int(d_tree->depth[u]);
+    const long p_u = p0 + long(dep);
+    if (p_u < long(idx_block - 1) || (p_u % long(idx_block)) != long(idx_block - 1)) return;
+
+    float sum = 0.0f;
+    for (int k = 0; k < idx_block; ++k) {
+        const long pk = p_u - long(idx_block - 1 - k);
+        device const float* src = (pk >= p0)
+            ? (idx_kraw_seg + ulong(int(d_tree->anc[u][pk - p0])) * ulong(idx_dim))
+            : (ring + ulong(pk & (kIdxRawRing - 1)) * ulong(idx_dim));
+        sum += src[d];
+    }
+    const float m = sum * (1.0f / float(idx_block));
+    const float ss = simd_sum(m * m);
+    const uint lane = d & 31u;
+    const uint warp = d >> 5u;
+    if (lane == 0u) s_part[warp] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint n_warps = uint(idx_dim) >> 5u;
+    float total_ss = 0.0f;
+    for (uint w = 0u; w < n_warps; ++w) total_ss += s_part[w];
+    const float inv = rsqrt(total_ss / float(idx_dim) + eps);
+    s_vec[d] = m * inv * w_k_norm[d];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const long turn_first = t0 + long(dep) - long(idx_block - 1);
+    const uint half_rot = uint(n_rot) >> 1u;
+    device float* dst = spec_pool_dst + ulong(r) * ulong(idx_dim);
+    if (d < half_rot) {
+        const float rp = float(turn_first);
+        const float theta = rp * pow(theta_scale, float(d));
+        const float c = precise::cos(theta);
+        const float s = precise::sin(theta);
+        const float x0 = s_vec[d];
+        const float x1 = s_vec[d + half_rot];
+        dst[d] = x0 * c - x1 * s;
+        dst[d + half_rot] = x0 * s + x1 * c;
+    } else if (int(d) >= n_rot) {
+        dst[d] = s_vec[d];
+    }
+}
+
+kernel void q4_tree_qsa_score_spec_seqs_kernel(constant Q4TreeSeqsArgs& a [[buffer(0)]],
+                                               uint b [[threadgroup_position_in_grid]],
+                                               uint tid [[thread_index_in_threadgroup]]) {
+    const int r = int(b);
+    if (r >= a.total_rows) return;
+    int si = 0, u = 0;
+    if (!q4_tree_find_seg(a, r, si, u)) return;
+
+    const int score_stride = a.n[0];
+    const int max_blocks = a.n[1];
+    const int idx_heads = a.n[2];
+    const int idx_dim = a.n[3];
+    const int idx_block = a.n[4];
+
+    device const float* idx_q = static_cast<device const float*>(a.p[0]);
+    device const float* spec_pool = static_cast<device const float*>(a.p[1]);
+    device float* score = static_cast<device float*>(a.p[2]);
+    device const MetalPolyTreeSpec* d_tree = a.d_trees + a.tree_idx[si];
+
+    const long p0 = a.at[2 * a.first[si]];
+    const int dep = int(d_tree->depth[u]);
+    const long n_comm = p0 / long(idx_block);
+    const long nv = (p0 + long(dep) + 1l) / long(idx_block);
+    const int n_spec = int(nv - n_comm);
+    if (n_spec <= 0) return;
+
+    const int w = int(tid >> 5u);
+    const uint l = tid & 31u;
+    const float inv_sqrt_d = rsqrt(float(idx_dim));
+    device const float* qt = idx_q + ulong(r) * ulong(idx_heads * idx_dim);
+    const bool aligned16 = (a.n[5] != 0);
+
+    for (int s = w; s < n_spec; s += 4) {
+        const long blk = n_comm + long(s);
+        if (blk >= long(max_blocks)) break;
+        const int d_end = int((blk + 1l) * long(idx_block) - 1l - p0);
+        if (d_end < 0 || d_end > dep) continue;
+        const int v = int(d_tree->anc[u][d_end]);
+        device const float* kb = spec_pool + ulong(a.first[si] + v) * ulong(idx_dim);
+        float total = 0.0f;
+        if (aligned16) {
+            const float4 k4 = *reinterpret_cast<device const float4*>(kb + l * 4u);
+            for (int h = 0; h < idx_heads; ++h) {
+                const float4 q4 = *reinterpret_cast<device const float4*>(qt + ulong(h) * 128ul + l * 4u);
+                float d = dot(k4, q4);
+                d = simd_sum(d);
+                total += (d > 0.0f ? d : 0.0f);
+            }
+        } else {
+            for (int h = 0; h < idx_heads; ++h) {
+                device const float* qh = qt + ulong(h) * ulong(idx_dim);
+                float d = 0.0f;
+                for (int i = int(l); i < idx_dim; i += 32) d = fma(kb[i], qh[i], d);
+                d = simd_sum(d);
+                total += (d > 0.0f ? d : 0.0f);
+            }
+        }
+        if (l == 0u) score[ulong(r) * ulong(score_stride) + ulong(blk)] = total * inv_sqrt_d;
+    }
+}
+
+kernel void q4_tree_remap_sel_ids_seqs_kernel(constant Q4TreeSeqsArgs& a [[buffer(0)]],
+                                              uint b [[threadgroup_position_in_grid]],
+                                              uint tid [[thread_index_in_threadgroup]]) {
+    const int r = int(b);
+    if (r >= a.total_rows) return;
+    int si = 0, u = 0;
+    if (!q4_tree_find_seg(a, r, si, u)) return;
+
+    device int* sel_ids = static_cast<device int*>(a.p[0]);
+    device const int* sel_count = static_cast<device const int*>(a.p[1]);
+    device const MetalPolyTreeSpec* d_tree = a.d_trees + a.tree_idx[si];
+    const int sel_cap = a.n[0];
+    const long p0 = a.at[2 * a.first[si]];
+    const int dep = int(d_tree->depth[u]);
+    const int cnt = min(sel_count[r], sel_cap);
+    const int start = max(0, cnt - (dep + 1));
+    device int* dst = sel_ids + ulong(r) * ulong(sel_cap);
+    for (int j = start + int(tid); j < cnt; j += 32) {
+        const long c = long(dst[j]);
+        if (c >= p0 && (c - p0) <= long(dep)) {
+            dst[j] = int(p0 + long(int(d_tree->anc[u][c - p0])));
+        }
+    }
+}
+
+kernel void q4_gdn_commit_all_layers_seqs_path_kernel(constant Q4Args& a [[buffer(0)]],
+                                                      uint2 tg [[threadgroup_position_in_grid]],
+                                                      uint tid [[thread_index_in_threadgroup]]) {
+    device const Q4GdnRoCommitPathItemMetal* items = static_cast<device const Q4GdnRoCommitPathItemMetal*>(a.p[0]);
+    const Q4GdnRoCommitPathItemMetal info = items[tg.y];
+    const int n_keep = info.n_keep;
+    if (n_keep <= 0) return;
+
+    const int dim = 128;
+    const int n_head = a.n[1];
+    const int k_heads = a.n[2];
+    const int state_blocks = a.n[4];
+
+    const int bx = int(tg.x);
+    if (bx >= state_blocks) {
+        const int conv_heads = 2 * k_heads + n_head;
+        const int conv_dim = conv_heads * dim;
+        const int cb = bx - state_blocks;
+        if (cb >= conv_heads) return;
+        const int c = cb * dim + int(tid);
+        device float* st = info.past + ulong(c) * 3ul;
+        float s0 = st[0], s1 = st[1], s2 = st[2];
+        for (int step = 0; step < n_keep; ++step) {
+            const int src_row = q4_path8_at(info.path_packed, step);
+            const float v = info.raw_qkv[ulong(src_row) * ulong(conv_dim) + ulong(c)];
+            s0 = s1;
+            s1 = s2;
+            s2 = v;
+        }
+        st[0] = s0;
+        st[1] = s1;
+        st[2] = s2;
+        return;
+    }
+
+    const int per_head = 32;
+    const int h = bx / per_head;
+    const int hk = h % k_heads;
+    const int j = (bx % per_head) * 4 + int(tid >> 5u);
+    const uint lane = tid & 31u;
+    if (j >= dim) return;
+
+    const ulong keys = ulong(dim) * ulong(k_heads);
+    const ulong d_inner = ulong(dim) * ulong(n_head);
+    const ulong row_n = 2ul * keys + d_inner;
+    const ulong mine = (ulong(h) * ulong(dim) + ulong(j)) * ulong(dim);
+
+    float c[4];
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 4; ++k) c[k] = info.state[mine + lane + uint(k) * 32u];
+
+    for (int step = 0; step < n_keep; ++step) {
+        const int src_row = q4_path8_at(info.path_packed, step);
+        device const float* x = info.qkv + ulong(src_row) * row_n;
+        float ka[4];
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 4; ++k) ka[k] = x[keys + ulong(hk) * ulong(dim) + lane + uint(k) * 32u];
+        const float va = x[2ul * keys + ulong(h) * ulong(dim) + ulong(j)];
+        const float da = info.alpha[ulong(src_row) * ulong(n_head) + ulong(h)];
+        const float sa = info.beta[ulong(src_row) * ulong(n_head) + ulong(h)];
+        float sk = 0.0f;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 4; ++k) sk = fma(da * c[k], ka[k], sk);
+        sk = simd_sum(sk);
+        const float delta = (va - sk) * sa;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 4; ++k) c[k] = fma(da, c[k], ka[k] * delta);
+    }
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 4; ++k) info.state[mine + lane + uint(k) * 32u] = c[k];
+}
+
+kernel void q4_ple_hist_commit_seqs_path_kernel(constant Q4Args& a [[buffer(0)]],
+                                                uint2 gid [[thread_position_in_grid]]) {
+    const int c = int(gid.x);
+    const int channels = a.n[0];
+    if (c >= channels) return;
+    const int hlen = a.n[1];
+    device const Q4PleCommitPathItemMetal* items = static_cast<device const Q4PleCommitPathItemMetal*>(a.p[0]);
+    const Q4PleCommitPathItemMetal info = items[gid.y];
+    const int n_keep = info.n_keep;
+    if (n_keep <= 0) return;
+
+    float h[16];
+    device float* hc_ptr = info.hist + ulong(c) * ulong(hlen);
+    for (int r = 0; r < hlen; ++r) h[r] = hc_ptr[r];
+    for (int step = 0; step < n_keep; ++step) {
+        const int src_row = q4_path8_at(info.path_packed, step);
+        for (int r = 0; r < hlen - 1; ++r) h[r] = h[r + 1];
+        h[hlen - 1] = info.ro_in[ulong(src_row) * ulong(channels) + ulong(c)];
+    }
+    for (int r = 0; r < hlen; ++r) hc_ptr[r] = h[r];
+}
+
+kernel void q4_kv_compact_seqs_path_kernel(constant Q4Args& a [[buffer(0)]],
+                                           uint2 gid [[thread_position_in_grid]]) {
+    device const Q4KvCompactSeqItemMetal* items = static_cast<device const Q4KvCompactSeqItemMetal*>(a.p[0]);
+    const Q4KvCompactSeqItemMetal info = items[gid.y];
+    const int n_keep = info.n_keep;
+    if (n_keep <= 1 || info.pos0 < info.pfx_len) return;
+
+    const int kv_mode = a.n[0], n_kv = a.n[1], head_dim = a.n[2];
+    const ulong tid = ulong(gid.x);
+    const ulong stride = ulong(n_kv) * ulong(head_dim);
+    const long dst_pos = (info.pfx_len > 0) ? (info.pos0 - info.pfx_len) : info.pos0;
+
+    if (kv_mode == 0) {
+        if (tid >= stride) return;
+        device ushort* kp = static_cast<device ushort*>(info.k_primary);
+        device ushort* vp = static_cast<device ushort*>(info.v_primary);
+        for (int step = 1; step < n_keep; ++step) {
+            const int src = q4_path8_at(info.path_packed, step);
+            if (src == step) continue;
+            kp[ulong(dst_pos + step) * stride + tid] = kp[ulong(dst_pos + src) * stride + tid];
+            vp[ulong(dst_pos + step) * stride + tid] = vp[ulong(dst_pos + src) * stride + tid];
+        }
+    } else if (kv_mode == 1 || kv_mode == 3) {
+        const ulong cs = a.v_rs ? a.v_rs : stride;
+        const ulong ss = cs >> 5u;
+        const ulong nb = stride >> 5u;
+        if (tid < stride) {
+            device char* kc = static_cast<device char*>(info.k_primary);
+            device char* vc = static_cast<device char*>(info.v_primary);
+            for (int step = 1; step < n_keep; ++step) {
+                const int src = q4_path8_at(info.path_packed, step);
+                if (src == step) continue;
+                kc[ulong(dst_pos + step) * cs + tid] = kc[ulong(dst_pos + src) * cs + tid];
+                vc[ulong(dst_pos + step) * cs + tid] = vc[ulong(dst_pos + src) * cs + tid];
+            }
+        }
+        if (tid < nb) {
+            device ushort* ks = static_cast<device ushort*>(info.k_aux);
+            device ushort* vs = static_cast<device ushort*>(info.v_aux);
+            for (int step = 1; step < n_keep; ++step) {
+                const int src = q4_path8_at(info.path_packed, step);
+                if (src == step) continue;
+                ks[ulong(dst_pos + step) * ss + tid] = ks[ulong(dst_pos + src) * ss + tid];
+                vs[ulong(dst_pos + step) * ss + tid] = vs[ulong(dst_pos + src) * ss + tid];
+            }
+            if (kv_mode == 3 && info.k_q4 && info.v_q4) {
+                device uchar* kq = static_cast<device uchar*>(info.k_q4);
+                device uchar* vq = static_cast<device uchar*>(info.v_q4);
+                for (int step = 1; step < n_keep; ++step) {
+                    const int src = q4_path8_at(info.path_packed, step);
+                    if (src == step) continue;
+                    const ulong dst_off = (ulong(dst_pos + step) * nb + tid) * 18ul;
+                    const ulong src_off = (ulong(dst_pos + src) * nb + tid) * 18ul;
+                    for (ulong b = 0; b < 18ul; ++b) {
+                        kq[dst_off + b] = kq[src_off + b];
+                        vq[dst_off + b] = vq[src_off + b];
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <typename PoolT>
+kernel void q4_qsa_idx_commit_seqs_path_tmpl(constant Q4Args& a [[buffer(0)]],
+                                             uint item_idx [[threadgroup_position_in_grid]],
+                                             uint d [[thread_index_in_threadgroup]]) {
+    threadgroup float s_vec[256];
+    threadgroup float s_part[8];
+
+    const int idx_dim = a.n[0];
+    const int n_rot = a.n[1];
+    const float theta_scale = a.f[0];
+    const float eps = a.f[1];
+    if (int(d) >= idx_dim) return;
+
+    device const Q4QsaCommitSeqPathItemMetal* items = static_cast<device const Q4QsaCommitSeqPathItemMetal*>(a.p[0]);
+    const Q4QsaCommitSeqPathItemMetal info = items[item_idx];
+    const int n_keep = info.n_keep;
+    const int idx_block = info.idx_block;
+    if (n_keep <= 0 || idx_block <= 0) return;
+    const long p0 = info.pos0;
+    const long t0 = info.turn0;
+    if (info.pfx_blocks > 0 && p0 < long(info.pfx_blocks) * long(idx_block)) return;
+
+    const uint lane = d & 31u;
+    const uint warp = d >> 5u;
+    const uint n_warps = uint(idx_dim) >> 5u;
+    const uint half_rot = uint(n_rot) >> 1u;
+    const long pfx_b = (info.pfx_blocks > 0) ? long(info.pfx_blocks) : 0l;
+
+    for (int step = 0; step < n_keep; ++step) {
+        const long p = p0 + long(step);
+        if (p >= long(idx_block - 1) && (p % long(idx_block)) == long(idx_block - 1)) {
+            const long b = p / long(idx_block);
+            if (!(info.pfx_blocks > 0 && b < pfx_b)) {
+                float sum = 0.0f;
+                for (int k = 0; k < idx_block; ++k) {
+                    const long pk = p - long(idx_block - 1 - k);
+                    device const float* src;
+                    if (pk >= p0) {
+                        const int src_row = q4_path8_at(info.path_packed, int(pk - p0));
+                        src = info.kraw_src + ulong(src_row) * ulong(idx_dim);
+                    } else {
+                        src = info.idx_raw_ring + ulong(pk & (kIdxRawRing - 1)) * ulong(idx_dim);
+                    }
+                    sum += src[d];
+                }
+                const float m = sum * (1.0f / float(idx_block));
+                const float ss = simd_sum(m * m);
+                if (lane == 0u) s_part[warp] = ss;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float total_ss = 0.0f;
+                for (uint w = 0u; w < n_warps; ++w) total_ss += s_part[w];
+                const float inv = rsqrt(total_ss / float(idx_dim) + eps);
+                s_vec[d] = m * inv * info.w_k_norm[d];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const long turn_first = t0 + long(step) - long(idx_block - 1);
+                device PoolT* dst = static_cast<device PoolT*>(info.idx_pool) + ulong(b - pfx_b) * ulong(idx_dim);
+                if (d < half_rot) {
+                    const float rp = float(turn_first);
+                    const float theta = rp * pow(theta_scale, float(d));
+                    const float c = precise::cos(theta);
+                    const float s = precise::sin(theta);
+                    const float x0 = s_vec[d];
+                    const float x1 = s_vec[d + half_rot];
+                    store_pool_val(dst, d, x0 * c - x1 * s);
+                    store_pool_val(dst, d + half_rot, x0 * s + x1 * c);
+                } else if (int(d) >= n_rot) {
+                    store_pool_val(dst, d, s_vec[d]);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        const int cur_row = q4_path8_at(info.path_packed, step);
+        info.idx_raw_ring[ulong(p & (kIdxRawRing - 1)) * ulong(idx_dim) + ulong(d)] =
+            info.kraw_src[ulong(cur_row) * ulong(idx_dim) + ulong(d)];
+    }
+}
+template [[host_name("q4_qsa_idx_commit_seqs_path_kernel")]]
+kernel decltype(q4_qsa_idx_commit_seqs_path_tmpl<float>) q4_qsa_idx_commit_seqs_path_tmpl<float>;
+template [[host_name("q4_qsa_idx_commit_seqs_path_f16_kernel")]]
+kernel decltype(q4_qsa_idx_commit_seqs_path_tmpl<half>) q4_qsa_idx_commit_seqs_path_tmpl<half>;
+
+kernel void q4_compact_rows_seqs_f32_kernel(constant Q4Args& a [[buffer(0)]],
+                                            uint2 gid [[thread_position_in_grid]]) {
+    const ulong row_floats = a.v_rs;
+    const ulong i = ulong(gid.x);
+    if (i >= row_floats) return;
+    device const Q4RowCompactSeqItemMetal* items = static_cast<device const Q4RowCompactSeqItemMetal*>(a.p[0]);
+    const Q4RowCompactSeqItemMetal info = items[gid.y];
+    const int n_keep = info.n_keep;
+    if (n_keep <= 1 || !info.row_base) return;
+    for (int step = 1; step < n_keep; ++step) {
+        const int src = q4_path8_at(info.path_packed, step);
+        if (src == step) continue;
+        info.row_base[ulong(step) * row_floats + i] = info.row_base[ulong(src) * row_floats + i];
+    }
 }
