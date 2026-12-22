@@ -1383,7 +1383,11 @@ void bench_qsa_packed() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool run_bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) run_bench = true;
+    }
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) return 77;
     if (!q4_qsa_hip_wmma_enabled() || !q4_gdn_prompt_enabled()) {
@@ -1416,111 +1420,120 @@ int main() {
     test_gr_norm_i8m(false, 93);
     test_gr_norm_i8m(true, 137);
 
-    // Phase-2 F16 WMMA prefill kernels
-    test_f16_wmma_dense(512, 2048, 137, 0);
-    test_f16_wmma_dense(2048, 4096, 265, 13);
-    test_f16_wmma_dense(6144, 2048, 300, 0);
-    // Test fused HC Down+Inject (260 x 8192)
-    {
-        std::mt19937 rng(1488);
-        constexpr int hc_lr = 256, hc = 4, n_out = 260, K = 8192, rows = 257;
-        size_t rb = 0;
-        auto h_w = make_quant_mat(8, n_out, K, rng, rb);
-        auto h_wf = dequant_mat_f32(8, h_w, n_out, K, rb);
-        auto h_x = make_randn((size_t) rows * K, rng, 0.35f);
-        uint8_t* d_w = d_up(h_w);
-        float* d_wf = d_up(h_wf);
-        float* d_x = d_up(h_x);
-        uint16_t* d_xf16 = d_alloc<uint16_t>((size_t) rows * K);
-        hip_f32_to_f16_rows(d_x, d_xf16, rows, K, K, nullptr);
-        float* d_raw = d_alloc<float>((size_t) rows * n_out);
-        float* d_lo_ref = d_alloc<float>((size_t) rows * hc_lr);
-        float* d_inj_ref = d_alloc<float>((size_t) rows * hc);
-        uint16_t* d_lo_got = d_alloc<uint16_t>((size_t) rows * hc_lr);
-        float* d_inj_got = d_alloc<float>((size_t) rows * hc);
-        gemv_f32(d_wf, d_x, d_raw, K, n_out, n_out, rows, nullptr);
-        q4_gr_split_silu_quant(d_raw, d_lo_ref, nullptr, d_inj_ref, hc_lr, hc, rows, nullptr);
-        hip_f16_wmma_override(1);
-        if (!hip_f16_wmma_hc_down_inject(8, d_w, hc_lr, hc, K, d_xf16, d_lo_got, d_inj_got, rows, nullptr))
-            fail("hip_f16_wmma_hc_down_inject returned false");
-        ck(cudaDeviceSynchronize(), "sync hc_di");
-        auto h_lo16 = d_dn(d_lo_got, (size_t) rows * hc_lr);
-        std::vector<float> h_lof(h_lo16.size());
-        for (size_t i = 0; i < h_lo16.size(); ++i) h_lof[i] = __half2float(__ushort_as_half(h_lo16[i]));
-        const Stats slo = cmp(h_lof, d_dn(d_lo_ref, (size_t) rows * hc_lr));
-        const Stats sinj = cmp(d_dn(d_inj_got, (size_t) rows * hc), d_dn(d_inj_ref, (size_t) rows * hc));
-        std::printf("PASS f16_wmma_hc_down_inject [260x8192] rows=%d: lo_l2=%.3e inj_l2=%.3e nans=%d\n",
-                    rows, slo.l2_rel, sinj.l2_rel, slo.nans + sinj.nans);
-        if (slo.nans || sinj.nans || slo.l2_rel > 2e-3 || sinj.l2_rel > 2e-3)
-            fail("f16_wmma_hc_down_inject tolerance exceeded");
-        (void) cudaFree(d_w); (void) cudaFree(d_wf); (void) cudaFree(d_x); (void) cudaFree(d_xf16);
-        (void) cudaFree(d_raw); (void) cudaFree(d_lo_ref); (void) cudaFree(d_inj_ref);
-        (void) cudaFree(d_lo_got); (void) cudaFree(d_inj_got);
-    }
-    // Test F32 & BF16 dense (router 2048->256)
-    {
-        std::mt19937 rng(1499);
-        const int n_out = 256, K = 2048, rows = 265;
-        auto h_wf = make_randn((size_t) n_out * K, rng, 0.25f);
-        std::vector<uint16_t> h_wbf(h_wf.size());
-        std::vector<float> h_wf_from_bf(h_wf.size());
-        for (size_t i = 0; i < h_wf.size(); ++i) {
-            uint32_t u; std::memcpy(&u, &h_wf[i], 4);
-            h_wbf[i] = static_cast<uint16_t>(u >> 16);
-            uint32_t u2 = static_cast<uint32_t>(h_wbf[i]) << 16;
-            std::memcpy(&h_wf_from_bf[i], &u2, 4);
+    // Phase-2 F16 WMMA prefill kernels (gfx11-only: skip cleanly on gfx12 / RDNA4)
+    if (hip_f16_wmma_enabled()) {
+        test_f16_wmma_dense(512, 2048, 137, 0);
+        test_f16_wmma_dense(2048, 4096, 265, 13);
+        test_f16_wmma_dense(6144, 2048, 300, 0);
+        // Test fused HC Down+Inject (260 x 8192)
+        {
+            std::mt19937 rng(1488);
+            constexpr int hc_lr = 256, hc = 4, n_out = 260, K = 8192, rows = 257;
+            size_t rb = 0;
+            auto h_w = make_quant_mat(8, n_out, K, rng, rb);
+            auto h_wf = dequant_mat_f32(8, h_w, n_out, K, rb);
+            auto h_x = make_randn((size_t) rows * K, rng, 0.35f);
+            uint8_t* d_w = d_up(h_w);
+            float* d_wf = d_up(h_wf);
+            float* d_x = d_up(h_x);
+            uint16_t* d_xf16 = d_alloc<uint16_t>((size_t) rows * K);
+            hip_f32_to_f16_rows(d_x, d_xf16, rows, K, K, nullptr);
+            float* d_raw = d_alloc<float>((size_t) rows * n_out);
+            float* d_lo_ref = d_alloc<float>((size_t) rows * hc_lr);
+            float* d_inj_ref = d_alloc<float>((size_t) rows * hc);
+            uint16_t* d_lo_got = d_alloc<uint16_t>((size_t) rows * hc_lr);
+            float* d_inj_got = d_alloc<float>((size_t) rows * hc);
+            gemv_f32(d_wf, d_x, d_raw, K, n_out, n_out, rows, nullptr);
+            q4_gr_split_silu_quant(d_raw, d_lo_ref, nullptr, d_inj_ref, hc_lr, hc, rows, nullptr);
+            hip_f16_wmma_override(1);
+            if (!hip_f16_wmma_hc_down_inject(8, d_w, hc_lr, hc, K, d_xf16, d_lo_got, d_inj_got, rows, nullptr))
+                fail("hip_f16_wmma_hc_down_inject returned false");
+            ck(cudaDeviceSynchronize(), "sync hc_di");
+            auto h_lo16 = d_dn(d_lo_got, (size_t) rows * hc_lr);
+            std::vector<float> h_lof(h_lo16.size());
+            for (size_t i = 0; i < h_lo16.size(); ++i) h_lof[i] = __half2float(__ushort_as_half(h_lo16[i]));
+            const Stats slo = cmp(h_lof, d_dn(d_lo_ref, (size_t) rows * hc_lr));
+            const Stats sinj = cmp(d_dn(d_inj_got, (size_t) rows * hc), d_dn(d_inj_ref, (size_t) rows * hc));
+            if (slo.nans || sinj.nans || slo.l2_rel > 2e-3 || sinj.l2_rel > 2e-3)
+                fail("f16_wmma_hc_down_inject tolerance exceeded");
+            std::printf("PASS f16_wmma_hc_down_inject [260x8192] rows=%d: lo_l2=%.3e inj_l2=%.3e nans=%d\n",
+                        rows, slo.l2_rel, sinj.l2_rel, slo.nans + sinj.nans);
+            (void) cudaFree(d_w); (void) cudaFree(d_wf); (void) cudaFree(d_x); (void) cudaFree(d_xf16);
+            (void) cudaFree(d_raw); (void) cudaFree(d_lo_ref); (void) cudaFree(d_inj_ref);
+            (void) cudaFree(d_lo_got); (void) cudaFree(d_inj_got);
         }
-        auto h_x = make_randn((size_t) rows * K, rng, 0.4f);
-        float* d_wf = d_up(h_wf);
-        uint16_t* d_wbf = d_up(h_wbf);
-        float* d_wf_bf = d_up(h_wf_from_bf);
-        float* d_x = d_up(h_x);
-        uint16_t* d_xf16 = d_alloc<uint16_t>((size_t) rows * K);
-        hip_f32_to_f16_rows(d_x, d_xf16, rows, K, K, nullptr);
-        float* d_ref = d_alloc<float>((size_t) rows * n_out);
-        float* d_got = d_alloc<float>((size_t) rows * n_out);
-        gemv_f32(d_wf, d_x, d_ref, K, n_out, n_out, rows, nullptr);
-        hip_f16_wmma_override(1);
-        if (!hip_f16_wmma_dense(0, d_wf, n_out, K, d_xf16, rows, d_got, n_out, nullptr))
-            fail("hip_f16_wmma_dense F32 returned false");
-        ck(cudaDeviceSynchronize(), "sync f32 router");
-        const Stats st0 = cmp(d_dn(d_got, (size_t) rows * n_out), d_dn(d_ref, (size_t) rows * n_out));
-        std::printf("PASS f16_wmma_dense F32 [%dx%d] rows=%d: max_abs=%.3e l2_rel=%.3e nans=%d\n",
-                    n_out, K, rows, st0.max_abs, st0.l2_rel, st0.nans);
-        if (st0.nans != 0 || st0.l2_rel > 2e-3) fail("f16_wmma_dense F32 tolerance exceeded");
+        // Test F32 & BF16 dense (router 2048->256) when mask bit 8 is enabled
+        if ((hip_f16_wmma_mask() & 8) != 0) {
+            std::mt19937 rng(1499);
+            const int n_out = 256, K = 2048, rows = 265;
+            auto h_wf = make_randn((size_t) n_out * K, rng, 0.25f);
+            std::vector<uint16_t> h_wbf(h_wf.size());
+            std::vector<float> h_wf_from_bf(h_wf.size());
+            for (size_t i = 0; i < h_wf.size(); ++i) {
+                uint32_t u; std::memcpy(&u, &h_wf[i], 4);
+                h_wbf[i] = static_cast<uint16_t>(u >> 16);
+                uint32_t u2 = static_cast<uint32_t>(h_wbf[i]) << 16;
+                std::memcpy(&h_wf_from_bf[i], &u2, 4);
+            }
+            auto h_x = make_randn((size_t) rows * K, rng, 0.4f);
+            float* d_wf = d_up(h_wf);
+            uint16_t* d_wbf = d_up(h_wbf);
+            float* d_wf_bf = d_up(h_wf_from_bf);
+            float* d_x = d_up(h_x);
+            uint16_t* d_xf16 = d_alloc<uint16_t>((size_t) rows * K);
+            hip_f32_to_f16_rows(d_x, d_xf16, rows, K, K, nullptr);
+            float* d_ref = d_alloc<float>((size_t) rows * n_out);
+            float* d_got = d_alloc<float>((size_t) rows * n_out);
+            gemv_f32(d_wf, d_x, d_ref, K, n_out, n_out, rows, nullptr);
+            hip_f16_wmma_override(1);
+            if (!hip_f16_wmma_dense(0, d_wf, n_out, K, d_xf16, rows, d_got, n_out, nullptr))
+                fail("hip_f16_wmma_dense F32 returned false");
+            ck(cudaDeviceSynchronize(), "sync f32 router");
+            const Stats st0 = cmp(d_dn(d_got, (size_t) rows * n_out), d_dn(d_ref, (size_t) rows * n_out));
+            if (st0.nans != 0 || st0.l2_rel > 2e-3) fail("f16_wmma_dense F32 tolerance exceeded");
+            std::printf("PASS f16_wmma_dense F32 [%dx%d] rows=%d: max_abs=%.3e l2_rel=%.3e nans=%d\n",
+                        n_out, K, rows, st0.max_abs, st0.l2_rel, st0.nans);
 
-        gemv_f32(d_wf_bf, d_x, d_ref, K, n_out, n_out, rows, nullptr);
-        if (!hip_f16_wmma_dense(30, d_wbf, n_out, K, d_xf16, rows, d_got, n_out, nullptr))
-            fail("hip_f16_wmma_dense BF16 returned false");
-        ck(cudaDeviceSynchronize(), "sync bf16 router");
-        const Stats st1 = cmp(d_dn(d_got, (size_t) rows * n_out), d_dn(d_ref, (size_t) rows * n_out));
-        std::printf("PASS f16_wmma_dense BF16 [%dx%d] rows=%d: max_abs=%.3e l2_rel=%.3e nans=%d\n",
-                    n_out, K, rows, st1.max_abs, st1.l2_rel, st1.nans);
-        if (st1.nans != 0 || st1.l2_rel > 2e-3) fail("f16_wmma_dense BF16 tolerance exceeded");
+            gemv_f32(d_wf_bf, d_x, d_ref, K, n_out, n_out, rows, nullptr);
+            if (!hip_f16_wmma_dense(30, d_wbf, n_out, K, d_xf16, rows, d_got, n_out, nullptr))
+                fail("hip_f16_wmma_dense BF16 returned false");
+            ck(cudaDeviceSynchronize(), "sync bf16 router");
+            const Stats st1 = cmp(d_dn(d_got, (size_t) rows * n_out), d_dn(d_ref, (size_t) rows * n_out));
+            if (st1.nans != 0 || st1.l2_rel > 2e-3) fail("f16_wmma_dense BF16 tolerance exceeded");
+            std::printf("PASS f16_wmma_dense BF16 [%dx%d] rows=%d: max_abs=%.3e l2_rel=%.3e nans=%d\n",
+                        n_out, K, rows, st1.max_abs, st1.l2_rel, st1.nans);
 
-        (void) cudaFree(d_wf); (void) cudaFree(d_wbf); (void) cudaFree(d_wf_bf);
-        (void) cudaFree(d_x); (void) cudaFree(d_xf16); (void) cudaFree(d_ref); (void) cudaFree(d_got);
+            (void) cudaFree(d_wf); (void) cudaFree(d_wbf); (void) cudaFree(d_wf_bf);
+            (void) cudaFree(d_x); (void) cudaFree(d_xf16); (void) cudaFree(d_ref); (void) cudaFree(d_got);
+        }
+        test_f16_wmma_gr_up(2048, 137, false);
+        test_f16_wmma_gr_up(2048, 257, true);
+        test_f16_wmma_moe(12, 13, 2048, 512, 95, 6, 4, 0.0f);
+        test_f16_wmma_moe(13, 14, 2048, 512, 145, 5, 8, 7.0f);
+        test_f16_wmma_moe(8, 8, 2048, 512, 70, 4, 4, 0.0f);
+        test_f16_wmma_moe(12, 12, 2048, 512, 193, 4, 8, 7.0f);
+        if (run_bench) bench_f16_vs_i8();
+
+        // Phase-2 Step-3A: 4-query packed QSA (idx_block=4 & 32) + Dense Causal WMMA attention (gfx11-only)
+        const char* qsa_packed_env = std::getenv("STRATA_POLY_HIP_QSA_PACKED");
+        if (q4_qsa_hip_wmma_enabled() && (!qsa_packed_env || std::strcmp(qsa_packed_env, "0") != 0)) {
+            test_qsa_attend_packed(false, false, 67, 2030, 64, 32);
+            test_qsa_attend_packed(false, true,  67, 2500, 64, 32);
+            test_qsa_attend_packed(true,  false, 67, 2030, 64, 32);
+            test_qsa_attend_packed(true,  true,  67, 2500, 64, 32);
+            test_qsa_attend_packed(false, true,  67, 2500, 512, 4);
+            test_qsa_attend_packed(true,  true,  67, 2500, 512, 4);
+            test_dense_attend_hip(false, false, 0, 137);
+            test_dense_attend_hip(false, true, 64, 137);
+            test_dense_attend_hip(true,  false, 0, 137);
+            test_dense_attend_hip(true,  true, 64, 137);
+            if (run_bench) bench_qsa_packed();
+        } else {
+            std::printf("SKIP: packed QSA / dense attend checks (disabled by env)\n");
+        }
+    } else {
+        std::printf("SKIP: gfx11-only F16 WMMA / packed QSA checks (not gfx11)\n");
     }
-    test_f16_wmma_gr_up(2048, 137, false);
-    test_f16_wmma_gr_up(2048, 257, true);
-    test_f16_wmma_moe(12, 13, 2048, 512, 95, 6, 4, 0.0f);
-    test_f16_wmma_moe(13, 14, 2048, 512, 145, 5, 8, 7.0f);
-    test_f16_wmma_moe(8, 8, 2048, 512, 70, 4, 4, 0.0f);
-    test_f16_wmma_moe(12, 12, 2048, 512, 193, 4, 8, 7.0f);
-    bench_f16_vs_i8();
-
-    // Phase-2 Step-3A: 4-query packed QSA (idx_block=4 & 32) + Dense Causal WMMA attention
-    test_qsa_attend_packed(false, false, 67, 2030, 64, 32);
-    test_qsa_attend_packed(false, true,  67, 2500, 64, 32);
-    test_qsa_attend_packed(true,  false, 67, 2030, 64, 32);
-    test_qsa_attend_packed(true,  true,  67, 2500, 64, 32);
-    test_qsa_attend_packed(false, true,  67, 2500, 512, 4);
-    test_qsa_attend_packed(true,  true,  67, 2500, 512, 4);
-    test_dense_attend_hip(false, false, 0, 137);
-    test_dense_attend_hip(false, true, 64, 137);
-    test_dense_attend_hip(true,  false, 0, 137);
-    test_dense_attend_hip(true,  true, 64, 137);
-    bench_qsa_packed();
 
     // Phase-2 Step-4: Decode GEMV parity (hip_q8_mmvq_ahead/many, gemv_pair BF16/F32, q4_gr_down_q8 8192)
     {
@@ -1553,19 +1566,27 @@ int main() {
             ck(cudaStreamSynchronize(st), "q8 gemv");
             const Stats s1 = cmp(d_dn(d_g1, (size_t) rows * n_out1), d_dn(d_r1, (size_t) rows * n_out1));
             const Stats s2 = cmp(d_dn(d_g2, (size_t) rows * n_out2), d_dn(d_r2, (size_t) rows * n_out2));
-            std::printf("PASS hip_q8_mmvq K=%d [%d+%d] rows=%d: max_abs=%.3e/%.3e l2=%.3e/%.3e nans=%d\n",
-                        K, n_out1, n_out2, rows, s1.max_abs, s2.max_abs, s1.l2_rel, s2.l2_rel, s1.nans + s2.nans);
             if (s1.nans || s2.nans || s1.l2_rel > 1e-5 || s2.l2_rel > 1e-5)
                 fail("hip_q8_mmvq_many_ahead mismatch");
+            std::printf("PASS hip_q8_mmvq K=%d [%d+%d] rows=%d: max_abs=%.3e/%.3e l2=%.3e/%.3e nans=%d\n",
+                        K, n_out1, n_out2, rows, s1.max_abs, s2.max_abs, s1.l2_rel, s2.l2_rel, s1.nans + s2.nans);
             (void) cudaFree(d_w1); (void) cudaFree(d_w2); (void) cudaFree(d_x); (void) cudaFree(d_xq);
             (void) cudaFree(d_r1); (void) cudaFree(d_r2); (void) cudaFree(d_g1); (void) cudaFree(d_g2);
         };
-        test_q8_gemv(512, 2048, 256, 1);
-        test_q8_gemv(512, 2048, 256, 4);
-        test_q8_gemv(2048, 6144, 512, 1);
-        test_q8_gemv(2048, 6144, 512, 4);
-        test_q8_gemv(4096, 2048, 512, 1);
-        test_q8_gemv(4096, 2048, 512, 8);
+        if (hip_q8_gemv_enabled()) {
+            test_q8_gemv(256, 2048, 256, 1);
+            test_q8_gemv(256, 2048, 256, 4);
+            test_q8_gemv(256, 2048, 256, 13);
+            test_q8_gemv(512, 2048, 256, 1);
+            test_q8_gemv(512, 2048, 256, 4);
+            test_q8_gemv(2048, 6144, 512, 1);
+            test_q8_gemv(2048, 6144, 512, 4);
+            test_q8_gemv(4096, 2048, 512, 1);
+            test_q8_gemv(4096, 2048, 512, 8);
+            test_q8_gemv(4096, 2048, 512, 13);
+        } else {
+            std::printf("SKIP: gfx11-only hip_q8_mmvq checks\n");
+        }
 
         // Test gemv_pair BF16 (router 256 + sh_gate_inp 1) vs CPU FP64
         for (int rows : {1, 4}) {
@@ -1695,8 +1716,8 @@ int main() {
             (void) cudaFree(d_mix_ref); (void) cudaFree(d_mix_got); (void) cudaFree(d_mxq_ref); (void) cudaFree(d_mxq_got);
         }
 
-        // Microbench hip_q8_mmvq_many_ahead vs native_mmvq_many at Qwen4 GDN QKVZ+BA shape (K=2048, n_out=6144+4096+64, rows=1)
-        {
+        // Microbench hip_q8_mmvq_many_ahead vs native_mmvq_many at Qwen4 GDN QKVZ+BA shape (opt-in via --bench)
+        if (run_bench && hip_q8_gemv_enabled()) {
             const int K = 2048, o0 = 6144, o1 = 4096, o2 = 64;
             size_t rb = 0;
             uint8_t* d_w0 = d_up(make_quant_mat(8, o0, K, rng, rb));
@@ -1741,7 +1762,7 @@ int main() {
         }
 
         // Step 5B: Q6_K LM Head GEMV (n=1..2) & INT8 WMMA (n=1..64) correctness + full 248320x2048 microbench
-        {
+        if (hip_q6k_head_enabled()) {
             const int K = 2048, n_out_t = 4096;
             size_t rb = 0;
             uint8_t* d_w = d_up(make_quant_mat(14, n_out_t, K, rng, rb));
@@ -1763,23 +1784,24 @@ int main() {
                 ck(cudaStreamSynchronize(st), "q6k wmma");
                 auto h_ref = d_dn(d_ref, (size_t) rows * n_out_t);
                 const Stats sw = cmp(d_dn(d_got, (size_t) rows * n_out_t), h_ref);
+                if (sw.nans || sw.l2_rel > 1e-5) fail("hip_q6k_head_wmma mismatch");
                 std::printf("PASS hip_q6k_head_wmma [4096x2048] rows=%2d: max_abs=%.3e l2=%.3e nans=%d\n",
                             rows, sw.max_abs, sw.l2_rel, sw.nans);
-                if (sw.nans || sw.l2_rel > 1e-5) fail("hip_q6k_head_wmma mismatch");
                 if (rows <= 2) {
                     if (!hip_q6k_head_gemv(d_w, d_xq, d_got, K, n_out_t, rows, st))
                         fail("hip_q6k_head_gemv returned false");
                     ck(cudaStreamSynchronize(st), "q6k gemv");
                     const Stats sg = cmp(d_dn(d_got, (size_t) rows * n_out_t), h_ref);
+                    if (sg.nans || sg.l2_rel > 1e-5) fail("hip_q6k_head_gemv mismatch");
                     std::printf("PASS hip_q6k_head_gemv [4096x2048] rows=%2d: max_abs=%.3e l2=%.3e nans=%d\n",
                                 rows, sg.max_abs, sg.l2_rel, sg.nans);
-                    if (sg.nans || sg.l2_rel > 1e-5) fail("hip_q6k_head_gemv mismatch");
                 }
                 (void) cudaFree(d_x); (void) cudaFree(d_xq); (void) cudaFree(d_ref); (void) cudaFree(d_got);
             }
             (void) cudaFree(d_w);
 
-            // Real Qwen4 LM Head microbench: 248320 x 2048 (417.2 MB)
+            // Real Qwen4 LM Head microbench: 248320 x 2048 (417.2 MB) — opt-in via --bench
+            if (run_bench) {
             const int V = 248320;
             uint8_t* d_wv = d_alloc<uint8_t>((size_t) V * (size_t) (K / 256) * 210u);
             ck(cudaMemsetAsync(d_wv, 0x33, (size_t) V * (size_t) (K / 256) * 210u, st), "fill wv");
@@ -1827,10 +1849,11 @@ int main() {
             }
             (void) cudaEventDestroy(e0); (void) cudaEventDestroy(e1);
             (void) cudaFree(d_wv); (void) cudaFree(d_xv); (void) cudaFree(d_xqv); (void) cudaFree(d_yv);
+            }
         }
 
-        // Step 5C crossover microbench: Dense Q8_0 [6144x2048] hip_q8_mmvq_ahead (8-tok chunks) vs hip_f16_wmma_dense at n=8,12,16,24,32
-        {
+        // Step 5C crossover microbench (opt-in via --bench)
+        if (run_bench && hip_q8_gemv_enabled() && hip_f16_wmma_enabled()) {
             const int K = 2048, n_out = 6144;
             size_t rb = 0;
             uint8_t* d_w = d_up(make_quant_mat(8, n_out, K, rng, rb));
