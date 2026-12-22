@@ -64927,8 +64927,8 @@
      "fn": "getenv"
     }
    ],
-   "parse": "bool",
-   "default_state": null,
+   "parse": "flag",
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
