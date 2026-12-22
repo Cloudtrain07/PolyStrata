@@ -5664,7 +5664,6 @@ int serve(Session& ss) {
                     kept[si] = 1;
                     if (use_trees) {
                         strata::poly::PolyCommitPath p{};
-                        p.kept = 1;
                         p.idx[0] = 0;
                         batch_paths[si] = p;
                     }
