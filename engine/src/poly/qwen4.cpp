@@ -4400,6 +4400,9 @@ void Qwen4::on_loaded() {
         }
     }
     fdec_xor_warmup(device_);
+#if defined(STRATA_GPU_METAL)
+    q4_qsa_a10_warm_pipelines();
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     q4_seg_attn_warmup(device_);
 #if !defined(STRATA_USE_HIP)
@@ -6491,6 +6494,9 @@ bool Qwen4::can_record(int n) const {
 
 void Qwen4::on_before_capture() {
     fdec_xor_warmup(device_);
+#if defined(STRATA_GPU_METAL)
+    q4_qsa_a10_warm_pipelines();
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     q4_seg_attn_warmup(device_);
 #if !defined(STRATA_USE_HIP)
@@ -7351,14 +7357,40 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                                     pos + off + sub, sm, st_, nullptr);
                     }
                 }
-            } else
-#endif
+            } else {
+                bool did_decode_u16 = false;
+                if (!hk_rec && idx_pool_fp16() && S.idx_pool_f16 != nullptr &&
+                    (at_c == nullptr || off == 0)) {
+                    const int dec_stride_u16 = (max_blocks + 7) & ~7;
+                    if (q4_qsa_decode_u16_supported(dec_stride_u16, max_blocks, idx_heads_, idx_dim_,
+                                                    B.idx_block, top_blocks, m) &&
+                        score_floats_ * 2ULL >= (size_t) m * (size_t) dec_stride_u16) {
+                        auto* dec_sc_u16 = reinterpret_cast<uint16_t*>(score_);
+                        if (q4_qsa_score_decode_u16(idx_q_ + (size_t) off * iq, S.idx_pool_f16, dec_sc_u16,
+                                                    dec_stride_u16, max_blocks, idx_heads_, idx_dim_, B.idx_block,
+                                                    pos + off, m, st_, at_c) &&
+                            q4_qsa_topk_decode_u16(dec_sc_u16, dec_stride_u16, qsa_sel_ids_, qsa_sel_cap_,
+                                                   qsa_sel_count_, top_blocks, B.idx_block, pos + off, m, st_,
+                                                   at_c, false)) {
+                            did_decode_u16 = true;
+                        }
+                    }
+                }
+                if (!did_decode_u16) {
+                    qsa_score_pool(idx_q_ + (size_t) off * iq, idx_pool_ptr(S), score_, max_blocks, max_blocks,
+                                   B.idx_block, pos + off, m, at_c);
+                    q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                                top_blocks, B.idx_block, pos + off, m, st_, at_c);
+                }
+            }
+#else
             {
                 qsa_score_pool(idx_q_ + (size_t) off * iq, idx_pool_ptr(S), score_, max_blocks, max_blocks,
                                B.idx_block, pos + off, m, at_c);
                 q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                             top_blocks, B.idx_block, pos + off, m, st_, at_c);
             }
+#endif
             if (hk_rec) {
                 hk_attend(S, q_ + (size_t) off * hq, att_ + (size_t) off * hq, m, pos, n, at);
                 continue;
@@ -7858,25 +7890,91 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
             const int top_blocks = qsa_top_blocks(B.idx_block);
             const int max_blocks = std::max(1, max_room / B.idx_block);
             const int q_chunk = std::max(1, std::min(n, (int) (score_floats_ / (size_t) max_blocks)));
+            auto try_shared_pfx = [&](const void* const* pools_ptr, int off, int m, bool f16_idx) -> bool {
+                if (m < 2 || !metal_qsa_decode_shared_pfx_enabled()) return false;
+                const void* p0 = pools_ptr[off];
+                if (!p0) return false;
+                for (int r = 1; r < m; ++r) {
+                    if (pools_ptr[off + r] != p0) return false;
+                }
+                QsaA10SharedPfxScoreDesc desc{};
+                desc.pfx_idx_pool = p0;
+                desc.pfx_blocks = max_blocks;
+                desc.total_rows = m;
+                desc.uniform_committed = 0;
+                int n_segs = 0;
+                for (int r = 0; r < m;) {
+                    if (n_segs >= QsaA10SharedPfxScoreDesc::kMaxSegs) return false;
+                    const int first = r;
+                    const int seq0 = rows_of_[off + r].seq;
+                    const int64_t pos0 = rows_of_[off + r].pos;
+                    int sr = 1;
+                    while (r + sr < m && sr < 16 &&
+                           rows_of_[off + r + sr].seq == seq0 &&
+                           rows_of_[off + r + sr].pos == pos0 + sr) {
+                        ++sr;
+                    }
+                    desc.seg_first[n_segs] = first;
+                    desc.seg_rows[n_segs] = sr;
+                    desc.seg_at[n_segs] = at + 2 * (off + first);
+                    desc.seg_pos[n_segs] = pos0;
+                    ++n_segs;
+                    r += sr;
+                }
+                if (n_segs < 2) return false;
+                desc.n_segs = n_segs;
+                return q4_qsa_a10_score_shared_pfx(idx_q_ + (size_t) off * iq, desc, score_, max_blocks,
+                                                   max_blocks, idx_heads_, idx_dim_, B.idx_block, f16_idx, st_);
+            };
             if (idx_pool_fp16()) {
                 const uint16_t* pools[Q4MetalKvSeqs::kMax]{};
-                for (int r = 0; r < n; ++r) pools[r] = (const uint16_t*) seq_buf(rows_of_[r].seq, S.idx_pool_f16);
+                const void* vpools[Q4MetalKvSeqs::kMax]{};
+                for (int r = 0; r < n; ++r) {
+                    pools[r] = (const uint16_t*) seq_buf(rows_of_[r].seq, S.idx_pool_f16);
+                    vpools[r] = pools[r];
+                }
                 for (int off = 0; off < n; off += q_chunk) {
                     const int m = std::min(q_chunk, n - off);
-                    q4_qsa_score_seqs_metal_f16(idx_q_ + (size_t) off * iq, pools + off, score_, max_blocks, max_blocks,
-                                                idx_heads_, idx_dim_, B.idx_block, at + 2 * off, m, st_);
+                    if (!try_shared_pfx(vpools, off, m, true)) {
+                        q4_qsa_score_seqs_metal_f16(idx_q_ + (size_t) off * iq, pools + off, score_, max_blocks,
+                                                    max_blocks, idx_heads_, idx_dim_, B.idx_block, at + 2 * off, m, st_);
+                    }
                     q4_qsa_topk_seqs_metal(score_, max_blocks, qsa_sel_ids_ + (size_t) off * (size_t) qsa_sel_cap_,
                                            qsa_sel_cap_, qsa_sel_count_ + off, top_blocks, B.idx_block, at + 2 * off, m, st_);
                 }
             } else {
                 const float* pools[Q4MetalKvSeqs::kMax]{};
-                for (int r = 0; r < n; ++r) pools[r] = (const float*) seq_buf(rows_of_[r].seq, S.idx_pool);
+                const void* vpools[Q4MetalKvSeqs::kMax]{};
+                for (int r = 0; r < n; ++r) {
+                    pools[r] = (const float*) seq_buf(rows_of_[r].seq, S.idx_pool);
+                    vpools[r] = pools[r];
+                }
                 for (int off = 0; off < n; off += q_chunk) {
                     const int m = std::min(q_chunk, n - off);
-                    q4_qsa_score_seqs_metal(idx_q_ + (size_t) off * iq, pools + off, score_, max_blocks, max_blocks,
-                                            idx_heads_, idx_dim_, B.idx_block, at + 2 * off, m, st_);
+                    if (!try_shared_pfx(vpools, off, m, false)) {
+                        q4_qsa_score_seqs_metal(idx_q_ + (size_t) off * iq, pools + off, score_, max_blocks, max_blocks,
+                                                idx_heads_, idx_dim_, B.idx_block, at + 2 * off, m, st_);
+                    }
                     q4_qsa_topk_seqs_metal(score_, max_blocks, qsa_sel_ids_ + (size_t) off * (size_t) qsa_sel_cap_,
                                            qsa_sel_cap_, qsa_sel_count_ + off, top_blocks, B.idx_block, at + 2 * off, m, st_);
+                }
+            }
+            if (metal_qsa_a10_fast_enabled()) {
+                if (q_wo) {
+                    if (q4_qsa_a10_attend_seqs(q_, kv_seqs, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                                               qg_, nullptr, nullptr, q8_, score_, score_floats_,
+                                               head_dim_, n_head_, n_kv_, attn_scale_, st_)) {
+                        lin(B.wo, att_, ao_, n, q8_);
+                        return;
+                    }
+                } else {
+                    if (q4_qsa_a10_attend_seqs(q_, kv_seqs, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                                               nullptr, nullptr, att_, nullptr, score_, score_floats_,
+                                               head_dim_, n_head_, n_kv_, attn_scale_, st_)) {
+                        mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
+                        lin(B.wo, att_, ao_, n);
+                        return;
+                    }
                 }
             }
             const int max_sel = std::min(max_room, qsa_sel_cap_);
@@ -8048,10 +8146,31 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
             for (int off = 0; off < m; off += q_chunk) {
                 const int mc = std::min(q_chunk, m - off);
                 const long long* ac = ai ? (ai + 2 * off) : nullptr;
-                qsa_score_pool(idx_q_ + (size_t) (i + off) * iq, pool, score_, max_blocks, max_blocks,
-                               B.idx_block, r.pos + off, mc, ac);
-                q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
-                            top_blocks, B.idx_block, r.pos + off, mc, st_, ac);
+                bool did_decode_u16 = false;
+#if defined(STRATA_GPU_METAL)
+                if (idx_pool_fp16() && S.idx_pool_f16 != nullptr && pool != nullptr) {
+                    const int dec_stride_u16 = (max_blocks + 7) & ~7;
+                    if (q4_qsa_decode_u16_supported(dec_stride_u16, max_blocks, idx_heads_, idx_dim_,
+                                                    B.idx_block, top_blocks, mc) &&
+                        score_floats_ * 2ULL >= (size_t) mc * (size_t) dec_stride_u16) {
+                        auto* sc_u16 = reinterpret_cast<uint16_t*>(score_);
+                        if (q4_qsa_score_decode_u16(idx_q_ + (size_t) (i + off) * iq,
+                                                    static_cast<const uint16_t*>(pool), sc_u16,
+                                                    dec_stride_u16, max_blocks, idx_heads_, idx_dim_, B.idx_block,
+                                                    r.pos + off, mc, st_, ac) &&
+                            q4_qsa_topk_decode_u16(sc_u16, dec_stride_u16, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                                                   top_blocks, B.idx_block, r.pos + off, mc, st_, ac, false)) {
+                            did_decode_u16 = true;
+                        }
+                    }
+                }
+#endif
+                if (!did_decode_u16) {
+                    qsa_score_pool(idx_q_ + (size_t) (i + off) * iq, pool, score_, max_blocks, max_blocks,
+                                   B.idx_block, r.pos + off, mc, ac);
+                    q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                                top_blocks, B.idx_block, r.pos + off, mc, st_, ac);
+                }
                 if (nv4)
                     q4_qsa_attend_nvfp4(q_ + (size_t) (i + off) * hq, knv4, vnv4, qsa_sel_ids_, qsa_sel_cap_,
                                         qsa_sel_count_, att_ + (size_t) (i + off) * hq, score_, score_floats_,

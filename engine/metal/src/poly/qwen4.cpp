@@ -1,6 +1,7 @@
 // metal/src/poly/qwen4.cpp - Native Metal host launchers for Qwen4 (qwen4_kernels.hpp, qwen4.metal).
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
+#include "qsa_a10.hpp"
 #include "gdn_a10.hpp"
 #include "gr_mpp_i8.hpp"
 #include "hw_topo.hpp"
@@ -117,7 +118,6 @@ struct QsaMppStore {
     bool multi_stream_ = false;
     uint32_t active_leases_ = 0;
     std::vector<void*> retired;
-
     struct Lease {
         QsaMppStore* store = nullptr;
         void* ptr = nullptr;
@@ -147,7 +147,6 @@ struct QsaMppStore {
         ~Lease() { reset(); }
         explicit operator bool() const noexcept { return ptr != nullptr; }
     };
-
     ~QsaMppStore() {
         if (buf || !retired.empty()) {
             gpu::device_synchronize();
@@ -232,6 +231,295 @@ QsaMppStore& qsa_mpp_store() {
 QsaMppStore& qsa_mpp_k_store() {
     static QsaMppStore s(size_t(64u) << 20);
     return s;
+}
+
+// Persistent per-stream scratch for 2-stage U16 partitioned q4_qsa_topk_decode_u16 (score_stride > 16384 only).
+// Lazily allocated so <= 64K contexts allocate 0 extra bytes; retired pointers stay alive until
+// process exit (or explicit uncaptured release) so Metal Graph / ICB captured gpuAddress pointers stay valid.
+struct QsaTopkPartScratch {
+    struct Slot {
+        void* base = nullptr;
+        size_t cap = 0;
+        int in_flight = 0;
+    };
+    std::mutex mu;
+    std::unordered_map<void*, Slot> slots;
+    std::vector<void*> retired;
+    int total_in_flight = 0;
+    bool captured_in_graph = false;
+    std::atomic<size_t> total_alloc_bytes{0};
+
+    ~QsaTopkPartScratch() {
+        bool any = false;
+        for (const auto& kv : slots) {
+            if (kv.second.base) any = true;
+        }
+        if (any || !retired.empty()) {
+            gpu::device_synchronize();
+            for (const auto& kv : slots) {
+                if (kv.second.base) gpu::free_device(kv.second.base);
+            }
+            for (void* p : retired) gpu::free_device(p);
+        }
+    }
+
+    void* acquire(void* st, size_t need, bool capturing = false) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (capturing) captured_in_graph = true;
+        auto it = slots.find(st);
+        if (it != slots.end() && it->second.base && it->second.cap >= need) {
+            ++it->second.in_flight;
+            ++total_in_flight;
+            return it->second.base;
+        }
+        const size_t alloc_b = (need + 255u) & ~size_t(255u);
+        void* p = nullptr;
+        if (gpu::malloc_device_raw(&p, alloc_b) != gpu::kSuccess) return nullptr;
+        Slot& sl = slots[st];
+        if (sl.base) retired.push_back(sl.base);
+        sl.base = p;
+        sl.cap = alloc_b;
+        ++sl.in_flight;
+        ++total_in_flight;
+        total_alloc_bytes.fetch_add(alloc_b, std::memory_order_relaxed);
+        return sl.base;
+    }
+
+    void release_ref(void* st) {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = slots.find(st);
+        if (it != slots.end() && it->second.in_flight > 0) {
+            --it->second.in_flight;
+            --total_in_flight;
+        }
+    }
+
+    void release(void* stream) {
+        if (!stream) return;
+        void* old_base = nullptr;
+        size_t freed_cap = 0;
+        std::vector<void*> retired_to_free;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (captured_in_graph) return;
+            auto it = slots.find(stream);
+            if (it == slots.end() || it->second.in_flight > 0) return;
+            old_base = it->second.base;
+            freed_cap = it->second.cap;
+            slots.erase(it);
+            if (total_in_flight == 0 && !retired.empty()) {
+                retired_to_free.swap(retired);
+            }
+            if (slots.empty() && retired.empty()) {
+                total_alloc_bytes.store(0u, std::memory_order_relaxed);
+            } else if (freed_cap > 0) {
+                const size_t cur = total_alloc_bytes.load(std::memory_order_relaxed);
+                total_alloc_bytes.store(cur >= freed_cap ? (cur - freed_cap) : 0u, std::memory_order_relaxed);
+            }
+        }
+        if (!retired_to_free.empty()) {
+            (void) gpu::device_synchronize();
+            if (old_base) gpu::free_device(old_base);
+            for (void* p : retired_to_free) {
+                if (p) gpu::free_device(p);
+            }
+        } else if (old_base) {
+            (void) gpu::stream_synchronize(static_cast<gpu::Stream>(stream));
+            gpu::free_device(old_base);
+        }
+    }
+};
+
+QsaTopkPartScratch& qsa_topk_part_scratch() {
+    static QsaTopkPartScratch s;
+    return s;
+}
+
+// Persistent zero-initialized per-stream histogram scratch for STRATA_METAL_QSA_TOPK_DECODE_PAR=1.
+// Fixed 128 KiB per stream (16 rows x 2048 uint32 bins). Lazily allocated only on the first
+// uncaptured call with rows in 1..16 and score_stride > 16384; Stage 2 resets active bins via
+// atomic_exchange(..., 0u) so the buffer remains zeroed across calls and ICB graph replays.
+struct QsaTopkDpScratch {
+    static constexpr size_t kDpBins = 2048ULL;
+    static constexpr size_t kDpMaxRows = 16ULL;
+    static constexpr size_t kDpBytes = kDpMaxRows * kDpBins * sizeof(uint32_t);  // 131072 B (128 KiB)
+
+    struct Slot {
+        void* base = nullptr;
+        bool needs_zero = false;
+    };
+    std::mutex mu;
+    std::unordered_map<void*, Slot> slots;
+    std::atomic<size_t> total_alloc_bytes{0};
+    bool captured_in_graph = false;
+
+    ~QsaTopkDpScratch() {
+        bool any = false;
+        for (const auto& kv : slots) {
+            if (kv.second.base) any = true;
+        }
+        if (any) {
+            gpu::device_synchronize();
+            for (const auto& kv : slots) {
+                if (kv.second.base) gpu::free_device(kv.second.base);
+            }
+        }
+    }
+
+    void* acquire(void* st, bool capturing) {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = slots.find(st);
+        if (it != slots.end() && it->second.base) {
+            if (it->second.needs_zero) {
+                if (capturing) return nullptr;
+                if (gpu::memset_async(it->second.base, 0, kDpBytes, static_cast<gpu::Stream>(st)) != gpu::kSuccess) {
+                    return nullptr;
+                }
+                it->second.needs_zero = false;
+            }
+            if (capturing) captured_in_graph = true;
+            return it->second.base;
+        }
+        if (capturing) return nullptr;
+        void* p = nullptr;
+        if (gpu::malloc_device_raw(&p, kDpBytes) != gpu::kSuccess) return nullptr;
+        if (gpu::memset_async(p, 0, kDpBytes, static_cast<gpu::Stream>(st)) != gpu::kSuccess) {
+            (void) gpu::free_device(p);
+            return nullptr;
+        }
+        slots[st] = Slot{p, false};
+        total_alloc_bytes.fetch_add(kDpBytes, std::memory_order_relaxed);
+        return p;
+    }
+
+    void mark_dirty(void* st) {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = slots.find(st);
+        if (it != slots.end() && it->second.base) {
+            it->second.needs_zero = true;
+        }
+    }
+
+    void reset_after_partial_launch(void* st, bool capturing) {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = slots.find(st);
+        if (it == slots.end() || !it->second.base) return;
+        it->second.needs_zero = true;
+        if (!capturing &&
+            gpu::memset_async(it->second.base, 0, kDpBytes, static_cast<gpu::Stream>(st)) == gpu::kSuccess) {
+            it->second.needs_zero = false;
+        }
+    }
+
+    void release(void* stream) {
+        if (!stream) return;
+        void* old_base = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (captured_in_graph) return;
+            auto it = slots.find(stream);
+            if (it == slots.end()) return;
+            old_base = it->second.base;
+            slots.erase(it);
+            if (old_base) {
+                const size_t cur = total_alloc_bytes.load(std::memory_order_relaxed);
+                total_alloc_bytes.store(cur >= kDpBytes ? (cur - kDpBytes) : 0u, std::memory_order_relaxed);
+            }
+        }
+        if (old_base) {
+            (void) gpu::stream_synchronize(static_cast<gpu::Stream>(stream));
+            gpu::free_device(old_base);
+        }
+    }
+};
+
+QsaTopkDpScratch& qsa_topk_dp_scratch() {
+    static QsaTopkDpScratch s;
+    return s;
+}
+
+uint32_t qwen4_pipe_max_threads(const char* name) noexcept {
+    try {
+        std::string err;
+        auto* p = gpu::metal::pipeline("poly_qwen4", qwen4_source().c_str(), name, err);
+        return p ? gpu::metal::max_threads(p) : 0u;
+    } catch (...) {
+        return 0u;
+    }
+}
+
+struct QsaTopkDpCaps {
+    bool ready = false;
+    bool f1024_8 = false;
+    bool f1024_16 = false;
+    bool f512_16 = false;
+    bool f512_32 = false;
+    bool hist_ok = false;
+    bool sel_ok = false;
+};
+
+const QsaTopkDpCaps& qsa_topk_dp_caps() noexcept {
+    static const QsaTopkDpCaps caps = [] {
+        QsaTopkDpCaps c{};
+        c.f1024_8 = qwen4_pipe_max_threads("q4_qsa_topk_dp_fast_8") >= 1024u;
+        c.f1024_16 = qwen4_pipe_max_threads("q4_qsa_topk_dp_fast_16") >= 1024u;
+        if (!(c.f1024_8 && c.f1024_16)) {
+            c.f512_16 = qwen4_pipe_max_threads("q4_qsa_topk_dp_fast_512_16") >= 512u;
+            c.f512_32 = qwen4_pipe_max_threads("q4_qsa_topk_dp_fast_32") >= 512u;
+        }
+        c.hist_ok = qwen4_pipe_max_threads("q4_qsa_topk_dp_hist_kernel") >= 256u;
+        c.sel_ok = qwen4_pipe_max_threads("q4_qsa_topk_dp_select_kernel") >= 512u;
+        c.ready = ((c.f1024_8 && c.f1024_16) || (c.f512_16 && c.f512_32)) && c.hist_ok && c.sel_ok;
+        return c;
+    }();
+    return caps;
+}
+
+bool qsa_dec_u16_score_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            const std::string& src = qsa_mpp_source();
+            if (src.empty()) return false;
+            std::string err;
+            auto* p = gpu::metal::pipeline("poly_qsa_mpp", src.c_str(),
+                                           "q4_qsa_score_mpp_dec_devk_sqall_u16_16x64", err);
+            return p != nullptr && gpu::metal::max_threads(p) >= 128u;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
+struct QsaDecU16TopkPartCaps {
+    bool ready = false;
+    bool m1024_8 = false;
+    bool m1024_16 = false;
+    bool m512_16 = false;
+    bool m512_32 = false;
+};
+
+const QsaDecU16TopkPartCaps& qsa_dec_u16_topk_part_caps() noexcept {
+    static const QsaDecU16TopkPartCaps caps = [] {
+        QsaDecU16TopkPartCaps c{};
+        if (qwen4_pipe_max_threads("q4_qsa_topk_u16_part_4096_v2") < 256u) return c;
+        c.m1024_8 = qwen4_pipe_max_threads("q4_qsa_topk_u16_merge_v2_8") >= 1024u;
+        c.m1024_16 = qwen4_pipe_max_threads("q4_qsa_topk_u16_merge_v2_16") >= 1024u;
+        if (!(c.m1024_8 && c.m1024_16)) {
+            c.m512_16 = qwen4_pipe_max_threads("q4_qsa_topk_u16_merge_v2_512_16") >= 512u;
+            c.m512_32 = qwen4_pipe_max_threads("q4_qsa_topk_u16_merge_v2_32") >= 512u;
+        }
+        c.ready = (c.m1024_8 && c.m1024_16) || (c.m512_16 && c.m512_32);
+        return c;
+    }();
+    return caps;
+}
+
+bool qsa_decode_u16_ready() noexcept {
+    static const bool ok = [] {
+        return qsa_dec_u16_score_ready() && qsa_dec_u16_topk_part_caps().ready;
+    }();
+    return ok;
 }
 
 bool qsa_mpp_enabled() {
@@ -396,6 +684,8 @@ bool qsa_topk_v3_u16_ready() {
 
 void prewarm_qsa_mpp_impl() {
     if (gpu::metal::optimize() && qsa_mpp_enabled()) (void) qsa_mpp_ready();
+    q4_qsa_a10_warm_pipelines();
+    if (q4_metal_qsa_decode_u16_enabled()) (void) qsa_decode_u16_ready();
     if (gpu::metal::optimize() && metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp &&
         qsa_prefill_v3_enabled()) {
         (void) qsa_mpp_v3_ready();
@@ -1374,10 +1664,129 @@ void q4_qsa_score_seqs_metal_f16(const float* idx_q, const uint16_t* const* pool
                                  idx_heads, idx_dim, idx_block, at, rows, stream);
 }
 
+bool q4_qsa_topk_decode_par_try(const float* score, int score_stride, int32_t* sel_ids, int sel_cap,
+                                int32_t* sel_count, int top_blocks, int idx_block, int64_t pos, int rows,
+                                void* stream, const long long* at, bool per_row_at) {
+    if (!q4_metal_qsa_topk_decode_par_enabled() || !gpu::metal::optimize()) return false;
+    if (rows < 1 || rows > 16 || score_stride <= 4096 || top_blocks < 1 || top_blocks > 1024 || idx_block <= 0) {
+        return false;
+    }
+    if (per_row_at && !at) return false;
+    const auto& caps = qsa_topk_dp_caps();
+    if (!caps.ready) return false;
+
+    const size_t score_b = 4ULL * size_t(rows) * size_t(score_stride);
+    const size_t sel_b = 4ULL * size_t(rows) * size_t(sel_cap);
+    const size_t cnt_b = 4ULL * size_t(rows);
+    const size_t at_b = at ? (per_row_at ? (16ULL * size_t(rows)) : 8ULL) : 0ULL;
+    const int aligned4 = (((uintptr_t(score) & 15u) == 0u) && ((score_stride & 3) == 0)) ? 1 : 0;
+
+    if (score_stride <= 16384) {
+        const char* kname = nullptr;
+        uint32_t threads = 0u;
+        if (score_stride <= 8192) {
+            if (caps.f1024_8) { kname = "q4_qsa_topk_dp_fast_8"; threads = 1024u; }
+            else if (caps.f512_16) { kname = "q4_qsa_topk_dp_fast_512_16"; threads = 512u; }
+        } else {
+            if (caps.f1024_16) { kname = "q4_qsa_topk_dp_fast_16"; threads = 1024u; }
+            else if (caps.f512_32) { kname = "q4_qsa_topk_dp_fast_32"; threads = 512u; }
+        }
+        if (!kname) return false;
+
+        Q4Args a;
+        a.p[0] = score;
+        a.p[1] = sel_ids;
+        a.p[2] = sel_count;
+        a.p[3] = at;
+        a.pos = pos;
+        a.n[0] = score_stride;
+        a.n[1] = sel_cap;
+        a.n[2] = top_blocks;
+        a.n[3] = idx_block;
+        a.n[5] = aligned4;
+        a.n[7] = per_row_at ? 1 : 0;
+
+        const void* refs[4]{score, sel_ids, sel_count, at};
+        const gpu::metal::Access modes[4] = {
+            gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::R
+        };
+        const size_t sizes[4] = {score_b, sel_b, cnt_b, at_b};
+        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, score_b + sel_b, 0ULL});
+        }
+        run(kname, a, stream, {uint32_t(rows), 1u, 1u}, threads,
+            {refs, at ? 4u : 3u, true, nullptr, modes, sizes});
+        return true;
+    }
+
+    const bool capturing = gpu::stream_capturing(static_cast<gpu::Stream>(stream));
+    void* g_hist = qsa_topk_dp_scratch().acquire(stream, capturing);
+    if (!g_hist) return false;
+
+    int n_parts = (64 + rows - 1) / rows;
+    if (score_stride >= 32768) n_parts = std::max(n_parts, 16);
+    n_parts = std::min({n_parts, 64, std::max(1, (score_stride + 255) / 256)});
+    const size_t hist_b = size_t(rows) * QsaTopkDpScratch::kDpBins * sizeof(uint32_t);
+
+    Q4Args a;
+    a.p[0] = score;
+    a.p[1] = sel_ids;
+    a.p[2] = sel_count;
+    a.p[3] = at;
+    a.p[4] = g_hist;
+    a.pos = pos;
+    a.n[0] = score_stride;
+    a.n[1] = sel_cap;
+    a.n[2] = top_blocks;
+    a.n[3] = idx_block;
+    a.n[4] = n_parts;
+    a.n[5] = aligned4;
+    a.n[7] = per_row_at ? 1 : 0;
+
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, score_b + hist_b, 0ULL});
+    }
+    const void* r1[3]{score, g_hist, at};
+    const gpu::metal::Access m1[3] = {
+        gpu::metal::Access::R, gpu::metal::Access::RW, gpu::metal::Access::R
+    };
+    const size_t s1[3] = {score_b, hist_b, at_b};
+    run("q4_qsa_topk_dp_hist_kernel", a, stream,
+        {uint32_t(n_parts), uint32_t(rows), 1u}, 256u,
+        {r1, at ? 3u : 2u, true, nullptr, m1, s1});
+
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, score_b + hist_b + sel_b + cnt_b, 0ULL});
+    }
+    const void* r2[5]{score, sel_ids, sel_count, g_hist, at};
+    const gpu::metal::Access m2[5] = {
+        gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W,
+        gpu::metal::Access::RW, gpu::metal::Access::R
+    };
+    const size_t s2[5] = {score_b, sel_b, cnt_b, hist_b, at_b};
+    try {
+        run("q4_qsa_topk_dp_select_kernel", a, stream,
+            {uint32_t(rows), 1u, 1u}, 512u,
+            {r2, at ? 5u : 4u, true, nullptr, m2, s2});
+    } catch (...) {
+        if (!capturing) {
+            qsa_topk_dp_scratch().reset_after_partial_launch(stream, false);
+        } else {
+            qsa_topk_dp_scratch().mark_dirty(stream);
+        }
+        throw;
+    }
+    return true;
+}
+
 void q4_qsa_topk_seqs_metal(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                             int top_blocks, int idx_block, const long long* at, int rows, void* stream) {
     if (rows <= 0) return;
     if (!score || !sel_ids || !sel_count || !at) throw std::invalid_argument("q4_qsa_topk_seqs_metal: null arg");
+    if (q4_qsa_topk_decode_par_try(score, score_stride, sel_ids, sel_cap, sel_count,
+                                   top_blocks, idx_block, 0, rows, stream, at, /*per_row_at=*/true)) {
+        return;
+    }
     Q4Args a;
     a.p[0] = score;
     a.p[1] = sel_ids;
@@ -1428,6 +1837,10 @@ void q4_qsa_score_f16(const float* idx_q, const uint16_t* idx_pool_f16, float* s
 void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                  int top_blocks, int idx_block, int64_t pos, int rows, void* stream, const long long* at) {
     if (rows <= 0) return;
+    if (q4_qsa_topk_decode_par_try(score, score_stride, sel_ids, sel_cap, sel_count,
+                                   top_blocks, idx_block, pos, rows, stream, at, /*per_row_at=*/false)) {
+        return;
+    }
     if (q4_metal_qsa_topk_small_enabled() && gpu::metal::optimize() &&
         score_stride > 0 && score_stride <= 4096 && top_blocks > 0 && idx_block > 0) {
         Q4Args a;
@@ -1490,6 +1903,12 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
     const int G = n_head / n_kv;
     if (dim <= 0 || dim > 256 || (dim % 32) != 0 || G < 1 || G > 16 || n_head % n_kv != 0)
         throw std::invalid_argument("q4_qsa_attend: unsupported head geometry");
+    if (metal_qsa_a10_fast_enabled() &&
+        q4_qsa_a10_attend(q, keys, vals, kq8, vq8, sel_ids, sel_cap, sel_count,
+                          nullptr, nullptr, out, nullptr, part_buf, part_floats,
+                          dim, n_head, n_kv, rows, scale, ring, stream)) {
+        return;
+    }
     const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
     const int n_chunks = (sel_cap + kQsaChunk - 1) / kQsaChunk;
     const size_t acc_floats = size_t(rows) * size_t(n_head) * size_t(n_chunks) * size_t(dim);
@@ -1641,6 +2060,13 @@ bool q4_qsa_attend_gated_try(const float* q, const uint16_t* keys, const uint16_
     const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
     if (is_q8 && (!kq8.scales || !vq8.scales)) return false;
     if (!is_q8 && (!keys || !vals)) return false;
+
+    if (metal_qsa_a10_fast_enabled() &&
+        q4_qsa_a10_attend(q, keys, vals, kq8, vq8, sel_ids, sel_cap, sel_count,
+                          qg, nullptr, out, q8, part_buf, part_floats,
+                          dim, n_head, n_kv, rows, scale, ring, stream)) {
+        return true;
+    }
 
     const size_t q_b = 4ULL * size_t(rows) * size_t(n_head) * size_t(dim);
     const size_t qg_b = 2ULL * q_b;
@@ -3026,6 +3452,8 @@ namespace {
 std::atomic<int> g_gr_v2_override{-1};
 std::atomic<int> g_qsa_topk_small_override{-1};
 std::atomic<int> g_qsa_merge_gate_q8_override{-1};
+std::atomic<int> g_qsa_topk_decode_par_override{-1};
+std::atomic<int> g_qsa_decode_u16_override{-1};
 }  // namespace
 
 void set_gr_v2_for_test(int mode) noexcept { g_gr_v2_override.store(mode, std::memory_order_release); }
@@ -3034,6 +3462,12 @@ void set_qsa_topk_small_for_test(int mode) noexcept {
 }
 void set_qsa_merge_gate_q8_for_test(int mode) noexcept {
     g_qsa_merge_gate_q8_override.store(mode, std::memory_order_release);
+}
+void set_qsa_topk_decode_par_for_test(int mode) noexcept {
+    g_qsa_topk_decode_par_override.store(mode, std::memory_order_release);
+}
+void set_qsa_decode_u16_for_test(int mode) noexcept {
+    g_qsa_decode_u16_override.store(mode, std::memory_order_release);
 }
 
 bool q4_metal_gr_v2_enabled() noexcept {
@@ -3058,6 +3492,28 @@ bool q4_metal_qsa_merge_gate_q8_enabled() noexcept {
     static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_MERGE_GATE_Q8");
     if (env >= 0) return env != 0;
     return metal_detail::metal_autotune_enabled() && metal_detail::metal_m5_decode_enabled();
+}
+
+bool q4_metal_qsa_topk_decode_par_enabled() noexcept {
+    if (!gpu::metal::optimize()) return false;
+    const int ov = g_qsa_topk_decode_par_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_TOPK_DECODE_PAR");
+    return env == 1;
+}
+
+bool q4_metal_qsa_decode_u16_enabled() noexcept {
+    if (!gpu::metal::optimize() || !metal_detail::hw_topo().is_apple10 || !qsa_mpp_enabled()) return false;
+    const int ov = g_qsa_decode_u16_override.load(std::memory_order_acquire);
+    bool on = false;
+    if (__builtin_expect(ov >= 0, 0)) {
+        on = (ov != 0);
+    } else {
+        static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_DECODE_U16");
+        on = (env == 1);
+    }
+    if (!on) return false;
+    return qsa_mpp_ready() && qsa_decode_u16_ready();
 }
 
 Q4GrFusedScratch q4_gr_fused_scratch_size(int n_embd, int hc, int hc_lr, int max_rows) noexcept {
@@ -4807,6 +5263,7 @@ void set_qsa_topk_part_release_for_test(int mode) noexcept {
 void metal_qsa_topk_part_release_scratch(void* stream) {
     qsa_mpp_store().release_uncaptured(stream);
     qsa_mpp_k_store().release_uncaptured(stream);
+    qsa_topk_part_scratch().release(stream);
 }
 
 bool q4_metal_qsa_score_v3_enabled() noexcept {
@@ -5167,7 +5624,329 @@ void prewarm_qsa_mpp() {
 void prewarm_gr_mpp() {
     prewarm_gr_mpp_impl();
 }
+
+size_t q4_qsa_topk_dp_scratch_bytes() noexcept {
+    return qsa_topk_dp_scratch().total_alloc_bytes.load(std::memory_order_relaxed);
+}
+
+void release_qsa_topk_dp_scratch(void* stream) {
+    qsa_topk_dp_scratch().release(stream);
+}
+
+size_t q4_qsa_topk_part_scratch_bytes() noexcept {
+    return qsa_topk_part_scratch().total_alloc_bytes.load(std::memory_order_relaxed);
+}
+
+void release_qsa_topk_part_scratch(void* stream) {
+    qsa_topk_part_scratch().release(stream);
+}
+
+bool q4_qsa_decode_u16_score_raw(const float* idx_q, const uint16_t* idx_pool_f16, uint16_t* score_u16,
+                                 int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                                 int64_t pos, int rows, void* stream, const long long* at,
+                                 bool uniform_committed) {
+    if (rows <= 0 || max_blocks <= 0) return true;
+    if (!idx_q || !idx_pool_f16 || !score_u16 || rows > 16 || idx_dim != 128 || idx_heads < 1 || idx_heads > 4 ||
+        idx_block <= 0 || score_stride < max_blocks) {
+        return false;
+    }
+    if (((uintptr_t(idx_q) | uintptr_t(idx_pool_f16)) & 15u) != 0u) return false;
+    if ((uintptr_t(score_u16) & 1u) != 0u) return false;
+    if (!qsa_dec_u16_score_ready()) return false;
+
+    const size_t q_b = 4ULL * size_t(rows) * size_t(idx_heads) * 128ULL;
+    const size_t sc_b = 2ULL * size_t(rows) * size_t(score_stride);
+
+    Q4Args as;
+    as.p[0] = idx_q;
+    as.p[1] = idx_pool_f16;
+    as.p[2] = score_u16;
+    as.p[3] = at;
+    as.pos = pos;
+    as.n[0] = score_stride;
+    as.n[1] = max_blocks;
+    as.n[2] = idx_heads;
+    as.n[3] = idx_dim;
+    as.n[4] = idx_block;
+    as.n[5] = rows;
+    as.n[6] = 0;
+    as.n[7] = uniform_committed ? 1 : 0;
+
+    const void* rs[4]{idx_q, idx_pool_f16, score_u16, at};
+    const gpu::metal::Access ms[4] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::R
+    };
+    const size_t ss[4] = {q_b, 0ULL, sc_b, at ? 8ULL : 0ULL};
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        const uint64_t kb = 2ULL * uint64_t(max_blocks) * 128ULL;
+        const uint64_t fl = 2ULL * uint64_t(rows) * uint64_t(max_blocks) * uint64_t(idx_heads) * 128ULL;
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, q_b + kb + sc_b, fl});
+    }
+    run_qsa_mpp("q4_qsa_score_mpp_dec_devk_sqall_u16_16x64", as, stream,
+                {grid_div(size_t(score_stride), 64u), grid_div(size_t(rows), 16u), 1u},
+                128u, {rs, at ? 4u : 3u, true, nullptr, ms, ss});
+    return true;
+}
+
+bool q4_qsa_decode_u16_topk_raw(const uint16_t* score_u16, int score_stride, int32_t* sel_ids, int sel_cap,
+                                int32_t* sel_count, int top_blocks, int idx_block, int64_t pos, int rows,
+                                void* stream, const long long* at, bool per_row_at) {
+    if (rows <= 0) return true;
+    if (!score_u16 || !sel_ids || !sel_count || rows < 1 || rows > 32 || sel_cap < 0 ||
+        score_stride <= 16384 || top_blocks < 1 || top_blocks > 1024 || idx_block <= 0) {
+        return false;
+    }
+    if (per_row_at && !at) return false;
+
+    const auto& caps = qsa_dec_u16_topk_part_caps();
+    if (!caps.ready) return false;
+    const int n_parts = (score_stride + 4095) / 4096;
+    if (n_parts < 1 || n_parts > 64) return false;
+    const size_t max_cand = size_t(n_parts) * size_t(top_blocks);
+    if (max_cand > 16384ULL) return false;
+
+    const char* merge_name = nullptr;
+    uint32_t merge_threads = 0u;
+    if (max_cand <= 8192ULL && caps.m1024_8) {
+        merge_name = "q4_qsa_topk_u16_merge_v2_8";
+        merge_threads = 1024u;
+    } else if (caps.m1024_16) {
+        merge_name = "q4_qsa_topk_u16_merge_v2_16";
+        merge_threads = 1024u;
+    } else if (max_cand <= 8192ULL && caps.m512_16) {
+        merge_name = "q4_qsa_topk_u16_merge_v2_512_16";
+        merge_threads = 512u;
+    } else if (caps.m512_32) {
+        merge_name = "q4_qsa_topk_u16_merge_v2_32";
+        merge_threads = 512u;
+    } else {
+        return false;
+    }
+
+    const size_t score_b = 2ULL * size_t(rows) * size_t(score_stride);
+    const size_t sel_b = 4ULL * size_t(rows) * size_t(sel_cap);
+    const size_t cnt_out_b = 4ULL * size_t(rows);
+    const size_t at_b = at ? (per_row_at ? (16ULL * size_t(rows)) : 8ULL) : 0ULL;
+
+    const size_t cand_elems = size_t(rows) * max_cand;
+    const size_t keys_b = cand_elems * sizeof(uint16_t);
+    const size_t ids_off = (keys_b + 255u) & ~size_t(255u);
+    const size_t ids_b = cand_elems * sizeof(int32_t);
+    const size_t cnt_off = (ids_off + ids_b + 255u) & ~size_t(255u);
+    const size_t cnt_b = size_t(rows) * size_t(n_parts) * sizeof(int32_t);
+    const bool capturing = gpu::stream_capturing(static_cast<gpu::Stream>(stream));
+    void* base = qsa_topk_part_scratch().acquire(stream, cnt_off + cnt_b, capturing);
+    if (!base) return false;
+    struct PartScratchGuard {
+        void* st;
+        ~PartScratchGuard() { qsa_topk_part_scratch().release_ref(st); }
+    } scratch_guard{stream};
+
+    auto* raw = static_cast<uint8_t*>(base);
+    uint16_t* part_keys = reinterpret_cast<uint16_t*>(raw);
+    int32_t* part_ids = reinterpret_cast<int32_t*>(raw + ids_off);
+    int32_t* part_cnt = reinterpret_cast<int32_t*>(raw + cnt_off);
+
+    Q4Args a;
+    a.p[0] = score_u16;
+    a.p[1] = sel_ids;
+    a.p[2] = sel_count;
+    a.p[3] = at;
+    a.p[4] = part_keys;
+    a.p[5] = part_ids;
+    a.p[6] = part_cnt;
+    a.pos = pos;
+    a.n[0] = score_stride;
+    a.n[1] = sel_cap;
+    a.n[2] = top_blocks;
+    a.n[3] = idx_block;
+    a.n[4] = n_parts;
+    a.n[7] = per_row_at ? 1 : 0;
+
+    const void* r1[5]{score_u16, part_keys, part_ids, part_cnt, at};
+    const gpu::metal::Access m1[5] = {
+        gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W,
+        gpu::metal::Access::W, gpu::metal::Access::R
+    };
+    const size_t s1[5] = {score_b, keys_b, ids_b, cnt_b, at_b};
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, score_b + keys_b + ids_b + cnt_b, 0ULL});
+    }
+    run("q4_qsa_topk_u16_part_4096_v2", a, stream, {uint32_t(n_parts), uint32_t(rows), 1u}, 256u,
+        {r1, at ? 5u : 4u, true, nullptr, m1, s1});
+
+    const void* r2[6]{part_keys, part_ids, part_cnt, sel_ids, sel_count, at};
+    const gpu::metal::Access m2[6] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::R
+    };
+    const size_t s2[6] = {keys_b, ids_b, cnt_b, sel_b, cnt_out_b, at_b};
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, keys_b + ids_b + cnt_b + sel_b + cnt_out_b, 0ULL});
+    }
+    run(merge_name, a, stream, {uint32_t(rows), 1u, 1u}, merge_threads,
+        {r2, at ? 6u : 5u, true, nullptr, m2, s2});
+    return true;
+}
+
+void q4_qsa_merge_raw(const float* part_acc, const float* part_m, const float* part_l,
+                      float* out, int n_chunks, int dim, int n_head, int rows, void* stream) {
+    if (rows <= 0 || n_chunks <= 0 || dim <= 0 || dim > 256 || n_head <= 0) return;
+    Q4Args a;
+    a.p[9] = part_acc;
+    a.p[10] = part_m;
+    a.p[11] = part_l;
+    a.p[12] = out;
+    a.n[1] = n_chunks;
+    a.n[2] = dim;
+    a.n[3] = n_head;
+    const size_t acc_b = 4ULL * size_t(rows) * size_t(n_head) * size_t(n_chunks) * size_t(dim);
+    const size_t ml_b = 4ULL * size_t(rows) * size_t(n_head) * size_t(n_chunks);
+    const size_t out_b = 4ULL * size_t(rows) * size_t(n_head) * size_t(dim);
+    const void* r[4]{part_acc, part_m, part_l, out};
+    const gpu::metal::Access m[4] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W
+    };
+    const size_t s[4] = {acc_b, ml_b, ml_b, out_b};
+    run("q4_qsa_merge_kernel", a, stream, {uint32_t(n_head), uint32_t(rows), 1u}, 256u,
+        {r, 4u, true, nullptr, m, s});
+}
+
+void q4_qsa_merge_gate_half_raw(const float* part_acc, const float* part_m, const float* part_l,
+                                const float* qg, void* out_xh, int n_chunks, int dim, int n_head,
+                                int rows, void* stream) {
+    if (rows <= 0 || n_chunks <= 0 || dim <= 0 || dim > 256 || n_head <= 0) return;
+    Q4Args a;
+    a.p[9] = part_acc;
+    a.p[10] = part_m;
+    a.p[11] = part_l;
+    a.p[13] = qg;
+    a.p[14] = out_xh;
+    a.n[1] = n_chunks;
+    a.n[2] = dim;
+    a.n[3] = n_head;
+    const size_t acc_b = 4ULL * size_t(rows) * size_t(n_head) * size_t(n_chunks) * size_t(dim);
+    const size_t ml_b = 4ULL * size_t(rows) * size_t(n_head) * size_t(n_chunks);
+    const size_t qg_b = 8ULL * size_t(rows) * size_t(n_head) * size_t(dim);
+    const size_t xh_b = 2ULL * size_t(rows) * size_t(n_head) * size_t(dim);
+    const void* r[5]{part_acc, part_m, part_l, qg, out_xh};
+    const gpu::metal::Access m[5] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::R, gpu::metal::Access::W
+    };
+    const size_t s[5] = {acc_b, ml_b, ml_b, qg_b, xh_b};
+    run("q4_qsa_merge_gate_half_kernel", a, stream, {uint32_t(n_head), uint32_t(rows), 1u}, 256u,
+        {r, 5u, true, nullptr, m, s});
+}
+
+bool q4_qsa_attend_gated_half_raw(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                                  const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                  const float* qg, void* out_xh, float* part_buf, size_t part_floats,
+                                  int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream) {
+    if (rows < 1 || rows > 16 || sel_cap <= 0 || n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0) return false;
+    const int G = n_head / n_kv;
+    if (dim <= 0 || dim > 256 || (dim % 32) != 0 || G < 1 || G > 16) return false;
+    if (!q || !sel_ids || !sel_count || !qg || !out_xh || !part_buf) return false;
+    const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
+    if (is_q8 && (!kq8.scales || !vq8.scales)) return false;
+    if (!is_q8 && (!keys || !vals)) return false;
+
+    const int n_chunks = (sel_cap + kQsaChunk - 1) / kQsaChunk;
+    const size_t acc_floats = size_t(rows) * size_t(n_head) * size_t(n_chunks) * size_t(dim);
+    const size_t ml_floats = size_t(rows) * size_t(n_head) * size_t(n_chunks);
+    if (part_floats < acc_floats + 2ULL * ml_floats) return false;
+
+    float* part_acc = part_buf;
+    float* part_m = part_buf + acc_floats;
+    float* part_l = part_m + ml_floats;
+
+    Q4Args a;
+    a.p[0] = q;
+    a.p[1] = is_q8 ? nullptr : keys;
+    a.p[2] = is_q8 ? nullptr : vals;
+    a.p[3] = is_q8 ? kq8.codes : nullptr;
+    a.p[4] = is_q8 ? kq8.scales : nullptr;
+    a.p[5] = is_q8 ? vq8.codes : nullptr;
+    a.p[6] = is_q8 ? vq8.scales : nullptr;
+    a.p[7] = sel_ids;
+    a.p[8] = sel_count;
+    a.p[9] = part_acc;
+    a.p[10] = part_m;
+    a.p[11] = part_l;
+    a.kv_rs = is_q8 ? (kq8.rs ? kq8.rs : size_t(n_kv) * size_t(dim)) : 0ULL;
+    a.v_rs = is_q8 ? (vq8.rs ? vq8.rs : size_t(n_kv) * size_t(dim)) : 0ULL;
+    a.n[0] = sel_cap;
+    a.n[1] = n_chunks;
+    a.n[2] = dim;
+    a.n[3] = n_head;
+    a.n[4] = n_kv;
+    a.n[5] = ring;
+    a.n[6] = rows;
+    a.f[0] = scale;
+
+    const size_t q_b = 4ULL * size_t(rows) * size_t(n_head) * size_t(dim);
+    const size_t ids_b = 4ULL * size_t(rows) * size_t(sel_cap);
+    const size_t cnt_b = 4ULL * size_t(rows);
+    const gpu::metal::Access m1[12] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::W
+    };
+    const size_t s1[12] = {q_b, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, ids_b, cnt_b,
+                           4ULL * acc_floats, 4ULL * ml_floats, 4ULL * ml_floats};
+    const char* ksplit = is_q8 ? (G <= 8 ? "q4_qsa_attend_split_q8_8" : "q4_qsa_attend_split_q8_16")
+                               : (G <= 8 ? "q4_qsa_attend_split_f16_8" : "q4_qsa_attend_split_f16_16");
+    run(ksplit, a, stream, {uint32_t(n_chunks), uint32_t(n_kv), uint32_t(rows)}, 256u,
+        {a.p, 12u, true, nullptr, m1, s1});
+
+    q4_qsa_merge_gate_half_raw(part_acc, part_m, part_l, qg, out_xh, n_chunks, dim, n_head, rows, stream);
+    return true;
+}
+
 }  // namespace metal_detail
+
+bool q4_qsa_decode_u16_supported(int score_stride, int max_blocks, int idx_heads, int idx_dim,
+                                 int idx_block, int top_blocks, int rows) noexcept {
+    if (!q4_metal_qsa_decode_u16_enabled()) return false;
+    if (rows < 1 || rows > 16 || max_blocks <= 16384 || score_stride < max_blocks || (score_stride & 7) != 0) {
+        return false;
+    }
+    if (idx_heads != 4 || idx_dim != 128 || idx_block != 4 || top_blocks < 1 || top_blocks > 1024) {
+        return false;
+    }
+    const int n_parts = (score_stride + 4095) / 4096;
+    if (n_parts < 1 || n_parts > 64) return false;
+    const size_t max_cand = size_t(n_parts) * size_t(top_blocks);
+    if (max_cand > 16384ULL) return false;
+    if (!qsa_decode_u16_ready()) return false;
+    const auto& caps = qsa_dec_u16_topk_part_caps();
+    return (max_cand <= 8192ULL && (caps.m1024_8 || caps.m512_16)) || caps.m1024_16 || caps.m512_32;
+}
+
+bool q4_qsa_score_decode_u16(const float* idx_q, const uint16_t* idx_pool_f16, uint16_t* score_u16,
+                             int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                             int64_t pos, int rows, void* stream, const long long* at) {
+    if (!q4_metal_qsa_decode_u16_enabled()) return false;
+    if (rows < 1 || rows > 16 || max_blocks <= 16384 || score_stride < max_blocks || (score_stride & 7) != 0) {
+        return false;
+    }
+    if (idx_heads != 4 || idx_dim != 128 || idx_block != 4) return false;
+    return metal_detail::q4_qsa_decode_u16_score_raw(
+        idx_q, idx_pool_f16, score_u16, score_stride, max_blocks, idx_heads, idx_dim, idx_block,
+        pos, rows, stream, at, /*uniform_committed=*/false);
+}
+
+bool q4_qsa_topk_decode_u16(const uint16_t* score_u16, int score_stride, int32_t* sel_ids, int sel_cap,
+                            int32_t* sel_count, int top_blocks, int idx_block, int64_t pos, int rows,
+                            void* stream, const long long* at, bool per_row_at) {
+    if (!q4_metal_qsa_decode_u16_enabled()) return false;
+    if (rows < 1 || rows > 16 || score_stride <= 16384 || (score_stride & 7) != 0) return false;
+    if (top_blocks < 1 || top_blocks > 1024 || idx_block != 4) return false;
+    return metal_detail::q4_qsa_decode_u16_topk_raw(
+        score_u16, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block,
+        pos, rows, stream, at, per_row_at);
+}
 
 bool q4_qsa_score_v3_u16(const float* idx_q, const void* idx_pool, bool pool_f16, uint16_t* score_u16,
                          int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,

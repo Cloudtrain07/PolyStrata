@@ -776,6 +776,233 @@ kernel void q4_qsa_score_mpp_64x64_f16k(constant Q4Args& a [[buffer(0)]],
     }
 }
 
+// ---- 1b. 1-Dispatch FP16-Index -> U16 QSA Decode Score (STRATA_METAL_QSA_DECODE_U16=1, opt-in) ----
+// Reuses encode_qsa_score_u16() defined above.
+
+template <int TM, int TN, int NTH>
+inline void qsa_score_zero_tile_u16(device ushort* score_u16, int score_stride,
+                                    int rows, int t0, int b0, ushort tid) {
+    const int r_lim = min(TM, rows - t0);
+    if (r_lim <= 0 || b0 >= score_stride) return;
+    const bool vec4_ok = ((b0 & 3) == 0) && ((score_stride & 3) == 0) && ((ulong(score_u16) & 7ul) == 0ul);
+    const bool vec2_ok = ((b0 & 1) == 0) && ((score_stride & 1) == 0) && ((ulong(score_u16) & 3ul) == 0ul);
+    if (vec4_ok && b0 + TN <= score_stride) {
+        constexpr int COLS4 = TN / 4;
+        const int total_v4 = r_lim * COLS4;
+        const ushort4 z4 = ushort4(0u);
+        for (int v = int(tid); v < total_v4; v += NTH) {
+            const int r = v / COLS4;
+            const int c4 = v % COLS4;
+            *reinterpret_cast<device ushort4*>(
+                score_u16 + ulong(t0 + r) * ulong(score_stride) + ulong(b0 + (c4 << 2))) = z4;
+        }
+    } else if (vec2_ok && b0 + TN <= score_stride) {
+        constexpr int COLS2 = TN / 2;
+        const int total_v2 = r_lim * COLS2;
+        const ushort2 z2 = ushort2(0u);
+        for (int v = int(tid); v < total_v2; v += NTH) {
+            const int r = v / COLS2;
+            const int c2 = v % COLS2;
+            *reinterpret_cast<device ushort2*>(
+                score_u16 + ulong(t0 + r) * ulong(score_stride) + ulong(b0 + (c2 << 1))) = z2;
+        }
+    } else {
+        const int c_lim = min(TN, score_stride - b0);
+        for (int idx = int(tid); idx < r_lim * TN; idx += NTH) {
+            const int r = idx / TN;
+            const int c = idx % TN;
+            if (c < c_lim) {
+                score_u16[ulong(t0 + r) * ulong(score_stride) + ulong(b0 + c)] = ushort(0u);
+            }
+        }
+    }
+}
+
+template <int TM, int TN, int NTH>
+inline void qsa_score_store_sout_u16(threadgroup const float4* sOut4,
+                                     device ushort* score_u16,
+                                     int score_stride, int max_blocks, int idx_block,
+                                     int rows, int t0, int b0,
+                                     long base_pos, long pos_off, long nv_min,
+                                     bool uniform_committed, ushort tid) {
+    constexpr int COLS4 = TN / 4;
+    constexpr int TOTAL4 = TM * COLS4;
+    constexpr int PER_T = TOTAL4 / NTH;
+    const float inv_sqrt_d = rsqrt(128.0f);
+    const bool vec4_ok = ((b0 & 3) == 0) && ((score_stride & 3) == 0) && ((ulong(score_u16) & 7ul) == 0ul);
+    const bool vec2_ok = ((b0 & 1) == 0) && ((score_stride & 1) == 0) && ((ulong(score_u16) & 3ul) == 0ul);
+    const bool cols_unmasked = (b0 + TN <= max_blocks) && (b0 + TN <= score_stride) && (long(b0 + TN) <= nv_min);
+
+    if (cols_unmasked && vec4_ok) {
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER_T; ++k) {
+            const int idx4 = k * NTH + int(tid);
+            const int r = idx4 / COLS4;
+            const int c4 = idx4 % COLS4;
+            const int t = t0 + r;
+            if (t < rows) {
+                const int b = b0 + (c4 << 2);
+                const float4 fv = sOut4[idx4] * inv_sqrt_d;
+                const ushort4 u4 = ushort4(
+                    encode_qsa_score_u16(fv.x, false),
+                    encode_qsa_score_u16(fv.y, false),
+                    encode_qsa_score_u16(fv.z, false),
+                    encode_qsa_score_u16(fv.w, false));
+                *reinterpret_cast<device ushort4*>(score_u16 + ulong(t) * ulong(score_stride) + ulong(b)) = u4;
+            }
+        }
+    } else if (cols_unmasked && vec2_ok) {
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER_T; ++k) {
+            const int idx4 = k * NTH + int(tid);
+            const int r = idx4 / COLS4;
+            const int c4 = idx4 % COLS4;
+            const int t = t0 + r;
+            if (t < rows) {
+                const int b = b0 + (c4 << 2);
+                const float4 fv = sOut4[idx4] * inv_sqrt_d;
+                device ushort* dst = score_u16 + ulong(t) * ulong(score_stride) + ulong(b);
+                *reinterpret_cast<device ushort2*>(dst) = ushort2(
+                    encode_qsa_score_u16(fv.x, false),
+                    encode_qsa_score_u16(fv.y, false));
+                *reinterpret_cast<device ushort2*>(dst + 2) = ushort2(
+                    encode_qsa_score_u16(fv.z, false),
+                    encode_qsa_score_u16(fv.w, false));
+            }
+        }
+    } else {
+        const bool blk4 = (idx_block == 4) && ((base_pos + pos_off + long(t0) + 1l) >= 0l);
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER_T; ++k) {
+            const int idx4 = k * NTH + int(tid);
+            const int r = idx4 / COLS4;
+            const int c4 = idx4 % COLS4;
+            const int t = t0 + r;
+            const int b = b0 + (c4 << 2);
+            if (t < rows && b < score_stride) {
+                const long nv = uniform_committed
+                    ? nv_min
+                    : (blk4 ? ((base_pos + pos_off + long(t) + 1l) >> 2)
+                            : ((base_pos + pos_off + long(t) + 1l) / long(idx_block)));
+                const float4 fv = sOut4[idx4] * inv_sqrt_d;
+                const ushort u0 = encode_qsa_score_u16(fv.x, (b + 0 >= max_blocks) || (long(b + 0) >= nv));
+                const ushort u1 = encode_qsa_score_u16(fv.y, (b + 1 >= max_blocks) || (long(b + 1) >= nv));
+                const ushort u2 = encode_qsa_score_u16(fv.z, (b + 2 >= max_blocks) || (long(b + 2) >= nv));
+                const ushort u3 = encode_qsa_score_u16(fv.w, (b + 3 >= max_blocks) || (long(b + 3) >= nv));
+                device ushort* dst = score_u16 + ulong(t) * ulong(score_stride) + ulong(b);
+                if (vec4_ok && b + 4 <= score_stride) {
+                    *reinterpret_cast<device ushort4*>(dst) = ushort4(u0, u1, u2, u3);
+                } else {
+                    dst[0] = u0;
+                    if (b + 1 < score_stride) dst[1] = u1;
+                    if (b + 2 < score_stride) dst[2] = u2;
+                    if (b + 3 < score_stride) dst[3] = u3;
+                }
+            }
+        }
+    }
+}
+
+// 1-dispatch FP16-index -> U16 QSA Decode Score (single-segment):
+// - Loads only valid_rows = min(TM, rows - t0) of Q into sQ[4 * TM * 128] (16 KiB for TM=16).
+// - Zero barriers in head loop; aliases sBuf as sOut4 for coalesced ushort4/ushort2 store.
+template <int TM, int TN, int SG>
+kernel void q4_qsa_score_mpp_dec_devk_sqall_u16_kernel(constant Q4Args& a [[buffer(0)]],
+                                                       uint2 group [[threadgroup_position_in_grid]],
+                                                       ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int NTH = SG * 32;
+    static_assert(4 * TM * 16 >= TM * (TN / 4), "sBuf must fit sOut4");
+    alignas(16) threadgroup float4 sBuf[4 * TM * 16];  // 16 KiB (TM=16)
+
+    const int score_stride = a.n[0];
+    const int max_blocks = a.n[1];
+    const int idx_heads = a.n[2];
+    const int idx_block = a.n[4];
+    const int rows = a.n[5];
+    if (idx_heads < 1 || idx_heads > 4) return;
+
+    const int b0 = int(group.x) * TN;
+    const int t0 = int(group.y) * TM;
+    if (b0 >= score_stride || t0 >= rows) return;
+
+    device const long* at = static_cast<device const long*>(a.p[3]);
+    const long base_pos = at ? at[0] : a.pos;
+    const long pos_off = long(a.n[6]);
+    const bool uniform_committed = (a.n[7] != 0);
+    const int t_last = min(t0 + TM, rows) - 1;
+    const long nv_min = uniform_committed ? (base_pos / long(idx_block))
+                                          : ((base_pos + pos_off + long(t0) + 1l) / long(idx_block));
+    const long nv_max = uniform_committed ? (base_pos / long(idx_block))
+                                          : ((base_pos + pos_off + long(t_last) + 1l) / long(idx_block));
+
+    device ushort* score_u16 = static_cast<device ushort*>(a.p[2]);
+    if (b0 >= max_blocks || long(b0) >= nv_max) {
+        qsa_score_zero_tile_u16<TM, TN, NTH>(score_u16, score_stride, rows, t0, b0, tid);
+        return;
+    }
+
+    threadgroup half* sQ = reinterpret_cast<threadgroup half*>(sBuf);
+    device const float* q_ptr = static_cast<device const float*>(a.p[0]);
+    const ulong q_row_stride = ulong(idx_heads) * 128ul;
+    const int valid_rows = min(TM, rows - t0);
+    const int n_valid4 = valid_rows * 32;
+    for (int h = 0; h < idx_heads; ++h) {
+        threadgroup half4* dst_h = reinterpret_cast<threadgroup half4*>(sQ + h * TM * 128);
+        for (int idx4 = int(tid); idx4 < n_valid4; idx4 += NTH) {
+            const int t_loc = idx4 >> 5;
+            const int d4 = idx4 & 31;
+            const float4 qv = *reinterpret_cast<device const float4*>(
+                q_ptr + ulong(t0 + t_loc) * q_row_stride + ulong(h) * 128ul + ulong(d4 * 4));
+            dst_h[idx4] = half4(clamp(qv, float4(-kQsaHalfMax), float4(kQsaHalfMax)));
+        }
+        if (valid_rows < TM) {
+            for (int idx4 = n_valid4 + int(tid); idx4 < TM * 32; idx4 += NTH) {
+                dst_h[idx4] = half4(0.0h);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device half* k_pool_h = static_cast<device half*>(a.p[1]);
+    const int nv_eff = int(min(long(max_blocks), nv_max));
+
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tK_all(k_pool_h, dextents<int32_t, 2>(128, nv_eff));
+    auto tK = tK_all.slice(0, b0);
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tQ0(sQ, dextents<int32_t, 2>(128, TM));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, 128, false, true, false);
+    matmul2d<desc, execution_simdgroups<SG>> op;
+    auto cDot = op.template get_destination_cooperative_tensor<decltype(tQ0), decltype(tK), float>();
+    auto cTot = op.template get_destination_cooperative_tensor<decltype(tQ0), decltype(tK), float>();
+#pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cTot.get_capacity(); ++i) {
+        if (cTot.is_valid_element(i)) cTot[i] = 0.0f;
+    }
+    for (int h = 0; h < idx_heads; ++h) {
+        tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tQ(
+            sQ + h * TM * 128, dextents<int32_t, 2>(128, TM));
+        op.run(tQ, tK, cDot);
+#pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cDot.get_capacity(); ++i) {
+            if (cDot.is_valid_element(i)) {
+                const float d = cDot[i];
+                if (d > 0.0f) cTot[i] += d;
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tOut(
+        reinterpret_cast<threadgroup float*>(sBuf), dextents<int32_t, 2>(TN, TM));
+    cTot.store(tOut);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    qsa_score_store_sout_u16<TM, TN, NTH>(sBuf, score_u16, score_stride, max_blocks, idx_block,
+                                          rows, t0, b0, base_pos, pos_off, nv_min, uniform_committed, tid);
+}
+
+template [[host_name("q4_qsa_score_mpp_dec_devk_sqall_u16_16x64")]]
+kernel decltype(q4_qsa_score_mpp_dec_devk_sqall_u16_kernel<16, 64, 4>) q4_qsa_score_mpp_dec_devk_sqall_u16_kernel<16, 64, 4>;
+
 // ---- 2. Pack Q[rows, n_kv, G, 256] float -> contiguous Q_h[n_kv, rows_pad8, 8, 256] half ----
 // Grid: {n_kv, ceil(rows / 8), 1}, Threads: 256.
 kernel void q4_qsa_pack_q(constant Q4Args& a [[buffer(0)]],
