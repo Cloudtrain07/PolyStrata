@@ -571,7 +571,8 @@ bool DenseTc::ensure_q8_act(size_t bytes, void* stream) noexcept {
         q8_act_bytes_ = 0;
     }
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < bytes + kVramHeadroomBytes) {
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+        strata::poly::sizing_free_bytes(free_b) < bytes + kVramHeadroomBytes) {
         (void) cudaGetLastError();
         return false;
     }
@@ -594,7 +595,8 @@ bool DenseTc::ensure_q8_wscale(size_t bytes, void* stream) noexcept {
         q8_wscale_bytes_ = 0;
     }
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < bytes + kVramHeadroomBytes) {
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+        strata::poly::sizing_free_bytes(free_b) < bytes + kVramHeadroomBytes) {
         (void) cudaGetLastError();
         return false;
     }

@@ -2000,6 +2000,8 @@ protected:
     void vmm_reserve(Mapped& m, size_t bytes);
     void vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what);
     size_t wddm_clamp_free_bytes(size_t free_b) const;
+    size_t wddm_shared_guard_tax_bytes() const;
+    size_t linux_hip_uma_clamp_free(size_t free_b, bool log = false) const;
     size_t vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece, size_t margin_bytes, const char* what,
                                 bool zero_pieces, size_t cliff_margin_bytes = 0);
     void vmm_unmap(Mapped& m, size_t bytes);
@@ -2045,11 +2047,15 @@ protected:
     };
     bool slab_experts_enabled() const;
     bool used_direct_expert_upload() const;
+    size_t expert_cache_bytes() const { return slab_experts_enabled() ? slab_total_cap() : arena_.mapped; }
     size_t slab_total_cap() const;
+    size_t slab_total_alloc() const;
     size_t slab_total_used() const;
+    size_t shared_slab_total_alloc() const;
     size_t shared_slab_total_used() const;
+    void set_direct_uploaded(int il, int e, bool v);
     void free_exp_slabs();
-    void free_shared_exp_slabs();
+    void free_shared_exp_slabs(bool sync = true);
     void upload_experts_batched(const std::vector<ExpertUploadItem>& items, bool allow_drop_pages);
     void slab_shrink_to(size_t target_bytes);
     int slab_grow_to(size_t target_bytes);
@@ -2501,7 +2507,7 @@ protected:
     size_t exp_at_ = 0;
     std::vector<ExpSlab> exp_slabs_;        ///< chunked 512 MiB Dedicated VRAM slabs for O(delta) shrink/grow
     std::vector<ExpSlab> shared_exp_slabs_; ///< opt-in zero-copy hipHostMallocMapped Shared UMA overflow slabs
-    bool direct_expert_upload_used_ = false; ///< true once Win32 FILE_FLAG_NO_BUFFERING uploaded cached experts
+    std::vector<uint8_t> direct_uploaded_expert_; ///< per (il, e): 1 iff currently cached via cache-bypassing Direct I/O
     Mapped arena_;               ///< its VRAM, when the card maps VRAM a piece at a time
     bool vmm_ = false;           ///< it does; without that every cache is as large as it can get from the start
     bool pool_on_ = false;       ///< Options::vram_pool, with VMM
