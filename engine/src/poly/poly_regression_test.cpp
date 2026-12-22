@@ -5744,6 +5744,62 @@ int main() {
             }
             expect(pool_resize_ok, "PR #611: --vram-pool resize_cache() physically releases and reclaims pool handles");
             expect(phys_no_leak_ok, "#614/#579: vram_physical_reader() does not leak across Engine lifecycles");
+
+            // Issue #717: opt-in cold CPU expert mmap prefetch parity.
+            expect(!Options{}.cold_expert_prefetch, "#717: cold_expert_prefetch defaults to off (byte-identical)");
+
+            bool cold_prefetch_ok = false;
+            bool cold_prefetch_env_ok = false;
+            try {
+                ScopedEnv gpu_exps("STRATA_GPU_EXPERTS", "0"), cold_pool("STRATA_COLD_POOL", nullptr),
+                    pin("STRATA_POLY_WARM_PIN_MIB", "0"),
+                    prefetch_clear("STRATA_POLY_COLD_EXPERT_PREFETCH", nullptr);
+                auto run_once = [&](bool prefetch, bool& getter_val) -> std::vector<float> {
+                    Options o;
+                    o.model = ink_iq3s_path.string();
+                    o.max_context = 128;
+                    o.prompt_batch = 128;
+                    o.graphs = false;
+                    o.draft = false;
+                    o.threads = 2;
+                    o.kv_format = default_kv;
+                    o.cold_expert_prefetch = prefetch;
+                    auto eng = Engine::open(o);
+                    getter_val = eng->cold_expert_prefetch();
+                    const int32_t tok = 3;
+                    eng->eval(&tok, 1, true);
+                    const float* lg = eng->logits();
+                    return std::vector<float>(lg, lg + eng->n_vocab());
+                };
+                bool off_val = true, on_val = false;
+                const std::vector<float> lg_off = run_once(false, off_val);
+                const std::vector<float> lg_on = run_once(true, on_val);
+                cold_prefetch_ok = !off_val && on_val && lg_off.size() == lg_on.size() && !lg_off.empty() &&
+                                   std::memcmp(lg_off.data(), lg_on.data(), lg_off.size() * sizeof(float)) == 0 &&
+                                   cudaGetLastError() == cudaSuccess;
+
+                // Env var must be re-evaluated on each Engine::load() (no process-wide one-shot cache).
+                bool env_on_val = false, env_off_val = true, opt_wins_val = false;
+                std::vector<float> lg_env_on;
+                {
+                    ScopedEnv prefetch_on("STRATA_POLY_COLD_EXPERT_PREFETCH", "1");
+                    lg_env_on = run_once(false, env_on_val);
+                }
+                {
+                    ScopedEnv prefetch_off("STRATA_POLY_COLD_EXPERT_PREFETCH", "0");
+                    (void) run_once(false, env_off_val);
+                    (void) run_once(true, opt_wins_val);
+                }
+                cold_prefetch_env_ok = env_on_val && !env_off_val && opt_wins_val &&
+                                       lg_env_on.size() == lg_off.size() &&
+                                       std::memcmp(lg_off.data(), lg_env_on.data(), lg_off.size() * sizeof(float)) == 0 &&
+                                       cudaGetLastError() == cudaSuccess;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  cold_expert_prefetch test threw: %s\n", e.what());
+            }
+            expect(cold_prefetch_ok, "#717: opt-in cold_expert_prefetch keeps bit-identical cold CPU expert logits");
+            expect(cold_prefetch_env_ok,
+                   "#717: STRATA_POLY_COLD_EXPERT_PREFETCH toggles cleanly across Engine loads and keeps option precedence");
         }
     }
 
