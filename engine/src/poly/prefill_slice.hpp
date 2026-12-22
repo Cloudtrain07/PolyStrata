@@ -19,6 +19,23 @@
 
 namespace strata::poly {
 
+#if defined(STRATA_GPU_METAL)
+namespace metal_detail {
+bool metal_prefill_a10_enabled() noexcept;
+}  // namespace metal_detail
+#endif
+
+// Align periodic prompt-cache checkpoints up to engine.max_rows() when opt-in
+// STRATA_POLY_ALIGN_CACHE_EVERY=1 is set and --prompt-cache-every was not given explicitly.
+// Prevents cutting large prefill chunks (e.g. 4096 rows) in half at the 2048-token default mark.
+inline int64_t align_cache_every_for_max_rows(int64_t every, int64_t max_rows, bool explicit_every,
+                                              bool align_enabled) noexcept {
+    if (align_enabled && !explicit_every && every > 0 && max_rows > every) {
+        return max_rows;
+    }
+    return every;
+}
+
 struct PrefillSliceConfig {
     bool enabled = false;                   // STRATA_POLY_MIXED_BATCH=1 (default 0: opt-in)
     double target_slice_ms = 20.0;          // STRATA_POLY_PREFILL_SLICE_MS (target max prefill slice while decoding)
@@ -28,7 +45,7 @@ struct PrefillSliceConfig {
     int64_t batch_prefill_chunk = -1;       // STRATA_POLY_BATCH_PREFILL_CHUNK (-1=auto, 0=legacy 512, >0=mult of 64)
     double batch_decode_cap_ms = 40.0;      // STRATA_POLY_BATCH_DECODE_CAP_MS (cap inside between() when chunk > 512)
     double decode_gap_ms = 0.0;             // STRATA_POLY_PREFILL_DECODE_GAP_MS (0=off; >0 clamped [20, 10000])
-    bool auto_large_writing_chunk = false;  // opt-in auto large writing chunk (up to 2048); default false
+    bool auto_large_writing_chunk = false;  // Apple10 STRATA_METAL_PREFILL_A10=1 auto writing chunk (up to 2048)
 
     static int64_t round_down_64(int64_t v) { return (v / 64) * 64; }
 
@@ -82,7 +99,7 @@ struct PrefillSliceConfig {
             char* end = nullptr;
             const long long x = std::strtoll(v, &end, 10);
             if (end != v) {
-                c.batch_prefill_chunk = (x <= 0) ? 0 : std::max<int64_t>(64, round_down_64(x));
+                c.batch_prefill_chunk = (x < 0) ? -1 : ((x == 0) ? 0 : std::max<int64_t>(64, round_down_64(x)));
             }
         }
         if (const char* v = std::getenv("STRATA_POLY_BATCH_DECODE_CAP_MS"); v && *v) {
@@ -95,6 +112,9 @@ struct PrefillSliceConfig {
             const double x = std::strtod(v, &end);
             if (end != v && std::isfinite(x) && x > 0.0) c.decode_gap_ms = std::clamp(x, 20.0, 10000.0);
         }
+#if defined(STRATA_GPU_METAL)
+        c.auto_large_writing_chunk = metal_detail::metal_prefill_a10_enabled();
+#endif
         return c;
     }
 };
@@ -127,7 +147,7 @@ public:
     int64_t current_chunk() const { return cur_chunk_; }
 
     // Effective non-adaptive writing chunk when STRATA_POLY_MIXED_BATCH=0.
-    // Returns exact legacy min(max_rows, 512) whenever !all_cached, default config, or explicitly 0/512.
+    // Returns exact legacy min(max_rows, 512) whenever !all_cached, non-Apple10 default, or explicitly 0/512.
     int64_t writing_chunk(int64_t max_rows, bool all_cached) const {
         const int64_t legacy = std::min<int64_t>(max_rows, kLegacyWritingChunk);
         if (!all_cached || max_rows < 64) return legacy;
@@ -143,9 +163,10 @@ public:
 
     // Next piece_max_tokens for Session::generate().
     // Precedence:
-    //   1) MIXED_BATCH=1 && all_cached: adaptive [min_chunk, min(max_rows, max_chunk)] (<= 512).
-    //   2) decode_gap_ms > 0 && all_cached: conservative 512 before first sample, then [64, max_rows].
-    //   3) Otherwise: writing_chunk(max_rows, all_cached) (exact min(max_rows, 512) on legacy/!all_cached).
+    //   1) !writing: 0 (full kPiece * max_rows solo prefill).
+    //   2) MIXED_BATCH=1 && all_cached: adaptive [min_chunk, min(max_rows, max_chunk)] (<= 512).
+    //   3) decode_gap_ms > 0 && all_cached: conservative 512 before first sample, then [64, max_rows].
+    //   4) Otherwise: writing_chunk(max_rows, all_cached) (exact min(max_rows, 512) on legacy/!all_cached).
     int64_t next_chunk(int64_t max_rows, bool writing, bool all_cached) const {
         if (!writing) return 0;
         if (gap_active(all_cached) && max_rows >= 64) {

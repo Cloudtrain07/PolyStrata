@@ -360,7 +360,7 @@ kernel void df2_tap_copy_rows(constant Df2Args& a [[buffer(0)]], uint2 tg [[thre
 
 kernel void df2_f32_to_half(constant Df2Args& a [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
     const ulong total = ulong(a.i64[0]);
-    if ((total & 3ul) == 0ul) {
+    if (a.n[0] != 0) {
         const ulong n4 = total >> 2;
         if (ulong(gid) >= n4) return;
         const float4 v = static_cast<device const float4*>(a.p[0])[gid];
@@ -397,6 +397,7 @@ kernel void df2_rms_quant(constant Df2Args& a [[buffer(0)]], uint col [[threadgr
     device float* xn = a.p[2] ? (static_cast<device float*>(a.p[2]) + ulong(col) * ulong(N)) : nullptr;
     device char* xq = static_cast<device char*>(a.p[3]);
     device float* xd = static_cast<device float*>(a.p[4]);
+    device half* xh = a.p[5] ? (static_cast<device half*>(a.p[5]) + ulong(col) * ulong(N)) : nullptr;
 
     float ss = 0.0f;
     for (int i = int(tid); i < N; i += 256) {
@@ -412,6 +413,7 @@ kernel void df2_rms_quant(constant Df2Args& a [[buffer(0)]], uint col [[threadgr
         const int i = blk * 32 + int(lane);
         const float v = h[i] * scale * gamma[i];
         if (xn) xn[i] = v;
+        if (xh) xh[i] = half(clamp(v, -65504.0f, 65504.0f));
         if (xq) df2_quant_block(v, blk, int(col), N, xq, xd, lane);
     }
 }
@@ -432,6 +434,7 @@ kernel void df2_conv_quant(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadg
     device float* xc = static_cast<device float*>(a.p[3]);
     device char* xq = static_cast<device char*>(a.p[4]);
     device float* xd = static_cast<device float*>(a.p[5]);
+    device half* xh = static_cast<device half*>(a.p[6]);
 
     float acc = 0.0f;
     for (int o = 0; o < 2; ++o) {
@@ -440,6 +443,7 @@ kernel void df2_conv_quant(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadg
         acc = fma(k, x[ulong(b - o) * ulong(H) + ulong(c)], acc);
     }
     if (xc) xc[ulong(b) * ulong(H) + ulong(c)] = acc;
+    if (xh) xh[ulong(b) * ulong(H) + ulong(c)] = half(clamp(acc, -65504.0f, 65504.0f));
     if (xq) df2_quant_block(acc, blk, b, H, xq, xd, lane);
 }
 
@@ -462,6 +466,7 @@ kernel void df2_conv_rms_quant(constant Df2Args& a [[buffer(0)]], uint b_u [[thr
     device float* xn = static_cast<device float*>(a.p[5]);
     device char* xq = static_cast<device char*>(a.p[6]);
     device float* xd = static_cast<device float*>(a.p[7]);
+    device half* xh = static_cast<device half*>(a.p[8]);
 
     float v[12];
     float ss = 0.0f;
@@ -494,7 +499,87 @@ kernel void df2_conv_rms_quant(constant Df2Args& a [[buffer(0)]], uint b_u [[thr
             const int c = blk * 32 + int(lane);
             const float y = v[j] * scale * gamma[c];
             if (xn) xn[ulong(b) * ulong(H) + ulong(c)] = y;
+            if (xh) xh[ulong(b) * ulong(H) + ulong(c)] = half(clamp(y, -65504.0f, 65504.0f));
             if (xq) df2_quant_block(y, blk, b, H, xq, xd, lane);
+        }
+    }
+}
+
+// Opt-in cross-chip float4/half4/char4 vectorized conv_rms_quant (STRATA_METAL_DF2_CONV_VEC=1, default OFF).
+// Dispatched when (H & 31) == 0, H <= 3072, group >= 4 power-of-two, (dyn_stride & 3) == 0,
+// and aligned float4/half4/char4 pointers. Supports optional xn (FP32), xh (FP16), and xq+xd (planar Q8_0
+// via exact 8-lane sub-warp simd_shuffle_xor reduction).
+kernel void df2_conv_rms_quant_vec(constant Df2Args& a [[buffer(0)]], uint b_u [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float red[8];
+    const int b = int(b_u);
+    const int H = a.n[0], group = a.n[1], dyn_stride = a.n[2], blk_len = a.n[3];
+    const int local_b = (blk_len > 0) ? (b % blk_len) : b;
+    const float eps = a.f[0];
+    const int n4 = H >> 2;
+    const uint group_shift = ctz(uint(group));
+    const int groups = H >> group_shift;
+    const uint warp = tid >> 5u, lane = tid & 31u;
+    const ulong row_off = ulong(b) * ulong(H);
+
+    device const float* x = static_cast<device const float*>(a.p[0]);
+    device const float* dyn = static_cast<device const float*>(a.p[1]) + ulong(b) * ulong(dyn_stride);
+    device const float* base = static_cast<device const float*>(a.p[2]);
+    device float* h = static_cast<device float*>(a.p[3]);
+    device const float* gamma = static_cast<device const float*>(a.p[4]);
+    device float* xn = static_cast<device float*>(a.p[5]);
+    device char* xq = static_cast<device char*>(a.p[6]);
+    device float* xd = static_cast<device float*>(a.p[7]);
+    device half* xh = static_cast<device half*>(a.p[8]);
+
+    float4 v[3];
+    float ss = 0.0f;
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 3; ++j) {
+        const int i4 = int(tid) + j * 256;
+        v[j] = float4(0.0f);
+        if (i4 < n4) {
+            const int gi = (i4 << 2) >> group_shift;
+            const ulong c4 = ulong(i4) * 4ul;
+            const float d0 = dyn[gi];
+            float4 acc = (*reinterpret_cast<device const float4*>(base + c4) + d0) *
+                         (*reinterpret_cast<device const float4*>(x + row_off + c4));
+            if (local_b > 0) {
+                const float d1 = dyn[groups + gi];
+                acc = fma(*reinterpret_cast<device const float4*>(base + ulong(H) + c4) + d1,
+                          *reinterpret_cast<device const float4*>(x + (row_off - ulong(H)) + c4), acc);
+            }
+            const float4 val = (*reinterpret_cast<device const float4*>(h + row_off + c4)) + acc;
+            *reinterpret_cast<device float4*>(h + row_off + c4) = val;
+            v[j] = val;
+            ss += dot(val, val);
+        }
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) red[warp] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot = (red[0] + red[1]) + (red[2] + red[3]) + (red[4] + red[5]) + (red[6] + red[7]);
+    const float scale = rsqrt(tot / float(H) + eps);
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 3; ++j) {
+        const int i4 = int(tid) + j * 256;
+        if (i4 < n4) {
+            const ulong c4 = ulong(i4) * 4ul;
+            const float4 g4 = *reinterpret_cast<device const float4*>(gamma + c4);
+            const float4 y = (v[j] * scale) * g4;
+            if (xn) *reinterpret_cast<device float4*>(xn + row_off + c4) = y;
+            if (xh) *reinterpret_cast<device half4*>(xh + row_off + c4) = half4(clamp(y, -65504.0f, 65504.0f));
+            if (xq) {
+                float amax = max(max(fabs(y.x), fabs(y.y)), max(fabs(y.z), fabs(y.w)));
+                amax = max(amax, simd_shuffle_xor(amax, 1u));
+                amax = max(amax, simd_shuffle_xor(amax, 2u));
+                amax = max(amax, simd_shuffle_xor(amax, 4u));
+                const float d = amax / 127.0f;
+                const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                const char4 q4 = char4(clamp(int4(rint(y * inv)), int4(-127), int4(127)));
+                *reinterpret_cast<device char4*>(xq + row_off + c4) = q4;
+                if ((lane & 7u) == 0u) xd[ulong(b) * ulong(H >> 5) + ulong(c4 >> 5)] = d;
+            }
         }
     }
 }
@@ -511,6 +596,7 @@ kernel void df2_swiglu_quant(constant Df2Args& a [[buffer(0)]], uint2 tg [[threa
     const float u = static_cast<device const float*>(a.p[1])[i];
     const float y = (g / (1.0f + exp(-g))) * u;
     if (a.p[2]) static_cast<device float*>(a.p[2])[i] = y;
+    if (a.p[5]) static_cast<device half*>(a.p[5])[i] = half(clamp(y, -65504.0f, 65504.0f));
     if (a.p[3]) df2_quant_block(y, blk, b, I, static_cast<device char*>(a.p[3]), static_cast<device float*>(a.p[4]), lane);
 }
 
@@ -653,6 +739,7 @@ kernel void df2_kv_ring_slots(constant Df2Args& a [[buffer(0)]], uint2 tg [[thre
     if (tag != nullptr && h == 0 && d == 0u) tag[slot] = (long(epoch_arr[r]) << 32) | long(pr);
 }
 
+// Opt-in FP16 KV ring storage kernels (STRATA_POLY_DF2_KV_FP16=1, default OFF).
 kernel void df2_kv_ring_f16(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
                             uint d [[thread_index_in_threadgroup]]) {
     threadgroup float red[4];
@@ -686,8 +773,8 @@ kernel void df2_kv_ring_f16(constant Df2Args& a [[buffer(0)]], uint2 tg [[thread
     const float sn = table[(ulong(r) * 2ul + 1ul) * 64ul + i];
     const int slot = pr % slots;
     const ulong at = (ulong(h) * ulong(slots) + ulong(slot)) * ulong(kHd) + ulong(d);
-    const float kr = d < 64u ? (v * c - y[d + 64u] * sn) : (v * c + y[d - 64u] * sn);
-    kring[at] = half(clamp(kr, -65504.0f, 65504.0f));
+    const float k_rot = d < 64u ? (v * c - y[d + 64u] * sn) : (v * c + y[d - 64u] * sn);
+    kring[at] = half(clamp(k_rot, -65504.0f, 65504.0f));
     vring[at] = half(clamp(vin[idx], -65504.0f, 65504.0f));
     if (tag != nullptr && h == 0 && d == 0u) tag[slot] = (long(*epoch_ptr) << 32) | long(pr);
 }
@@ -743,6 +830,51 @@ kernel void df2_kv_ring_batch_f16(constant Df2KvRingBatchArgs& a [[buffer(0)]],
         const int ep = a.req_epoch[req * a.epoch_stride + a.epoch_off];
         tag[slot] = (long(ep) << 32) | long(pr);
     }
+}
+
+kernel void df2_kv_ring_slots_f16(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                                  uint d [[thread_index_in_threadgroup]]) {
+    threadgroup float red[4];
+    threadgroup float y[kHd];
+    const int r = int(tg.x), h = int(tg.y);
+    const int slots = a.n[0], heads = a.n[1];
+    const float eps = a.f[0];
+    device const float* kin = static_cast<device const float*>(a.p[0]);
+    device const float* vin = static_cast<device const float*>(a.p[1]);
+    device const float* gk = static_cast<device const float*>(a.p[2]);
+    device const int* pos = static_cast<device const int*>(a.p[3]);
+    device const float* table = static_cast<device const float*>(a.p[4]);
+    device half* kring_all = static_cast<device half*>(a.p[5]);
+    device half* vring_all = static_cast<device half*>(a.p[6]);
+    device long* tag_all = static_cast<device long*>(a.p[7]);
+    device const int* epoch_arr = static_cast<device const int*>(a.p[8]);
+    device const int* ring_slot_arr = static_cast<device const int*>(a.p[9]);
+
+    const int pr = pos[r];
+    if (pr < 0) return;
+    const int rs = ring_slot_arr[r];
+    const ulong ring_kv_stride = ulong(heads) * ulong(slots) * ulong(kHd);
+    device half* kring = kring_all + ulong(rs) * ring_kv_stride;
+    device half* vring = vring_all + ulong(rs) * ring_kv_stride;
+    device long* tag = tag_all ? (tag_all + ulong(rs) * ulong(slots)) : nullptr;
+
+    const ulong idx = (ulong(r) * ulong(heads) + ulong(h)) * ulong(kHd) + ulong(d);
+    const float x = kin[idx];
+    const float ss = simd_sum(x * x);
+    if ((d & 31u) == 0u) red[d >> 5u] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float v = x * rsqrt((red[0] + red[1] + red[2] + red[3]) / float(kHd) + eps) * gk[d];
+    y[d] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint i = d & 63u;
+    const float c = table[(ulong(r) * 2ul + 0ul) * 64ul + i];
+    const float sn = table[(ulong(r) * 2ul + 1ul) * 64ul + i];
+    const int slot = pr % slots;
+    const ulong at = (ulong(h) * ulong(slots) + ulong(slot)) * ulong(kHd) + ulong(d);
+    const float k_rot = d < 64u ? (v * c - y[d + 64u] * sn) : (v * c + y[d - 64u] * sn);
+    kring[at] = half(clamp(k_rot, -65504.0f, 65504.0f));
+    vring[at] = half(clamp(vin[idx], -65504.0f, 65504.0f));
+    if (tag != nullptr && h == 0 && d == 0u) tag[slot] = (long(epoch_arr[r]) << 32) | long(pr);
 }
 
 kernel void df2_save_spec_kv(constant Df2Args& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
@@ -860,6 +992,114 @@ kernel void df2_attn_part(constant Df2Args& a [[buffer(0)]], uint3 tg [[threadgr
     *reinterpret_cast<device float4*>(pbase + 2u + lane * 4u) = ov;
 }
 
+// Opt-in FP16 KV ring attention partition kernel (STRATA_POLY_DF2_KV_FP16=1, default OFF).
+// Mirrors df2_attn_part (single-slot and multi-slot), reading half4 from kring/vring while keeping
+// spec_k/spec_v, kblk/vblk, QK dot, online softmax, and PV accumulation in FP32.
+kernel void df2_attn_part_f16(constant Df2Args& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    const int ring_slots = a.n[0], window = a.n[1], n_heads = a.n[2], n_kv = a.n[3];
+    const int q_tiles = a.n[4], n_blk = a.n[5], is_causal = a.n[6], n_spec = a.n[7];
+    const int multi_slot = a.n[8];
+    const int gqa = n_heads / n_kv;
+    const int n_tiles = n_kv * q_tiles;
+
+    const int si = int(tg.z);
+    const int tile_idx = int(tg.x) / n_blk;
+    const int row = int(tg.x) - tile_idx * n_blk;
+    const int row_g = si * n_blk + row;
+    const int chunk = int(tg.y);
+    const int sg = int(tid >> 5u);
+    const uint lane = tid & 31u;
+
+    const int kvh = tile_idx / q_tiles;
+    const int qt = tile_idx - kvh * q_tiles;
+    const int qi = row * 4 + sg;
+    const int g = qt * 4 + sg;
+    if (g >= gqa) return;
+    const int qh = kvh * gqa + g;
+
+    const int s = static_cast<device const int*>(a.p[5])[si];
+    const int lo = (window > 0 && s - (window - 1) > 0) ? (s - (window - 1)) : 0;
+    const int nprev = s - lo;
+    const int s_real = s - n_spec;
+    const int nctx = (s_real > lo) ? (s_real - lo) : 0;
+    const int nkeys = nprev + n_blk;
+    const int k_begin = chunk * kAttnChunk;
+    if (k_begin >= nkeys) return;
+
+    const int ring_id = multi_slot ? static_cast<device const int*>(a.p[11])[si] : 0;
+    const ulong ring_kv_stride = ulong(n_kv) * ulong(ring_slots) * ulong(kHd);
+    const ulong part_slot_stride = ulong(kMaxAttnChunks) * ulong(n_tiles) * 32ul * 130ul;
+
+    device const float* q = static_cast<device const float*>(a.p[0]);
+    device const half* kring = static_cast<device const half*>(a.p[1]) + ulong(ring_id) * ring_kv_stride;
+    device const half* vring = static_cast<device const half*>(a.p[2]) + ulong(ring_id) * ring_kv_stride;
+    device const float* kblk = static_cast<device const float*>(a.p[3]) + ulong(si * n_blk) * ulong(n_kv) * ulong(kHd);
+    device const float* vblk = static_cast<device const float*>(a.p[4]) + ulong(si * n_blk) * ulong(n_kv) * ulong(kHd);
+    device float* part = static_cast<device float*>(a.p[6]) + ulong(si) * part_slot_stride;
+    device const long* tag_base = static_cast<device const long*>(a.p[7]);
+    device const long* tag = tag_base ? (tag_base + ulong(ring_id) * ulong(ring_slots)) : nullptr;
+    device const int* epoch_ptr = static_cast<device const int*>(a.p[8]);
+    device const float* spec_k = static_cast<device const float*>(a.p[9]);
+    device const float* spec_v = static_cast<device const float*>(a.p[10]);
+    const long ep = tag != nullptr ? (long(epoch_ptr[si]) << 32) : 0L;
+
+    const float scale = rsqrt(float(kHd));
+    const float4 qv = (*reinterpret_cast<device const float4*>(
+        q + (ulong(row_g) * ulong(n_heads) + ulong(qh)) * ulong(kHd) + ulong(lane) * 4ul)) * scale;
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+    float4 ov = float4(0.0f);
+
+    const int k_end = min(k_begin + kAttnChunk, nkeys);
+    const ulong kv_ring_base = ulong(kvh) * ulong(ring_slots);
+    for (int k = k_begin; k < k_end; ++k) {
+        bool ok = true;
+        float4 kv;
+        float4 vv;
+        if (k < nctx) {
+            const int p = lo + k;
+            const int slot = p % ring_slots;
+            if (window > 0 && p <= s + row - window) ok = false;
+            if (ok && tag != nullptr && tag[slot] != (ep | long(p))) ok = false;
+            if (!ok) continue;
+            const ulong off = (kv_ring_base + ulong(slot)) * ulong(kHd) + ulong(lane) * 4ul;
+            kv = float4(*reinterpret_cast<device const half4*>(kring + off));
+            vv = float4(*reinterpret_cast<device const half4*>(vring + off));
+        } else if (k < nprev) {
+            const int p = lo + k;
+            if (window > 0 && p <= s + row - window) ok = false;
+            if (!ok) continue;
+            const ulong off = (ulong(p - s_real) * ulong(n_kv) + ulong(kvh)) * ulong(kHd) + ulong(lane) * 4ul;
+            kv = *reinterpret_cast<device const float4*>(spec_k + off);
+            vv = *reinterpret_cast<device const float4*>(spec_v + off);
+        } else {
+            if (is_causal && (k - nprev) > row) ok = false;
+            if (!ok) continue;
+            const ulong off = (ulong(k - nprev) * ulong(n_kv) + ulong(kvh)) * ulong(kHd) + ulong(lane) * 4ul;
+            kv = *reinterpret_cast<device const float4*>(kblk + off);
+            vv = *reinterpret_cast<device const float4*>(vblk + off);
+        }
+
+        const float sc = simd_sum(dot(qv, kv));
+        const float mn = max(m_i, sc);
+        const float corr = (m_i == -INFINITY) ? 0.0f : exp(m_i - mn);
+        const float p = exp(sc - mn);
+        l_i = l_i * corr + p;
+        m_i = mn;
+
+        ov = fma(float4(p), vv, ov * corr);
+    }
+
+    device float* pbase = part + ((ulong(chunk) * ulong(n_tiles) + ulong(tile_idx)) * 32ul + ulong(qi)) * 130ul;
+    if (lane == 0u) {
+        pbase[0] = m_i;
+        pbase[1] = l_i;
+    }
+    *reinterpret_cast<device float4*>(pbase + 2u + lane * 4u) = ov;
+}
+
 kernel void df2_attn_merge(constant Df2Args& a [[buffer(0)]], uint2 grp_xy [[threadgroup_position_in_grid]],
                            uint d [[thread_index_in_threadgroup]]) {
     const int window = a.n[0], n_heads = a.n[1], n_kv = a.n[2], q_tiles = a.n[3], n_blk = a.n[4];
@@ -887,6 +1127,7 @@ kernel void df2_attn_merge(constant Df2Args& a [[buffer(0)]], uint2 grp_xy [[thr
     device float* ao_out = static_cast<device float*>(a.p[2]);
     device char* xq = static_cast<device char*>(a.p[3]);
     device float* xd = static_cast<device float*>(a.p[4]);
+    device half* xh = static_cast<device half*>(a.p[5]);
 
     float M = -INFINITY;
     for (int c = 0; c < active_chunks; ++c) {
@@ -902,101 +1143,10 @@ kernel void df2_attn_merge(constant Df2Args& a [[buffer(0)]], uint2 grp_xy [[thr
     }
     const float val = L > 0.0f ? (o / L) : 0.0f;
     const int qh = kvh * gqa + g;
-    if (ao_out != nullptr) ao_out[(ulong(row_g) * ulong(n_heads) + ulong(qh)) * ulong(kHd) + ulong(d)] = val;
+    const ulong out_idx = (ulong(row_g) * ulong(n_heads) + ulong(qh)) * ulong(kHd) + ulong(d);
+    if (ao_out != nullptr) ao_out[out_idx] = val;
+    if (xh != nullptr) xh[out_idx] = half(clamp(val, -65504.0f, 65504.0f));
     if (xq != nullptr) df2_quant_block(val, qh * (kHd >> 5) + int(d >> 5u), row_g, n_heads * kHd, xq, xd, d & 31u);
-}
-
-kernel void df2_attn_part_f16(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
-                              uint tid [[thread_index_in_threadgroup]]) {
-    const int ring_slots = a.n[0], window = a.n[1], n_heads = a.n[2], n_kv = a.n[3];
-    const int q_tiles = a.n[4], n_blk = a.n[5], is_causal = a.n[6], n_spec = a.n[7];
-    const int gqa = n_heads / n_kv;
-    const int n_tiles = n_kv * q_tiles;
-
-    const int tile_idx = int(tg.x) / n_blk;
-    const int row = int(tg.x) - tile_idx * n_blk;
-    const int chunk = int(tg.y);
-    const int sg = int(tid >> 5u);
-    const uint lane = tid & 31u;
-
-    const int kvh = tile_idx / q_tiles;
-    const int qt = tile_idx - kvh * q_tiles;
-    const int qi = row * 4 + sg;
-    const int g = qt * 4 + sg;
-    if (g >= gqa) return;
-    const int qh = kvh * gqa + g;
-
-    const int s = *static_cast<device const int*>(a.p[5]);
-    const int lo = (window > 0 && s - (window - 1) > 0) ? (s - (window - 1)) : 0;
-    const int nprev = s - lo;
-    const int s_real = s - n_spec;
-    const int nctx = (s_real > lo) ? (s_real - lo) : 0;
-    const int nkeys = nprev + n_blk;
-    const int k_begin = chunk * kAttnChunk;
-    if (k_begin >= nkeys) return;
-
-    device const float* q = static_cast<device const float*>(a.p[0]);
-    device const half* kring = static_cast<device const half*>(a.p[1]);
-    device const half* vring = static_cast<device const half*>(a.p[2]);
-    device const float* kblk = static_cast<device const float*>(a.p[3]);
-    device const float* vblk = static_cast<device const float*>(a.p[4]);
-    device float* part = static_cast<device float*>(a.p[6]);
-    device const long* tag = static_cast<device const long*>(a.p[7]);
-    device const int* epoch_ptr = static_cast<device const int*>(a.p[8]);
-    device const float* spec_k = static_cast<device const float*>(a.p[9]);
-    device const float* spec_v = static_cast<device const float*>(a.p[10]);
-    const long ep = tag != nullptr ? (long(*epoch_ptr) << 32) : 0L;
-
-    const float scale = rsqrt(float(kHd));
-    const float4 qv = (*reinterpret_cast<device const float4*>(
-        q + (ulong(row) * ulong(n_heads) + ulong(qh)) * ulong(kHd) + ulong(lane) * 4ul)) * scale;
-
-    float m_i = -INFINITY;
-    float l_i = 0.0f;
-    float4 ov = float4(0.0f);
-
-    const int k_end = min(k_begin + kAttnChunk, nkeys);
-    const ulong kv_ring_base = ulong(kvh) * ulong(ring_slots);
-    for (int k = k_begin; k < k_end; ++k) {
-        float4 kv;
-        float4 vv;
-        if (k < nctx) {
-            const int p = lo + k;
-            const int slot = p % ring_slots;
-            if (window > 0 && p <= s + row - window) continue;
-            if (tag != nullptr && tag[slot] != (ep | long(p))) continue;
-            const ulong off = (kv_ring_base + ulong(slot)) * ulong(kHd) + ulong(lane) * 4ul;
-            kv = float4(*reinterpret_cast<device const half4*>(kring + off));
-            vv = float4(*reinterpret_cast<device const half4*>(vring + off));
-        } else if (k < nprev) {
-            const int p = lo + k;
-            if (window > 0 && p <= s + row - window) continue;
-            const ulong off = (ulong(p - s_real) * ulong(n_kv) + ulong(kvh)) * ulong(kHd) + ulong(lane) * 4ul;
-            kv = *reinterpret_cast<device const float4*>(spec_k + off);
-            vv = *reinterpret_cast<device const float4*>(spec_v + off);
-        } else {
-            if (is_causal && (k - nprev) > row) continue;
-            const ulong off = (ulong(k - nprev) * ulong(n_kv) + ulong(kvh)) * ulong(kHd) + ulong(lane) * 4ul;
-            kv = *reinterpret_cast<device const float4*>(kblk + off);
-            vv = *reinterpret_cast<device const float4*>(vblk + off);
-        }
-
-        const float sc = simd_sum(dot(qv, kv));
-        const float mn = max(m_i, sc);
-        const float corr = (m_i == -INFINITY) ? 0.0f : exp(m_i - mn);
-        const float p = exp(sc - mn);
-        l_i = l_i * corr + p;
-        m_i = mn;
-
-        ov = fma(float4(p), vv, ov * corr);
-    }
-
-    device float* pbase = part + ((ulong(chunk) * ulong(n_tiles) + ulong(tile_idx)) * 32ul + ulong(qi)) * 130ul;
-    if (lane == 0u) {
-        pbase[0] = m_i;
-        pbase[1] = l_i;
-    }
-    *reinterpret_cast<device float4*>(pbase + 2u + lane * 4u) = ov;
 }
 
 // Batched block-tiled B-row-shared GQA Attention (256 threads = 8 SGs = B rows x 4 Q heads/TG).
@@ -2208,6 +2358,7 @@ kernel void df2_topk_part(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgr
     threadgroup int wi[8], wt[8];
 
     const int n = a.n[0];
+    const int stride = (a.n[1] > 0) ? a.n[1] : n;
     const int row = int(tg.x), blk = int(tg.y);
     const uint lane = tid & 31u, warp = tid >> 5u;
     const int cs = (n + kTopBlocks - 1) / kTopBlocks;
@@ -2220,7 +2371,7 @@ kernel void df2_topk_part(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgr
         li[j] = 0x7fffffff;
     }
 
-    device const float* lrow = static_cast<device const float*>(a.p[0]) + ulong(row) * ulong(n);
+    device const float* lrow = static_cast<device const float*>(a.p[0]) + ulong(row) * ulong(stride);
     for (int i = c0 + int(tid); i < c1; i += 256) {
         float v = lrow[i];
         int id = i;

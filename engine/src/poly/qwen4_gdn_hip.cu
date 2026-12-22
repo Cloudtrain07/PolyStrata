@@ -35,23 +35,25 @@ void checked_launch(const char* what) {
 std::atomic<int> g_gdn_hip_override{-1};
 
 int gdn_hip_wmma_arch() {
-    static int arch[64] = {};
+    static std::atomic<int> arch[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return 3;
     }
-    if (arch[dev] == 0) {
+    int cached = arch[dev].load(std::memory_order_relaxed);
+    if (cached == 0) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
             (void) cudaGetLastError();
             return 3;
         }
-        if (strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName)) arch[dev] = 2;
-        else if (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName)) arch[dev] = 1;
-        else arch[dev] = 3;
+        if (strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName)) cached = 2;
+        else if (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName)) cached = 1;
+        else cached = 3;
+        arch[dev].store(cached, std::memory_order_relaxed);
     }
-    return arch[dev];
+    return cached;
 }
 
 bool gdn_hip_prompt_on() {
@@ -643,6 +645,9 @@ gdn_hip_wmma_scan_kernel(float* __restrict__ state, const _Float16* __restrict__
     __asm__ volatile("" ::"v"(touched));
     gw_lds_barrier();
     store_rows((T - 1) / kCK * kCK);
+#if GDN_HIP_GFX11
+    __builtin_amdgcn_s_setprio(0);
+#endif
 
     // Store updated state back in PolyStrata's state[vh][col][k] layout.
     __asm__ volatile("" : "+s"(state));
@@ -743,6 +748,7 @@ bool q4_gdn_prompt_fused(const float* qkv_in, int qkv_stride, const float* z_in,
     if ((reinterpret_cast<uintptr_t>(qkv_in) & 15u) != 0 || (qkv_stride & 3) != 0) return false;
     if ((reinterpret_cast<uintptr_t>(z_in) & 15u) != 0 || (z_stride & 3) != 0) return false;
     if ((reinterpret_cast<uintptr_t>(conv_w) & 15u) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(out) & 15u) != 0) return false;
     if (work_bytes < q4_gdn_prompt_work_bytes(rows, v_heads)) return false;
 
     const cudaStream_t s = cs(stream);

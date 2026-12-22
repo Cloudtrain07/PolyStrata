@@ -592,6 +592,10 @@ void Gemma4::save_extra_only(uint8_t* dst) {
     ck(cudaStreamSynchronize(cs(st_)), "save state");
 }
 
+bool Gemma4::burst_needs_extra(int t) const {
+    return extra_bytes() > 0 && swa_burst_needs_extra(pos_, t, ring_, keep_);
+}
+
 // Window layer il's rows at its place among the window layers' rows, which start at `rings`.
 void Gemma4::save_ring(int il, int64_t pos, uint8_t* rings) {
     uint8_t* dst = rings;
@@ -650,13 +654,15 @@ void Gemma4::on_seq_write(int seq, int64_t end_pos) {
 
 void Gemma4::restore_extra_only(const uint8_t* src, int64_t pos) {
     if (!src) return;
+    bool copied = false;
     for (const Block& B : blocks_) {
         if (!B.swa) continue;
         const size_t code_row = (size_t) B.n_kv * B.dim;
         const size_t delta_row = (size_t) B.n_kv * (B.dim / kQ8_0Values) * sizeof(uint16_t);
         auto load_ring = [&](uint8_t* cache, size_t row) {
             window_runs(pos, [&](size_t slot, size_t at, size_t m) {
-                ck(cudaMemcpy(cache + at * row, src + slot * row, m * row, cudaMemcpyHostToDevice), "load state");
+                h2d(cache + at * row, src + slot * row, m * row);
+                copied = true;
             });
             src += (size_t) keep_ * row;
         };
@@ -675,6 +681,7 @@ void Gemma4::restore_extra_only(const uint8_t* src, int64_t pos) {
         load_ring((uint8_t*) B.keys, code_row * sizeof(uint16_t));
         load_ring((uint8_t*) B.vals, code_row * sizeof(uint16_t));
     }
+    if (copied) sync_st("load state");
 }
 
 void Gemma4::load_extra(const uint8_t* src, int64_t pos) {
@@ -906,6 +913,7 @@ void Gemma4::layer_head(Layer& L, int il, int n) {
 #if defined(STRATA_GPU_METAL)
         if (n >= kStageRows && !in_step_ && !opt_.dump && mmq_ != nullptr && mm_rows_active(n_embd_) &&
             (n_embd_ % 32) == 0) {
+            hip_xn_f16_rows_ = 0;
             kernels::native_add_rms_norm_q8_1(r_, nullptr, fp(B.pre_moe), xn_, nullptr, n_embd_, n, rms_eps_,
                                               sum_threads(n_embd_), st_);
         } else

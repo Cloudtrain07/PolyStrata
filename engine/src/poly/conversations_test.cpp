@@ -4613,6 +4613,46 @@ static void flush_to_disk_store_review_regressions() {
         check(e.h == ref.h && e.at == ref.at, "evict_ram=true: SSD-restored state matches bit-for-bit");
     }
 
+    // 6. M2 regression: `flush_to_disk(timeout_ms, ..., evict_ram=true)` MUST NOT evict a parked RAM slot
+    //    whose async `.bcs` disk write has timed out and is still pending (or later fails before rename).
+    {
+        const fs::path d = base / "evict_ram_pending";
+        fs::create_directories(d, ec);
+        std::vector<int32_t> long_a = seq_of(4200, 300);
+        std::vector<int32_t> live_b = seq_of(5200, 120);
+
+        PosFake e;
+        CacheOptions o = make_opts(d);
+        o.disk_min_tokens = 64;
+        o.park_min = 16;
+        Conversations<PosFake> kept(e, o);
+
+        ask_pos(e, kept, long_a, 0);
+        const int64_t long_a_parked = (int64_t) long_a.size() - 1;
+        ask_pos(e, kept, live_b, 4);   // parks long_a in RAM
+        check(kept.parked() == 1, "evict_ram_pending setup: long_a parked in RAM");
+        strata::poly::DiskConversationStore* ds = kept.disk_store_for_test();
+        check(ds != nullptr, "evict_ram_pending setup: disk store active");
+        ds->set_test_write_chunk_delay_ms(120);
+        // Enqueue long_a to disk asynchronously, then immediately time out on flush_for(1ms) with evict_ram=true:
+        // holds() is true for the queued job, but holds_durable() MUST be false so RAM is NOT evicted!
+        const auto fr_to = kept.flush_to_disk(/*timeout_ms=*/1, /*skip_current=*/true, /*drain_disk_tier=*/true,
+                                              /*evict_ram=*/true);
+        check(fr_to.timed_out && fr_to.evicted == 0 && kept.parked() == 1,
+              "evict_ram_pending: timed-out in-flight async write MUST NOT evict parked RAM slot");
+
+        // Now let the disk write finish durably and verify evict_ram=true evicts it cleanly.
+        ds->set_test_write_chunk_delay_ms(0);
+        const auto fr_done = kept.flush_to_disk(/*timeout_ms=*/5000, /*skip_current=*/true, /*drain_disk_tier=*/true,
+                                                /*evict_ram=*/true);
+        check(!fr_done.timed_out && fr_done.evicted == 1 && kept.parked() == 0,
+              "evict_ram_pending: once durably published on disk, evict_ram=true evicts RAM slot");
+
+        std::vector<int32_t> next_a = long_a;
+        next_a.push_back(77777);
+        check(kept.resume(next_a) == long_a_parked, "evict_ram_pending: durably flushed slot restores from disk");
+    }
+
     fs::remove_all(base, ec);
 }
 #endif
@@ -15732,6 +15772,136 @@ void kv_cow_enter_fork_preserves_parent_test() {
     check(c.e.slabs.empty(), "kv_cow enter fork: drop_all released all CoW slabs cleanly");
 }
 
+void test_swa_burst_needs_extra() {
+    using strata::poly::swa_burst_needs_extra;
+    constexpr int kIntMin = std::numeric_limits<int>::min();
+    constexpr int kIntMax = std::numeric_limits<int>::max();
+    constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
+    constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+
+    // 1. Non-positive t or keep never need extra; non-positive ring conservatively needs extra.
+    check(!swa_burst_needs_extra(100, 0, 16, 8), "swa-burst: t==0 -> false");
+    check(!swa_burst_needs_extra(100, -1, 16, 8), "swa-burst: t<0 -> false");
+    check(!swa_burst_needs_extra(100, kIntMin, 0, 8), "swa-burst: t==INT_MIN -> false");
+    check(!swa_burst_needs_extra(100, 4, 16, 0), "swa-burst: keep==0 -> false");
+    check(!swa_burst_needs_extra(100, 4, 0, -3), "swa-burst: keep<0 -> false");
+    check(swa_burst_needs_extra(0, 1, 0, 1), "swa-burst: ring==0 -> conservative true");
+    check(swa_burst_needs_extra(10, 4, -8, 4), "swa-burst: ring<0 -> conservative true");
+
+    // 2. Unwrapped ring boundary: pos + t <= ring is disjoint.
+    check(!swa_burst_needs_extra(0, 8, 8, 8), "swa-burst: pos=0, t==ring -> false");
+    check(swa_burst_needs_extra(1, 8, 8, 8), "swa-burst: pos=1, t==ring -> wraps onto active slot 0");
+    check(!swa_burst_needs_extra(10, 6, 16, 16), "swa-burst: pos+t==ring -> false");
+    check(swa_burst_needs_extra(11, 6, 16, 16), "swa-burst: pos+t==ring+1, zero slack -> true");
+
+    // 3. Exact slack boundary: t <= ring - keep vs t == ring - keep + 1.
+    check(!swa_burst_needs_extra(100, 7, 20, 12), "swa-burst: wrapped, t < slack -> false");
+    check(!swa_burst_needs_extra(100, 8, 20, 12), "swa-burst: wrapped, t == slack -> false");
+    check(swa_burst_needs_extra(100, 9, 20, 12), "swa-burst: wrapped, t == slack + 1 -> true");
+    check(!swa_burst_needs_extra(11, 9, 20, 12), "swa-burst: unwrapped overrides t > slack -> false");
+    check(swa_burst_needs_extra(12, 9, 20, 12), "swa-burst: first wrap with t > slack -> true");
+    check(!swa_burst_needs_extra(5, 3, 8, 10), "swa-burst: keep > ring, unwrapped -> false");
+    check(swa_burst_needs_extra(5, 4, 8, 10), "swa-burst: keep > ring, wrapped -> true");
+
+    // 4. Overflow and negative pos guards.
+    check(!swa_burst_needs_extra(kI64Max, 1, 16, 8), "swa-burst: INT64_MAX pos with slack -> false");
+    check(swa_burst_needs_extra(kI64Max, 9, 16, 8), "swa-burst: INT64_MAX pos exceeding slack -> true");
+    check(swa_burst_needs_extra(kI64Max - 2, 4, 16, 16), "swa-burst: INT64_MAX-2 pos zero slack -> true");
+    check(swa_burst_needs_extra(-1, 1, 16, 16), "swa-burst: negative pos not treated as unwrapped");
+    check(!swa_burst_needs_extra(-1, 4, 16, 8), "swa-burst: negative pos still disjoint when t <= slack");
+    check(swa_burst_needs_extra(kI64Min, 4, 16, 16), "swa-burst: INT64_MIN pos zero slack -> true");
+    check(!swa_burst_needs_extra(kI64Max, 1, kIntMax, 1), "swa-burst: INT_MAX ring large slack -> false");
+    check(swa_burst_needs_extra(1, 1, 1, kIntMax), "swa-burst: ring=1, keep=INT_MAX -> true without 32-bit overflow");
+
+    // 5. Brute-force slot-set overlap oracle across (ring, keep, t, pos).
+    const int rings[] = {1, 2, 3, 4, 7, 8, 12, 16};
+    const int keeps[] = {1, 2, 3, 4, 7, 8, 12, 16};
+    const int ts[] = {1, 2, 3, 4, 5, 8, 9, 17};
+    bool oracle_ok = true;
+    for (int ring : rings) {
+        for (int keep : keeps) {
+            for (int t : ts) {
+                for (int64_t pos = 0; pos <= (int64_t) ring * 2 + 3; ++pos) {
+                    std::vector<uint8_t> active((size_t) ring, 0);
+                    const int64_t lo = std::max<int64_t>(0, pos - keep);
+                    for (int64_t a = lo; a < pos; ++a) active[(size_t) (a % ring)] = 1;
+                    bool overlap = false;
+                    for (int64_t w = pos; w < pos + t; ++w) {
+                        if (active[(size_t) (w % ring)]) {
+                            overlap = true;
+                            break;
+                        }
+                    }
+                    const bool got = swa_burst_needs_extra(pos, t, ring, keep);
+                    if (pos > 0) {
+                        if (got != overlap) {
+                            oracle_ok = false;
+                            break;
+                        }
+                    } else {
+                        // pos == 0 has an empty active window: helper must be false for t <= ring and never unsafe.
+                        if (overlap || (t <= ring && got)) {
+                            oracle_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!oracle_ok) break;
+            }
+            if (!oracle_ok) break;
+        }
+        if (!oracle_ok) break;
+    }
+    check(oracle_ok, "swa-burst: brute-force slot-set overlap oracle matched all (ring, keep, t, pos)");
+}
+
+void drop_auto_prefix_at_cases() {
+    namespace fs = std::filesystem;
+    CacheOptions o = options(0, 0);
+    o.auto_prefix_mib = 16;
+    o.auto_prefix_slots = 4;
+    o.auto_prefix_min = 256;
+    Chat c(o);
+
+    const std::vector<int32_t> sys1 = text(7101, 512);
+    const std::vector<int32_t> sys2 = text(7102, 512);
+    std::vector<int32_t> p1 = sys1 + text(7103, 96);
+    std::vector<int32_t> p2 = sys2 + text(7104, 96);
+
+    check(c.ask(p1, 1, 550, 512, true) == 0, "drop_auto_prefix_at: capture sys1");
+    check(c.ask(p2, 1, 550, 512, true) == 0, "drop_auto_prefix_at: capture sys2");
+    check(c.kept.auto_prefix_count() == 2, "drop_auto_prefix_at: two auto prefixes captured");
+
+    // Attach a real temporary file to sys1 to verify disk cleanup alongside RAM eviction.
+    const fs::path tmp_file = fs::temp_directory_path() / "polystrata_drop_auto_prefix_test.bin";
+    {
+        std::ofstream out(tmp_file, std::ios::binary | std::ios::trunc);
+        out << "poisoned-prefix";
+    }
+    const auto u8 = tmp_file.u8string();
+    const std::string tmp_utf8(reinterpret_cast<const char*>(u8.data()), u8.size());
+    check(fs::exists(tmp_file), "drop_auto_prefix_at: temp disk prefix file created");
+    check(c.kept.attach_auto_prefix_disk_path(512, p1, tmp_utf8), "drop_auto_prefix_at: attach disk path to sys1");
+
+    // Drop cur_ so max_reach queries auto_prefixes_ only.
+    c.kept.drop();
+    check(c.kept.max_reach(sys1 + text(7105, 40)) == 512, "drop_auto_prefix_at: sys1 reachable before drop");
+    check(c.kept.max_reach(sys2 + text(7106, 40)) == 512, "drop_auto_prefix_at: sys2 reachable before drop");
+
+    // Non-matching length or invalid length returns false and removes nothing.
+    check(!c.kept.drop_auto_prefix_at(p1, 0), "drop_auto_prefix_at: rejects at=0");
+    check(!c.kept.drop_auto_prefix_at(p1, 400), "drop_auto_prefix_at: non-matching length returns false");
+    check(c.kept.auto_prefix_count() == 2, "drop_auto_prefix_at: non-matching drop keeps both entries");
+
+    // Exact drop removes sys1 from RAM and deletes its disk file while keeping sys2 intact.
+    check(c.kept.drop_auto_prefix_at(p1, 512), "drop_auto_prefix_at: removes matching sys1 entry");
+    check(c.kept.auto_prefix_count() == 1, "drop_auto_prefix_at: count decremented to 1");
+    check(!fs::exists(tmp_file), "drop_auto_prefix_at: deleted attached disk prefix file");
+    check(c.kept.max_reach(sys1 + text(7105, 40)) == 0, "drop_auto_prefix_at: sys1 no longer reachable");
+    check(c.kept.max_reach(sys2 + text(7106, 40)) == 512, "drop_auto_prefix_at: unrelated sys2 preserved");
+    check(!c.kept.drop_auto_prefix_at(p1, 512), "drop_auto_prefix_at: second drop is idempotent no-op");
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -15804,6 +15974,8 @@ int main() {
     kv_cow_adopt_bound_slab_test();
     evict_for_kv_growth_kv_cow_reentrancy_test();
     kv_cow_enter_fork_preserves_parent_test();
+    test_swa_burst_needs_extra();
+    drop_auto_prefix_at_cases();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }

@@ -377,6 +377,10 @@ void Kolibri1::save_extra_only(uint8_t* dst) {
     ck(cudaStreamSynchronize(cs(st_)), "save state");
 }
 
+bool Kolibri1::burst_needs_extra(int t) const {
+    return extra_bytes() > 0 && swa_burst_needs_extra(pos_, t, ring_, keep_);
+}
+
 int64_t Kolibri1::live_trim_floor() const {
     int64_t local = INT64_MAX;
     if (state_n_ == 0 && !draft_) {
@@ -398,9 +402,11 @@ void Kolibri1::restore_extra_only(const uint8_t* src, int64_t pos) {
     if (!src) return;
     const size_t codes = (size_t) n_kv_ * head_dim_,
                  scales = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+    bool copied = false;
     const auto load_ring = [&](uint8_t* cache, size_t row) {
         window_runs(pos, [&](size_t slot, size_t at, size_t m) {
-            ck(cudaMemcpy(cache + at * row, src + slot * row, m * row, cudaMemcpyHostToDevice), "load state");
+            h2d(cache + at * row, src + slot * row, m * row);
+            copied = true;
         });
         src += (size_t) keep_ * row;
     };
@@ -416,6 +422,7 @@ void Kolibri1::restore_extra_only(const uint8_t* src, int64_t pos) {
         load_ring((uint8_t*) B.keys, codes * sizeof(uint16_t));
         load_ring((uint8_t*) B.vals, codes * sizeof(uint16_t));
     }
+    if (copied) sync_st("load state");
 }
 
 void Kolibri1::load_extra(const uint8_t* src, int64_t pos) {
@@ -575,6 +582,7 @@ void Kolibri1::layer_head(Layer& L, int il, int n) {
 #if defined(STRATA_GPU_METAL)
         if (n >= kStageRows && !in_step_ && !opt_.dump && mmq_ != nullptr && mm_rows_active(n_embd_) &&
             (n_embd_ % 32) == 0) {
+            hip_xn_f16_rows_ = 0;
             kernels::native_add_rms_norm_q8_1(r_, cur_, fp(L.ffn_norm), xn_, nullptr, n_embd_, n, rms_eps_,
                                               sum_threads(n_embd_), st_);
         } else
