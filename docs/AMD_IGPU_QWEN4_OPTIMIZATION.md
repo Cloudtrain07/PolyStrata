@@ -7,7 +7,7 @@
 4. **PolyStrata Phase-3 多序列 Batched DFlash2 + `gfx1151` 1–16 行 Q8 GEMV 优化（第 11 节）**：在 `strata-poly` 中完整落地 **多序列并发 DFlash2 草稿推理**（独立每槽位 FP16 KV Ring、Wave32 INT8 WMMA 批处理 GEMM、`hip_q6k_head_mul`、精确因果 `B_eff` 截断、HIP Graph 批缓存、`block-input` tap 与多草稿 PLE 缺陷修复），同时消除目标验证 `R = 9..16` 性能悬崖（`hip_q8_mmvq<1..16>` + `nb == 8` 专核）；历史 Phase-3 实验使用动态置信度截断，合入 `v0.2.20-poly.16` 后已统一收归上游 `STRATA_POLY_BATCH_DF2` + 固定图分桶（`STRATA_POLY_BATCH_FIXED_GRAPH`）。在 Strix Halo 上将思考关闭单流拉升至 **`137.5–143.4 tok/s`**（超越 Gufo 0.41 的 `134.6`），**2 并发提升至 `156.6–163.0 tok/s`（单流 `83.6–85.4 tok/s`，较 Phase-2 MTP `+20.6% ~ +25.5%`）**，思考开启 2 并发亦达 **`112.2–112.4 tok/s`** 反超 Phase-2 MTP。
 
 > **修改范围约束**：
-> - `PolyStrata` 仓库：对上游 Strata 核心代码（`engine/src/core/`、`engine/src/kernels/` 等）保持 **0 字节 diff**（含 PR-C 将 `engine/src/core/device.cu` 恢复为 0 字节 diff）；PolyStrata 自有改动限定在 `engine/src/poly/`、`engine/include/strata/poly/`、`engine/sycl/src/poly/`、`engine/cmake/strata_poly.cmake`、`terminal/` 与 `docs/`，严格保持 CUDA/Metal/SYCL 兼容，且所有 HIP 优化均保留 `=0` 回退开关。
+> - `PolyStrata` 仓库：对上游 PolyStrata 既有核心代码（`engine/src/core/`、`engine/src/kernels/` 等）保持 **0 字节 diff**（含 PR-C 将 `engine/src/core/device.cu` 恢复为 0 字节 diff）；PolyStrata 自有改动限定在 `engine/src/poly/`、`engine/include/strata/poly/`、`engine/sycl/src/poly/`、`engine/cmake/strata_poly.cmake`、`terminal/` 与 `docs/`，严格保持 CUDA/Metal/SYCL 兼容，且所有 HIP 优化均保留 `=0` 回退开关。
 > - `linger-benchmark` 仓库：BYOK 多槽位自动发现与并发透传修复仅涉及 `apps/computer/local-daemon/internal/localmodels/{byok_probe,library,pi_profile}.go`、`benchmark/runner/local_stack.py` 及对应 Go/Python 单元测试。
 
 ---
@@ -577,7 +577,7 @@ ninja -C /path/to/build-poly-hip strata-poly poly_logits_dump \
    - **每槽位独立 FP16 KV Ring**：支持最多 `max_seqs = 17` 独立序列状态（`reset_seq`、`copy_seq`、`context_seq`、`commit_batch`、`draft_batch`）；HIP 上跟随上游 `STRATA_POLY_BATCH_KV_F16=1` 默认启用 FP16 KV（`5` 槽位仅占 `606.1 MiB` 显存）。
    - **AMD `gfx11` Wave32 INT8 WMMA 批处理 GEMM**：新增 `gemm_batch_wmma_gfx11_kernel<Q4>`，实测拐点 `hip_wmma_gemm_min_cols = 9`（`C1` `ncols=8` 走低延迟 `gemm8_rows_kernel` `3.23 ms/round`，`C2/C4` `ncols >= 10` 走单遍 INT8 WMMA 将 `C4` 草稿耗时从 `5.069 ms → 4.312 ms/round`）。
    - **精确因果 `B_eff` 截断 + `hip_q6k_head_mul` + 批处理 HIP Graph 缓存**：按 `B_eff = 1 + ndraft_per_seq` 压缩批内实际计算行数，Q6_K LM Head 接入 Phase-2 `hip_q6k_head_mul`（`C1` 再省 `0.29 ms/round`，1..64 行单遍完成），并缓存最多 64 组并发形状的 `batch_exec` HIP Graph。
-   - **原生引擎集成**（[engine.hpp](../engine/src/poly/engine.hpp)、[engine.cpp](../engine/src/poly/engine.cpp)、[qwen4.cpp](../engine/src/poly/qwen4.cpp)、[main.cpp](../engine/src/poly/main.cpp)）：启用 `gdn_chain_on_` 时将 `step_snap_slots()` 提升至 `7` 支撑完整 7-token 链式回滚；打通 `draft_own_blocks_multi`、`on_keep_step`、`on_copy_seq`、`on_reset` 以及 `serve()`/`check_batch()` 多草稿全链路。
+   - **原生引擎集成**（[engine.hpp](../engine/src/poly/engine.hpp)、[engine.cpp](../engine/src/poly/engine.cpp)、[qwen4.cpp](../engine/src/poly/qwen4.cpp)、[main.cpp](../engine/src/poly/main.cpp)）：历史 pre-rebase 原型阶段曾通过 `gdn_chain_on_` 将 `step_snap_slots()` 提升至 `7` 支撑 7-token 链式回滚（合入 `v0.2.20-poly.16` 后已改由上游 unsplit `state_` + `ro_verify` / `step_ro_verify` 承接）；打通 `draft_own_blocks_multi`、`on_keep_step`、`on_copy_seq`、`on_reset` 以及 `serve()`/`check_batch()` 多草稿全链路。
 
 3. **根除 `R = 9..16` 目标验证 `-24 tok/s` 悬崖（`hip_q8_mmvq<1..16>` + `nb == 8`）**
    - **文件**：[mmq_hip_f16_wmma.cu](../engine/src/poly/mmq_hip_f16_wmma.cu)、[engine.cpp](../engine/src/poly/engine.cpp)、[qwen4.cpp](../engine/src/poly/qwen4.cpp)、[main.cpp](../engine/src/poly/main.cpp)
