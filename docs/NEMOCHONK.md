@@ -161,8 +161,22 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   mixed rows with fp16 and Q8_0 caches, masked and past-causal selection entries and a top_k that leaves a partial
   32-cell chunk. On the RX 9070 XT the largest output difference to the scalar path was 5.4e-7. A synthetic
   1,024-row, 2,048-key sparse call took 8.63 ms on the scalar path against 1.26 ms on WMMA (fp16) and 11.10 against
-  1.60 ms (Q8_0), about 6.9x, measured with the card also serving Qwen3.8-Flash-Next. End-to-end prompt speed with
-  `STRATA_NEMO_ATTN_WMMA=1` has not been measured yet.
+  1.60 ms (Q8_0), about 6.9x.
+- End-to-end prompt A/B on the RX 9070 XT 16 GB, Ryzen 9 9950X3D and 60 GiB RAM with the 53.4 GB `MXFP4_MOE`
+  file in the container's production configuration (`--kv q8_0`, MTP `--window 1`, `--prompt-batch 2048`,
+  `STRATA_NEMO_ROUTE_GPU=1`, host expert cache `auto`, exclusive card), two unique-prefix prompts per size, median
+  token/s from the engine's prompt line:
+
+  | Prompt tokens read | WMMA off | WMMA on | Speedup |
+  | ---: | ---: | ---: | ---: |
+  | 2,053 | 1,088.6 | 1,124.3 | 1.03x |
+  | 4,102 | 1,133.1 | 1,200.2 | 1.06x |
+  | 12,294 | 1,255.8 | 1,362.0 | 1.08x |
+  | 24,584 | 1,213.2 | 1,313.8 | 1.08x |
+
+  Answers match between the two paths: a 42-token `2 + 2` prompt returned `4` with identical reasoning, and 3,040-
+  and 12,044-token marker prompts returned the same final marker text with different reasoning text (not bit-
+  identical; the kernel reorders FP32 sums). Each path was deterministic when the same request was repeated.
 - Server tests cover the template, the parser and the `tekken-num3` digit groups.
 - `--kv q8_0` (K/V as Q8_0, indexer keys fp16) on the RX 9070 XT 16 GB and the 53.4 GB `MXFP4_MOE` file, all
   experts on CPU so the split could not change the answer: the first generated token's distribution matched fp16
@@ -171,7 +185,8 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   deterministic, and the split-K and plain attention kernels agree bit for bit. With MTP drafting the answer is not
   bit-identical to no-draft under q8 (it is under fp16), as described above.
 - Not yet run: Windows, macOS, multi-GPU, CUDA builds/runs, contexts beyond 256K, and an end-to-end NemoChonk prompt
-  with `STRATA_NEMO_ATTN_WMMA=1`.
+  with `STRATA_NEMO_ATTN_WMMA=1` on an fp16 K/V cache (the synthetic test covers fp16; the end-to-end A/B above is
+  q8_0).
 - MTP drafting on the RX 9070 XT 16 GB with Unsloth's `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` as
   `--draft-model`: a 64-token greedy answer was token-identical to the same answer without the draft block at
   `--window 4` (19 of 39 guesses accepted, so windows with partial acceptance replayed) and with `--draft-vocab 8`
