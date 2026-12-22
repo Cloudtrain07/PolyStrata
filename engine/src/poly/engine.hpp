@@ -1761,6 +1761,14 @@ protected:
     /// else Q8_1 into xq_q8). Returns the populated input buffer (or nullptr) and sets xq_is_half accordingly.
     const void* norm_proj_in(float* r, const float* add, const float* w, float* xn, void* xq_q8,
                              bool& xq_is_half, int n, float eps = -1.0f);
+    /// Member wrapper over `strata::poly::rms_norm()` that invalidates `hip_xn_f16_rows_` whenever `y == xn_`.
+    void rms_norm(const float* x, const float* w, float* y, int n, int rows, float eps, void* stream,
+                  int y_stride = 0) {
+        if (y == xn_) hip_xn_f16_rows_ = 0;
+        strata::poly::rms_norm(x, w, y, n, rows, eps, stream, y_stride);
+    }
+    /// Replay a recorded graph on `st_` and invalidate host-side `hip_xn_f16_rows_` since replay mutates GPU buffers.
+    void launch_graph(void* g, const char* what);
     /// Fused dense FFN: Metal decode uses 2-launch dense_gu_{swiglu,geglu}_q8 + down; Metal prefill uses
     /// lin_pair + {swiglu_clamp_half,geglu_half} into mqx_ + lin_half(down); safe fallback elsewhere.
     void dense_ffn_fused(const Dev& gate, const Dev& up, const Dev& down, const float* x, const void* xq,
@@ -1790,6 +1798,12 @@ protected:
 #if defined(STRATA_GPU_METAL)
         if (held_x_epoch_) invalidate_held_x_epoch();
 #endif
+    }
+    /// Invalidate both SameX cached quantized input (`held_xq_`) and piggybacked HIP F16 `xn_` cache
+    /// (`hip_xn_f16_rows_`) before overwriting `mqx_`.
+    void invalidate_mqx() noexcept {
+        drop_held_x();
+        hip_xn_f16_rows_ = 0;
     }
     /// In a SameX scope: held_xq_ (default mqx_) holds x's n rows of cols as Mmq::quantize() writes them for a product of type.
     void hold_x(const float* x, int64_t cols, int n, int type, const void* xh = nullptr) {

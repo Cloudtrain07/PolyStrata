@@ -1676,7 +1676,9 @@ void hip_f16_wmma_override(int mode) { g_hip_f16_wmma_override.store(mode, std::
 int hip_f16_wmma_mask() {
     static const int mask = [] {
         const char* v = std::getenv("STRATA_POLY_HIP_F16_MASK");
-        return v ? std::atoi(v) : 15;
+        // Default 7 (bits 0..2: Q8_0 dense, GR up/down, MoE). Bit 3 (8: F32/BF16 downcast to FP16) is opt-in
+        // via STRATA_POLY_HIP_F16_MASK=15 so discrete RDNA3 GPUs do not silently truncate BF16/F32 dynamic range.
+        return v ? std::atoi(v) : 7;
     }();
     return mask;
 }

@@ -90,6 +90,7 @@ __device__ __forceinline__ float i32_to_f32_fast_0x4B400000(int32_t x) {
 }
 
 __device__ __forceinline__ int32_t float_to_ordered(float f) {
+    if (f == 0.0f) f = 0.0f;  // canonicalize -0.0f -> +0.0f for symmetric tie-breaking
     const int32_t i = __float_as_int(f);
     return i >= 0 ? i : (i ^ 0x7fffffff);
 }
@@ -694,8 +695,10 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
 #pragma unroll
                 for (int gg = 0; gg < kRhoGroups; ++gg) {
                     const float xn = s_xnorm_sb[tc][gg];
-                    rad0 = fmaf(r0_g[gg], xn, rad0);
-                    rad1 = fmaf(r1_g[gg], xn, rad1);
+                    if (xn > 0.0f) {
+                        if (r0_g[gg] > 0.0f) rad0 = fmaf(r0_g[gg], xn, rad0);
+                        if (r1_g[gg] > 0.0f) rad1 = fmaf(r1_g[gg], xn, rad1);
+                    }
                 }
                 // Guard FP32 accumulation differences across all 4 quant formats
                 rad0 += 1e-3f * fabsf(ap0) + 1e-4f;
@@ -988,8 +991,10 @@ __global__ void __launch_bounds__(256) vhead_stage1_hip_kernel(
 #pragma unroll
                 for (int gg = 0; gg < kRhoGroups; ++gg) {
                     const float xn = s_xnorm_sb[t][gg];
-                    rad0 = fmaf(r0_g[gg], xn, rad0);
-                    rad1 = fmaf(r1_g[gg], xn, rad1);
+                    if (xn > 0.0f) {
+                        if (r0_g[gg] > 0.0f) rad0 = fmaf(r0_g[gg], xn, rad0);
+                        if (r1_g[gg] > 0.0f) rad1 = fmaf(r1_g[gg], xn, rad1);
+                    }
                 }
                 rad0 += 1e-3f * fabsf(ap0) + 1e-4f;
                 rad1 += 1e-3f * fabsf(ap1) + 1e-4f;

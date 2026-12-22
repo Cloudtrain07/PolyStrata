@@ -135,14 +135,14 @@ void test_qsa_score(int idx_heads, int rows, int max_blocks, int idx_block, int6
     (void) cudaFree(d_q); (void) cudaFree(d_p); (void) cudaFree(d_ref); (void) cudaFree(d_got);
 }
 
-void test_qsa_attend(bool is_q8, int rows, int n_kv, int kv_rows, int sel_cap, int ring) {
+void test_qsa_attend(bool is_q8, int rows, int n_kv, int kv_rows, int sel_cap, int ring, float q_scale = 0.4f) {
     std::mt19937 rng(200 + (is_q8 ? 77 : 13) + rows + ring);
     constexpr int dim = 256;
     constexpr int G = 8;
     const int n_head = n_kv * G;
     const float scale = 1.0f / std::sqrt((float) dim);
 
-    auto h_q = make_randn((size_t) rows * n_head * dim, rng, 0.4f);
+    auto h_q = make_randn((size_t) rows * n_head * dim, rng, q_scale);
     auto h_k_f32 = make_randn((size_t) kv_rows * n_kv * dim, rng, 0.4f);
     auto h_v_f32 = make_randn((size_t) kv_rows * n_kv * dim, rng, 0.4f);
 
@@ -1122,14 +1122,15 @@ void bench_f16_vs_i8() {
     (void) cudaEventDestroy(e0); (void) cudaEventDestroy(e1);
 }
 
-void test_qsa_attend_packed(bool is_q8, bool fuse_gate, int rows, int pos0, int top_blocks, int blk = 32) {
+void test_qsa_attend_packed(bool is_q8, bool fuse_gate, int rows, int pos0, int top_blocks, int blk = 32,
+                            float q_scale = 0.4f) {
     std::mt19937 rng(2100 + (is_q8 ? 31 : 7) + (fuse_gate ? 13 : 0) + rows + pos0 + blk * 3);
     constexpr int dim = 256, G = 8, n_kv = 2, n_head = n_kv * G;
     const int kv_rows = pos0 + rows;
     const int sel_cap = (top_blocks + 1) * blk;
     const float scale = 1.0f / std::sqrt((float) dim);
 
-    auto h_q = make_randn((size_t) rows * n_head * dim, rng, 0.4f);
+    auto h_q = make_randn((size_t) rows * n_head * dim, rng, q_scale);
     auto h_qg = make_randn((size_t) rows * n_head * (2 * dim), rng, 0.7f);
     auto h_k = make_randn((size_t) kv_rows * n_kv * dim, rng, 0.4f);
     auto h_v = make_randn((size_t) kv_rows * n_kv * dim, rng, 0.4f);
@@ -1403,6 +1404,8 @@ int main(int argc, char** argv) {
     test_qsa_attend(true, 48, 2, 1024, 512, 0);
     test_qsa_attend(false, 32, 2, 512, 256, 512);
     test_qsa_attend(true, 32, 2, 512, 256, 512);
+    // M6 regression: tiny non-zero query (0 < qm < 2^-114) must not overflow ldexpf -> 0 * Inf = NaN
+    test_qsa_attend(false, 20, 2, 128, 64, 0, 1e-36f);
 
     test_gdn_prompt(32, 64, true, true);
     test_gdn_prompt(32, 257, true, true);
@@ -1462,7 +1465,7 @@ int main(int argc, char** argv) {
             (void) cudaFree(d_raw); (void) cudaFree(d_lo_ref); (void) cudaFree(d_inj_ref);
             (void) cudaFree(d_lo_got); (void) cudaFree(d_inj_got);
         }
-        // Test F32 & BF16 dense (router 2048->256) when mask bit 8 is enabled
+        // Test F32 & BF16 dense (router 2048->256): opt-in via STRATA_POLY_HIP_F16_MASK bit 8 (default mask=7)
         if ((hip_f16_wmma_mask() & 8) != 0) {
             std::mt19937 rng(1499);
             const int n_out = 256, K = 2048, rows = 265;
@@ -1505,6 +1508,10 @@ int main(int argc, char** argv) {
 
             (void) cudaFree(d_wf); (void) cudaFree(d_wbf); (void) cudaFree(d_wf_bf);
             (void) cudaFree(d_x); (void) cudaFree(d_xf16); (void) cudaFree(d_ref); (void) cudaFree(d_got);
+        } else {
+            if (hip_f16_wmma_dense_takes(0, 256, 2048) || hip_f16_wmma_dense_takes(30, 256, 2048))
+                fail("hip_f16_wmma_dense_takes should reject F32/BF16 when mask bit 8 is clear");
+            std::printf("PASS f16_wmma_mask default rejects F32/BF16 downcast (mask=%d)\n", hip_f16_wmma_mask());
         }
         test_f16_wmma_gr_up(2048, 137, false);
         test_f16_wmma_gr_up(2048, 257, true);
@@ -1523,6 +1530,8 @@ int main(int argc, char** argv) {
             test_qsa_attend_packed(true,  true,  67, 2500, 64, 32);
             test_qsa_attend_packed(false, true,  67, 2500, 512, 4);
             test_qsa_attend_packed(true,  true,  67, 2500, 512, 4);
+            // M6 regression: tiny non-zero query (0 < qm < 2^-114) in packed 4-query WMMA QSA
+            test_qsa_attend_packed(false, false, 11, 128, 4, 32, 1e-36f);
             test_dense_attend_hip(false, false, 0, 137);
             test_dense_attend_hip(false, true, 64, 137);
             test_dense_attend_hip(true,  false, 0, 137);

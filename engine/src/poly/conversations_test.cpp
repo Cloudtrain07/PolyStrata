@@ -4613,6 +4613,46 @@ static void flush_to_disk_store_review_regressions() {
         check(e.h == ref.h && e.at == ref.at, "evict_ram=true: SSD-restored state matches bit-for-bit");
     }
 
+    // 6. M2 regression: `flush_to_disk(timeout_ms, ..., evict_ram=true)` MUST NOT evict a parked RAM slot
+    //    whose async `.bcs` disk write has timed out and is still pending (or later fails before rename).
+    {
+        const fs::path d = base / "evict_ram_pending";
+        fs::create_directories(d, ec);
+        std::vector<int32_t> long_a = seq_of(4200, 300);
+        std::vector<int32_t> live_b = seq_of(5200, 120);
+
+        PosFake e;
+        CacheOptions o = make_opts(d);
+        o.disk_min_tokens = 64;
+        o.park_min = 16;
+        Conversations<PosFake> kept(e, o);
+
+        ask_pos(e, kept, long_a, 0);
+        const int64_t long_a_parked = (int64_t) long_a.size() - 1;
+        ask_pos(e, kept, live_b, 4);   // parks long_a in RAM
+        check(kept.parked() == 1, "evict_ram_pending setup: long_a parked in RAM");
+        strata::poly::DiskConversationStore* ds = kept.disk_store_for_test();
+        check(ds != nullptr, "evict_ram_pending setup: disk store active");
+        ds->set_test_write_chunk_delay_ms(120);
+        // Enqueue long_a to disk asynchronously, then immediately time out on flush_for(1ms) with evict_ram=true:
+        // holds() is true for the queued job, but holds_durable() MUST be false so RAM is NOT evicted!
+        const auto fr_to = kept.flush_to_disk(/*timeout_ms=*/1, /*skip_current=*/true, /*drain_disk_tier=*/true,
+                                              /*evict_ram=*/true);
+        check(fr_to.timed_out && fr_to.evicted == 0 && kept.parked() == 1,
+              "evict_ram_pending: timed-out in-flight async write MUST NOT evict parked RAM slot");
+
+        // Now let the disk write finish durably and verify evict_ram=true evicts it cleanly.
+        ds->set_test_write_chunk_delay_ms(0);
+        const auto fr_done = kept.flush_to_disk(/*timeout_ms=*/5000, /*skip_current=*/true, /*drain_disk_tier=*/true,
+                                                /*evict_ram=*/true);
+        check(!fr_done.timed_out && fr_done.evicted == 1 && kept.parked() == 0,
+              "evict_ram_pending: once durably published on disk, evict_ram=true evicts RAM slot");
+
+        std::vector<int32_t> next_a = long_a;
+        next_a.push_back(77777);
+        check(kept.resume(next_a) == long_a_parked, "evict_ram_pending: durably flushed slot restores from disk");
+    }
+
     fs::remove_all(base, ec);
 }
 #endif
