@@ -1361,6 +1361,7 @@ void Qwen4::prepare_lm_head() {
         return;
     }
     if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
+    free_b = hip_uma_guard_free_bytes(free_b, false);
     constexpr size_t kGuardBytes = size_t(512) << 20;
     if (free_b < est + kGuardBytes) {
         std::fprintf(stderr,
@@ -4150,6 +4151,7 @@ void Qwen4::on_loaded() {
             size_t free_b = 0, total_b = 0;
             if (est > 0 && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
                 if (vram_physical_) free_b = sizing_free_bytes(free_b);
+                free_b = hip_uma_guard_free_bytes(free_b, false);
                 if (free_b >= est + (size_t(512) << 20)) {
                     lm_head_sm120_ = q4_lm_head_sm120_create(t, output_.p, output_.n_in, output_.n_out);
                     if (lm_head_sm120_) {

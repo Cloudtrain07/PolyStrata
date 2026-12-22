@@ -64921,14 +64921,14 @@
    ],
    "reads": [
     {
-     "file": "engine/src/core/device.cu",
-     "line": 321,
+     "file": "engine/src/poly/engine.cpp",
+     "line": 2661,
      "backend": "hip",
      "fn": "getenv"
     }
    ],
-   "parse": "int",
-   "default_state": null,
+   "parse": "flag",
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -64940,7 +64940,7 @@
    ],
    "status": "rollback",
    "owner": "hip/poly",
-   "note": "Windows AMD UMA WDDM Shared spill guard in hip_compat::mem_get_info() (default ON; =0 disables).",
+   "note": "Windows AMD iGPU WDDM Shared spill guard in Engine::wddm_shared_guard_tax_bytes() (default ON; =0 disables).",
    "retire_after": "",
    "retired_in": ""
   },

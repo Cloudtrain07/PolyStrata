@@ -1397,11 +1397,7 @@ bool q4_lm_head_sm120_supported() {
 bool q4_lm_head_sm120_enabled() {
     static const bool env_on = [] {
         const char* v = std::getenv("STRATA_POLY_LM_HEAD_SM120");
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
-        return !(v != nullptr && v[0] == '0');
-#else
         return v != nullptr && v[0] == '1';
-#endif
     }();
     return env_on && q4_lm_head_sm120_supported();
 }
