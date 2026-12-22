@@ -2,8 +2,10 @@
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include <algorithm>
+#include <climits>
 #include <cstdlib>
 #include <mutex>
+#include <stdexcept>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -14,16 +16,17 @@ struct Args {
     int64_t pos=0;
     int dim=0,heads=0,kv=0,rows=0,window=0,ring=0,whole=0,stride=0,rot=0,sections=1,kind=0;
     float scale=0,eps=0;
+    int pfx_len=0;
 };
 static_assert(sizeof(Args)==152);
 void run(const char* name,const Args& a,void* stream,gpu::metal::Grid groups,gpu::metal::Resources res={},uint32_t threads=32,size_t shared=0) {
     static const auto source=metal_detail::read_source(STRATA_POLY_ATTENTION_SOURCE);
     metal_detail::dispatch("poly_attention",source,name,a,stream,groups,threads,res,shared);
 }
-void store(const float* x,void* cache,void* scales,int n,int64_t pos,const long long* at,int rows,int ring,int kind,void* s) {
+void store(const float* x,void* cache,void* scales,int n,int64_t pos,const long long* at,int rows,int ring,int kind,void* s,int32_t pfx_len=0) {
     if(n<=0 || rows<=0) return;
     if(kind && n%32) throw std::invalid_argument("Q8 KV rows must be a multiple of 32");
-    Args a; a.p[0]=x;a.p[1]=cache;a.p[2]=scales;a.p[3]=at;a.dim=n;a.pos=pos;a.rows=rows;a.ring=ring;a.kind=kind;
+    Args a; a.p[0]=x;a.p[1]=cache;a.p[2]=scales;a.p[3]=at;a.dim=n;a.pos=pos;a.rows=rows;a.ring=ring;a.kind=kind;a.pfx_len=pfx_len;
     if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
         const uint64_t out_b=kind?(uint64_t(n/32)*34ULL*rows):(2ULL*uint64_t(n)*rows);
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::KvCopy,4ULL*uint64_t(n)*rows+out_b,0});
@@ -80,6 +83,14 @@ void store_q8(const float* x,int8_t* codes,uint16_t* scales,int n,int64_t pos,in
 void store_q8_at(const float* x,int8_t* codes,uint16_t* scales,int n,const long long* at,int rows,int ring,void* s,size_t rs) {
     if(rs && rs!=size_t(n)) throw std::invalid_argument("Metal q8 cache rows are n codes apart");
     store(x,codes,scales,n,0,at,rows,ring,1,s);
+}
+// Matches declaration in engine/src/poly/qwen4_kernels.hpp under STRATA_GPU_METAL.
+void store_q8_at_pfx(const float* x,int8_t* codes,uint16_t* scales,int n,const long long* at,int rows,int ring,
+                     int64_t pfx_len,void* s,size_t rs) {
+    if(rs && rs!=size_t(n)) throw std::invalid_argument("Metal q8 cache rows are n codes apart");
+    if(pfx_len<0 || pfx_len>INT_MAX) throw std::invalid_argument("store_q8_at_pfx: invalid pfx_len");
+    if(!at && pfx_len>0) throw std::logic_error("store_q8_at_pfx: null at with pfx_len > 0");
+    store(x,codes,scales,n,0,at,rows,ring,1,s,int32_t(pfx_len));
 }
 void store_q4(const float* x,block_q4_0* out,int n,int64_t pos,int rows,void* s) {
     if(n<=0 || rows<=0) return;

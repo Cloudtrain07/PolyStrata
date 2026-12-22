@@ -4,10 +4,16 @@ struct Args {
     device void* p[11]; long pos;
     int dim,heads,kv,rows,window,ring,whole,stride,rot,sections,kind;
     float scale,eps;
+    int pfx_len;
 };
+static_assert(sizeof(Args)==152);
 kernel void poly_store(constant Args& a [[buffer(0)]],uint i [[thread_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
     if(i>=uint(a.dim)*a.rows) return;
-    long pos=(a.p[3]?*static_cast<device long*>(a.p[3]):a.pos)+i/a.dim;
+    long pos=(a.p[3]?*static_cast<device long*>(a.p[3]):a.pos)+long(i/a.dim);
+    if(a.pfx_len>0) {
+        if(pos<long(a.pfx_len)) return;
+        pos-=long(a.pfx_len);
+    }
     if(a.ring) pos%=a.ring;
     ulong j=ulong(pos)*a.dim+i%a.dim;
     float x=static_cast<device float*>(a.p[0])[i];

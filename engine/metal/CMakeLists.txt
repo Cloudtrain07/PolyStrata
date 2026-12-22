@@ -609,6 +609,21 @@ if(STRATA_METAL_POLY)
   target_include_directories(poly_df2_a10_parity PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
   target_link_libraries(poly_df2_a10_parity PRIVATE strata_poly_metal_kernels ggml-base)
   add_executable(poly_hybrid_df2_state_test poly_tests/hybrid_df2_state_test.cpp)
+  target_include_directories(poly_hybrid_df2_state_test PRIVATE ${S}/poly)
+  add_executable(poly_batch_budget_test poly_tests/poly_batch_budget_test.cpp)
+  target_include_directories(poly_batch_budget_test PRIVATE ${S}/poly)
+  add_executable(poly_kv_cow_2seg_parity poly_tests/kv_cow_2seg_parity.cpp)
+  target_include_directories(poly_kv_cow_2seg_parity PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
+  target_link_libraries(poly_kv_cow_2seg_parity PRIVATE strata_poly_metal_kernels ggml-base)
+  add_executable(poly_l24_partb_parity poly_tests/l24_partb_parity.cpp)
+  target_include_directories(poly_l24_partb_parity PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)
+  target_link_libraries(poly_l24_partb_parity PRIVATE strata_poly_metal_kernels ggml-base)
+  add_executable(poly_batch_mini_tree_parity poly_tests/batch_mini_tree_parity.cpp)
+  target_include_directories(poly_batch_mini_tree_parity PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
+  target_link_libraries(poly_batch_mini_tree_parity PRIVATE strata_poly_metal_kernels ggml-base)
+  add_executable(poly_batch_df2_metal_test poly_tests/poly_batch_df2_metal_test.cpp)
+  target_include_directories(poly_batch_df2_metal_test PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
+  target_link_libraries(poly_batch_df2_metal_test PRIVATE strata_poly_metal_kernels ggml-base)
   if(BUILD_TESTING)
     add_test(NAME poly_repack_parity COMMAND poly_repack_parity)
     set_tests_properties(poly_repack_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
@@ -660,6 +675,27 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_df2_a10_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
     add_test(NAME poly_hybrid_df2_state_test COMMAND poly_hybrid_df2_state_test)
     set_tests_properties(poly_hybrid_df2_state_test PROPERTIES LABELS "metal;cpu;poly" TIMEOUT 60)
+    add_test(NAME poly_batch_budget_test COMMAND poly_batch_budget_test)
+    set_tests_properties(poly_batch_budget_test PROPERTIES LABELS "metal;cpu;poly" TIMEOUT 60)
+    add_test(NAME poly_kv_cow_2seg_parity COMMAND poly_kv_cow_2seg_parity)
+    set_tests_properties(poly_kv_cow_2seg_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240
+      ENVIRONMENT "STRATA_METAL_QSA_IDX_FP16=1")
+    add_test(NAME poly_kv_cow_2seg_parity_fp32 COMMAND poly_kv_cow_2seg_parity)
+    set_tests_properties(poly_kv_cow_2seg_parity_fp32 PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240
+      ENVIRONMENT "STRATA_METAL_QSA_IDX_FP16=0")
+    add_test(NAME poly_l24_partb_parity COMMAND poly_l24_partb_parity)
+    set_tests_properties(poly_l24_partb_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 300)
+    add_test(NAME poly_batch_mini_tree_parity COMMAND poly_batch_mini_tree_parity)
+    set_tests_properties(poly_batch_mini_tree_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240
+      ENVIRONMENT "STRATA_METAL_QSA_IDX_FP16=0")
+    add_test(NAME poly_batch_mini_tree_parity_idx16 COMMAND poly_batch_mini_tree_parity)
+    set_tests_properties(poly_batch_mini_tree_parity_idx16 PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240
+      ENVIRONMENT "STRATA_METAL_QSA_IDX_FP16=1")
+    add_test(NAME poly_batch_df2_metal_test COMMAND poly_batch_df2_metal_test)
+    set_tests_properties(poly_batch_df2_metal_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
+    add_test(NAME poly_batch_df2_metal_test_mma COMMAND poly_batch_df2_metal_test)
+    set_tests_properties(poly_batch_df2_metal_test_mma PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180
+      ENVIRONMENT "STRATA_METAL_DF2_MMA=1")
   endif()
   if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
     add_executable(poly_sme_prefill_parity poly_tests/sme_prefill_parity.cpp ${S}/poly/cpu_experts_sme.cpp)
@@ -709,7 +745,8 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   set_tests_properties(poly_conversation_memory_test PROPERTIES LABELS "metal;poly;cpu")
   add_executable(poly_conversations_test ${S}/poly/conversations_test.cpp ${S}/poly/spill.cpp ${S}/poly/conversation_disk_store.cpp)
   target_compile_definitions(poly_conversations_test PRIVATE STRATA_POLY_HAVE_DISK_STORE=1)
-  target_include_directories(poly_conversations_test PRIVATE ${S}/poly)
+  target_include_directories(poly_conversations_test PRIVATE ${S}/poly ${STRATA_ROOT}/include)
+  target_link_libraries(poly_conversations_test PRIVATE Threads::Threads)
   add_test(NAME poly_conversations_test COMMAND poly_conversations_test)
   set_tests_properties(poly_conversations_test PROPERTIES LABELS "metal;poly;cpu")
   add_executable(poly_wide_cap_test ${S}/poly/wide_cap_test.cpp)
@@ -792,6 +829,30 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
     ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp.gguf --window 2 --batch 2 --batch-mtp)
   set_tests_properties(poly_tiny_qwen4_serve_batch_mtp PROPERTIES LABELS "metal;gpu;poly;synthetic"
     RESOURCE_LOCK metal_gpu TIMEOUT 120 FIXTURES_REQUIRED tiny_qwen4exp)
+  add_test(NAME poly_tiny_qwen4_tree_fixture COMMAND poly_tiny_model_fixture
+    ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp-tree.gguf qwen4exp-tree)
+  set_tests_properties(poly_tiny_qwen4_tree_fixture PROPERTIES LABELS "metal;poly;synthetic"
+    FIXTURES_SETUP tiny_qwen4exp_tree)
+  add_test(NAME poly_tiny_qwen4_tree256_fixture COMMAND poly_tiny_model_fixture
+    ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp-tree256.gguf qwen4exp-tree256)
+  set_tests_properties(poly_tiny_qwen4_tree256_fixture PROPERTIES LABELS "metal;poly;synthetic"
+    FIXTURES_SETUP tiny_qwen4exp_tree256)
+  add_test(NAME poly_tiny_qwen4_batch_df2_e2e COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/batch_df2_e2e_test.py $<TARGET_FILE:strata-poly>
+    ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp-tree.gguf
+    --tree256 ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp-tree256.gguf)
+  set_tests_properties(poly_tiny_qwen4_batch_df2_e2e PROPERTIES LABELS "metal;gpu;poly;synthetic"
+    RESOURCE_LOCK metal_gpu TIMEOUT 360 FIXTURES_REQUIRED "tiny_qwen4exp_tree;tiny_qwen4exp_tree256")
+  add_test(NAME poly_tiny_qwen4_co_read_shared_prefix COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/co_read_shared_prefix_test.py
+    $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp.gguf --no-draft)
+  set_tests_properties(poly_tiny_qwen4_co_read_shared_prefix PROPERTIES LABELS "metal;gpu;poly;synthetic"
+    RESOURCE_LOCK metal_gpu TIMEOUT 180 FIXTURES_REQUIRED tiny_qwen4exp)
+  add_test(NAME poly_tiny_qwen4_co_read_shared_prefix_draft COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/co_read_shared_prefix_test.py
+    $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp.gguf --window 2)
+  set_tests_properties(poly_tiny_qwen4_co_read_shared_prefix_draft PROPERTIES LABELS "metal;gpu;poly;synthetic"
+    RESOURCE_LOCK metal_gpu TIMEOUT 180 FIXTURES_REQUIRED tiny_qwen4exp)
   add_test(NAME poly_tiny_qwen_batch_bstop COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/batch_bstop_test.py
     $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf --no-draft)

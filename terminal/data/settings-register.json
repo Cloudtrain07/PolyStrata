@@ -3936,6 +3936,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_COALESCE_SHARED_PREFIX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8623,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); set =1 to coalesce concurrent shared-prefix BCO/BGEN requests into a single shared prefill pass.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_COLD_LUT_CACHE",
    "backends": [
     "cuda-hip",
@@ -22519,6 +22547,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_BATCH_IDX_SEQS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 7327,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 to enable Metal multi-sequence QSA indexer pool store (q4_idx_store_pool_seqs) for batch rows.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_BATCH_OVERLAP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 28186,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 to overlap Metal batch verify commits with DFlash2 drafting via explicit command-buffer submission.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_BATCH_ROWS",
    "backends": [
     "metal"
@@ -22765,6 +22849,34 @@
    "status": "opt-in",
    "owner": "metal/engine",
    "note": "[auto] documented for users (docs/MAC.md:265)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_COPY_SEQ_BATCH",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5267,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 to batch Metal sequence KV/state copies (copy_seq_batch) during coalesced shared-prefix fanout.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23503,6 +23615,68 @@
    "status": "research",
    "owner": "metal/poly",
    "note": "Apple10 dense_a10 solo LM head dispatch in DFlash2 under STRATA_METAL_DENSE_A10=1 (=0 disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DF2_ATTN_BATCH",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dflash2_poly.cpp",
+     "line": 141,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 to enable batched FP16 KV attention kernels in Metal DFlash2 multi-slot drafting.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DF2_BATCH_EARLY_COMMIT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 9548,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/dflash2_poly.cpp",
+     "line": 145,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 to commit Metal batched DFlash2 KV context asynchronously after the final tap layer.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -26194,6 +26368,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_KV_COW",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 208,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 to enable Metal 2-segment Copy-on-Write Q8_0 KV prefix slabs on uniform-QSA Qwen4 (--kv-grow --kv q8_0 --metal-memory balanced; fails closed on --kv nvfp4).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_LAZY_FOLD",
    "backends": [
     "metal"
@@ -26517,6 +26719,34 @@
    "status": "research",
    "owner": "metal/mtl_rt",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MAX_WIN_GRAPHS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 26076,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default 0 (auto cap); sets the maximum cached Metal command-buffer graphs for variable-length step_windows() verify.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29313,6 +29543,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_RELEASE_KV_ON_IDLE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 3960,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 to release inactive Metal batch slot KV buffers when the serve loop goes idle.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_ROUTE",
    "backends": [
     "metal"
@@ -29751,6 +30009,34 @@
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Allow automatic CPU SME2 offload of cold experts on long Metal prompts.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_SOLO_DF2_CHAIN",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 9524,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 to enable chained single-stream DFlash2 speculation under Metal --batch mode.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -41746,6 +42032,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_BATCH_ADAPT_BUDGET",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 3891,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); set =1 to enable adaptive cross-lane draft budget allocation for batched DFlash2 verify.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_BATCH_BUDGET_WATERFILL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 3894,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); set =1 with STRATA_POLY_BATCH_ADAPT_BUDGET=1 to use water-filling marginal gain allocation across active batch lanes.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_BATCH_DECODE_CAP_MS",
    "backends": [
     "cuda-hip"
@@ -41811,6 +42153,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_BATCH_DF2_ADAPT_ND",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 3897,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); set =1 to adapt the per-round batched DFlash2 draft cap based on observed acceptance depth.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_BATCH_DF2_BUCKETS",
    "backends": [
     "cuda-hip"
@@ -41841,6 +42211,34 @@
    "status": "default",
    "owner": "poly-engine",
    "note": "Default adaptive draft-width ladder {3,3,2,2,1,1,0,0} for native batched DFlash2 across c=1..8; accepts CSV override or 0/off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_BATCH_DF2_IN_PREFILL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 5036,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); set =1 to keep batched DFlash2 verify active during interleaved single-slot prefill pauses.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -41902,6 +42300,90 @@
    "status": "rollback",
    "owner": "poly",
    "note": "0: roll back batched Qwen4 FP16 KV cache appends on CUDA (default ON on CUDA, opt-in =1 on HIP; single 2D-grid launch bitwise identical to store_f16; engine/src/poly/qwen4.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_BATCH_MINI_TREE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 9556,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 with STRATA_POLY_BATCH_DF2=1 to enable generic Metal multi-slot mini-tree DFlash2 verification.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_BATCH_MINI_TREE_M",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 9564,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default 5 (clamped to [4, 6]); tree node budget per slot when STRATA_POLY_BATCH_MINI_TREE=1 is enabled.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_BATCH_MINI_TREE_WIDTH",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 9574,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default 2 (clamped to [1, 2]); branching width when STRATA_POLY_BATCH_MINI_TREE=1 is enabled.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -41976,6 +42458,90 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Opt-in prefill writing chunk size for batched sessions (-1=auto, 0=legacy 512, >0=multiple of 64 up to max_rows); default -1 (legacy 512 unless STRATA_METAL_PREFILL_A10=1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_BCO_DF2_TAIL",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 9512,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default 1024 (clamped to [32, 2048]); maximum tail tokens retained per slot when STRATA_POLY_BCO_DF2_TAPS=1 captures coalesced BCO DFlash2 taps.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_BCO_DF2_TAPS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 9504,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 to capture and asynchronously upload DFlash2 warm taps during coalesced BCO shared-prefix prefill.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_BCO_FUSE_FIRST_STEP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 3900,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); set =1 to fuse the first decode step across coalesced BCO lead and follower slots into a single batch step.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -42343,6 +42909,34 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "strata-poly: confidence threshold for 2-block DFlash2 chaining (default auto)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_COMPACT_IDX_SAVE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 14122,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); set =1 to compact QSA indexer block pools (cidx1) when serializing Qwen4 conversation checkpoints.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -45853,6 +46447,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_PACK_HEAD_BATCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 8314,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); set =1 to batch packed sequence LM-head projections during coalesced prefill.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_PACK_QSA_PAR",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 9532,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 to dispatch packed QSA attention sequences concurrently on Metal during coalesced prefill.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_PASS_GRAPHS",
    "backends": [
     "cuda-hip"
@@ -45950,6 +46600,55 @@
    "status": "rollback",
    "owner": "poly",
    "note": "0: roll back post-cache VRAM budget audit and WDDM DXGI clamp before sizing GPU expert cache (default ON; engine/src/poly/engine.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_PREFILL_DECODE_GAP_MS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 93,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 368
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 370
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 372
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 374
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 376
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default 0 (off; >0 clamped to [20, 10000] ms); target decode-to-decode gap in ms for adaptive prefill chunk sizing during concurrent decode.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -46085,6 +46784,51 @@
    "status": "opt-in",
    "owner": "",
    "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_PREFIX_ZERO_COPY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/conversations.hpp",
+     "line": 5833,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/conversations_test.cpp",
+     "line": 13715
+    },
+    {
+     "file": "engine/src/poly/conversations_test.cpp",
+     "line": 13900
+    },
+    {
+     "file": "engine/src/poly/conversations_test.cpp",
+     "line": 13917
+    },
+    {
+     "file": "engine/src/poly/conversations_test.cpp",
+     "line": 13927
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); set =1 to stream immutable shared-prefix disk snapshots directly from KV/CoW spans without staging full host copies.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -46256,6 +47000,57 @@
    "status": "research",
    "owner": "poly",
    "note": "Max block-union count per QSA prompt tile before falling back to warp attention (default 2048; engine/src/poly/qwen4_qsa_tc.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_RADIX_TAIL_MARK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/conversations.hpp",
+     "line": 5831,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/conversations_test.cpp",
+     "line": 13847,
+     "backend": "cuda-hip",
+     "fn": "env_guard"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/conversations_test.cpp",
+     "line": 13714
+    },
+    {
+     "file": "engine/src/poly/conversations_test.cpp",
+     "line": 13736
+    },
+    {
+     "file": "engine/src/poly/conversations_test.cpp",
+     "line": 13741
+    },
+    {
+     "file": "engine/src/poly/conversations_test.cpp",
+     "line": 13848
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); set =1 to capture a radix prefix tail mark on shared-prefix admission for higher prefix reuse.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -691,6 +691,27 @@ COALESCE_MIN_REQS = max(2, int(os.environ.get("STRATA_COALESCE_MIN_REQS") or 3))
 COALESCE_BURST_MS = max(10, int(os.environ.get("STRATA_COALESCE_BURST_MS") or 250))
 
 
+# Shared-prefix suffix coalescing (opt-in STRATA_COALESCE_SHARED_PREFIX=1): followers sharing >= 1024 prefix tokens
+# with the leader are budgeted against COALESCE_TOKENS by uncached suffix length instead of full prompt length.
+COALESCE_SHARED_PREFIX_MIN_LCP = 1024
+
+
+def _nonneg_int_env(name: str, default: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(0, int(raw.strip()))
+    except ValueError:
+        return default
+
+
+# Non-preemptive wave-capped shared-prefix coalescing (STRATA_COALESCE_WAVE_SIZE): 0 = disabled (unchanged);
+# >= 2 caps each shared-prefix coalesce wave to at most N requests (leader + N-1 followers) when the engine
+# advertises co_wave=1 and shared-prefix coalescing is enabled, emitting co_wait=1 / bounded no_preempt=1 across waves.
+COALESCE_WAVE_SIZE = _nonneg_int_env("STRATA_COALESCE_WAVE_SIZE", 0)
+
+
 STALL_CPU_EPS_S = 0.5       # CPU seconds the engine may use in the whole stall window and still count as frozen
 
 

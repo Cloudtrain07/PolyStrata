@@ -179,8 +179,10 @@ void test_byield_min_remaining_512_alignment() {
 }
 
 void test_batch_prefill_chunk_and_decode_cap() {
-    // 1) Auto Apple10 PREFILL_A10=1 with all_cached -> min(max_rows, 2048)
+    // 1) Auto Apple10 PREFILL_A10=1 with all_cached -> min(max_rows, 2048); default config stays false -> 512
     {
+        PrefillSliceConfig def_cfg;
+        require(!def_cfg.auto_large_writing_chunk, "auto_large_writing_chunk must default to false");
         PrefillSliceConfig cfg;
         cfg.enabled = false;
         cfg.auto_large_writing_chunk = true;
@@ -254,7 +256,6 @@ void test_batch_prefill_chunk_and_decode_cap() {
         cfg.batch_prefill_chunk = 1500;
         PrefillSliceController ctl_round(cfg);
         require(ctl_round.next_chunk(2048, true, true) == 1472, "non-multiple of 64 rounds down to 1472");
-
         cfg.batch_prefill_chunk = 4096;
         PrefillSliceController ctl4k(cfg);
         require(ctl4k.next_chunk(4096, true, true) == 4096, "explicit 4096 chunk honored without truncation");
@@ -285,7 +286,6 @@ void test_batch_prefill_chunk_and_decode_cap() {
         env_auto.auto_large_writing_chunk = false;
         require(PrefillSliceController(env_auto).next_chunk(4096, true, true) == 512,
                 "STRATA_POLY_BATCH_PREFILL_CHUNK=-1 with auto_large_writing_chunk=false returns 512");
-
         unsetenv("STRATA_POLY_BATCH_PREFILL_CHUNK");
         unsetenv("STRATA_POLY_BATCH_DECODE_CAP_MS");
         const PrefillSliceConfig env_unset = PrefillSliceConfig::from_env();
@@ -295,6 +295,100 @@ void test_batch_prefill_chunk_and_decode_cap() {
 #endif
     }
     std::printf("PASS prefill_slice_test (batch_prefill_chunk + batch_decode_cap_ms + !all_cached guard)\n");
+}
+
+void test_decode_gap_ms_mode() {
+    // 1) decode_gap_ms == 0 is byte-identical to legacy
+    {
+        PrefillSliceConfig cfg;
+        cfg.decode_gap_ms = 0.0;
+        PrefillSliceController ctl(cfg);
+        require(!ctl.gap_active(true), "decode_gap_ms=0 -> gap_active false");
+        require(ctl.next_chunk(4096, true, true) == 512, "decode_gap_ms=0 -> 512");
+        require(std::fabs(ctl.decode_budget_ms(100.0, true) - 50.0) < 1e-9, "decode_gap_ms=0 -> 0.5 * piece_ms");
+        require(!ctl.decode_burst_continue(0, 0.0, 0.0, true), "decode_gap_ms=0 -> strict legacy");
+        require(ctl.byield_min_remaining(64, true) == 64, "decode_gap_ms=0 -> legacy byield_min_remaining");
+    }
+
+    // 2) decode_gap_ms == 400: conservative start 512, shrink on slow 2.0 ms/tok -> 192, weight-floor guard
+    {
+        PrefillSliceConfig cfg;
+        cfg.decode_gap_ms = 400.0;
+        PrefillSliceController ctl(cfg);
+        require(ctl.gap_active(true), "decode_gap_ms=400 all_cached -> gap_active");
+        require(!ctl.gap_active(false), "decode_gap_ms=400 !all_cached -> inactive");
+        require(ctl.next_chunk(4096, false, true) == 0, "decode_gap_ms=400 not writing -> 0");
+        require(ctl.next_chunk(4096, true, true) == 512, "decode_gap_ms=400 conservative first chunk -> 512");
+        require(ctl.next_chunk(4096, true, false) == 512, "decode_gap_ms=400 !all_cached floor -> 512");
+        require(ctl.byield_min_remaining(64, true) == 128, "decode_gap_ms=400 byield min 128");
+        require(ctl.byield_min_remaining(64, false) == 64, "decode_gap_ms=400 !all_cached byield legacy");
+
+        // Anomalous pause (> 10 * 400 = 4000 ms) ignored
+        ctl.observe_chunk(512, 5000.0, 4096, true);
+        require(ctl.next_chunk(4096, true, true) == 512, "decode_gap_ms ignores >10x outlier");
+
+        // Slow 2.0 ms/tok: 512 * 2.0 = 1024 ms -> floor(400 / 2.0) = 200 -> round_down_64 = 192
+        ctl.observe_chunk(512, 1024.0, 4096, true);
+        require(ctl.next_chunk(4096, true, true) == 192, "decode_gap_ms slow 2.0 ms/tok shrinks to 192");
+
+        // Weight-floor guard: shrinking 512 -> 192 only dropped 1024 -> 950 (<15%) and still > 400 ms -> hold 192
+        ctl.observe_chunk(192, 950.0, 4096, true);
+        require(ctl.next_chunk(4096, true, true) == 192, "decode_gap_ms weight-floor guard holds 192");
+
+        // !all_cached never shrinks below 512 and ignores observation
+        ctl.observe_chunk(512, 2000.0, 4096, false);
+        require(ctl.next_chunk(4096, true, false) == 512, "decode_gap_ms !all_cached stays 512");
+
+        // At least 1 decode step guaranteed per chunk boundary, then bounded by min(decode_share*piece_ms, cap)
+        require(ctl.decode_burst_continue(0, 0.0, 0.0, true, 192, 50.0), "decode_gap_ms guarantees >=1 step");
+        require(std::fabs(ctl.decode_budget_ms(400.0, true, 192) - 40.0) < 1e-9, "decode_gap_ms caps at batch_decode_cap_ms");
+        require(std::fabs(ctl.decode_budget_ms(50.0, true, 192) - 25.0) < 1e-9, "decode_gap_ms uses min(share*piece, cap)");
+        require(!ctl.decode_burst_continue(1, 30.0, 400.0, true, 192, 25.0), "decode_gap_ms stops when elapsed+pad >= budget");
+    }
+
+    // 3) Fast 0.1 ms/tok grows beyond 512 up to round_down_64(400/0.1)=3968 (and 0.09 -> max_rows=4096)
+    {
+        PrefillSliceConfig cfg;
+        cfg.decode_gap_ms = 400.0;
+        PrefillSliceController ctl(cfg);
+        ctl.observe_chunk(512, 51.2, 4096, true);
+        require(ctl.next_chunk(4096, true, true) == 3968, "decode_gap_ms fast 0.1 ms/tok grows to 3968");
+        ctl.observe_chunk(512, 51.2, 2048, true);
+        require(ctl.next_chunk(2048, true, true) == 2048, "decode_gap_ms fast 0.1 ms/tok clamps to max_rows=2048");
+        ctl.observe_chunk(512, 40.0, 4096, true);
+        require(ctl.next_chunk(4096, true, true) == 4096, "decode_gap_ms very fast grows to max_rows=4096");
+    }
+
+    // 4) MIXED_BATCH=1 takes precedence over decode_gap_ms
+    {
+        PrefillSliceConfig cfg;
+        cfg.enabled = true;
+        cfg.target_slice_ms = 20.0;
+        cfg.min_chunk = 64;
+        cfg.max_chunk = 512;
+        cfg.decode_gap_ms = 400.0;
+        PrefillSliceController ctl(cfg);
+        require(ctl.active(true) && !ctl.gap_active(true), "MIXED_BATCH=1 takes precedence over decode_gap_ms");
+        require(ctl.next_chunk(4096, true, true) == 128, "MIXED_BATCH=1 cold start stays 128");
+        ctl.observe_chunk(128, 12.8, 4096, true);
+        require(ctl.next_chunk(4096, true, true) == 192, "MIXED_BATCH=1 adapts by +64 up to 512");
+    }
+
+    // 5) Environment parsing & clamping
+    {
+#if !defined(_WIN32)
+        unsetenv("STRATA_POLY_PREFILL_DECODE_GAP_MS");
+        require(PrefillSliceConfig::from_env().decode_gap_ms == 0.0, "unset DECODE_GAP_MS defaults to 0.0");
+        setenv("STRATA_POLY_PREFILL_DECODE_GAP_MS", "400", 1);
+        require(std::fabs(PrefillSliceConfig::from_env().decode_gap_ms - 400.0) < 1e-9, "DECODE_GAP_MS=400");
+        setenv("STRATA_POLY_PREFILL_DECODE_GAP_MS", "5", 1);
+        require(std::fabs(PrefillSliceConfig::from_env().decode_gap_ms - 20.0) < 1e-9, "DECODE_GAP_MS clamps low to 20");
+        setenv("STRATA_POLY_PREFILL_DECODE_GAP_MS", "25000", 1);
+        require(std::fabs(PrefillSliceConfig::from_env().decode_gap_ms - 10000.0) < 1e-9, "DECODE_GAP_MS clamps high to 10000");
+        unsetenv("STRATA_POLY_PREFILL_DECODE_GAP_MS");
+#endif
+    }
+    std::printf("PASS prefill_slice_test (decode_gap_ms mode)\n");
 }
 
 void test_align_cache_every_for_max_rows() {
@@ -341,6 +435,7 @@ int main() {
     test_simulated_clock_room_a_tpot_under_25ms();
     test_byield_min_remaining_512_alignment();
     test_batch_prefill_chunk_and_decode_cap();
+    test_decode_gap_ms_mode();
     test_align_cache_every_for_max_rows();
     return 0;
 }
