@@ -7113,19 +7113,38 @@ def engine_digest(asset: str, base: str) -> tuple[int, str] | None:
     where = release_of(base)
     if where is None:                  # a local folder or a plain mirror: nothing published to check against
         return None
+    return _engine_asset_digests(_github_engine_release(where)).get(asset)
+
+
+def _github_engine_release(where: tuple[str, str | None]) -> dict:
     releases, tag = where
     url = f"{releases}/tags/v{tag}" if tag else f"{releases}/latest"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "strata-setup",
                                                    "Accept": "application/vnd.github+json"})
         with _urlopen(req, timeout=60) as r:
-            rel = json.loads(r.read().decode("utf-8"))
+            release = json.loads(r.read().decode("utf-8"))
     except Exception:
-        return None                     # offline, rate-limited, or the release is not there
-    for a in rel.get("assets") or []:
-        if a.get("name") == asset and a.get("digest") and str(a.get("digest")).startswith("sha256:"):
-            return int(a.get("size") or 0), str(a["digest"]).split(":", 1)[1]
-    return None
+        return {}                       # offline, rate-limited, or the release is not there
+    return release if isinstance(release, dict) else {}
+
+
+def _engine_asset_digests(release: dict) -> dict[str, tuple[int, str]]:
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        return {}
+    digests = {}
+    seen = set()
+    for asset in assets:
+        if not isinstance(asset, dict) or not isinstance(asset.get("name"), str):
+            continue
+        name, size, digest = asset["name"], asset.get("size"), asset.get("digest")
+        if name in seen:
+            digests.pop(name, None)     # ambiguous asset rows are not usable
+        elif type(size) is int and size > 0 and isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+            digests[name] = (size, digest[7:].lower())
+        seen.add(name)
+    return digests
 
 
 def drop_download(z: Path) -> None:
@@ -11076,24 +11095,101 @@ def _safe_extract_poly_archive(z: Path, tmp: Path) -> None:
                 f.extractall(tmp)
 
 
+def _poly_hip_matches(folder: Path, src: str, cards: set[str]) -> tuple[dict, set[str], bool]:
+    try:
+        meta = json.loads((folder / "BUILD.json").read_text(encoding="utf-8"))
+        archs = {str(x).lower() for x in meta.get("archs", [])}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}, set(), False
+    return meta, archs, (meta.get("backend") == "hip" and meta.get("src") == src
+                         and (folder / POLY_EXE).exists() and cards <= archs)
+
+
+def _poly_hip_release_assets(base: str) -> dict[str, tuple[int, str]] | None:
+    from strata_control import poly_hip_delta, transfer
+
+    where = release_of(base)
+    if where is not None:
+        return _engine_asset_digests(_github_engine_release(where))
+    url = urllib.parse.urlparse(base)
+    if not (is_local(base) or (url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"})):
+        return None                     # arbitrary remote mirrors use the existing full-archive path
+    try:
+        location = transfer.resolve_ref(base, poly_hip_delta.RELEASE_INDEX)
+        release = json.loads(transfer.read_small(location))
+    except (ValueError, OSError, transfer.TransferError):
+        return {}
+    return _engine_asset_digests(release) if isinstance(release, dict) else {}
+
+
+def _install_poly_hip_release(eng: Path, base: str, full: str, src: str, family: str, cards: set[str],
+                              previous_src: str | None, assets: dict[str, tuple[int, str]]) -> bool:
+    import tempfile
+
+    from strata_control import poly_hip_delta, transfer
+
+    full_digest = assets.get(full)
+    if full_digest is None:
+        warn(f"no verified Windows HIP release asset for {full}; keeping the installed engine")
+        return False
+    delta = poly_hip_delta.asset_name(full, previous_src) if previous_src else ""
+    delta_digest = assets.get(delta)
+    choices = [(full, full_digest)]
+    if delta_digest and delta_digest[0] < full_digest[0]:
+        choices.insert(0, (delta, delta_digest))
+    acquisition.require("AMD HIP strata-poly engine")
+    eng.mkdir(exist_ok=True)
+    for asset, (size, sha) in choices:
+        with tempfile.TemporaryDirectory(prefix=".hip-release-", dir=eng) as path:
+            work = Path(path)
+            staging = work / "staged"
+            try:
+                location = transfer.resolve_ref(base, asset)
+                z = transfer.download(location, work / asset, size=size, sha256=sha, what=asset, say=say)
+                if asset == delta:
+                    poly_hip_delta.stage(z, eng, staging)
+                else:
+                    _safe_extract_poly_archive(z, staging)
+                meta, _, matches = _poly_hip_matches(staging, src, cards)
+                if not matches or (meta.get("source"), meta.get("platform"), meta.get("family")) != (
+                        "release-hip", "windows-x64", family):
+                    raise ValueError("the archive is for a different source or GPU family")
+            except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, RuntimeError) as error:
+                action = "downloading the full engine" if asset == delta else "keeping the installed engine"
+                reason = "the download does not match the release checksum" if isinstance(error, transfer.ChecksumMismatch) else str(error)
+                warn(f"{asset} could not be used ({reason}); {action}")
+                continue
+            prev = eng / PREVIOUS_ENGINE
+            backup = work / PREVIOUS_ENGINE
+            try:
+                if prev.exists():
+                    prev.rename(backup)
+                install_unpacked(staging, eng)
+            except OSError as error:
+                if backup.exists():
+                    backup.rename(prev)
+                warn(f"the engine could not be replaced ({error}); keeping the installed engine")
+                return False
+            if asset == full:
+                hip_runtime_beside_exe(eng)
+            ok(f"verified {'incremental' if asset == delta else 'full'} AMD HIP engine installed")
+            return True
+    return False
+
+
 def get_poly_prebuilt_hip(gpu) -> bool:
     """The ready-made AMD HIP strata-poly of this checkout's source in engine-poly/, split by GPU family
     (POLY_HIP_FAMILIES).  False when the selected cards span multiple families or an unsupported arch, when no release
     asset exists for this family and source, on an unsupported OS/CPU, or when verification/validation fails.  An
     already-installed HIP engine matching this source and cards is reused."""
     eng = ROOT / ENGINE_POLY_DIR
-    stamp = eng / "BUILD.json"
-    try:
-        meta = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
-    except (OSError, ValueError):
-        meta = {}
     src = source_hash(ENGINE_SOURCES)
     raw = gpu.get("archs") or ([gpu["arch"]] if gpu.get("arch") else [])
     cards = {str(x).lower() for x in raw if x}
     if not cards:
         return False
-    built = {str(x).lower() for x in meta.get("archs", [])}
-    if meta.get("backend") == "hip" and meta.get("src") == src and (eng / POLY_EXE).exists() and cards <= built:
+    meta, built, matches = _poly_hip_matches(eng, src, cards)
+    if matches:
         return True
     fam = poly_hip_family(gpu)
     if fam is None:
@@ -11103,6 +11199,17 @@ def get_poly_prebuilt_hip(gpu) -> bool:
         return False
     base = POLY_PREBUILT_URL if POLY_PREBUILT_URL.endswith(("/", "\\")) else POLY_PREBUILT_URL + "/"
     asset = poly_hip_asset(fam)
+    if (WIN and os.environ.get("STRATA_POLY_HIP_DELTA") == "1"
+            and os.environ.get("STRATA_SKIP_SHA256") != "1"):
+        from strata_control import poly_hip_delta
+
+        prior = meta.get("src")
+        previous_src = prior if (meta.get("source") == "release-hip" and meta.get("family") == fam
+                                 and isinstance(prior, str) and poly_hip_delta.SOURCE_ID.fullmatch(prior)
+                                 and cards <= built and (eng / POLY_EXE).is_file()) else None
+        assets = _poly_hip_release_assets(base)
+        if assets is not None:
+            return _install_poly_hip_release(eng, base, asset, src, fam, cards, previous_src, assets)
     try:
         if is_local(base):
             if not Path(base[7:] if base.lower().startswith("file://") else base, asset).exists():
@@ -11133,12 +11240,8 @@ def get_poly_prebuilt_hip(gpu) -> bool:
         return False
     finally:
         drop_archive(z)
-    try:
-        new = json.loads((tmp / "BUILD.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        new = {}
-    archs = {str(x).lower() for x in new.get("archs", [])}
-    if new.get("backend") != "hip" or new.get("src") != src or not (tmp / POLY_EXE).exists() or not cards <= archs:
+    new, archs, matches = _poly_hip_matches(tmp, src, cards)
+    if not matches:
         warn(f"the ready-made HIP strata-poly is built for {', '.join(sorted(archs)) or 'other cards'}, not for "
              f"{', '.join(sorted(cards - archs)) or 'this source'}")
         shutil.rmtree(tmp, ignore_errors=True)

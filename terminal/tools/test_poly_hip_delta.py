@@ -1,0 +1,188 @@
+"""Windows HIP release packaging, package selection, and rollback."""
+from __future__ import annotations
+
+import io
+import json
+import random
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import make_poly_hip_release as packager
+import setup
+from strata_control import poly_hip_delta
+from strata_control.transfer import sha256_file
+
+OLD, NEW = "a" * 16, "b" * 16
+ASSET = "strata-poly-windows-x64-hip-rdna4-{}.zip"
+RUNTIME = random.Random(42).randbytes(8192)
+
+
+class HipDelta(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        self.repo = root / "repo"
+        self.repo.mkdir()
+        self.engine = self.repo / setup.ENGINE_POLY_DIR
+        self.release = root / "release"
+        self.release.mkdir()
+        self.previous = root / "previous"
+        self.previous.mkdir()
+        self.old = self.previous / ASSET.format(OLD)
+        self.new = self.release / ASSET.format(NEW)
+        self.delta = self.release / poly_hip_delta.asset_name(self.new.name, OLD)
+        self.index = self.release / poly_hip_delta.RELEASE_INDEX
+        self.gpu = {"arch": "gfx1200"}
+        self.write_full(self.old, OLD)
+        self.write_full(self.new, NEW)
+        for name, value in {"ROOT": self.repo, "WIN": True, "POLY_EXE": "strata-poly.exe",
+                            "POLY_PREBUILT_URL": str(self.release), "source_hash": lambda _: NEW,
+                            "POLY_HIP_ASSET": "strata-poly-windows-x64-hip-{family}-{src}.zip",
+                            "cpu_info": lambda: ("test CPU", True, False), "hip_runtime_beside_exe": lambda _: None}.items():
+            patch = mock.patch.object(setup, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        environment = mock.patch.dict("os.environ", {"STRATA_POLY_HIP_DELTA": "1", "STRATA_SKIP_SHA256": "0"})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def write_full(self, dest, src, runtime=RUNTIME):
+        with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("BUILD.json", json.dumps({"source": "release-hip", "backend": "hip", "platform": "windows-x64",
+                                                       "family": "rdna4", "archs": ["gfx1200"], "src": src}))
+            archive.writestr("strata-poly.exe", src.encode())
+            archive.writestr("amdhip64_7.dll", runtime)
+            archive.writestr("rocm/bin/amdhip64_7.dll", runtime)
+            archive.writestr("rocm/.kpack/test.kpack", b"same library data")
+
+    def install_old(self):
+        with zipfile.ZipFile(self.old) as archive:
+            archive.extractall(self.engine)
+
+    def package(self):
+        self.assertEqual(packager.main([str(self.release), "--delta-only", "--delta-from", str(self.previous), "--families", "rdna4"]), 0)
+
+    def active(self):
+        return (self.engine / "strata-poly.exe").read_text()
+
+    def test_upgrade_keeps_runtime_and_rolls_back_the_replaced_files(self):
+        self.install_old()
+        self.package()
+        runtime = self.engine / "rocm/bin/amdhip64_7.dll"
+        before_mtime = runtime.stat().st_mtime_ns
+        self.assertTrue(setup.get_poly_prebuilt_hip(self.gpu))
+        self.assertEqual(self.active(), NEW)
+        self.assertEqual(runtime.stat().st_mtime_ns, before_mtime)
+        self.assertEqual(setup.rollback_engine(), 0)
+        self.assertEqual(self.active(), OLD)
+        self.assertEqual(runtime.read_bytes(), RUNTIME)
+        self.assertEqual(setup.rollback_engine(), 0)
+        self.assertEqual(self.active(), NEW)
+
+    def test_both_corrupt_leaves_the_install_intact_and_can_be_retried(self):
+        self.install_old()
+        self.package()
+        intact = self.delta.read_bytes()
+        self.delta.write_bytes(intact[:-1] + bytes([intact[-1] ^ 1]))
+        self.new.write_bytes(b"bad")
+        self.assertFalse(setup.get_poly_prebuilt_hip(self.gpu))
+        self.assertEqual(self.active(), OLD)
+        self.assertFalse((self.engine / ".previous").exists())
+        self.delta.write_bytes(intact)
+        self.assertTrue(setup.get_poly_prebuilt_hip(self.gpu))
+        self.assertEqual(self.active(), NEW)
+
+    def test_changed_runtime_uses_the_full_archive(self):
+        self.install_old()
+        self.package()
+        runtime = self.engine / "rocm/bin/amdhip64_7.dll"
+        runtime.write_bytes(b"changed runtime")
+        self.assertTrue(setup.get_poly_prebuilt_hip(self.gpu))
+        self.assertEqual(self.active(), NEW)
+        self.assertEqual(runtime.read_bytes(), RUNTIME)
+        self.assertEqual((self.engine / ".previous/rocm/bin/amdhip64_7.dll").read_bytes(), b"changed runtime")
+
+    def test_fresh_install_uses_full_archive_even_with_deltas(self):
+        self.package()
+        self.assertTrue(setup.get_poly_prebuilt_hip(self.gpu))
+        self.assertEqual(self.active(), NEW)
+        self.assertFalse((self.engine / ".previous").exists())
+
+    def test_missing_delta_uses_full_archive(self):
+        self.install_old()
+        self.package()
+        self.delta.unlink()
+        self.assertTrue(setup.get_poly_prebuilt_hip(self.gpu))
+        self.assertEqual(self.active(), NEW)
+        self.assertTrue((self.engine / ".previous/rocm").is_dir())
+
+    def test_without_full_digest_neither_archive_is_installed(self):
+        self.install_old()
+        self.package()
+        poly_hip_delta.write_release_index(self.release, [self.delta])
+        self.assertFalse(setup.get_poly_prebuilt_hip(self.gpu))
+        self.assertEqual(self.active(), OLD)
+
+    def test_malformed_inventory_uses_full_archive_even_with_a_matching_checksum(self):
+        self.install_old()
+        with zipfile.ZipFile(self.delta, "w") as archive:
+            archive.writestr("DELTA.json", json.dumps({"version": 1, "unchanged": ["rocm/bin/amdhip64_7.dll"]}))
+            for name in poly_hip_delta.PAYLOAD:
+                archive.writestr(name, "")
+        poly_hip_delta.write_release_index(self.release, [self.new, self.delta])
+        self.assertTrue(setup.get_poly_prebuilt_hip(self.gpu))
+        self.assertEqual(self.active(), NEW)
+        self.assertTrue((self.engine / ".previous/rocm").is_dir())
+
+    def test_release_packager_indexes_eligible_bases_and_omits_changed_runtime(self):
+        eligible = "c" * 16
+        self.write_full(self.old, OLD, runtime=b"new runtime")
+        self.write_full(self.previous / ASSET.format(eligible), eligible)
+        self.package()
+        metadata = {a["name"]: a for a in json.loads(self.index.read_text())["assets"]}
+        other = self.release / poly_hip_delta.asset_name(self.new.name, eligible)
+        self.assertEqual(set(metadata), {self.new.name, other.name})
+        self.assertEqual(metadata[other.name]["digest"], f"sha256:{sha256_file(other)}")
+        self.assertEqual(metadata[other.name]["size"], other.stat().st_size)
+        self.assertFalse(self.delta.exists())
+
+    def test_github_release_indexes_both_archives_with_one_exact_tag_request(self):
+        self.package()
+        base = "https://github.com/example/poly/releases/download/v1.2.3/"
+        rows = json.loads(self.index.read_text())["assets"]
+        rows += [{"name": "bad.zip", "size": -1, "digest": "sha256:" + "f" * 64}]
+        with mock.patch.object(setup, "_urlopen", return_value=io.BytesIO(json.dumps({"assets": rows}).encode())) as get:
+            assets = setup._poly_hip_release_assets(base)
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(get.call_args.args[0].full_url, "https://api.github.com/repos/example/poly/releases/tags/v1.2.3")
+        self.assertEqual(set(assets), {self.new.name, self.delta.name})
+
+    def test_failed_swap_keeps_the_active_and_previous_engine(self):
+        self.install_old()
+        self.package()
+        prior = self.engine / ".previous"
+        prior.mkdir()
+        (prior / "strata-poly.exe").write_bytes(b"earlier backup")
+        real_replace = type(self.engine).replace
+
+        def cannot_replace(path, target):
+            if path.parent.name == "staged" and path.name == "strata-poly.exe":
+                raise PermissionError("engine file is busy")
+            return real_replace(path, target)
+
+        with mock.patch.object(type(self.engine), "replace", cannot_replace):
+            self.assertFalse(setup.get_poly_prebuilt_hip(self.gpu))
+        self.assertEqual(self.active(), OLD)
+        self.assertEqual((prior / "strata-poly.exe").read_bytes(), b"earlier backup")
+        self.assertTrue(setup.get_poly_prebuilt_hip(self.gpu))
+        self.assertEqual(self.active(), NEW)
+
+
+if __name__ == "__main__":
+    unittest.main()
