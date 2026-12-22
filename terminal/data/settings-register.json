@@ -33939,6 +33939,55 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NEMO_ATTN_WMMA",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/nemochonk_kernels.cu",
+     "line": 1881,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/nemochonk_wmma_test.cu",
+     "line": 30
+    },
+    {
+     "file": "engine/src/poly/nemochonk_wmma_test.cu",
+     "line": 31
+    },
+    {
+     "file": "engine/src/poly/nemochonk_wmma_test.cu",
+     "line": 33
+    },
+    {
+     "file": "engine/src/poly/nemochonk_wmma_test.cu",
+     "line": 34
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/NEMOCHONK.md:55",
+    "docs/NEMOCHONK.md:165",
+    "docs/NEMOCHONK.md:174"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: run NemoChonk prompt chunks (64+ rows) through the gfx12 WMMA attention path (default off; engine/src/poly/nemochonk_kernels.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NEMO_DECODE_STATS",
    "backends": [
     "cuda-hip"
@@ -34063,6 +34112,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NEMO_PROFILE_EVERY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/nemochonk.cpp",
+     "line": 45,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "frames a STRATA_NEMO_PROFILE line averages, at least 16 (default 16; engine/src/poly/nemochonk.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NEMO_PROMPT_GPU",
    "backends": [
     "cuda-hip"
@@ -34115,6 +34192,62 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "1: print NemoChonk prompt routing and stream statistics to stderr (default off; engine/src/poly/nemochonk.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NEMO_ROUTE_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/nemochonk.cpp",
+     "line": 1363,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: check GPU prompt routing against the CPU route and print differences (default off; engine/src/poly/nemochonk.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NEMO_ROUTE_GPU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/nemochonk.cpp",
+     "line": 250,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: select a prompt chunk's experts on the card (moe_route; default off, CPU route stays; engine/src/poly/nemochonk.cpp)",
    "retire_after": "",
    "retired_in": ""
   },

@@ -2,12 +2,14 @@
 #include "nemochonk_kernels.hpp"
 
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
@@ -664,6 +666,343 @@ __global__ void attend_split_combine_kernel(const float* __restrict__ pm, const 
         out[(size_t) h * dim + d] = sum * inv_l;
     }
 }
+
+// ---- RDNA4 matrix-core prompt attention ------------------------------------
+// NemoChonk has 16 query heads sharing one KV head with 256-value heads.  One query token's 16 heads fill a
+// 16-row tile, so Q*K^T and P*V run on gfx12's 16x16x16 FP16 WMMA with the K/V rows read once for all 16 heads,
+// instead of the scalar warp path reading them once per head.  Q and P are split into FP16 hi+lo pairs (two WMMA
+// steps, giving FP32-level precision); Q8_0 caches enter as exact int8-to-FP16 codes with their scales applied in
+// FP32.  Dense rows walk keys 0..pos+t causally, sparse rows walk `sel[t*sel_stride + 0..top_k)`.  The head-major
+// block lattice of the scalar path is not used here: one block handles all 16 heads of one row.  See
+// src/kernels/cuda/qsa_prompt_attn.cu (Strata's RDNA4 prompt attention) for the same layout and barrier pattern.
+#if defined(__HIPCC__)
+#if defined(__gfx1200__) || defined(__gfx1201__)
+#define NEMO_WMMA12 1
+#else
+#define NEMO_WMMA12 0
+#endif
+constexpr int kAWarp = 32;
+constexpr int kAWarps = 4;
+constexpr int kAThreads = kAWarps * kAWarp;
+constexpr int kAG = 16;
+constexpr int kADim = 256;
+constexpr int kAChunk = 32;
+#if NEMO_WMMA12
+using nemo_wh8 = _Float16 __attribute__((ext_vector_type(8)));
+using nemo_wf8 = float __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ nemo_wf8 nemo_wf8_zero() {
+    return nemo_wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+}
+__device__ __forceinline__ nemo_wf8 nemo_wh8_wmma(nemo_wh8 a, nemo_wh8 b, nemo_wf8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+}
+__device__ __forceinline__ nemo_wh8 nemo_wh8_zero() {
+    nemo_wh8 z;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) z[i] = (_Float16) 0.0f;
+    return z;
+}
+__device__ __forceinline__ nemo_wh8 nemo_i8_to_wh8(uint32_t lo, uint32_t hi) {
+    nemo_wh8 h;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) h[i] = (_Float16) (int) (int8_t) (lo >> (8 * i));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) h[4 + i] = (_Float16) (int) (int8_t) (hi >> (8 * i));
+    return h;
+}
+struct alignas(16) WmmaAttnSmem {
+    float part[kAWarps][kAG][kAChunk + 1];   // per-warp QK partial (before scale / kscale)
+    float p[kAG][kAChunk + 1];               // softmax weights for the current chunk
+    float vs[kAWarps][kAChunk][2];           // Q8_0 V scales per cell and per 32-dim group
+    float mrow[kAG];
+    float lsum[kAG];
+    float alpha[kAG];
+    float qmax[kAWarps];
+    uint8_t valid[kAChunk];
+    union {
+        _Float16 h[kAWarps][kAChunk][72];    // fp16 KV: 64 values a cell, padded stride
+        int8_t c[kAWarps][kAChunk][80];      // Q8_0 KV: 64 codes a cell, padded stride
+    } v;
+};
+#endif  // NEMO_WMMA12
+
+template <bool Q8, bool SPLIT>
+__global__ void __launch_bounds__(kAThreads) attend_wmma12_kernel(
+    const float* __restrict__ q, const uint16_t* __restrict__ k_cache, const uint16_t* __restrict__ v_cache,
+    const int8_t* __restrict__ k_codes, const uint16_t* __restrict__ k_scales, const int8_t* __restrict__ v_codes,
+    const uint16_t* __restrict__ v_scales, const int32_t* __restrict__ sel, int sel_stride, int top_k,
+    int dense_rows, long long pos, int rows, float scale_log2, float* __restrict__ out) {
+#if NEMO_WMMA12
+    __shared__ WmmaAttnSmem S;
+    const int qi = (int) blockIdx.x;
+    if (qi >= rows) return;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int col = lane & 15, half = lane >> 4;   // D column / k-half (gfx12 WMMA layout)
+    const long long at = pos + (long long) qi;
+    const bool dense = qi < dense_rows;
+    const long long nll = dense ? (pos + (long long) qi + 1) : (long long) top_k;
+    if (nll <= 0) return;
+    const int n_keys = (int) nll;
+    const int32_t* sel_row = dense ? nullptr : sel + (size_t) qi * (size_t) sel_stride;
+    const int n_chunks = (n_keys + kAChunk - 1) / kAChunk;
+    const float* qrow = q + (size_t) qi * (size_t) (kAG * kADim);
+    float* orow = out + (size_t) qi * (size_t) (kAG * kADim);
+
+    auto cell_key = [&](int c) -> int {
+        if (c < 0 || c >= n_keys) return -1;
+        const int key = dense ? c : sel_row[c];
+        return (key >= 0 && (long long) key <= at) ? key : -1;
+    };
+
+    // Q tile: this wave holds dims [64*warp, 64*warp+64), rows = the 16 query heads.
+    float qm = 0.0f;
+    for (int i = tid; i < kAG * kADim; i += kAThreads) qm = fmaxf(qm, fabsf(qrow[i]));
+    qm = warp_max(qm);
+    if (lane == 0) S.qmax[warp] = qm;
+    if (tid < kAG) {
+        S.mrow[tid] = -INFINITY;
+        S.lsum[tid] = 0.0f;
+    }
+    __syncthreads();
+    qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
+    int qe = 0;
+    if (qm > 0.0f) {
+        int e = 0;
+        frexpf(qm, &e);
+        qe = e;
+    }
+    const float qup = ldexpf(1.0f, 14 - qe);
+    const float qdown = ldexpf(scale_log2, qe - 14);
+    nemo_wh8 qh[4], ql[4];
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+        const float* qp = qrow + (size_t) col * kADim + (size_t) warp * 64 + kk * 16 + half * 8;
+        const float4 a = *reinterpret_cast<const float4*>(qp);
+        const float4 b = *reinterpret_cast<const float4*>(qp + 4);
+        const float x[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float v = x[i] * qup;
+            const _Float16 hi = (_Float16) v;
+            qh[kk][i] = hi;
+            ql[kk][i] = (_Float16) (v - (float) hi);
+        }
+    }
+
+    nemo_wf8 acc[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[j] = nemo_wf8_zero();
+
+    for (int ci = 0; ci < n_chunks; ++ci) {
+        const int c0 = ci * kAChunk;
+        if (tid < kAChunk) S.valid[tid] = (uint8_t) (cell_key(c0 + tid) >= 0);
+
+        // Stage this warp's 64-value V slice for all 32 cells of the chunk (lane = cell).
+        {
+            const int key = cell_key(c0 + lane);
+            if constexpr (!Q8) {
+                uint4* dst = reinterpret_cast<uint4*>(&S.v.h[warp][lane][0]);
+                if (key >= 0) {
+                    const uint16_t* src = v_cache + (size_t) key * kADim + (size_t) warp * 64;
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) dst[u] = *reinterpret_cast<const uint4*>(src + u * 8);
+                } else {
+                    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) dst[u] = z;
+                }
+            } else {
+                uint4* dst = reinterpret_cast<uint4*>(&S.v.c[warp][lane][0]);
+                if (key >= 0) {
+                    const int8_t* src = v_codes + (size_t) key * kADim + (size_t) warp * 64;
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) dst[u] = *reinterpret_cast<const uint4*>(src + u * 16);
+                    S.vs[warp][lane][0] =
+                        __half2float(__ushort_as_half(v_scales[(size_t) key * 8 + (size_t) warp * 2 + 0]));
+                    S.vs[warp][lane][1] =
+                        __half2float(__ushort_as_half(v_scales[(size_t) key * 8 + (size_t) warp * 2 + 1]));
+                } else {
+                    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) dst[u] = z;
+                    S.vs[warp][lane][0] = 0.0f;
+                    S.vs[warp][lane][1] = 0.0f;
+                }
+            }
+        }
+
+        // Q * K^T for the chunk's two 16-cell tiles; each lane's 8 outputs share one cell (column = col).
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int key = cell_key(c0 + nt * 16 + col);
+            if constexpr (!Q8) {
+                nemo_wf8 s = nemo_wf8_zero();
+                if (key >= 0) {
+                    const uint16_t* kp = k_cache + (size_t) key * kADim + (size_t) warp * 64;
+#pragma unroll
+                    for (int kk = 0; kk < 4; ++kk) {
+                        const nemo_wh8 kb =
+                            *reinterpret_cast<const nemo_wh8*>(kp + kk * 16 + half * 8);
+                        s = nemo_wh8_wmma(qh[kk], kb, s);
+                        if constexpr (SPLIT) s = nemo_wh8_wmma(ql[kk], kb, s);
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) S.part[warp][half * 8 + i][nt * 16 + col] = s[i];
+            } else {
+                nemo_wf8 s0 = nemo_wf8_zero(), s1 = nemo_wf8_zero();
+                float ksc0 = 0.0f, ksc1 = 0.0f;
+                if (key >= 0) {
+                    const int8_t* kp = k_codes + (size_t) key * kADim + (size_t) warp * 64;
+                    ksc0 = __half2float(__ushort_as_half(k_scales[(size_t) key * 8 + (size_t) warp * 2 + 0]));
+                    ksc1 = __half2float(__ushort_as_half(k_scales[(size_t) key * 8 + (size_t) warp * 2 + 1]));
+#pragma unroll
+                    for (int kk = 0; kk < 4; ++kk) {
+                        const uint2 u = *reinterpret_cast<const uint2*>(kp + kk * 16 + half * 8);
+                        const nemo_wh8 kb = nemo_i8_to_wh8(u.x, u.y);
+                        nemo_wf8& sg = (kk < 2) ? s0 : s1;
+                        sg = nemo_wh8_wmma(qh[kk], kb, sg);
+                        if constexpr (SPLIT) sg = nemo_wh8_wmma(ql[kk], kb, sg);
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    S.part[warp][half * 8 + i][nt * 16 + col] = s0[i] * ksc0 + s1[i] * ksc1;
+            }
+        }
+        __syncthreads();
+
+        // Online softmax over the 32 cells, rows = query heads.
+        {
+            const int r = tid >> 3;      // head 0..15
+            const int sub = tid & 7;     // 4 cells a thread
+            float x[4], mx = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int c = sub * 4 + j;
+                const float v = ((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c];
+                x[j] = S.valid[c] ? v * qdown : -INFINITY;
+                mx = fmaxf(mx, x[j]);
+            }
+#pragma unroll
+            for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            const float m_old = S.mrow[r];
+            const bool any = mx != -INFINITY;
+            const float m_new = any ? fmaxf(m_old, mx) : m_old;
+            float sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float pv = (any && x[j] != -INFINITY) ? exp2f(x[j] - m_new) : 0.0f;
+                S.p[r][sub * 4 + j] = pv;
+                sum += pv;
+            }
+#pragma unroll
+            for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            if (sub == 0) {
+                const float alpha = any ? (m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new)) : 0.0f;
+                S.alpha[r] = alpha;
+                S.lsum[r] = fmaf(S.lsum[r], alpha, sum);
+                S.mrow[r] = m_new;
+            }
+        }
+        __syncthreads();
+
+        // P * V over this warp's 64 output dims, two 16-cell k-steps.
+        const float vdown = Q8 ? 0.0f : (1.0f / 4096.0f);
+        float vup = 4096.0f, vd = vdown;
+        if constexpr (Q8) {
+            float vmax = fmaxf(S.vs[warp][lane][0], S.vs[warp][lane][1]);
+            for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
+            vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f;
+            vd = vmax * (1.0f / 16384.0f);
+        }
+        nemo_wf8 tmp[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) tmp[j] = nemo_wf8_zero();
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int cb = ks * 16 + half * 8;
+            nemo_wh8 ah0, al0, ah1, al1;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float p = S.p[col][cb + i];
+                if constexpr (!Q8) {
+                    const float pv = p * 4096.0f;
+                    ah0[i] = (_Float16) pv;
+                    al0[i] = (_Float16) (pv - (float) ah0[i]);
+                } else {
+                    const float pv0 = p * (S.vs[warp][cb + i][0] * vup);
+                    const float pv1 = p * (S.vs[warp][cb + i][1] * vup);
+                    ah0[i] = (_Float16) pv0;
+                    al0[i] = (_Float16) (pv0 - (float) ah0[i]);
+                    ah1[i] = (_Float16) pv1;
+                    al1[i] = (_Float16) (pv1 - (float) ah1[i]);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                nemo_wh8 bh;
+                const int d = j * 16 + col;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if constexpr (!Q8)
+                        bh[i] = S.v.h[warp][cb + i][d];
+                    else
+                        bh[i] = (_Float16) S.v.c[warp][cb + i][d];
+                }
+                const nemo_wh8 a_h = (Q8 && j >= 2) ? ah1 : ah0;
+                const nemo_wh8 a_l = (Q8 && j >= 2) ? al1 : al0;
+                tmp[j] = nemo_wh8_wmma(a_h, bh, tmp[j]);
+                if constexpr (SPLIT) tmp[j] = nemo_wh8_wmma(a_l, bh, tmp[j]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int r = half * 8 + i;
+                acc[j][i] = fmaf(acc[j][i], S.alpha[r], tmp[j][i] * vd);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = half * 8 + i;
+            const float l = S.lsum[r];
+            const float v = l > 0.0f ? acc[j][i] / l : 0.0f;
+            orow[(size_t) r * kADim + (size_t) warp * 64 + (size_t) j * 16 + col] = v;
+        }
+    }
+#else
+    (void) q; (void) k_cache; (void) v_cache; (void) k_codes; (void) k_scales; (void) v_codes; (void) v_scales;
+    (void) sel; (void) sel_stride; (void) top_k; (void) dense_rows; (void) pos; (void) rows; (void) scale_log2;
+    (void) out;
+#endif
+}
+
+bool nemo_wmma12_card() {
+    static std::atomic<int> cards[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int card = cards[dev].load(std::memory_order_relaxed);
+    if (!card) {
+        cudaDeviceProp prop{};
+        const bool gfx12 = cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                           strata::kernels::gfx_arch_is_gfx12_wmma(prop.gcnArchName);
+        (void) cudaGetLastError();
+        card = gfx12 ? 1 : 2;
+        cards[dev].store(card, std::memory_order_relaxed);
+    }
+    return card == 1;
+}
+#endif  // __HIPCC__
 
 // Top-k routing of a prompt chunk's rows, as Nemochonk::route() does it on the CPU: one warp a row, each lane
 // holding n_expert / 32 logits.  probs = sigmoid(logits), a pick is the largest probs + bias (the smaller expert id
@@ -1536,6 +1875,28 @@ void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, co
     if (head_dim > 256) throw std::runtime_error("nemochonk attend: head_dim over 256");
     const cudaStream_t s = (cudaStream_t) stream;
     const long long at = (long long) pos;
+#if defined(__HIPCC__)
+    // Opt-in RDNA4 WMMA prompt attention (one block a query row, 16 heads x 256 values, one KV head per tile).
+    // The default remains the scalar path so existing answers stay bit-identical until this path is measured.
+    const char* wmma_env = std::getenv("STRATA_NEMO_ATTN_WMMA");
+    const bool wmma_on = wmma_env != nullptr && wmma_env[0] == '1';
+    if (wmma_on && rows >= 64 && n_head == kAG && head_dim == kADim && nemo_wmma12_card() &&
+        (k_codes == nullptr || (k_scales != nullptr && v_codes != nullptr && v_scales != nullptr))) {
+        const bool q8 = k_codes != nullptr;
+        const float scale_log2 = scale * 1.4426950408889634f;
+        const dim3 grid((unsigned) rows);
+        if (!q8)
+            attend_wmma12_kernel<false, true><<<grid, kAThreads, 0, s>>>(
+                q, k_cache, v_cache, k_codes, k_scales, v_codes, v_scales, sel, sel_stride, top_k, dense_rows, at, rows,
+                scale_log2, out);
+        else
+            attend_wmma12_kernel<true, true><<<grid, kAThreads, 0, s>>>(
+                q, k_cache, v_cache, k_codes, k_scales, v_codes, v_scales, sel, sel_stride, top_k, dense_rows, at, rows,
+                scale_log2, out);
+        check_launch("attend wmma12");
+        return;
+    }
+#endif
     static const bool split_on = [] {
         const char* v = std::getenv("STRATA_NEMO_ATTN_SPLIT");
         return !(v && v[0] == '0');

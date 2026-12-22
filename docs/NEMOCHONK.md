@@ -52,6 +52,10 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
 - The 32 GDP layers, 8 sparse-attention layers, three-stream hyper-connections and latent shortcut MoE are native
   `strata-poly` code (`engine/src/poly/nemochonk*.{cpp,cu,hpp}`). Attention is sparse: the lightning indexer picks
   the top 2,048 keys per query.
+- `STRATA_NEMO_ATTN_WMMA=1` (opt-in, RDNA4 gfx1200/gfx1201 only) runs prompt chunks of 64 rows or more on the
+  matrix cores: one block handles one query row with all 16 query heads in a 16x16 WMMA tile, so K/V is read once a
+  chunk for all heads instead of once per head. Both fp16 and Q8_0 caches go through it; the default remains the
+  scalar warp path with head-major blocks.
 - Routed experts live in the shared expert cache. Experts resident in VRAM run through `native_mmvq` /
   `native_mmvq_slots`; uncached experts run on the CPU with Strata's quant kernels (`cpu_experts`) for each layer's
   tensor type. On AVX-512 CPUs, `cpu_mxfp4_avx512.cpp` adds two-weight-row MXFP4 kernels with prepared Q8_0 activations
@@ -153,6 +157,12 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   mixes IQ2_XS/IQ2_XXS/IQ3_XXS experts across layers with Q6_K dense weights. DMix answered `4` both with the normal
   HIP cache and grouped prompt path and with `--no-gpu-experts` (all experts on CPU, with `STRATA_POLY_CPU_IQ8` on
   and off).
+- `poly_nemochonk_wmma_test` checks the opt-in RDNA4 WMMA prompt attention against the scalar path: dense, sparse and
+  mixed rows with fp16 and Q8_0 caches, masked and past-causal selection entries and a top_k that leaves a partial
+  32-cell chunk. On the RX 9070 XT the largest output difference to the scalar path was 5.4e-7. A synthetic
+  1,024-row, 2,048-key sparse call took 8.63 ms on the scalar path against 1.26 ms on WMMA (fp16) and 11.10 against
+  1.60 ms (Q8_0), about 6.9x, measured with the card also serving Qwen3.8-Flash-Next. End-to-end prompt speed with
+  `STRATA_NEMO_ATTN_WMMA=1` has not been measured yet.
 - Server tests cover the template, the parser and the `tekken-num3` digit groups.
 - `--kv q8_0` (K/V as Q8_0, indexer keys fp16) on the RX 9070 XT 16 GB and the 53.4 GB `MXFP4_MOE` file, all
   experts on CPU so the split could not change the answer: the first generated token's distribution matched fp16
@@ -160,7 +170,8 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   fp16 one for its first 24 tokens before drifting, which is the expected loss of a quantized cache. q8 runs are
   deterministic, and the split-K and plain attention kernels agree bit for bit. With MTP drafting the answer is not
   bit-identical to no-draft under q8 (it is under fp16), as described above.
-- Not yet run: Windows, macOS, multi-GPU, CUDA builds/runs and contexts beyond 256K.
+- Not yet run: Windows, macOS, multi-GPU, CUDA builds/runs, contexts beyond 256K, and an end-to-end NemoChonk prompt
+  with `STRATA_NEMO_ATTN_WMMA=1`.
 - MTP drafting on the RX 9070 XT 16 GB with Unsloth's `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` as
   `--draft-model`: a 64-token greedy answer was token-identical to the same answer without the draft block at
   `--window 4` (19 of 39 guesses accepted, so windows with partial acceptance replayed) and with `--draft-vocab 8`
