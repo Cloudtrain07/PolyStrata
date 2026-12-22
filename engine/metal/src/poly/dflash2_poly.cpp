@@ -7,15 +7,20 @@
 //   - Full single-stream Metal ICB graph capture for n_new = 0..8.
 #include "dflash2_poly.hpp"
 #include "dflash2_a10_test.hpp"
+#include "dense_a10.hpp"
+#include "dflash2_ctx_mpp_test.hpp"
 #include "draft_head_q4.hpp"
 #include "qwen4_ple_mtp.hpp"
+#include "repack.hpp"
 
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include "moe_mpp.hpp"
+#include "quantized.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
+#include "strata/quant/types.hpp"
 
 #include <cuda_runtime.h>
 
@@ -29,6 +34,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -47,6 +53,360 @@ inline double ms_since(Clock::time_point t) {
 
 constexpr int kHd = 128;
 constexpr int kAttnChunk = 64;
+
+// ============================================================================
+// Opt-in Apple10 Metal 4 INT8 Context GEMM (STRATA_METAL_DF2_CTX_MPP, default OFF)
+// ============================================================================
+// matmul2d<32, 32, 32> int8 -> int32 with zero-barrier simd_shuffle scale broadcast
+// and 16 KiB-capped intra-TG K_SG reduction (0 extra VRAM, 0 device atomics).
+// Separate Metal 4 library so dflash2.metal stays free of MetalPerformancePrimitives.
+
+std::atomic<int> g_override_df2_ctx_mpp{-1};
+
+bool df2_ctx_mpp_flag_on_impl() noexcept {
+    const int ov = g_override_df2_ctx_mpp.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = (metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_CTX_MPP") == 1);
+    return env_on;
+}
+
+constexpr const char* kDf2CtxMppLibName = "poly_dflash2_ctx_mpp";
+
+struct Df2CtxMppArgs {
+    const void* w_q[3]{};       // int8_t[no[j], ni]
+    const void* w_d[3]{};       // half[no[j], ni >> 5]
+    void* y[3]{};               // float[ncols, no[j]]
+    const void* x_q = nullptr;  // int8_t[ncols, ni]
+    const void* x_d = nullptr;  // float[ncols, ni >> 5]
+    uint32_t no[4]{};
+    uint32_t tile_off[4]{};     // per-matrix prefix sum of ceil(no[j] / 32); tile_off[n_mats] == grid.x
+    int32_t n_mats = 1;
+    int32_t ni = 0;
+    int32_t ncols = 0;
+    uint32_t pad0 = 0u;
+};
+static_assert(sizeof(Df2CtxMppArgs) == 136);
+
+const char* kDf2CtxMppMslSource = R"MSL(
+#include <metal_stdlib>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+struct Df2CtxMppArgs {
+    device const int8_t* w_q[3];
+    device const half* w_d[3];
+    device float* y[3];
+    device const int8_t* x_q;
+    device const float* x_d;
+    uint no[4];
+    uint tile_off[4];
+    int n_mats;
+    int ni;
+    int ncols;
+    uint pad0;
+};
+static_assert(sizeof(Df2CtxMppArgs) == 136, "Df2CtxMppArgs size mismatch");
+
+template <int K_SG>
+kernel void df2_ctx_mpp_i8_32_32(constant Df2CtxMppArgs& a [[buffer(0)]],
+                                 uint3 tg [[threadgroup_position_in_grid]],
+                                 ushort sg [[simdgroup_index_in_threadgroup]],
+                                 ushort lane [[thread_index_in_simdgroup]]) {
+    static_assert(K_SG == 2 || K_SG == 4 || K_SG == 8, "K_SG must be 2, 4, or 8");
+    constexpr int TM = 32;
+    constexpr int TN = 32;
+    constexpr int TK = 32;
+    constexpr int CAP = 32;
+    constexpr int RED_SLOTS = (K_SG == 8) ? 4 : K_SG;
+
+    int mat = 0;
+    for (; mat + 1 < a.n_mats && tg.x >= a.tile_off[mat + 1]; ++mat) {}
+    const int n0 = int(tg.x - a.tile_off[mat]) * TN;
+    const int cur_no = int(a.no[mat]);
+    if (n0 >= cur_no) return;
+    const int m0 = int(tg.y) * TM;
+    if (m0 >= a.ncols) return;
+
+    const int nb = a.ni >> 5;
+    const int b_s = (int(sg) * nb) / K_SG;
+    const int b_e = ((int(sg) + 1) * nb) / K_SG;
+
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
+        const_cast<device int8_t*>(a.x_q), dextents<int32_t, 2>(a.ni, a.ncols));
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB(
+        const_cast<device int8_t*>(a.w_q[mat]), dextents<int32_t, 2>(a.ni, cur_no));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false,
+                                              matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroup> op;
+    auto mA0 = tA.slice(0, m0);
+    auto mB0 = tB.slice(0, n0);
+    auto tmp = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA0)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mB0)>, int32_t>();
+
+    const uint16_t cap = tmp.get_capacity();
+    device const float* xd = a.x_d;
+    device const half* wd = a.w_d[mat];
+    const int r_lane = m0 + int(lane);
+    const int c_lane = n0 + int(lane);
+    const bool vr = (r_lane < a.ncols);
+    const bool vc = (c_lane < cur_no);
+    const int tid = int(sg) * 32 + int(lane);
+    constexpr int NTH = K_SG * 32;
+
+    threadgroup float red[RED_SLOTS][TM * TN];
+    if (cap <= CAP) {
+        ushort row_i[CAP];
+        ushort col_i[CAP];
+        float acc[CAP];
+#pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < CAP; ++i) {
+            acc[i] = 0.0f;
+            if (i < cap && tmp.is_valid_element(i)) {
+                const auto ix = tmp.get_multidimensional_index(i);
+                row_i[i] = ushort(ix[1]);
+                col_i[i] = ushort(ix[0]);
+            } else {
+                row_i[i] = 0u;
+                col_i[i] = 0u;
+            }
+        }
+
+        for (int b = b_s; b < b_e; ++b) {
+            const float xd0 = vr ? xd[ulong(r_lane) * ulong(nb) + ulong(b)] : 0.0f;
+            const float wd0 = vc ? float(wd[ulong(c_lane) * ulong(nb) + ulong(b)]) : 0.0f;
+            auto mA = tA.slice(b << 5, m0);
+            auto mB = tB.slice(b << 5, n0);
+            op.run(mA, mB, tmp);
+#pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < CAP; ++i) {
+                if (i < cap) {
+                    const float sx = simd_shuffle(xd0, row_i[i]);
+                    const float sw = simd_shuffle(wd0, col_i[i]);
+                    if (tmp.is_valid_element(i)) {
+                        acc[i] = fma(float(tmp[i]), sx * sw, acc[i]);
+                    }
+                }
+            }
+        }
+
+        if constexpr (K_SG == 8) {
+            if (sg < 4u) {
+#pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < CAP; ++i) {
+                    if (i < cap && tmp.is_valid_element(i)) {
+                        red[sg][int(row_i[i]) * TN + int(col_i[i])] = acc[i];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg >= 4u) {
+#pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < CAP; ++i) {
+                    if (i < cap && tmp.is_valid_element(i)) {
+                        red[sg - 4u][int(row_i[i]) * TN + int(col_i[i])] += acc[i];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+#pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < CAP; ++i) {
+                if (i < cap && tmp.is_valid_element(i)) {
+                    red[sg][int(row_i[i]) * TN + int(col_i[i])] = acc[i];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        for (int it = tid; it < RED_SLOTS * TM * TN; it += NTH) {
+            red[it >> 10][it & 1023] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        constexpr int PASSES = (K_SG == 8) ? 2 : 1;
+        for (int pass = 0; pass < PASSES; ++pass) {
+            const bool active = (K_SG != 8) || (pass == 0 ? (sg < 4u) : (sg >= 4u));
+            if (active) {
+                const uint slot = (K_SG == 8 && pass == 1) ? uint(sg - 4u) : uint(sg);
+                for (int b = b_s; b < b_e; ++b) {
+                    const float xd0 = vr ? xd[ulong(r_lane) * ulong(nb) + ulong(b)] : 0.0f;
+                    const float wd0 = vc ? float(wd[ulong(c_lane) * ulong(nb) + ulong(b)]) : 0.0f;
+                    auto mA = tA.slice(b << 5, m0);
+                    auto mB = tB.slice(b << 5, n0);
+                    op.run(mA, mB, tmp);
+                    for (uint16_t i = 0; i < cap; ++i) {
+                        const bool v = tmp.is_valid_element(i);
+                        ushort rl = 0u;
+                        ushort cl = 0u;
+                        if (v) {
+                            const auto ix = tmp.get_multidimensional_index(i);
+                            rl = ushort(ix[1]);
+                            cl = ushort(ix[0]);
+                        }
+                        const float sx = simd_shuffle(xd0, rl);
+                        const float sw = simd_shuffle(wd0, cl);
+                        if (v) {
+                            const int off = int(rl) * TN + int(cl);
+                            red[slot][off] = fma(float(tmp[i]), sx * sw, red[slot][off]);
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const int rm = min(TM, a.ncols - m0);
+    const int tot = rm * TN;
+    device float* y_out = a.y[mat];
+    for (int it = tid; it < tot; it += NTH) {
+        const int rl = it >> 5;
+        const int cl = it & 31;
+        const int c = n0 + cl;
+        if (c < cur_no) {
+            float sum = red[0][it];
+#pragma clang loop unroll(full)
+            for (int s = 1; s < RED_SLOTS; ++s) {
+                sum += red[s][it];
+            }
+            y_out[ulong(m0 + rl) * ulong(cur_no) + ulong(c)] = sum;
+        }
+    }
+}
+
+template [[host_name("df2_ctx_mpp_i8_32_32_k2")]]
+kernel decltype(df2_ctx_mpp_i8_32_32<2>) df2_ctx_mpp_i8_32_32<2>;
+template [[host_name("df2_ctx_mpp_i8_32_32_k4")]]
+kernel decltype(df2_ctx_mpp_i8_32_32<4>) df2_ctx_mpp_i8_32_32<4>;
+template [[host_name("df2_ctx_mpp_i8_32_32_k8")]]
+kernel decltype(df2_ctx_mpp_i8_32_32<8>) df2_ctx_mpp_i8_32_32<8>;
+)MSL";
+
+const std::string& df2_ctx_mpp_source_impl() {
+    static const std::string src(kDf2CtxMppMslSource);
+    return src;
+}
+
+bool df2_ctx_mpp_pipe_ok(const char* name, uint32_t need_threads) noexcept {
+    try {
+        std::string err;
+        auto* p = gpu::metal::pipeline(kDf2CtxMppLibName, df2_ctx_mpp_source_impl().c_str(),
+                                       name, err, /*fast_math=*/true);
+        return p != nullptr && gpu::metal::max_threads(p) >= need_threads;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool df2_ctx_mpp_pipelines_ready() noexcept {
+    if (metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp) return false;
+    static const bool ok =
+        df2_ctx_mpp_pipe_ok("df2_ctx_mpp_i8_32_32_k2", 64u) &&
+        df2_ctx_mpp_pipe_ok("df2_ctx_mpp_i8_32_32_k4", 128u) &&
+        df2_ctx_mpp_pipe_ok("df2_ctx_mpp_i8_32_32_k8", 256u);
+    return ok;
+}
+
+bool df2_ctx_mpp_enabled_impl() noexcept {
+    return df2_ctx_mpp_flag_on_impl() && metal_detail::hw_topo().is_apple10 &&
+           metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp &&
+           gpu::metal::optimize() && df2_ctx_mpp_pipelines_ready();
+}
+
+int select_df2_ctx_mpp_ksg(int n_in, uint32_t total_tiles_32, int ncols) noexcept {
+    const int nb = n_in >> 5;
+    if (nb < 2 || total_tiles_32 == 0u || ncols <= 0) return 0;
+    const uint64_t grid_tgs = uint64_t(total_tiles_32) * uint64_t((ncols + 31) / 32);
+    if (grid_tgs >= 400ULL) return 2;
+    if (nb >= 8) return 8;
+    if (nb >= 4) return 4;
+    return 2;
+}
+
+bool dispatch_df2_ctx_mpp_q8(const void* const* w_q, const void* const* w_d,
+                             const void* x_q, const void* x_d,
+                             float* const* ys, const int* n_outs, int n_mats,
+                             int n_in, int ncols, int k_sg_override, void* stream) {
+    if (!metal_detail::hw_topo().is_apple10 ||
+        metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp ||
+        !gpu::metal::optimize()) return false;
+    if (!w_q || !w_d || !x_q || !x_d || !ys || !n_outs) return false;
+    if (n_mats < 1 || n_mats > 3 || ncols < 1 || n_in < 64 || (n_in & 31) != 0) return false;
+
+    const int nb = n_in >> 5;
+    Df2CtxMppArgs a{};
+    a.x_q = x_q;
+    a.x_d = x_d;
+    a.n_mats = n_mats;
+    a.ni = n_in;
+    a.ncols = ncols;
+    a.tile_off[0] = 0u;
+
+    const void* ptrs[11]{};
+    gpu::metal::Access modes[11]{};
+    size_t sizes[11]{};
+    size_t nres = 0;
+
+    ptrs[nres] = x_q;
+    modes[nres] = gpu::metal::Access::R;
+    sizes[nres++] = size_t(ncols) * size_t(n_in);
+    ptrs[nres] = x_d;
+    modes[nres] = gpu::metal::Access::R;
+    sizes[nres++] = size_t(ncols) * size_t(nb) * 4u;
+
+    uint64_t total_w_bytes = 0;
+    uint64_t total_rows = 0;
+    for (int j = 0; j < n_mats; ++j) {
+        if (!w_q[j] || !w_d[j] || !ys[j] || n_outs[j] <= 0) return false;
+        a.w_q[j] = w_q[j];
+        a.w_d[j] = w_d[j];
+        a.y[j] = ys[j];
+        a.no[j] = uint32_t(n_outs[j]);
+        a.tile_off[j + 1] = a.tile_off[j] + uint32_t((n_outs[j] + 31) / 32);
+
+        const size_t q_b = size_t(n_outs[j]) * size_t(n_in);
+        const size_t d_b = size_t(n_outs[j]) * size_t(nb) * 2u;
+        const size_t y_b = size_t(ncols) * size_t(n_outs[j]) * 4u;
+        ptrs[nres] = w_q[j];
+        modes[nres] = gpu::metal::Access::R;
+        sizes[nres++] = q_b;
+        ptrs[nres] = w_d[j];
+        modes[nres] = gpu::metal::Access::R;
+        sizes[nres++] = d_b;
+        ptrs[nres] = ys[j];
+        modes[nres] = gpu::metal::Access::W;
+        sizes[nres++] = y_b;
+        total_w_bytes += q_b + d_b;
+        total_rows += uint64_t(n_outs[j]);
+    }
+
+    const uint32_t total_tiles = a.tile_off[n_mats];
+    if (total_tiles == 0u) return false;
+
+    const int k_sg = (k_sg_override > 0) ? k_sg_override
+                                         : select_df2_ctx_mpp_ksg(n_in, total_tiles, ncols);
+    const char* kname = nullptr;
+    if (k_sg == 2) kname = "df2_ctx_mpp_i8_32_32_k2";
+    else if (k_sg == 4) kname = "df2_ctx_mpp_i8_32_32_k4";
+    else if (k_sg == 8) kname = "df2_ctx_mpp_i8_32_32_k8";
+    else return false;
+
+    if (!df2_ctx_mpp_pipelines_ready()) return false;
+
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::DraftDs, total_w_bytes,
+                                    2ULL * uint64_t(ncols) * total_rows * uint64_t(n_in)});
+    }
+
+    const uint32_t gy = uint32_t((size_t(ncols) + 31u) / 32u);
+    metal_detail::dispatch(kDf2CtxMppLibName, df2_ctx_mpp_source_impl(), kname, a, stream,
+                           {total_tiles, gy, 1u}, uint32_t(k_sg * 32),
+                           {ptrs, nres, true, nullptr, modes, sizes},
+                           /*threadgroup_bytes=*/0, /*fast_math=*/true);
+    return true;
+}
 constexpr int kMaxAttnChunks = 33;
 constexpr int kTopBlocks = 64;
 constexpr int kTopK = 16;
@@ -81,6 +441,20 @@ void run_df2(const char* name, const Df2Args& a, void* stream, gpu::metal::Grid 
              gpu::metal::Resources res) {
     if (!groups.x || !groups.y || !groups.z) return;
     metal_detail::dispatch("poly_dflash2", df2_source(), name, a, stream, groups, threads, res);
+}
+
+// Opt-in / rollback switches for compact draft LM head (private Planar Q6_K, TileQ6K_N8, solo A10 head).
+// (STRATA_METAL_DF2_COMPACT_HEAD is resolved inside bind_head() so non-Apple10 keeps 0 extra VRAM by default.)
+bool df2_planar_head_enabled() noexcept {
+    return metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_PLANAR_HEAD") != 0;
+}
+
+bool df2_head_tile_q6k_n8_enabled() noexcept {
+    return metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_HEAD_TILE_Q6K_N8") == 1;
+}
+
+bool df2_a10_solo_head_enabled() noexcept {
+    return metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_A10_SOLO_HEAD") != 0;
 }
 
 // ============================================================================
@@ -1803,12 +2177,20 @@ struct DFlash2Drafter::Impl {
     float* m_anchor_emb = nullptr;
 
     const void* head_w = nullptr;
+    const void* orig_head_w = nullptr;
     uint32_t head_type = 0;
     int64_t n_dvocab = 0;
     float head_scale = 1.0f;
     bool head_indexed = false;
+    bool head_planar_q6k = false;
+    bool head_tile_q6k_n8 = false;
+    int64_t head_pad_rows = 0;
+    int64_t logits_cols = 0;
     int32_t* dvocab = nullptr;
     uint8_t* dhead = nullptr;
+    uint16_t* xh_head = nullptr;
+    size_t xh_head_elems = 0;
+    size_t xh_head_bytes = 0;
     size_t dvocab_bytes = 0;
     size_t dhead_bytes = 0;
     size_t logits_bytes = 0;
@@ -1833,6 +2215,41 @@ struct DFlash2Drafter::Impl {
     cudaGraphExec_t exec_chain = nullptr;
     RuntimeModeKey graph_mode{};
     bool graph_mode_valid = false;
+    int graph_ctx_mpp = 0;
+    bool graphs_head_planar_q6k = false;
+    bool graphs_head_tile_q6k_n8 = false;
+    int64_t graphs_head_pad_rows = 0;
+    bool graphs_planar_q6k_tm32_ft1 = false;
+
+    bool head_is_planar_q6k_live() const noexcept {
+        if (head_type != 14u || !poly::metal_planar_pack_registry_active()) return false;
+        const void* check_w = (head_indexed || head_planar_q6k || head_tile_q6k_n8) ? orig_head_w : head_w;
+        return check_w && poly::metal_planar_pack_query(check_w) == poly::PlanarPackFormat::Q6_K_N8;
+    }
+
+    void record_graphs_head_state() noexcept {
+        graphs_head_planar_q6k = head_is_planar_q6k_live();
+        graphs_head_tile_q6k_n8 = head_tile_q6k_n8;
+        graphs_head_pad_rows = head_pad_rows;
+        graphs_planar_q6k_tm32_ft1 = poly::metal_planar_q6k_tm32_ft1_enabled();
+    }
+
+    void invalidate_graphs_if_head_changed() {
+        const bool live_planar = head_is_planar_q6k_live();
+        const bool cur_ft1 = poly::metal_planar_q6k_tm32_ft1_enabled();
+        if (graphs_head_planar_q6k != live_planar ||
+            graphs_head_tile_q6k_n8 != head_tile_q6k_n8 ||
+            graphs_head_pad_rows != head_pad_rows ||
+            graphs_planar_q6k_tm32_ft1 != cur_ft1) {
+            if (cs) (void) cudaStreamSynchronize(cs);
+            if (commit_cs) (void) cudaStreamSynchronize(commit_cs);
+            drop_graphs();
+            graphs_head_planar_q6k = live_planar;
+            graphs_head_tile_q6k_n8 = head_tile_q6k_n8;
+            graphs_head_pad_rows = head_pad_rows;
+            graphs_planar_q6k_tm32_ft1 = cur_ft1;
+        }
+    }
 
     int32_t* d_meta = nullptr;
     int32_t* h_meta = nullptr;
@@ -1919,6 +2336,7 @@ struct DFlash2Drafter::Impl {
     float *ms_ao = nullptr, *ms_o = nullptr, *ms_gate = nullptr, *ms_up = nullptr, *ms_swi = nullptr, *ms_mlp = nullptr;
     float *ms_part = nullptr, *ms_fn = nullptr, *ms_mask_fn = nullptr;
     float *ms_logits = nullptr, *ms_topval = nullptr, *ms_hsel = nullptr;
+    uint16_t* ms_xh_head = nullptr;
     int32_t* ms_toptok = nullptr;
     uint32_t* ms_topscratch = nullptr;
     size_t ms_logits_bytes = 0;
@@ -1957,7 +2375,7 @@ struct DFlash2Drafter::Impl {
         fr(ms_q); fr(ms_qn); fr(ms_k); fr(ms_v); fr(ms_kblk);
         fr(ms_ao); fr(ms_o); fr(ms_gate); fr(ms_up); fr(ms_swi); fr(ms_mlp);
         fr(ms_part); fr(ms_fn); fr(ms_mask_fn);
-        fr(ms_logits); fr(ms_topval); fr(ms_hsel); fr(ms_toptok); fr(ms_topscratch);
+        fr(ms_logits); fr(ms_topval); fr(ms_hsel); fr(ms_xh_head); fr(ms_toptok); fr(ms_topscratch);
         ms_taps_cat = ms_rt_ctx = ms_rt_blk = ms_xdc = ms_xdp = nullptr;
         ms_xqc = ms_xqp = ms_xq_head = nullptr;
         ms_xh_ctx = ms_xh_blk = nullptr;
@@ -1965,6 +2383,7 @@ struct DFlash2Drafter::Impl {
         ms_fcy = ms_hctx = ms_kc = ms_vc = ms_h = ms_xn = ms_xc = ms_dyn = nullptr;
         ms_q = ms_qn = ms_k = ms_v = ms_kblk = ms_ao = ms_o = ms_gate = ms_up = ms_swi = ms_mlp = nullptr;
         ms_part = ms_fn = ms_mask_fn = ms_logits = ms_topval = ms_hsel = nullptr;
+        ms_xh_head = nullptr;
         ms_toptok = nullptr; ms_topscratch = nullptr;
         ms_logits_bytes = 0;
         ms_ready = false;
@@ -1997,6 +2416,20 @@ struct DFlash2Drafter::Impl {
             cudaGraphExecDestroy(exec_chain);
             exec_chain = nullptr;
         }
+        graphs_head_planar_q6k = false;
+        graphs_head_tile_q6k_n8 = false;
+        graphs_head_pad_rows = 0;
+        graphs_planar_q6k_tm32_ft1 = false;
+    }
+
+    void sync_graph_ctx_mpp() {
+        const int cur = (wquant == WeightQuant::kQ8_0 && df2_ctx_mpp_enabled_impl()) ? 1 : 0;
+        if (graph_ctx_mpp != cur) {
+            if (cs) (void) cudaStreamSynchronize(cs);
+            if (commit_cs) (void) cudaStreamSynchronize(commit_cs);
+            drop_graphs();
+            graph_ctx_mpp = cur;
+        }
     }
 
     void free_ctx_batch() {
@@ -2022,6 +2455,7 @@ struct DFlash2Drafter::Impl {
         early_inflight = false;
         if (cs) cudaStreamSynchronize(cs);
         drop_graphs();
+        graph_ctx_mpp = 0;
         free_ms_scratch();
         free_ctx_batch();
         auto fr = [](void* p) { if (p) cudaFree(p); };
@@ -2030,6 +2464,14 @@ struct DFlash2Drafter::Impl {
         if (h_anchor_emb) { cudaFreeHost(h_anchor_emb); h_anchor_emb = nullptr; m_anchor_emb = nullptr; }
         fr(dvocab); dvocab = nullptr;
         fr(dhead); dhead = nullptr;
+        fr(xh_head); xh_head = nullptr;
+        xh_head_elems = 0;
+        xh_head_bytes = 0;
+        orig_head_w = nullptr;
+        head_planar_q6k = false;
+        head_tile_q6k_n8 = false;
+        head_pad_rows = 0;
+        logits_cols = 0;
         fr(d_meta); d_meta = nullptr;
         if (h_meta) { cudaFreeHost(h_meta); h_meta = nullptr; m_meta = nullptr; }
         fr(d_cmeta); d_cmeta = nullptr;
@@ -2474,6 +2916,23 @@ struct DFlash2Drafter::Impl {
         }
 
         if (use_ctx_mma) {
+            if (fmt == WeightQuant::kQ8_0 && df2_ctx_mpp_enabled_impl()) {
+                const void* w_q[3]{};
+                const void* w_d[3]{};
+                int n_outs[3]{};
+                for (int i = 0; i < n_mats; ++i) {
+                    const MatSlot& m = *mats[i];
+                    const uint8_t* base = blob + m.off;
+                    const size_t q_bytes = size_t(m.n_out) * size_t(n_in);
+                    w_q[i] = base;
+                    w_d[i] = base + q_bytes;
+                    n_outs[i] = m.n_out;
+                }
+                if (dispatch_df2_ctx_mpp_q8(w_q, w_d, xq_in, xd_in, outs, n_outs, n_mats, n_in, ncols,
+                                            /*k_sg_override=*/0, st)) {
+                    return;
+                }
+            }
             if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
                 uint64_t wb = 0;
                 for (int i = 0; i < n_mats; ++i) wb += sizes[i * 3 + 0] + sizes[i * 3 + 1];
@@ -2871,27 +3330,74 @@ struct DFlash2Drafter::Impl {
                 launch_gemm(m, y, 1, mask_rows, xqp, xdp, ndraft, st, a10_sel ? (xh_blk + N) : nullptr);
             }
 
-            if (head_type == 0u) {
+            const int64_t lcols = head_tile_q6k_n8 ? head_pad_rows : n_dvocab;
+            if (head_tile_q6k_n8) {
+                for (int r0 = 0; r0 < ndraft; r0 += 32) {
+                    const int rc = std::min(32, ndraft - r0);
+                    poly::planar_q6_n8_gemm_f32(
+                        head_w, mask_rows + size_t(r0) * size_t(N),
+                        logits + size_t(r0) * size_t(lcols),
+                        N, (int) head_pad_rows, rc, st, poly::metal_fast_math_enabled());
+                }
+            } else if (head_type == 0u) {
                 gemv_f32(static_cast<const float*>(head_w), mask_rows, logits, N, (int) n_dvocab, (int) n_dvocab,
                          ndraft, st);
             } else if (head_type == 30u) {
                 gemv_bf16(static_cast<const uint16_t*>(head_w), mask_rows, logits, N, (int) n_dvocab, (int) n_dvocab,
                           ndraft, st);
             } else {
-                kernels::native_quantize_q8_1(mask_rows, xq_head, N, ndraft, st);
-                if (head_indexed) {
-                    const size_t x_row_b = kernels::native_q8_1_bytes(N);
-                    for (int r0 = 0; r0 < ndraft; r0 += 8) {
-                        const int rc = std::min(8, ndraft - r0);
-                        mmvq_rows_indexed((int) head_type, head_w, dvocab,
-                                          static_cast<const uint8_t*>(xq_head) + size_t(r0) * x_row_b,
-                                          logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
+                bool head_done = false;
+                if (poly::metal_dense_a10_enabled() && df2_a10_solo_head_enabled() && !head_indexed &&
+                    xh_head != nullptr && size_t(ndraft) * size_t(N) <= xh_head_elems &&
+                    !(head_type == 8u && poly::metal_planar_q8_is_registered(head_w)) &&
+                    (head_planar_q6k || n_dvocab >= 4096) &&
+                    poly::metal_dense_a10_head_fits((int) head_type, N, (int) n_dvocab, ndraft, head_planar_q6k)) {
+                    poly::metal_detail::dense_a10_f32_to_half_raw(mask_rows, xh_head, ndraft * N, st);
+                    head_done = poly::metal_dense_a10_mul_f16_head(
+                        (int) head_type, head_w, xh_head, logits, N, (int) n_dvocab, ndraft, head_planar_q6k, st);
+                }
+                if (!head_done) {
+                    bool planar_done = false;
+                    if (head_type == 14u && poly::metal_planar_pack_registry_active()) {
+                        int64_t no_full = 0;
+                        if (head_indexed || head_planar_q6k) {
+                            const void* idx_w = head_planar_q6k ? orig_head_w : head_w;
+                            if (poly::metal_planar_pack_query_entry(idx_w, nullptr, &no_full) ==
+                                poly::PlanarPackFormat::Q6_K_N8) {
+                                poly::planar_q6_n8_gemm_f32_indexed(
+                                    idx_w, dvocab, (int) n_dvocab, (int) no_full,
+                                    mask_rows, logits, N, ndraft, st, poly::metal_fast_math_enabled());
+                                planar_done = true;
+                            }
+                        } else if (poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full) ==
+                                   poly::PlanarPackFormat::Q6_K_N8) {
+                            if (n_dvocab != no_full && ((n_dvocab & 7) != 0 || (no_full & 7) != 0)) {
+                                poly::metal_planar_q6_n8_abort_unsupported("dflash2_solo(unaligned head slice)", head_w);
+                            }
+                            poly::planar_q6_n8_gemm_f32(
+                                head_w, mask_rows, logits, N, (int) n_dvocab, ndraft, st,
+                                poly::metal_fast_math_enabled());
+                            planar_done = true;
+                        }
                     }
-                } else {
-                    kernels::native_mmvq((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st);
+                    if (!planar_done) {
+                        kernels::native_quantize_q8_1(mask_rows, xq_head, N, ndraft, st);
+                        if (head_indexed || head_planar_q6k) {
+                            const void* idx_w = head_planar_q6k ? orig_head_w : head_w;
+                            const size_t x_row_b = kernels::native_q8_1_bytes(N);
+                            for (int r0 = 0; r0 < ndraft; r0 += 8) {
+                                const int rc = std::min(8, ndraft - r0);
+                                mmvq_rows_indexed((int) head_type, idx_w, dvocab,
+                                                  static_cast<const uint8_t*>(xq_head) + size_t(r0) * x_row_b,
+                                                  logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
+                            }
+                        } else {
+                            kernels::native_mmvq((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st);
+                        }
+                    }
                 }
             }
-            if (head_scale != 1.0f) axpy(logits, head_scale, logits, (int) (ndraft * n_dvocab), false, st);
+            if (head_scale != 1.0f) axpy(logits, head_scale, logits, (int) (ndraft * lcols), false, st);
 
             float* cval = reinterpret_cast<float*>(topscratch);
             int32_t* cidx = reinterpret_cast<int32_t*>(topscratch + (size_t) ndraft * kTopBlocks * kTopK);
@@ -2902,8 +3408,9 @@ struct DFlash2Drafter::Impl {
                 a.p[1] = cval;
                 a.p[2] = cidx;
                 a.n[0] = (int) n_dvocab;
+                a.n[1] = head_tile_q6k_n8 ? (int) head_pad_rows : 0;
                 const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
-                const size_t sizes[3] = {size_t(ndraft) * size_t(n_dvocab) * 4u, top_tmp_b, top_tmp_b};
+                const size_t sizes[3] = {size_t(ndraft) * size_t(lcols) * 4u, top_tmp_b, top_tmp_b};
                 run_df2("df2_topk_part", a, st, {uint32_t(ndraft), uint32_t(kTopBlocks), 1}, 256,
                         {a.p, 3, true, nullptr, modes, sizes});
             }
@@ -2994,8 +3501,20 @@ struct DFlash2Drafter::Impl {
         return record_block(st, err, false, false, cfg.block_size - 1);
     }
 
+    bool ensure_planar_q6_n8_head_scratch(cudaStream_t st, int rows) {
+        if (!head_is_planar_q6k_live() && !head_tile_q6k_n8) {
+            return true;
+        }
+        const size_t need_rows = size_t(std::max(32, rows));
+        return poly::metal_planar_q6_n8_ensure_f16_scratch(st, need_rows * size_t(cfg.hidden_size));
+    }
+
     bool capture_chain_graph(std::string& err) {
         if (exec_chain) return true;
+        if (!ensure_planar_q6_n8_head_scratch(cs, cfg.block_size)) {
+            err = "dflash2_poly: failed to pre-allocate planar Q6_K_N8 FP16 scratch";
+            return false;
+        }
         if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             err = "dflash2_poly: cudaStreamBeginCapture(chain) failed";
             return false;
@@ -3012,6 +3531,7 @@ struct DFlash2Drafter::Impl {
             err = std::string("dflash2_poly: chain graph capture failed: ") + cudaGetErrorString(ce);
             return false;
         }
+        record_graphs_head_state();
         cudaGraphDestroy(graph);
         cudaGraphUpload(exec_chain, cs);
         cudaStreamSynchronize(cs);
@@ -3020,6 +3540,10 @@ struct DFlash2Drafter::Impl {
 
     bool capture_graph(int n_new, const float* taps, std::string& err) {
         if (exec[n_new]) return true;
+        if (!ensure_planar_q6_n8_head_scratch(cs, cfg.block_size)) {
+            err = "dflash2_poly: failed to pre-allocate planar Q6_K_N8 FP16 scratch";
+            return false;
+        }
         if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             err = "dflash2_poly: cudaStreamBeginCapture failed";
             return false;
@@ -3036,6 +3560,7 @@ struct DFlash2Drafter::Impl {
             err = std::string("dflash2_poly: graph capture failed: ") + cudaGetErrorString(ce);
             return false;
         }
+        record_graphs_head_state();
         cudaGraphDestroy(graph);
         cudaGraphUpload(exec[n_new], cs);
         cudaStreamSynchronize(cs);
@@ -3080,6 +3605,10 @@ struct DFlash2Drafter::Impl {
     bool capture_fused_graph(int t, const float* taps, std::string& err) {
         if (t < 1 || t > kMaxRows) return false;
         if (fused_exec[t] && fused_taps == taps) return true;
+        if (!ensure_planar_q6_n8_head_scratch(cs, cfg.block_size)) {
+            err = "dflash2_poly: failed to pre-allocate planar Q6_K_N8 FP16 scratch";
+            return false;
+        }
         if (fused_taps != taps) {
             for (auto& e : fused_exec) {
                 if (e) {
@@ -3108,6 +3637,7 @@ struct DFlash2Drafter::Impl {
             err = std::string("dflash2_poly: fused graph capture failed: ") + cudaGetErrorString(ce);
             return false;
         }
+        record_graphs_head_state();
         cudaGraphDestroy(graph);
         cudaGraphUpload(fused_exec[t], cs);
         cudaStreamSynchronize(cs);
@@ -3139,9 +3669,11 @@ struct DFlash2Drafter::Impl {
     }
 
     bool ensure_ms_scratch(std::string& err) {
-        const size_t need_logits = size_t(kMsMaxHeadRows) * size_t(std::max<int64_t>(n_dvocab, 1)) * sizeof(float);
+        const int64_t lcols = head_tile_q6k_n8 ? head_pad_rows : n_dvocab;
+        const size_t need_logits = size_t(kMsMaxHeadRows) * size_t(std::max<int64_t>(lcols, 1)) * sizeof(float);
         if (ms_ready) {
             if (need_logits > ms_logits_bytes) {
+                if (cs) (void) cudaStreamSynchronize(cs);
                 drop_ms_graphs();
                 if (ms_logits) { cudaFree(ms_logits); ms_logits = nullptr; ms_logits_bytes = 0; }
                 if (cudaMalloc((void**) &ms_logits, need_logits) != cudaSuccess) {
@@ -3149,6 +3681,13 @@ struct DFlash2Drafter::Impl {
                     return false;
                 }
                 ms_logits_bytes = need_logits;
+            }
+            if (poly::metal_dense_a10_enabled() && !ms_xh_head) {
+                if (cudaMalloc((void**) &ms_xh_head, size_t(kMsMaxHeadRows) * size_t(cfg.hidden_size) * sizeof(uint16_t)) !=
+                    cudaSuccess) {
+                    err = "dflash2_poly: alloc ms_xh_head failed";
+                    return false;
+                }
             }
             return true;
         }
@@ -3203,6 +3742,7 @@ struct DFlash2Drafter::Impl {
             dev(&ms_fn, size_t(kMsMaxBlkRows) * N) &&
             dev(&ms_mask_fn, size_t(kMsMaxHeadRows) * N) &&
             (cudaMalloc((void**) &ms_logits, need_logits) == cudaSuccess) &&
+            (!poly::metal_dense_a10_enabled() || dev(&ms_xh_head, size_t(kMsMaxHeadRows) * N)) &&
             dev(&ms_topval, size_t(kMsMaxHeadRows) * kTopK) &&
             dev(&ms_toptok, size_t(kMsMaxHeadRows) * kTopK) &&
             dev(&ms_topscratch, size_t(kMsMaxHeadRows) * kTopBlocks * kTopK * 2) &&
@@ -3540,33 +4080,101 @@ struct DFlash2Drafter::Impl {
                 launch_gemm(m, y, 1, ms_mask_fn, ms_xqp, ms_xdp, H_all, st, a10_ms_sel ? ms_xh_blk : nullptr);
             }
 
-            if (head_type == 0u) {
+            const int64_t lcols = head_tile_q6k_n8 ? head_pad_rows : n_dvocab;
+            if (head_tile_q6k_n8) {
+                for (int r0 = 0; r0 < H_all; r0 += 32) {
+                    const int rc = std::min(32, H_all - r0);
+                    poly::planar_q6_n8_gemm_f32(
+                        head_w, ms_mask_fn + size_t(r0) * size_t(N),
+                        ms_logits + size_t(r0) * size_t(lcols),
+                        N, (int) head_pad_rows, rc, st, poly::metal_fast_math_enabled());
+                }
+            } else if (head_type == 0u) {
                 gemv_f32(static_cast<const float*>(head_w), ms_mask_fn, ms_logits, N, (int) n_dvocab, (int) n_dvocab,
                          H_all, st);
             } else if (head_type == 30u) {
                 gemv_bf16(static_cast<const uint16_t*>(head_w), ms_mask_fn, ms_logits, N, (int) n_dvocab,
                           (int) n_dvocab, H_all, st);
             } else {
-                kernels::native_quantize_q8_1(ms_mask_fn, ms_xq_head, N, H_all, st);
-                const size_t x_row_b = kernels::native_q8_1_bytes(N);
-                if (head_indexed) {
-                    for (int r0 = 0; r0 < H_all; r0 += 8) {
-                        const int rc = std::min(8, H_all - r0);
-                        mmvq_rows_indexed((int) head_type, head_w, dvocab,
-                                          static_cast<const uint8_t*>(ms_xq_head) + size_t(r0) * x_row_b,
-                                          ms_logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
+                bool head_done = false;
+                if (poly::metal_dense_a10_enabled() && !head_indexed && ms_xh_head != nullptr &&
+                    H_all <= kMsMaxHeadRows &&
+                    !(head_type == 8u && poly::metal_planar_q8_is_registered(head_w)) &&
+                    (head_planar_q6k || n_dvocab >= 4096)) {
+                    const int max_r = poly::metal_a10_max_decode_rows();
+                    bool all_chunks_ok = true;
+                    for (int r0 = 0; r0 < H_all; r0 += max_r) {
+                        const int rc = std::min(max_r, H_all - r0);
+                        if (!poly::metal_dense_a10_head_fits((int) head_type, N, (int) n_dvocab, rc, head_planar_q6k)) {
+                            all_chunks_ok = false;
+                            break;
+                        }
                     }
-                } else {
-                    const int step = std::max(1, kernels::native_mmvq_max_rows((int) head_type, N, (int) n_dvocab));
-                    for (int r0 = 0; r0 < H_all; r0 += step) {
-                        const int rc = std::min(step, H_all - r0);
-                        kernels::native_mmvq((int) head_type, head_w,
-                                             static_cast<const uint8_t*>(ms_xq_head) + size_t(r0) * x_row_b,
-                                             ms_logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
+                    if (all_chunks_ok) {
+                        bool ok_a10 = true;
+                        for (int r0 = 0; r0 < H_all; r0 += max_r) {
+                            const int rc = std::min(max_r, H_all - r0);
+                            uint16_t* const xh_dst = ms_xh_head + size_t(r0) * size_t(N);
+                            poly::metal_detail::dense_a10_f32_to_half_raw(
+                                ms_mask_fn + size_t(r0) * size_t(N), xh_dst, rc * N, st);
+                            if (!poly::metal_dense_a10_mul_f16_head(
+                                    (int) head_type, head_w, xh_dst, ms_logits + size_t(r0) * size_t(n_dvocab),
+                                    N, (int) n_dvocab, rc, head_planar_q6k, st)) {
+                                ok_a10 = false;
+                                break;
+                            }
+                        }
+                        head_done = ok_a10;
+                    }
+                }
+                if (!head_done) {
+                    bool planar_done = false;
+                    if (head_type == 14u && poly::metal_planar_pack_registry_active()) {
+                        int64_t no_full = 0;
+                        if (head_indexed || head_planar_q6k) {
+                            const void* idx_w = head_planar_q6k ? orig_head_w : head_w;
+                            if (poly::metal_planar_pack_query_entry(idx_w, nullptr, &no_full) ==
+                                poly::PlanarPackFormat::Q6_K_N8) {
+                                poly::planar_q6_n8_gemm_f32_indexed(
+                                    idx_w, dvocab, (int) n_dvocab, (int) no_full,
+                                    ms_mask_fn, ms_logits, N, H_all, st, poly::metal_fast_math_enabled());
+                                planar_done = true;
+                            }
+                        } else if (poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full) ==
+                                   poly::PlanarPackFormat::Q6_K_N8) {
+                            if (n_dvocab != no_full && ((n_dvocab & 7) != 0 || (no_full & 7) != 0)) {
+                                poly::metal_planar_q6_n8_abort_unsupported("dflash2_ms(unaligned head slice)", head_w);
+                            }
+                            poly::planar_q6_n8_gemm_f32(
+                                head_w, ms_mask_fn, ms_logits, N, (int) n_dvocab, H_all, st,
+                                poly::metal_fast_math_enabled());
+                            planar_done = true;
+                        }
+                    }
+                    if (!planar_done) {
+                        kernels::native_quantize_q8_1(ms_mask_fn, ms_xq_head, N, H_all, st);
+                        const size_t x_row_b = kernels::native_q8_1_bytes(N);
+                        if (head_indexed || head_planar_q6k) {
+                            const void* idx_w = head_planar_q6k ? orig_head_w : head_w;
+                            for (int r0 = 0; r0 < H_all; r0 += 8) {
+                                const int rc = std::min(8, H_all - r0);
+                                mmvq_rows_indexed((int) head_type, idx_w, dvocab,
+                                                  static_cast<const uint8_t*>(ms_xq_head) + size_t(r0) * x_row_b,
+                                                  ms_logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
+                            }
+                        } else {
+                            const int step = std::max(1, kernels::native_mmvq_max_rows((int) head_type, N, (int) n_dvocab));
+                            for (int r0 = 0; r0 < H_all; r0 += step) {
+                                const int rc = std::min(step, H_all - r0);
+                                kernels::native_mmvq((int) head_type, head_w,
+                                                     static_cast<const uint8_t*>(ms_xq_head) + size_t(r0) * x_row_b,
+                                                     ms_logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
+                            }
+                        }
                     }
                 }
             }
-            if (head_scale != 1.0f) axpy(ms_logits, head_scale, ms_logits, (int) (H_all * n_dvocab), false, st);
+            if (head_scale != 1.0f) axpy(ms_logits, head_scale, ms_logits, (int) (H_all * lcols), false, st);
 
             float* cval = reinterpret_cast<float*>(ms_topscratch);
             int32_t* cidx = reinterpret_cast<int32_t*>(ms_topscratch + (size_t) H_all * kTopBlocks * kTopK);
@@ -3577,8 +4185,9 @@ struct DFlash2Drafter::Impl {
                 a.p[1] = cval;
                 a.p[2] = cidx;
                 a.n[0] = (int) n_dvocab;
+                a.n[1] = head_tile_q6k_n8 ? (int) head_pad_rows : 0;
                 const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
-                const size_t sizes[3] = {size_t(H_all) * size_t(n_dvocab) * 4u, top_tmp_b, top_tmp_b};
+                const size_t sizes[3] = {size_t(H_all) * size_t(lcols) * 4u, top_tmp_b, top_tmp_b};
                 run_df2("df2_topk_part", a, st, {uint32_t(H_all), uint32_t(kTopBlocks), 1}, 256,
                         {a.p, 3, true, nullptr, modes, sizes});
             }
@@ -3661,6 +4270,10 @@ struct DFlash2Drafter::Impl {
     bool capture_ms_blk_graph(int S, int nd, std::string& err) {
         if (S < 1 || S > kMsMaxSlots || nd < 1 || nd > kMaxDrafts) return false;
         if (ms_blk_exec[S][nd]) return true;
+        if (!ensure_planar_q6_n8_head_scratch(cs, S * nd)) {
+            err = "dflash2_poly: failed to pre-allocate planar Q6_K_N8 FP16 scratch";
+            return false;
+        }
         cudaStreamSynchronize(cs);
         if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             err = "dflash2_poly: ms_blk cudaStreamBeginCapture failed";
@@ -3678,6 +4291,7 @@ struct DFlash2Drafter::Impl {
             err = std::string("dflash2_poly: ms_blk graph capture failed: ") + cudaGetErrorString(ce);
             return false;
         }
+        record_graphs_head_state();
         cudaGraphDestroy(graph);
         cudaGraphUpload(ms_blk_exec[S][nd], cs);
         cudaStreamSynchronize(cs);
@@ -4268,6 +4882,10 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         return false;
     }
 
+    if (impl_->wquant == WeightQuant::kQ8_0) {
+        (void) df2_ctx_mpp_enabled_impl();
+    }
+    impl_->graph_ctx_mpp = (impl_->wquant == WeightQuant::kQ8_0 && df2_ctx_mpp_enabled_impl()) ? 1 : 0;
     impl_->loaded = true;
     return true;
 }
@@ -4371,12 +4989,30 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
         err = "dflash2_poly: unsupported head GGUF type " + std::to_string(head_type);
         return false;
     }
+    if (poly::metal_planar_pack_query(head_w_dev) != poly::PlanarPackFormat::None) {
+        err = "dflash2_poly: bind_head requires raw (non-planar) head_w_dev before STRATA_METAL_PLANAR_Q6K repack";
+        return false;
+    }
 
+    if (impl_->cs) (void) cudaStreamSynchronize(impl_->cs);
+    if (impl_->commit_cs) (void) cudaStreamSynchronize(impl_->commit_cs);
     impl_->drop_graphs();
     impl_->bound_head = false;
     impl_->head_w = nullptr;
+    impl_->orig_head_w = nullptr;
     impl_->head_indexed = false;
+    impl_->head_planar_q6k = false;
+    impl_->head_tile_q6k_n8 = false;
+    impl_->head_pad_rows = 0;
+    impl_->logits_cols = 0;
     impl_->n_dvocab = 0;
+    if (impl_->xh_head) {
+        cudaFree(impl_->xh_head);
+        impl_->xh_head = nullptr;
+        impl_->vram -= impl_->xh_head_bytes;
+        impl_->xh_head_elems = 0;
+        impl_->xh_head_bytes = 0;
+    }
     if (impl_->dvocab) {
         cudaFree(impl_->dvocab);
         impl_->dvocab = nullptr;
@@ -4397,6 +5033,38 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
     }
 
     const int N = impl_->cfg.hidden_size;
+    const bool dense_a10_on = poly::metal_dense_a10_enabled();
+    if (dense_a10_on) {
+        poly::warm_dense_a10_pipelines();
+    }
+
+    auto rollback_head_allocs = [&]() noexcept {
+        if (impl_->xh_head) {
+            cudaFree(impl_->xh_head);
+            impl_->xh_head = nullptr;
+            impl_->vram -= impl_->xh_head_bytes;
+            impl_->xh_head_elems = 0;
+            impl_->xh_head_bytes = 0;
+        }
+        if (impl_->dhead) {
+            cudaFree(impl_->dhead);
+            impl_->dhead = nullptr;
+            impl_->vram -= impl_->dhead_bytes;
+            impl_->dhead_bytes = 0;
+        }
+        if (impl_->dvocab) {
+            cudaFree(impl_->dvocab);
+            impl_->dvocab = nullptr;
+            impl_->vram -= impl_->dvocab_bytes;
+            impl_->dvocab_bytes = 0;
+        }
+        impl_->head_indexed = false;
+        impl_->head_planar_q6k = false;
+        impl_->head_tile_q6k_n8 = false;
+        impl_->head_pad_rows = 0;
+        impl_->logits_cols = 0;
+    };
+
     const void* active_head = head_w_dev;
     int64_t active_rows = head_rows;
 
@@ -4416,55 +5084,203 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
         impl_->vram += dv_bytes;
         impl_->dvocab_bytes = dv_bytes;
         active_rows = (int64_t) draft_vocab.size();
-        if (head_type != 0u && head_type != 30u) {
-            // In-place zero-copy indexed head via mmvq_rows_indexed() (saves 170-415 MiB vs gathering dhead).
+
+        const bool is_f32_bf16 = (head_type == 0u || head_type == 30u);
+        const bool is_compact_quant =
+            (head_type == 8u || head_type == 12u || head_type == 13u || head_type == 14u) &&
+            !(head_type == 8u && poly::metal_planar_q8_is_registered(head_w_dev));
+        const int compact_env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_COMPACT_HEAD");
+        const bool want_tile_q6k_n8_env = df2_head_tile_q6k_n8_enabled();
+        const bool want_compact =
+            is_f32_bf16 ||
+            (is_compact_quant && (compact_env >= 0 ? (compact_env != 0) : (dense_a10_on || want_tile_q6k_n8_env)));
+
+        if (!want_compact) {
+            // Legacy zero-copy indexed head via mmvq_rows_indexed() (0 extra VRAM on non-Apple10 by default).
             active_head = head_w_dev;
             impl_->head_indexed = true;
         } else {
-            const size_t row_bytes = (head_type == 0u) ? ((size_t) N * 4u) : ((size_t) N * 2u);
-            const size_t dh_bytes = draft_vocab.size() * row_bytes;
-            if (cudaMalloc((void**) &impl_->dhead, dh_bytes) != cudaSuccess) {
-                cudaFree(impl_->dvocab);
-                impl_->dvocab = nullptr;
-                impl_->vram -= impl_->dvocab_bytes;
-                impl_->dvocab_bytes = 0;
-                err = "dflash2_poly: draft head subset does not fit in VRAM";
-                return false;
+            const size_t row_bytes =
+                (head_type == 0u) ? ((size_t) N * 4u)
+                                  : ((head_type == 30u) ? ((size_t) N * 2u)
+                                                        : (size_t) quant::row_bytes((int) head_type, N));
+            if (row_bytes == 0u) {
+                active_head = head_w_dev;
+                impl_->head_indexed = true;
+            } else {
+                const bool tile_q6k_n8_hw_ok =
+                    poly::metal_planar_pack_a10_available() ||
+                    (gpu::metal::optimize() && metal_detail::hw_topo().gpu_gen >= 16 &&
+                     poly::metal_planar_q6_n8_msl_ready());
+                const bool want_tile_q6k_n8 =
+                    (head_type == 14u) &&
+                    want_tile_q6k_n8_env &&
+                    tile_q6k_n8_hw_ok &&
+                    (draft_vocab.size() >= 4096u) &&
+                    (N >= 256) && ((N % 256) == 0) &&
+                    !(poly::metal_planar_pack_registry_active() &&
+                      poly::metal_planar_pack_query(head_w_dev) == poly::PlanarPackFormat::Q6_K_N8);
+                int64_t pad_rows = (int64_t) draft_vocab.size();
+                size_t dh_bytes = 0;
+                bool size_ok = true;
+                if (want_tile_q6k_n8) {
+                    if ((int64_t) draft_vocab.size() > (std::numeric_limits<int64_t>::max() - 7LL)) {
+                        size_ok = false;
+                    } else {
+                        pad_rows = ((int64_t) draft_vocab.size() + 7LL) & ~7LL;
+                        if (size_t(pad_rows) > std::numeric_limits<size_t>::max() / row_bytes) {
+                            size_ok = false;
+                        } else {
+                            dh_bytes = size_t(pad_rows) * row_bytes;
+                        }
+                    }
+                } else {
+                    if (draft_vocab.size() > std::numeric_limits<size_t>::max() / row_bytes) {
+                        size_ok = false;
+                    } else {
+                        dh_bytes = draft_vocab.size() * row_bytes;
+                    }
+                }
+                if (!size_ok) {
+                    rollback_head_allocs();
+                    err = "dflash2_poly: draft head buffer size overflow";
+                    return false;
+                }
+                if (cudaMalloc((void**) &impl_->dhead, dh_bytes) != cudaSuccess) {
+                    if (is_f32_bf16) {
+                        rollback_head_allocs();
+                        err = "dflash2_poly: draft head subset does not fit in VRAM";
+                        return false;
+                    }
+                    // Tight VRAM fallback for quantized heads: keep legacy indexed path with 0 extra VRAM.
+                    impl_->dhead = nullptr;
+                    impl_->head_tile_q6k_n8 = false;
+                    impl_->head_pad_rows = 0;
+                    active_head = head_w_dev;
+                    impl_->head_indexed = true;
+                } else {
+                    impl_->vram += dh_bytes;
+                    impl_->dhead_bytes = dh_bytes;
+                    if (want_tile_q6k_n8) {
+                        try {
+                            if (pad_rows > (int64_t) draft_vocab.size()) {
+                                const size_t tail_off = draft_vocab.size() * row_bytes;
+                                const size_t tail_bytes = size_t(pad_rows - (int64_t) draft_vocab.size()) * row_bytes;
+                                const cudaError_t me = cudaMemsetAsync(impl_->dhead + tail_off, 0, tail_bytes, impl_->cs);
+                                if (me != cudaSuccess) {
+                                    throw std::runtime_error(std::string("cudaMemsetAsync tail failed: ") +
+                                                             cudaGetErrorString(me));
+                                }
+                            }
+                            Df2Args a;
+                            a.p[0] = head_w_dev;
+                            a.p[1] = impl_->dvocab;
+                            a.p[2] = impl_->dhead;
+                            a.i64[0] = (int64_t) row_bytes;
+                            a.i64[1] = (int64_t) draft_vocab.size();
+                            const gpu::metal::Access m[3] = {
+                                gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+                            const size_t sz[3] = {0u, dv_bytes, draft_vocab.size() * row_bytes};
+                            run_df2("df2_gather_rows", a, impl_->cs, {uint32_t(draft_vocab.size()), 1, 1}, 256,
+                                    {a.p, 3, true, nullptr, m, sz});
+                            poly::repack_q6_k_to_n8_inplace_gpu(impl_->dhead, N, pad_rows, impl_->cs);
+                            const cudaError_t se = cudaStreamSynchronize(impl_->cs);
+                            if (se != cudaSuccess) {
+                                throw std::runtime_error(std::string("cudaStreamSynchronize failed: ") +
+                                                         cudaGetErrorString(se));
+                            }
+                        } catch (const std::exception& ex) {
+                            rollback_head_allocs();
+                            err = std::string("dflash2_poly: TileQ6K_N8 draft head repack failed: ") + ex.what();
+                            return false;
+                        }
+                        impl_->head_tile_q6k_n8 = true;
+                        impl_->head_planar_q6k = false;
+                        impl_->head_pad_rows = pad_rows;
+                    } else {
+                        const bool want_planar_q6k =
+                            (head_type == 14u) &&
+                            df2_planar_head_enabled() &&
+                            dense_a10_on &&
+                            (N >= 2048) && ((N % 2048) == 0);
+                        bool packed_planar = false;
+                        if (want_planar_q6k) {
+                            try {
+                                packed_planar = poly::metal_dense_a10_repack_q6k_planar(
+                                    head_w_dev, impl_->dvocab, impl_->dhead, N, (int) draft_vocab.size(), impl_->cs);
+                                if (packed_planar) cudaStreamSynchronize(impl_->cs);
+                            } catch (const std::exception& ex) {
+                                rollback_head_allocs();
+                                err = std::string("dflash2_poly: planar Q6_K draft head repack failed: ") + ex.what();
+                                return false;
+                            }
+                        }
+                        if (packed_planar) {
+                            impl_->head_planar_q6k = true;
+                        } else {
+                            try {
+                                Df2Args a;
+                                a.p[0] = head_w_dev;
+                                a.p[1] = impl_->dvocab;
+                                a.p[2] = impl_->dhead;
+                                a.i64[0] = (int64_t) row_bytes;
+                                a.i64[1] = (int64_t) draft_vocab.size();
+                                const gpu::metal::Access m[3] = {
+                                    gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+                                const size_t sz[3] = {0u, dv_bytes, dh_bytes};
+                                run_df2("df2_gather_rows", a, impl_->cs, {uint32_t(draft_vocab.size()), 1, 1}, 256,
+                                        {a.p, 3, true, nullptr, m, sz});
+                                cudaStreamSynchronize(impl_->cs);
+                            } catch (const std::exception& ex) {
+                                rollback_head_allocs();
+                                err = std::string("dflash2_poly: draft head gather failed: ") + ex.what();
+                                return false;
+                            }
+                            impl_->head_planar_q6k = false;
+                        }
+                    }
+                    active_head = impl_->dhead;
+                }
             }
-            impl_->vram += dh_bytes;
-            impl_->dhead_bytes = dh_bytes;
-            try {
-                Df2Args a;
-                a.p[0] = head_w_dev;
-                a.p[1] = impl_->dvocab;
-                a.p[2] = impl_->dhead;
-                a.i64[0] = (int64_t) row_bytes;
-                a.i64[1] = (int64_t) draft_vocab.size();
-                const gpu::metal::Access m[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
-                const size_t sz[3] = {0u, dv_bytes, dh_bytes};
-                run_df2("df2_gather_rows", a, impl_->cs, {uint32_t(draft_vocab.size()), 1, 1}, 256,
-                        {a.p, 3, true, nullptr, m, sz});
-                cudaStreamSynchronize(impl_->cs);
-            } catch (const std::exception& ex) {
-                err = std::string("dflash2_poly: draft head gather failed: ") + ex.what();
-                return false;
-            }
-            active_head = impl_->dhead;
         }
     }
 
     if ((active_rows + kTopBlocks - 1) / kTopBlocks > kTopChunkMax) {
+        rollback_head_allocs();
         err = "dflash2_poly: head_rows exceeds top-k capacity";
         return false;
     }
-    const size_t logits_bytes = (size_t) kMaxDrafts * (size_t) active_rows * sizeof(float);
+    const int64_t logits_cols = impl_->head_tile_q6k_n8 ? impl_->head_pad_rows : active_rows;
+    if (logits_cols <= 0 ||
+        size_t(logits_cols) > (std::numeric_limits<size_t>::max() / sizeof(float)) / size_t(kMaxDrafts)) {
+        rollback_head_allocs();
+        err = "dflash2_poly: draft logits buffer size overflow";
+        return false;
+    }
+    if (dense_a10_on && impl_->cfg.block_size > 0 && N > 0) {
+        const size_t xh_elems = size_t(impl_->cfg.block_size) * size_t(N);
+        const size_t xh_bytes = xh_elems * sizeof(uint16_t);
+        if (cudaMalloc((void**) &impl_->xh_head, xh_bytes) != cudaSuccess) {
+            rollback_head_allocs();
+            err = "dflash2_poly: failed allocating private Apple10 head FP16 scratch";
+            return false;
+        }
+        impl_->vram += xh_bytes;
+        impl_->xh_head_elems = xh_elems;
+        impl_->xh_head_bytes = xh_bytes;
+    }
+
+    const size_t logits_bytes = (size_t) kMaxDrafts * (size_t) logits_cols * sizeof(float);
     if (cudaMalloc((void**) &impl_->logits, logits_bytes) != cudaSuccess) {
+        rollback_head_allocs();
         err = "dflash2_poly: failed allocating draft logits buffer";
         return false;
     }
     impl_->vram += logits_bytes;
     impl_->logits_bytes = logits_bytes;
+    impl_->logits_cols = logits_cols;
     impl_->head_w = active_head;
+    impl_->orig_head_w = head_w_dev;
     impl_->head_type = head_type;
     impl_->n_dvocab = active_rows;
     impl_->head_scale = head_scale;
@@ -4516,6 +5332,7 @@ bool DFlash2Drafter::warm_commit(std::string& err) {
         return false;
     }
     if (!early_commit_sync(err) || !context_wait(err)) return false;
+    if (impl_->graphs_on) impl_->sync_graph_ctx_mpp();
     impl_->sync_runtime_mode();
     const int max_cap = impl_->chain_on ? kLandingRows : kMaxRows;
     for (int i = 0; i < max_cap; ++i) impl_->h_cmeta[i] = i;
@@ -4544,6 +5361,7 @@ bool DFlash2Drafter::commit_after(void* ev_after, const float* taps_dev, int n, 
     }
     if (!early_commit_sync(err)) return false;
     if (!context_wait(err)) return false;
+    if (impl_->graphs_on) impl_->sync_graph_ctx_mpp();
     impl_->sync_runtime_mode();
     if (ev_after) {
         const cudaError_t we = cudaStreamWaitEvent(impl_->commit_cs, static_cast<cudaEvent_t>(ev_after), 0);
@@ -4595,6 +5413,10 @@ bool DFlash2Drafter::draft_fused_after_window(const float* taps_dev, int t, cons
     if (!context_wait(err)) return false;
     impl_->sync_runtime_mode();
     wait_early_commit(target_stream);
+    if (impl_->graphs_on) {
+        impl_->sync_graph_ctx_mpp();
+        impl_->invalidate_graphs_if_head_changed();
+    }
     if (impl_->graphs_on && (!impl_->fused_exec[t] || impl_->fused_taps != taps_dev)) {
         // Pre-capture on idle drafter stream cs before queuing on target_stream.
         if (!early_commit_sync(err)) return false;
@@ -4680,6 +5502,7 @@ bool DFlash2Drafter::context(const float* taps_dev, int64_t n, int64_t pos0, std
     }
     if (!early_commit_sync(err)) return false;
     if (!context_wait(err)) return false;
+    if (impl_->graphs_on) impl_->sync_graph_ctx_mpp();
     impl_->sync_runtime_mode();
     const Clock::time_point t0 = Clock::now();
     const int N = impl_->cfg.hidden_size;
@@ -4765,11 +5588,14 @@ bool DFlash2Drafter::prepare(const float* taps_dev, std::string& err) {
         return false;
     }
     if (!impl_->graphs_on) return true;
+    impl_->sync_graph_ctx_mpp();
     impl_->sync_runtime_mode();
     const Clock::time_point t0 = Clock::now();
+    impl_->invalidate_graphs_if_head_changed();
     if (impl_->graph_taps != taps_dev) {
         impl_->drop_graphs();
         impl_->graph_taps = taps_dev;
+        impl_->record_graphs_head_state();
     }
     for (int n = 0; n <= kMaxRows; ++n) {
         if (!impl_->capture_graph(n, taps_dev, err)) return false;
@@ -4825,9 +5651,12 @@ bool DFlash2Drafter::draft_launch(const float* taps_dev, int n_new, int64_t pos0
 
     const bool use_graph = impl_->graphs_on && (n_new == 0 || taps_dev != nullptr);
     if (use_graph) {
+        impl_->sync_graph_ctx_mpp();
+        impl_->invalidate_graphs_if_head_changed();
         if (n_new > 0 && impl_->graph_taps != taps_dev) {
             impl_->drop_graphs();
             impl_->graph_taps = taps_dev;
+            impl_->record_graphs_head_state();
         }
         if (!impl_->exec[n_new]) {
             const Clock::time_point tc = Clock::now();
@@ -4925,8 +5754,10 @@ bool DFlash2Drafter::draft_chain(int64_t pos_blk2, int32_t anchor_blk2, int32_t*
     if (impl_->embed_kind == Impl::EmbedKind::kHostFn) {
         impl_->host_embed_fn(anchor_blk2, impl_->h_anchor_emb);
     }
+    if (impl_->graphs_on) impl_->sync_graph_ctx_mpp();
 
     if (impl_->graphs_on) {
+        impl_->invalidate_graphs_if_head_changed();
         if (!impl_->exec_chain) {
             const Clock::time_point tc = Clock::now();
             if (!impl_->capture_chain_graph(err)) return false;
@@ -5206,6 +6037,7 @@ bool DFlash2Drafter::context_slot(int slot, const float* taps_dev, int64_t n, in
     if (!impl_->loaded) { err = "dflash2_poly: not loaded"; return false; }
     if (slot < 0 || slot >= impl_->n_rings) { err = "dflash2_poly: context_slot out of range"; return false; }
     if (slot == 0) return context(taps_dev, n, pos0, err);
+    if (impl_->graphs_on) impl_->sync_graph_ctx_mpp();
     if (n <= 0) return true;
     if (pos0 < 0) { err = "dflash2_poly: negative pos0"; return false; }
     if (!impl_->cfg.use_sliding_window && pos0 + n > kRing) {
@@ -5324,6 +6156,7 @@ bool DFlash2Drafter::draft_slots(const SlotDraftItem* items, int n_items, int nd
     const int B = impl_->cfg.block_size;
     const int nd = std::max(1, std::min(ndraft_req, B - 1));
     if (!early_commit_sync(err) || !context_wait(err)) return false;
+    if (impl_->graphs_on) impl_->sync_graph_ctx_mpp();
     if (!impl_->ensure_ms_scratch(err)) return false;
     impl_->sync_runtime_mode();
 
@@ -5423,6 +6256,7 @@ bool DFlash2Drafter::draft_slots(const SlotDraftItem* items, int n_items, int nd
     }
 
     if (impl_->graphs_on) {
+        impl_->invalidate_graphs_if_head_changed();
         if (!impl_->ms_blk_exec[n_items][nd]) {
             const Clock::time_point tc = Clock::now();
             if (!impl_->capture_ms_blk_graph(n_items, nd, err)) return false;
@@ -5816,6 +6650,36 @@ void df2_baseline_gemm_q8(const void* const* w_q, const void* const* w_d, const 
         threads = 128u;
     }
     run_df2(kname, a, stream, grid, threads, {a.p, 11u, true, nullptr, modes, sizes});
+}
+
+const std::string& df2_ctx_mpp_source() {
+    return df2_ctx_mpp_source_impl();
+}
+
+bool df2_ctx_mpp_enabled() noexcept {
+    return df2_ctx_mpp_enabled_impl();
+}
+
+void df2_ctx_mpp_set_override(int v) noexcept {
+    g_override_df2_ctx_mpp.store(v, std::memory_order_relaxed);
+}
+
+int df2_ctx_mpp_pick_ksg(int n_in, const int* n_outs, int n_mats, int ncols) noexcept {
+    if (!n_outs || n_mats < 1 || n_mats > 3 || n_in < 64 || (n_in & 31) != 0 || ncols <= 0) return 0;
+    uint32_t total_tiles = 0u;
+    for (int j = 0; j < n_mats; ++j) {
+        if (n_outs[j] <= 0) return 0;
+        total_tiles += uint32_t((n_outs[j] + 31) / 32);
+    }
+    return select_df2_ctx_mpp_ksg(n_in, total_tiles, ncols);
+}
+
+bool df2_ctx_mpp_gemm_q8(const void* const* w_q, const void* const* w_d,
+                         const void* x_q, const void* x_d,
+                         float* const* ys, const int* n_outs, int n_mats,
+                         int n_in, int ncols, int k_sg_override, void* stream) {
+    return dispatch_df2_ctx_mpp_q8(w_q, w_d, x_q, x_d, ys, n_outs, n_mats, n_in, ncols,
+                                   k_sg_override, stream);
 }
 
 }  // namespace metal_detail

@@ -4,6 +4,7 @@
 #include "dspark_q8.hpp"
 
 #include "runtime.hpp"
+#include "swa_ring_watermark.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/quant/fp16.hpp"
@@ -1604,14 +1605,17 @@ void Inkling2::guess_block(int32_t token) {
         void*& g = ds_graph_[nb];
         if (!g) {
             cudaGraph_t graph = nullptr;
+            hip_xn_f16_rows_ = 0;
             ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
             try {
                 ds_block(nb);
             } catch (...) {
+                hip_xn_f16_rows_ = 0;
                 if (cudaStreamEndCapture(cs(st_), &graph) == cudaSuccess && graph) cudaGraphDestroy(graph);
                 cudaGetLastError();
                 throw;
             }
+            hip_xn_f16_rows_ = 0;
             ck(cudaStreamEndCapture(cs(st_), &graph), "cudaStreamEndCapture");
             void* exec = instantiate(graph);
             cudaGraphDestroy(graph);
@@ -1619,7 +1623,7 @@ void Inkling2::guess_block(int32_t token) {
             g = exec;
             recorded_ = true;
         }
-        if (g) ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "the drafter");
+        if (g) launch_graph(g, "the drafter");
         else ds_block(nb);
     } else {
         ds_block(nb);
@@ -1643,14 +1647,17 @@ bool Inkling2::fuse_draft_after_window(const int32_t* w, int t) {
         void*& g = ds_fused_graph_[nb];
         if (!g) {
             cudaGraph_t graph = nullptr;
+            hip_xn_f16_rows_ = 0;
             ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
             try {
                 ds_block(nb, true);
             } catch (...) {
+                hip_xn_f16_rows_ = 0;
                 if (cudaStreamEndCapture(cs(st_), &graph) == cudaSuccess && graph) cudaGraphDestroy(graph);
                 cudaGetLastError();
                 throw;
             }
+            hip_xn_f16_rows_ = 0;
             ck(cudaStreamEndCapture(cs(st_), &graph), "cudaStreamEndCapture");
             void* exec = instantiate(graph);
             cudaGraphDestroy(graph);
@@ -1658,7 +1665,7 @@ bool Inkling2::fuse_draft_after_window(const int32_t* w, int t) {
             g = exec;
             recorded_ = true;
         }
-        if (g) ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "the drafter");
+        if (g) launch_graph(g, "the drafter");
         else ds_block(nb, true);
     } else {
         ds_block(nb, true);
@@ -2353,6 +2360,7 @@ bool Inkling2::control_ffn(const float* msg, const Ctrl& c, const Block& B, int 
             void* nq = xq_;
             ink_norm_many_q8_rows(&nx, &nw, &ny, &nq, 1, n_embd_, rows, rms_eps_, st_);
 #else
+            hip_xn_f16_rows_ = 0;
             kernels::native_add_rms_norm_q8_1(mixf_, nullptr, fp(B.ffn_norm), xn_, xq_, n_embd_, rows, rms_eps_,
                                               sum_threads(n_embd_), st_);
 #endif
@@ -2373,6 +2381,7 @@ bool Inkling2::control_ffn(const float* msg, const Ctrl& c, const Block& B, int 
             float* y[2] = {gain_, forget_};
             const int outs[2] = {n_embd_, n_embd_};
             gemv_set(w, x, y, outs, 2, rank_, rows, st_);
+            hip_xn_f16_rows_ = 0;
             ink_gate_norm_q8_rows(mixf_, msg, gain_, forget_, mixf_, fp(B.ffn_norm), xn_, xq_, n_embd_, rows, rms_eps_,
                                   st_);
             return true;
@@ -2408,6 +2417,7 @@ bool Inkling2::control_ffn_row(const float* msg, const Ctrl& c, const Block& B, 
         void* nq = xq;
         ink_norm_many_q8(&nx, &nw, &ny, &nq, 1, n_embd_, rms_eps_, st_);
 #else
+        hip_xn_f16_rows_ = 0;
         kernels::native_add_rms_norm_q8_1(mixf, nullptr, fp(B.ffn_norm), xn, xq, n_embd_, 1, rms_eps_,
                                           sum_threads(n_embd_), st_);
 #endif
@@ -3456,6 +3466,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         float* const keep = mode == 1 ? bl_[il / blk_] : nullptr;
         float* mixed[1] = {mixf_};
         const bool ffn_normed = !looped;
+        if (ffn_normed) hip_xn_f16_rows_ = 0;
         ink_conv_mix(aoraw_, past_a(run_slot(il, 0)), fp(B.a_conv), ao_, r_, keep, 1.f, mode, taps_,
                      streams_of(il / blk_ + 1, 0), fp(B.ffn_query), 1, mixed, n_embd_,
                      ffn_normed ? fp(B.ffn_norm) : nullptr, ffn_normed ? xn_ : nullptr, rms_eps_, st_,
@@ -3465,6 +3476,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
             const bool ffn_done = looped && control_ffn(msg[3], B.ctrl[3], B, 1);
             if (!ffn_done) {
                 if (looped) control(mixf_, msg[3], B.ctrl[3], mixf_, n);
+                hip_xn_f16_rows_ = 0;
                 kernels::native_add_rms_norm_q8_1(mixf_, nullptr, fp(B.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_,
                                                   sum_threads(n_embd_), st_);
             }
@@ -3478,6 +3490,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         float* const keep = mode == 1 ? bl_[il / blk_] : nullptr;
         float* mixed[1] = {mixf_};
         const bool ffn_normed = !looped;
+        if (ffn_normed) hip_xn_f16_rows_ = 0;
         ink_conv_mix_rows(aoraw_, past_a(S), fp(B.a_conv), ao_, r_, keep, 1.f, mode, taps_,
                           streams_of(il / blk_ + 1, 0), fp(B.ffn_query), 1, mixed, n_embd_, n,
                           ffn_normed ? fp(B.ffn_norm) : nullptr, ffn_normed ? xn_ : nullptr, rms_eps_, st_,
@@ -3487,6 +3500,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
             const bool ffn_done = looped && control_ffn(msg[3], B.ctrl[3], B, n);
             if (!ffn_done) {
                 if (looped) control(mixf_, msg[3], B.ctrl[3], mixf_, n);
+                hip_xn_f16_rows_ = 0;
                 kernels::native_add_rms_norm_q8_1(mixf_, nullptr, fp(B.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_,
                                                   sum_threads(n_embd_), st_);
             }
@@ -3556,6 +3570,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
     float* mixed[1] = {mixf_};
     const bool ffn_mix_q8 = n < kStageRows && !looped && sum_threads(n_embd_) == 1024;
     if (ffn_mix_q8) {   // the mix, add_rms_norm_q8_1's norm and quantization
+        hip_xn_f16_rows_ = 0;
         ink_mix_norm(streams_of(il / blk_ + 1, 0), fp(B.ffn_query), 1, mixed, n_embd_, n, fp(B.ffn_norm), xn_,
                      rms_eps_, st_, xq_, true);
     } else {
@@ -3565,6 +3580,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         const bool ffn_done = looped && n < kStageRows && control_ffn(msg[3], B.ctrl[3], B, n);
         if (!ffn_done) {
             if (looped) control(mixf_, msg[3], B.ctrl[3], mixf_, n);
+            hip_xn_f16_rows_ = 0;
             kernels::native_add_rms_norm_q8_1(mixf_, nullptr, fp(B.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_,
                                               sum_threads(n_embd_), st_);
         }
@@ -4053,6 +4069,7 @@ void Inkling2::moe_shared(const Layer&, int, int n) {
 // ring row, its rows).  A position before the sequence's start has no run.
 template <class F>
 void Inkling2::window_runs(int64_t pos, F&& f) const {
+    if (ring_ <= 0 || keep_ <= 0) return;
     for (int64_t p = std::max<int64_t>(0, pos - keep_); p < pos;) {
         const int64_t at = p % ring_, m = std::min<int64_t>(pos - p, ring_ - at);
         f((size_t) (p - (pos - keep_)), (size_t) at, (size_t) m);
@@ -4107,6 +4124,20 @@ void Inkling2::save_layer(int il, int64_t pos, uint8_t* dst) { save_slots(il, -1
 // read()'s groups take a slot of the layer at a time: the run under way's
 void Inkling2::save_run(int il, int64_t pos, uint8_t* dst) { save_slots(il, pass_of(il), pos, dst); }
 
+void Inkling2::save_slot_swa(const Slot& s, int64_t pos, uint8_t* dst) {
+    const size_t row = kv_row();
+    for (const uint16_t* cache : {s.keys, s.vals}) {
+        std::memset(dst, 0, (size_t) keep_ * row);   // the places of positions before the start
+        if (cache)
+            window_runs(pos, [&](size_t place, size_t at, size_t m) {
+                ck(cudaMemcpyAsync(dst + place * row, (const uint8_t*) cache + at * row, m * row,
+                                   cudaMemcpyDeviceToHost, cs(st_)),
+                   "save state");
+            });
+        dst += (size_t) keep_ * row;
+    }
+}
+
 // A layer's slots (pass < 0), or its slot of that pass: each one's convolution inputs at their place in the state,
 // and a window slot's rows behind the state, after the window slots before it.
 void Inkling2::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
@@ -4119,36 +4150,44 @@ void Inkling2::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
             ck(cudaMemcpyAsync(dst + (size_t) (s.past - state_) * sizeof(float), s.past,
                                past_floats() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
                "save state");
-            if (swa) {
-                uint8_t* out = dst + state_n_ * sizeof(float) + rings * whole;
-                for (const uint16_t* cache : {s.keys, s.vals}) {
-                    std::memset(out, 0, (size_t) keep_ * row);   // the places of positions before the start
-                    window_runs(pos, [&](size_t place, size_t at, size_t m) {
-                        ck(cudaMemcpyAsync(out + place * row, (const uint8_t*) cache + at * row, m * row,
-                                           cudaMemcpyDeviceToHost, cs(st_)),
-                           "save state");
-                    });
-                    out += (size_t) keep_ * row;
-                }
-            }
+            if (swa) save_slot_swa(s, pos, dst + state_n_ * sizeof(float) + rings * whole);
         }
         rings += swa ? 1 : 0;
     }
 }
 
+void Inkling2::save_extra_only(uint8_t* dst) {
+    if (!dst || extra_bytes() == 0) return;
+    const size_t whole = 2 * (size_t) keep_ * kv_row();
+    for (const Slot& s : slots_) {
+        if (!blocks_[(size_t) s.il].swa) continue;
+        save_slot_swa(s, pos_, dst);
+        dst += whole;
+    }
+    ck(cudaStreamSynchronize(cs(st_)), "save state");
+}
+
+bool Inkling2::burst_needs_extra(int t) const {
+    if (extra_bytes() == 0 || t <= 0) return false;
+    if (basinkv_on()) return true;
+    return swa_burst_needs_extra(pos_, t, ring_, keep_);
+}
+
 void Inkling2::load_extra(const uint8_t* src, int64_t pos) {
     const size_t row = kv_row();
+    bool copied = false;
     for (const Slot& s : slots_) {
         if (!blocks_[(size_t) s.il].swa) continue;
         for (uint16_t* cache : {s.keys, s.vals}) {
             if (cache)
                 window_runs(pos, [&](size_t place, size_t at, size_t m) {
-                    ck(cudaMemcpy((uint8_t*) cache + at * row, src + place * row, m * row, cudaMemcpyHostToDevice),
-                       "load state");
+                    h2d((uint8_t*) cache + at * row, src + place * row, m * row);
+                    copied = true;
                 });
             src += (size_t) keep_ * row;
         }
     }
+    if (copied) sync_st("load state");
     if (BasinKvPool* pool = basinkv_cur()) pool->truncate_all((int32_t) pos, st_);
 }
 

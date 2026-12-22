@@ -9,6 +9,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#if defined(STRATA_GPU_METAL)
+#include <string>
+#endif
 
 namespace strata::poly {
 
@@ -131,6 +134,18 @@ void q4_ple_conv_res_ro(const float* conv_in, const float* gated, const float* w
 /// Commits `n_keep` accepted PLE rows (linear 0..n_keep-1 or `path->idx[0..n_keep-1]`) into `hist`.
 void q4_ple_hist_commit(const float* ro_in, float* hist, int channels, int conv_k, int dil,
                         int n_keep, const Q4CommitPath* path, void* stream);
+
+#if defined(STRATA_GPU_METAL)
+/// Multi-sequence read-only GDN verify descriptor (up to 64 contiguous sequence runs).
+struct Q4GdnRoSeqs {
+    static constexpr int kMaxSeqs = 64;
+    int n = 0;
+    int first[kMaxSeqs]{};
+    int rows[kMaxSeqs]{};
+    float* past[kMaxSeqs]{};
+    float* state[kMaxSeqs]{};
+};
+#endif
 
 #if !defined(STRATA_GPU_SYCL)
 /// Per-layer KV pointers for single-launch tree KV compaction in keep().
@@ -304,7 +319,11 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
                          float eps, void* stream, void* snap_past = nullptr, void* snap_state = nullptr,
                          size_t stride = 0, unsigned snaps = 0,
-                         int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
+                         int snap_fmt = 0, uint32_t* snap_ovf = nullptr
+#if defined(STRATA_GPU_METAL)
+                         , bool state_bf16 = false
+#endif
+);
 
 /// Read-only fused GDN verify: 0-ULP identical math to q4_gdn_decode_fused, but never mutates `past` or `state`
 /// and writes zero snapshots; stashes raw_qkv, qkv, alpha, beta into per-layer RO buffers for single-launch commit.
@@ -312,13 +331,21 @@ void q4_gdn_decode_fused_ro(const float* qkv_gate, const float* beta_alpha, cons
                             const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
                             const float* dt, const float* a, const float* state, const float* o_norm,
                             float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
-                            float eps, void* stream);
+                            float eps, void* stream
+#if defined(STRATA_GPU_METAL)
+                            , bool state_bf16 = false
+#endif
+);
 
 /// Single-launch commit of all GDN layers' `past` and `state` after `n_keep` accepted rows
 /// (linear 0..n_keep-1 when `path == nullptr`, or `path->idx[0..n_keep-1]` when `path != nullptr`).
 void q4_gdn_commit_all_layers(const Q4GdnRoLayer* d_layers, int n_layers,
                               int s_dim, int v_heads, int k_heads, int n_keep,
-                              const Q4CommitPath* path, void* stream);
+                              const Q4CommitPath* path, void* stream
+#if defined(STRATA_GPU_METAL)
+                              , bool state_bf16 = false
+#endif
+);
 
 #if !defined(STRATA_GPU_SYCL)
 /// Tree-aware read-only fused GDN verify (B<=8 pre-order DFS tree in `d_tree`, 6 KiB static SMEM branch checkpoints).
@@ -326,7 +353,43 @@ void q4_gdn_decode_fused_ro_tree(const float* qkv_gate, const float* beta_alpha,
                                  const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
                                  const float* dt, const float* a, const float* state, const float* o_norm,
                                  float* out, void* out_xq, const PolyTreeSpec* d_tree,
-                                 int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream);
+                                 int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream
+#if defined(STRATA_GPU_METAL)
+                                 , bool state_bf16 = false
+#endif
+);
+#endif
+
+#if defined(STRATA_GPU_METAL)
+/// Tree16-aware read-only fused GDN verify (B<=16 pre-order DFS tree in `d_tree`).
+void q4_gdn_decode_fused_ro_tree16(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                   const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
+                                   const float* dt, const float* a, const float* state, const float* o_norm,
+                                   float* out, void* out_xq, const PolyTreeSpec16* d_tree,
+                                   int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream,
+                                   bool state_bf16 = false);
+
+/// Opt-in BF16 recurrent state (`S.s` stored as BF16, FP32 compute) variants of Metal GDN prefill/step kernels.
+void metal_gdn_step_sigmoid_bf16(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                                 float* state, const float* z, const float* norm, float* out,
+                                 int dim, int heads, int keys, int rows, float eps, void* stream,
+                                 void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                                 int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
+void metal_gdn_step_sigmoid_strided_bf16(float* qkv, float* alpha, float* beta, int ab_stride,
+                                         const float* dt, const float* a, float* state,
+                                         const float* z, int z_stride, const float* norm,
+                                         float* out, void* out_h, int dim, int heads, int keys,
+                                         int rows, float eps, void* stream,
+                                         void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                                         int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
+bool metal_gdn_conv4_step_sigmoid_strided_bf16_try(
+    const float* proj, int x_stride, float* conv_state, const float* conv_w,
+    float* alpha, float* beta, int ab_stride, const float* dt, const float* a,
+    float* state, const float* z, int z_stride, const float* norm,
+    float* out, void* out_h, int dim, int heads, int keys, int rows, float eps, void* stream);
+void metal_gdn_step_seqs_sigmoid_bf16(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                                      const SeqStates& seqs, const float* z, const float* norm, float* out,
+                                      int dim, int heads, int keys, int rows, float eps, void* stream);
 #endif
 
 #if !defined(STRATA_GPU_METAL)
@@ -404,7 +467,7 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
                               const SeqStates& conv, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
                               const float* dt, const float* a_vec, const SeqStates& delta, const float* o_norm,
                               float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
-                              float eps, void* stream, size_t stride = 0);
+                              float eps, void* stream, size_t stride = 0, bool state_bf16 = false);
 
 /// Fused shared-expert scalar gate + in-place scale: for each row t in [0, rows), computes
 /// s = sigmoid(dot(w_gate, xn[t])) and scales fo[t, :] *= s in one launch.
@@ -503,6 +566,47 @@ bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const
                                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                                    float* out, const float* qg, void* q8, float* part_buf, size_t part_floats,
                                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+
+/// Opt-in release of uncaptured QsaMppStore scratch at end_read() (STRATA_METAL_QSA_TOPK_PART_RELEASE=1, default OFF).
+/// Works on both Apple9/M4 and Apple10; never frees buffers that were touched during graph capture.
+bool q4_metal_qsa_topk_part_release_enabled() noexcept;
+void set_qsa_topk_part_release_for_test(int mode) noexcept;
+void metal_qsa_topk_part_release_scratch(void* stream);
+
+/// Opt-in Metal 4 64x64 monotonic-uint16 QSA indexer score + top-K (STRATA_METAL_QSA_SCORE_V3=1, default OFF).
+bool q4_metal_qsa_score_v3_enabled() noexcept;
+void set_qsa_score_v3_for_test(int mode) noexcept;
+bool q4_qsa_score_v3_u16_ready(bool f16_idx);
+bool q4_qsa_score_v3_u16(const float* idx_q, const void* idx_pool, bool pool_f16, uint16_t* score_u16,
+                         int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                         int64_t pos, int rows, void* stream, const long long* at = nullptr,
+                         bool uniform_committed = false, void* idx_qh_scratch = nullptr,
+                         size_t idx_qh_scratch_bytes = 0);
+bool q4_qsa_topk_v3_u16(const uint16_t* score_u16, int score_stride, int32_t* sel_ids, int sel_cap,
+                        int32_t* sel_count, int top_blocks, int idx_block, int64_t pos, int rows,
+                        void* stream, const long long* at = nullptr, bool per_row_at = false);
+
+namespace metal_detail {
+const std::string& qsa_mpp_source();
+bool q4_qsa_score_v3_raw(const float* idx_q, const void* idx_pool, bool pool_f16, void* score_out,
+                         int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                         int64_t pos, int rows, void* stream, const long long* at = nullptr,
+                         bool uniform_committed = false, void* idx_qh_scratch = nullptr,
+                         size_t idx_qh_scratch_bytes = 0, int force_path = 0);
+bool q4_qsa_attend_v3_raw(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                          const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                          float* out, float* part_buf, size_t part_floats,
+                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+void set_qsa_prefill_v3_for_test(int mode) noexcept;
+void set_qsa_prefill_v3_fast_for_test(int mode) noexcept;
+bool q4_qsa_prefill_v3_enabled() noexcept;
+bool q4_qsa_prefill_v3_fast_enabled() noexcept;
+bool qsa_score_v4_enabled() noexcept;
+void set_qsa_score_v4_for_test(int mode) noexcept;
+size_t q4_qsa_mpp_store_bytes() noexcept;
+size_t q4_qsa_mpp_k_store_bytes() noexcept;
+void q4_qsa_mpp_reset_capture_pin_for_test() noexcept;
+}  // namespace metal_detail
 #else
 /// Test override for STRATA_POLY_GR_FAST (opt-in float4 MoE combine + fence-free GR + Q4_K/Q5_K GR):
 /// -1 = read STRATA_POLY_GR_FAST env (default OFF), 0 = force OFF, 1 = force ON.
@@ -993,7 +1097,7 @@ void q4_gdn_decode_fused_seqs_ro(const float* qkv_gate, const float* beta_alpha,
                                  const SeqStates& conv, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha,
                                  float* ro_beta, const float* dt, const float* a, const SeqStates& delta,
                                  const float* o_norm, float* out, void* out_xq, int s_dim, int v_heads, int k_heads,
-                                 int total_rows, float eps, void* stream);
+                                 int total_rows, float eps, void* stream, bool state_bf16 = false);
 
 /// Per-layer metadata for single-launch multi-sequence RO-GDN commit across all GDN layers and active sequences.
 struct Q4GdnRoSeqLayer {
@@ -1009,7 +1113,8 @@ struct Q4GdnRoSeqLayer {
 /// advancing sequence `si` by `keep[si]` accepted rows starting at stash row `first[si]`.
 void q4_gdn_commit_seqs_all_layers(const Q4GdnRoSeqLayer* h_layers, int n_layers, float* const* seq_states,
                                    const int* first, const int* keep, int n_seqs,
-                                   int s_dim, int v_heads, int k_heads, void* stream);
+                                   int s_dim, int v_heads, int k_heads, void* stream,
+                                   bool state_bf16 = false);
 
 /// Opt-in Apple10 QSA decode suite toggles (ALL default OFF / 0).
 bool metal_qsa_a10_fast_enabled() noexcept;
