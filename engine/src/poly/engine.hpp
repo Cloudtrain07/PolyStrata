@@ -2002,6 +2002,7 @@ protected:
     size_t wddm_clamp_free_bytes(size_t free_b) const;
     size_t wddm_shared_guard_tax_bytes() const;
     size_t linux_hip_uma_clamp_free(size_t free_b, bool log = false) const;
+    size_t hip_uma_guard_free_bytes(size_t free_b, bool log = false) const;
     size_t vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece, size_t margin_bytes, const char* what,
                                 bool zero_pieces, size_t cliff_margin_bytes = 0);
     void vmm_unmap(Mapped& m, size_t bytes);
