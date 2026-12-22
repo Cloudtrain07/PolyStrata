@@ -63,6 +63,49 @@ class KeepPrevious(unittest.TestCase):
         self.assertFalse((self.eng / "BUILD.json.prev").exists())
         self.assertEqual(setup.engine_version_of(self.eng), "0.1.40")
 
+    def test_poly_only_install_rolls_back_in_its_own_directory(self):
+        for name in (setup.ENGINE_POLY_DIR, setup.OLD_ENGINE_POLY_DIR):
+            with self.subTest(layout=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                eng = root / name
+                new = eng / "_unpack"
+                exe = setup.POLY_EXE if name == setup.ENGINE_POLY_DIR else setup.OLD_POLY_EXE
+                for folder, version, contents in ((eng, "0.1.39", b"old"), (new, "0.1.40", b"new")):
+                    engine(folder, version, contents)
+                    (folder / "strata.exe").rename(folder / exe)
+                setup.install_unpacked(new, eng)
+                with mock.patch.object(setup, "ROOT", root):
+                    self.assertEqual(setup.rollback_engine(), 0)
+                    self.assertEqual((eng / exe).read_bytes(), b"old")
+                    self.assertEqual(setup.rollback_engine(), 0)
+                    self.assertEqual((eng / exe).read_bytes(), b"new")
+
+    def test_mixed_install_requires_a_target_and_only_swaps_that_target(self):
+        poly = self.root / setup.ENGINE_POLY_DIR
+        for folder in (self.eng, poly):
+            engine(folder, "0.1.39", b"old")
+            engine(folder / "_unpack", "0.1.40", b"new")
+            setup.install_unpacked(folder / "_unpack", folder)
+        with mock.patch.object(setup, "ROOT", self.root):
+            self.assertEqual(setup.rollback_engine(), 1)
+            self.assertEqual(setup.engine_version_of(self.eng), "0.1.40")
+            self.assertEqual(setup.engine_version_of(poly), "0.1.40")
+            self.assertEqual(setup.rollback_engine(target=setup.ENGINE_POLY_DIR), 0)
+            self.assertEqual(setup.engine_version_of(self.eng), "0.1.40")
+            self.assertEqual(setup.engine_version_of(poly), "0.1.39")
+
+    def test_explicit_cuda12_preserves_its_engine_choice(self):
+        cuda12 = self.root / setup.ENGINE12_DIR
+        poly = self.root / setup.ENGINE_POLY_DIR
+        for folder in (cuda12, poly):
+            engine(folder, "0.1.39", b"old")
+            engine(folder / "_unpack", "0.1.40", b"new")
+            setup.install_unpacked(folder / "_unpack", folder)
+        with mock.patch.object(setup, "ROOT", self.root):
+            self.assertEqual(setup.rollback_engine(12), 0)
+            self.assertEqual(setup.engine_version_of(cuda12), "0.1.39")
+            self.assertEqual(setup.engine_version_of(poly), "0.1.40")
+
     def test_one_generation_only(self):
         engine(self.eng, "0.1.38", b"a")
         for version, exe in (("0.1.39", b"b"), ("0.1.40", b"c")):

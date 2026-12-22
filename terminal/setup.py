@@ -7286,13 +7286,26 @@ def install_unpacked(tmp: Path, eng: Path) -> None:
             pass
     if moved:
         ok(f"the engine it replaced ({engine_version_of(prev)}) is kept in {prev}; "
-           "setup.py --rollback-engine puts it back")
+           f"setup.py --rollback-engine {'engine' if eng.name == ENGINE12_DIR else eng.name}"
+           f"{' --cuda 12' if eng.name == ENGINE12_DIR else ''} puts it back")
 
 
-def rollback_engine(toolkit=13) -> int:
-    """#670: `setup.py --rollback-engine`: the engine kept in engine/.previous becomes the installed one again, and the
-    one it replaces is kept in its place (run it again to go forward)."""
-    eng = engine_dir(toolkit)
+def rollback_engine(toolkit=13, *, target: str | None = None) -> int:
+    """Exchange an installed engine with its saved generation."""
+    engines = {"engine": engine_dir(toolkit)}
+    if int(toolkit) != 12 or target is not None:
+        engines.update({name: ROOT / name for name in (ENGINE_POLY_DIR, OLD_ENGINE_POLY_DIR)})
+    if target is None:
+        available = [name for name, folder in engines.items()
+                     if (previous := folder / PREVIOUS_ENGINE).is_dir() and any(previous.iterdir())]
+        if len(available) > 1:
+            warn(f"more than one earlier engine is kept. Run --rollback-engine with one of: {', '.join(available)}")
+            return 1
+        if not available:
+            warn(f"no earlier engine is kept in {', '.join(str(folder / PREVIOUS_ENGINE) for folder in engines.values())}")
+            return 1
+        target = available[0]
+    eng = engines[target]
     prev = eng / PREVIOUS_ENGINE
     if not prev.is_dir() or not any(prev.iterdir()):
         warn(f"no earlier engine is kept in {prev} (one is kept when an update replaces the engine)")
@@ -14250,8 +14263,8 @@ def main() -> int:
     ap.add_argument("--update", action="store_true",
                     help="update the installed engine, Python packages and model settings as a start would, without "
                          "starting the model; in a git clone it gets the newest code first (git pull)")
-    ap.add_argument("--rollback-engine", action="store_true",
-                    help="put back the engine an update replaced (kept in engine/.previous), and keep the current one there")
+    ap.add_argument("--rollback-engine", nargs="?", const="auto", choices=("auto", "engine", ENGINE_POLY_DIR, OLD_ENGINE_POLY_DIR),
+                    help="put back the engine an update replaced; choose its folder if more than one rollback is available")
     ap.add_argument("--build", action="store_true", help="compile the engine instead of using the ready-made one")
     ap.add_argument("--max-compatibility", action="store_true",
                     help="with --build on Windows: compile the engine for other PCs too (STRATA_PORTABLE: AVX2 "
@@ -14361,6 +14374,9 @@ def main() -> int:
     if a.output == "jsonl":
         jsonl_start()
     move_over_old_layout()                             # a clone's first run after its pull to the 0.2.16 layout (Q7)
+    if a.rollback_engine:
+        return rollback_engine(12 if a.cuda == "12" else 13,
+                               target=None if a.rollback_engine == "auto" else a.rollback_engine)
     if a.update:                                       # Q6: the newest code first (UPDATE.bat / update.sh did the git pull before 0.2.16)
         pulled = update_pull(sys.argv[1:])
         if pulled is not None:
@@ -14452,7 +14468,7 @@ def main() -> int:
                                                                                   "Qwen3.8-Flash-Next, GLM 5.3 Flash and smaller MoE models")
         + " on a normal PC (a GPU + system RAM + CPU)")
     have = installed_configs()
-    if a.update or not (a.setup or a.model or a.family or a.check or a.no_start or a.calibrate or a.rollback_engine):
+    if a.update or not (a.setup or a.model or a.family or a.check or a.no_start or a.calibrate):
         from strata_control import retired
         for c in retired_configs():                    # DeepSeek: named, left as it is
             say("  " + retired.left_as_is(retired.title(None, c)))
@@ -14460,15 +14476,12 @@ def main() -> int:
     # (the model paths are in the run config; the data folder is the one settings.json remembers).  Setting up, checking,
     # tuning and updating look for and gather the model files (data_folder).
     plain_start = bool(have) and not (a.setup or a.model or a.family or a.check or a.no_start or a.update
-                                      or a.calibrate or a.rollback_engine or a.data_dir)
+                                      or a.calibrate or a.data_dir)
     models_dir_given = a.models_dir is not None
     data, elsewhere = data_folder_in_place() if plain_start else data_folder_for(a)   # the model files
     roots = [data, *elsewhere]
     if a.models_dir is None:
         a.models_dir = str(data / "models")
-
-    if a.rollback_engine:                              # #670
-        return rollback_engine(12 if a.cuda == "12" else 13)
 
     # ---- 0. already installed: just start it
     if a.update:                                       # #475: START-HERE.bat --update / ./setup.sh --update - never starts the model
