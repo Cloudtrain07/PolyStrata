@@ -21,6 +21,7 @@ using namespace mpp::tensor_ops;
 #define A10_FMT_Q4_K 12
 #define A10_FMT_Q5_K 13
 #define A10_FMT_Q6_K 14
+#define A10_FMT_Q6_K_N8 114
 
 static inline half a10_hsat(float v) { return half(clamp(v, -65504.0f, 65504.0f)); }
 static inline half4 a10_hsat4(float4 v) { return half4(clamp(v, float4(-65504.0f), float4(65504.0f))); }
@@ -379,6 +380,62 @@ template <> struct SbStateF16<A10_FMT_Q6_K> {
         const uint2 ql0 = a10_rd64_u16(p0);
         const uint2 ql1 = a10_rd64_u16(p0 + 32u);
         const uint2 qh  = a10_rd64_u16(bl + 128u + 32u * n6 + l);
+        const half4 ds = (C < 2) ? ds0 : ds1;
+        if constexpr ((C & 1) == 0) {
+            const half4 a0 = (half4(as_type<uchar4>((ql0.x & 0x0F0F0F0Fu) | ((qh.x << 4u) & 0x30303030u))) - 32.0h) * ds.x;
+            const half4 a1 = (half4(as_type<uchar4>((ql0.y & 0x0F0F0F0Fu) | ((qh.y << 4u) & 0x30303030u))) - 32.0h) * ds.x;
+            const half4 b0 = (half4(as_type<uchar4>((ql1.x & 0x0F0F0F0Fu) | ((qh.x << 2u) & 0x30303030u))) - 32.0h) * ds.y;
+            const half4 b1 = (half4(as_type<uchar4>((ql1.y & 0x0F0F0F0Fu) | ((qh.y << 2u) & 0x30303030u))) - 32.0h) * ds.y;
+            *reinterpret_cast<threadgroup uint4*>(sW_row + l)       = a10_pack_h8(a0, a1);
+            *reinterpret_cast<threadgroup uint4*>(sW_row + 32u + l) = a10_pack_h8(b0, b1);
+        } else {
+            const half4 a0 = (half4(as_type<uchar4>(((ql0.x >> 4u) & 0x0F0F0F0Fu) | (qh.x & 0x30303030u))) - 32.0h) * ds.z;
+            const half4 a1 = (half4(as_type<uchar4>(((ql0.y >> 4u) & 0x0F0F0F0Fu) | (qh.y & 0x30303030u))) - 32.0h) * ds.z;
+            const half4 b0 = (half4(as_type<uchar4>(((ql1.x >> 4u) & 0x0F0F0F0Fu) | ((qh.x >> 2u) & 0x30303030u))) - 32.0h) * ds.w;
+            const half4 b1 = (half4(as_type<uchar4>(((ql1.y >> 4u) & 0x0F0F0F0Fu) | ((qh.y >> 2u) & 0x30303030u))) - 32.0h) * ds.w;
+            *reinterpret_cast<threadgroup uint4*>(sW_row + l)       = a10_pack_h8(a0, a1);
+            *reinterpret_cast<threadgroup uint4*>(sW_row + 32u + l) = a10_pack_h8(b0, b1);
+        }
+    }
+};
+
+// TileQ6K_N8: 16B-aligned 8-row superblock tiles (1680 B/tile: 8*208 B bodies + 8*2 B d scales).
+// Replaces raw Q6_K unaligned packed_ushort4 loads with coalesced 128-bit uint4 loads (Down path only).
+template <> struct SbStateF16<A10_FMT_Q6_K_N8> {
+    device const uint4* body;
+    half4 ds0, ds1;
+
+    inline void load_sb_n8(device const uchar* w_base, int abs_row, int n_sb, int sb, uint sub4) {
+        const uint g = uint(abs_row >> 3);
+        const uint tr = uint(abs_row & 7);
+        device const uchar* tile = w_base + (ulong(g) * ulong(n_sb) + ulong(sb)) * 1680ul;
+        body = reinterpret_cast<device const uint4*>(tile + ulong(tr) * 208ul);
+        const half d_h = *reinterpret_cast<device const half*>(tile + 1664ul + ulong(tr) * 2ul);
+        const uint4 sc = body[12];
+        const uint is = sub4 >> 1u;  // 0 for l=0..15, 1 for l=16..31
+        const char4 c0 = as_type<char4>(sc.x), c1 = as_type<char4>(sc.y);
+        const char4 c2 = as_type<char4>(sc.z), c3 = as_type<char4>(sc.w);
+        ds0 = (is != 0u ? half4(c0.y, c0.w, c1.y, c1.w) : half4(c0.x, c0.z, c1.x, c1.z)) * d_h;
+        ds1 = (is != 0u ? half4(c2.y, c2.w, c3.y, c3.w) : half4(c2.x, c2.z, c3.x, c3.z)) * d_h;
+    }
+
+    template <int C>
+    inline void decode_k64(threadgroup half* sW_row, uint sub4) const {
+        constexpr uint n6 = uint(C >> 1);
+        const uint is = sub4 >> 1u;
+        const uint q0 = (sub4 & 1u) * 2u;
+        const uint q1 = q0 + 1u;
+        const uint l  = 8u * sub4;
+
+        const uint4 lv0 = body[4u * n6 + q0];
+        const uint4 lv1 = body[4u * n6 + q1];
+        const uint4 hv0 = body[8u + q0];
+        const uint4 hv1 = body[8u + q1];
+        const uint2 ql0 = is ? uint2(lv0.y, lv1.y) : uint2(lv0.x, lv1.x);
+        const uint2 ql1 = is ? uint2(lv0.w, lv1.w) : uint2(lv0.z, lv1.z);
+        const uint2 qh  = (n6 == 0u)
+            ? (is ? uint2(hv0.y, hv1.y) : uint2(hv0.x, hv1.x))
+            : (is ? uint2(hv0.w, hv1.w) : uint2(hv0.z, hv1.z));
         const half4 ds = (C < 2) ? ds0 : ds1;
         if constexpr ((C & 1) == 0) {
             const half4 a0 = (half4(as_type<uchar4>((ql0.x & 0x0F0F0F0Fu) | ((qh.x << 4u) & 0x30303030u))) - 32.0h) * ds.x;
@@ -759,7 +816,9 @@ static inline void a10_down_f16_body(constant MoeA10MppArgs& a, threadgroup half
 
     device const uchar* device const* table = static_cast<device const uchar* device const*>(a.p[0]);
     device const uchar* w_down_base = table[e] + a.down_off;
-    device const uchar* w_row_base = w_down_base + ulong(f0 + int(w_row)) * ulong(a.d_row);
+    device const uchar* w_row_base = (FMT == A10_FMT_Q6_K_N8)
+        ? w_down_base
+        : (w_down_base + ulong(f0 + int(w_row)) * ulong(a.d_row));
 
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tH(
         static_cast<device half*>(a.p[1]) + ulong(row0 + sg_rm0) * ulong(K),
@@ -795,7 +854,11 @@ static inline void a10_down_f16_body(constant MoeA10MppArgs& a, threadgroup half
 
     for (int sb = 0; sb < n_sb; ++sb) {
         SbStateF16<FMT> st;
-        st.load_sb(w_row_base, sb, sub4);
+        if constexpr (FMT == A10_FMT_Q6_K_N8) {
+            st.load_sb_n8(w_down_base, f0 + int(w_row), n_sb, sb, sub4);
+        } else {
+            st.load_sb(w_row_base, sb, sub4);
+        }
         A10_DN_F16_STEP(0)
         A10_DN_F16_STEP(1)
         A10_DN_F16_STEP(2)
@@ -941,6 +1004,8 @@ A10_MOE_INST(q5_K, A10_FMT_Q5_K)
 A10_MOE_INST(q6_K, A10_FMT_Q6_K)
 A10_MOE_INST(q8_0, A10_FMT_Q8_0)
 #undef A10_MOE_INST
+
+template [[host_name("poly_a10_moe_down_f16_q6_K_n8")]] kernel decltype(poly_a10_moe_down_f16<A10_FMT_Q6_K_N8>) poly_a10_moe_down_f16<A10_FMT_Q6_K_N8>;
 
 // ====================================================================================================================
 // ---- 6. Mode 3 (opt-in): Ping-Pong SLC-Tiled Per-Row INT8 + 128x64 execution_simdgroups<4> NAX ---------------------
@@ -1554,6 +1619,64 @@ static inline void a10_dq_i8_row_1pass_4th(device const uchar* w_base, int abs_r
             dst2[24u + sub4] = a10_q6_pair_pack(ql0_1, qh_1, 2u, ds1.z * inv);
             dst2[28u + sub4] = a10_q6_pair_pack(ql1_1, qh_1, 3u, ds1.w * inv);
         }
+    } else if constexpr (FMT == A10_FMT_Q6_K_N8) {
+        uint4 ql0 = uint4(0u), ql1 = uint4(0u), qhp = uint4(0u);
+        float4 ds0_lo = float4(0.0f), ds0_hi = float4(0.0f), ds1_lo = float4(0.0f), ds1_hi = float4(0.0f);
+        float amax = 0.0f;
+        if (valid_row) {
+            const uint g  = uint(abs_row >> 3);
+            const uint tr = uint(abs_row & 7);
+            device const uchar* tile = w_base + (ulong(g) * ulong(n_sb) + ulong(sb)) * 1680ul;
+            device const uint4* body = reinterpret_cast<device const uint4*>(tile + ulong(tr) * 208ul);
+            float d_f = float(*reinterpret_cast<device const half*>(tile + 1664ul + ulong(tr) * 2ul));
+            if (!isfinite(d_f)) d_f = 0.0f;
+            ql0 = body[sub4];
+            ql1 = body[4u + sub4];
+            qhp = body[8u + sub4];
+            const uint4 sc = body[12];
+            ds0_lo = float4(as_type<char4>(sc.x)) * d_f;
+            ds0_hi = float4(as_type<char4>(sc.y)) * d_f;
+            ds1_lo = float4(as_type<char4>(sc.z)) * d_f;
+            ds1_hi = float4(as_type<char4>(sc.w)) * d_f;
+            amax = max(amax, float(a10_q6_word_qmax((ql0.x & 0x0F0F0F0Fu)        | ((qhp.x << 4u) & 0x30303030u))) * fabs(ds0_lo.x));
+            amax = max(amax, float(a10_q6_word_qmax((ql0.y & 0x0F0F0F0Fu)        | ((qhp.y << 4u) & 0x30303030u))) * fabs(ds0_lo.y));
+            amax = max(amax, float(a10_q6_word_qmax((ql0.z & 0x0F0F0F0Fu)        | ((qhp.x << 2u) & 0x30303030u))) * fabs(ds0_lo.z));
+            amax = max(amax, float(a10_q6_word_qmax((ql0.w & 0x0F0F0F0Fu)        | ((qhp.y << 2u) & 0x30303030u))) * fabs(ds0_lo.w));
+            amax = max(amax, float(a10_q6_word_qmax(((ql0.x >> 4u) & 0x0F0F0F0Fu) | (qhp.x & 0x30303030u)))        * fabs(ds0_hi.x));
+            amax = max(amax, float(a10_q6_word_qmax(((ql0.y >> 4u) & 0x0F0F0F0Fu) | (qhp.y & 0x30303030u)))        * fabs(ds0_hi.y));
+            amax = max(amax, float(a10_q6_word_qmax(((ql0.z >> 4u) & 0x0F0F0F0Fu) | ((qhp.x >> 2u) & 0x30303030u))) * fabs(ds0_hi.z));
+            amax = max(amax, float(a10_q6_word_qmax(((ql0.w >> 4u) & 0x0F0F0F0Fu) | ((qhp.y >> 2u) & 0x30303030u))) * fabs(ds0_hi.w));
+            amax = max(amax, float(a10_q6_word_qmax((ql1.x & 0x0F0F0F0Fu)        | ((qhp.z << 4u) & 0x30303030u))) * fabs(ds1_lo.x));
+            amax = max(amax, float(a10_q6_word_qmax((ql1.y & 0x0F0F0F0Fu)        | ((qhp.w << 4u) & 0x30303030u))) * fabs(ds1_lo.y));
+            amax = max(amax, float(a10_q6_word_qmax((ql1.z & 0x0F0F0F0Fu)        | ((qhp.z << 2u) & 0x30303030u))) * fabs(ds1_lo.z));
+            amax = max(amax, float(a10_q6_word_qmax((ql1.w & 0x0F0F0F0Fu)        | ((qhp.w << 2u) & 0x30303030u))) * fabs(ds1_lo.w));
+            amax = max(amax, float(a10_q6_word_qmax(((ql1.x >> 4u) & 0x0F0F0F0Fu) | (qhp.z & 0x30303030u)))        * fabs(ds1_hi.x));
+            amax = max(amax, float(a10_q6_word_qmax(((ql1.y >> 4u) & 0x0F0F0F0Fu) | (qhp.w & 0x30303030u)))        * fabs(ds1_hi.y));
+            amax = max(amax, float(a10_q6_word_qmax(((ql1.z >> 4u) & 0x0F0F0F0Fu) | ((qhp.z >> 2u) & 0x30303030u))) * fabs(ds1_hi.z));
+            amax = max(amax, float(a10_q6_word_qmax(((ql1.w >> 4u) & 0x0F0F0F0Fu) | ((qhp.w >> 2u) & 0x30303030u))) * fabs(ds1_hi.w));
+        }
+        amax = REDUCE_32 ? simd_max(amax) : a10_reduce_amax_8(amax);
+        if (valid_row) {
+            if (write_scale) *dst_s = amax * (1.0f / 127.0f);
+            const float inv = a10_inv_amax_safe(amax);
+            device uint* dst_u = reinterpret_cast<device uint*>(dst_sb);
+            dst_u[ 0u + sub4] = a10_pack_q6_4((ql0.x & 0x0F0F0F0Fu)        | ((qhp.x << 4u) & 0x30303030u), ds0_lo.x * inv);
+            dst_u[ 4u + sub4] = a10_pack_q6_4((ql0.y & 0x0F0F0F0Fu)        | ((qhp.y << 4u) & 0x30303030u), ds0_lo.y * inv);
+            dst_u[ 8u + sub4] = a10_pack_q6_4((ql0.z & 0x0F0F0F0Fu)        | ((qhp.x << 2u) & 0x30303030u), ds0_lo.z * inv);
+            dst_u[12u + sub4] = a10_pack_q6_4((ql0.w & 0x0F0F0F0Fu)        | ((qhp.y << 2u) & 0x30303030u), ds0_lo.w * inv);
+            dst_u[16u + sub4] = a10_pack_q6_4(((ql0.x >> 4u) & 0x0F0F0F0Fu) | (qhp.x & 0x30303030u),        ds0_hi.x * inv);
+            dst_u[20u + sub4] = a10_pack_q6_4(((ql0.y >> 4u) & 0x0F0F0F0Fu) | (qhp.y & 0x30303030u),        ds0_hi.y * inv);
+            dst_u[24u + sub4] = a10_pack_q6_4(((ql0.z >> 4u) & 0x0F0F0F0Fu) | ((qhp.x >> 2u) & 0x30303030u), ds0_hi.z * inv);
+            dst_u[28u + sub4] = a10_pack_q6_4(((ql0.w >> 4u) & 0x0F0F0F0Fu) | ((qhp.y >> 2u) & 0x30303030u), ds0_hi.w * inv);
+            dst_u[32u + sub4] = a10_pack_q6_4((ql1.x & 0x0F0F0F0Fu)        | ((qhp.z << 4u) & 0x30303030u), ds1_lo.x * inv);
+            dst_u[36u + sub4] = a10_pack_q6_4((ql1.y & 0x0F0F0F0Fu)        | ((qhp.w << 4u) & 0x30303030u), ds1_lo.y * inv);
+            dst_u[40u + sub4] = a10_pack_q6_4((ql1.z & 0x0F0F0F0Fu)        | ((qhp.z << 2u) & 0x30303030u), ds1_lo.z * inv);
+            dst_u[44u + sub4] = a10_pack_q6_4((ql1.w & 0x0F0F0F0Fu)        | ((qhp.w << 2u) & 0x30303030u), ds1_lo.w * inv);
+            dst_u[48u + sub4] = a10_pack_q6_4(((ql1.x >> 4u) & 0x0F0F0F0Fu) | (qhp.z & 0x30303030u),        ds1_hi.x * inv);
+            dst_u[52u + sub4] = a10_pack_q6_4(((ql1.y >> 4u) & 0x0F0F0F0Fu) | (qhp.w & 0x30303030u),        ds1_hi.y * inv);
+            dst_u[56u + sub4] = a10_pack_q6_4(((ql1.z >> 4u) & 0x0F0F0F0Fu) | ((qhp.z >> 2u) & 0x30303030u), ds1_hi.z * inv);
+            dst_u[60u + sub4] = a10_pack_q6_4(((ql1.w >> 4u) & 0x0F0F0F0Fu) | ((qhp.w >> 2u) & 0x30303030u), ds1_hi.w * inv);
+        }
     } else if constexpr (FMT == A10_FMT_Q8_0) {
         float d0 = 0.0f, d1 = 0.0f;
         uint4 q0 = uint4(0u), q1 = uint4(0u), q2 = uint4(0u), q3 = uint4(0u);
@@ -1630,6 +1753,36 @@ static inline float a10_sb_amax_4th(device const uchar* w_base, int abs_row, int
                        max(a10_q6_pair_amax(ql0_0, qh_0, 2u, ds0.z), a10_q6_pair_amax(ql1_0, qh_0, 3u, ds0.w)));
         return max(am, max(max(a10_q6_pair_amax(ql0_1, qh_1, 0u, ds1.x), a10_q6_pair_amax(ql1_1, qh_1, 1u, ds1.y)),
                            max(a10_q6_pair_amax(ql0_1, qh_1, 2u, ds1.z), a10_q6_pair_amax(ql1_1, qh_1, 3u, ds1.w))));
+    } else if constexpr (FMT == A10_FMT_Q6_K_N8) {
+        const uint g  = uint(abs_row >> 3);
+        const uint tr = uint(abs_row & 7);
+        device const uchar* tile = w_base + (ulong(g) * ulong(n_sb) + ulong(sb)) * 1680ul;
+        device const uint4* body = reinterpret_cast<device const uint4*>(tile + ulong(tr) * 208ul);
+        float d_f = float(*reinterpret_cast<device const half*>(tile + 1664ul + ulong(tr) * 2ul));
+        if (!isfinite(d_f)) d_f = 0.0f;
+        const uint4 ql0 = body[sub4], ql1 = body[4u + sub4], qhp = body[8u + sub4], sc = body[12];
+        const float4 ds0_lo = float4(as_type<char4>(sc.x)) * d_f;
+        const float4 ds0_hi = float4(as_type<char4>(sc.y)) * d_f;
+        const float4 ds1_lo = float4(as_type<char4>(sc.z)) * d_f;
+        const float4 ds1_hi = float4(as_type<char4>(sc.w)) * d_f;
+        float am = 0.0f;
+        am = max(am, float(a10_q6_word_qmax((ql0.x & 0x0F0F0F0Fu)        | ((qhp.x << 4u) & 0x30303030u))) * fabs(ds0_lo.x));
+        am = max(am, float(a10_q6_word_qmax((ql0.y & 0x0F0F0F0Fu)        | ((qhp.y << 4u) & 0x30303030u))) * fabs(ds0_lo.y));
+        am = max(am, float(a10_q6_word_qmax((ql0.z & 0x0F0F0F0Fu)        | ((qhp.x << 2u) & 0x30303030u))) * fabs(ds0_lo.z));
+        am = max(am, float(a10_q6_word_qmax((ql0.w & 0x0F0F0F0Fu)        | ((qhp.y << 2u) & 0x30303030u))) * fabs(ds0_lo.w));
+        am = max(am, float(a10_q6_word_qmax(((ql0.x >> 4u) & 0x0F0F0F0Fu) | (qhp.x & 0x30303030u)))        * fabs(ds0_hi.x));
+        am = max(am, float(a10_q6_word_qmax(((ql0.y >> 4u) & 0x0F0F0F0Fu) | (qhp.y & 0x30303030u)))        * fabs(ds0_hi.y));
+        am = max(am, float(a10_q6_word_qmax(((ql0.z >> 4u) & 0x0F0F0F0Fu) | ((qhp.x >> 2u) & 0x30303030u))) * fabs(ds0_hi.z));
+        am = max(am, float(a10_q6_word_qmax(((ql0.w >> 4u) & 0x0F0F0F0Fu) | ((qhp.y >> 2u) & 0x30303030u))) * fabs(ds0_hi.w));
+        am = max(am, float(a10_q6_word_qmax((ql1.x & 0x0F0F0F0Fu)        | ((qhp.z << 4u) & 0x30303030u))) * fabs(ds1_lo.x));
+        am = max(am, float(a10_q6_word_qmax((ql1.y & 0x0F0F0F0Fu)        | ((qhp.w << 4u) & 0x30303030u))) * fabs(ds1_lo.y));
+        am = max(am, float(a10_q6_word_qmax((ql1.z & 0x0F0F0F0Fu)        | ((qhp.z << 2u) & 0x30303030u))) * fabs(ds1_lo.z));
+        am = max(am, float(a10_q6_word_qmax((ql1.w & 0x0F0F0F0Fu)        | ((qhp.w << 2u) & 0x30303030u))) * fabs(ds1_lo.w));
+        am = max(am, float(a10_q6_word_qmax(((ql1.x >> 4u) & 0x0F0F0F0Fu) | (qhp.z & 0x30303030u)))        * fabs(ds1_hi.x));
+        am = max(am, float(a10_q6_word_qmax(((ql1.y >> 4u) & 0x0F0F0F0Fu) | (qhp.w & 0x30303030u)))        * fabs(ds1_hi.y));
+        am = max(am, float(a10_q6_word_qmax(((ql1.z >> 4u) & 0x0F0F0F0Fu) | ((qhp.z >> 2u) & 0x30303030u))) * fabs(ds1_hi.z));
+        am = max(am, float(a10_q6_word_qmax(((ql1.w >> 4u) & 0x0F0F0F0Fu) | ((qhp.w >> 2u) & 0x30303030u))) * fabs(ds1_hi.w));
+        return am;
     } else if constexpr (FMT == A10_FMT_Q8_0) {
         device const uchar* b0 = w_base + ulong(sb) * 272ul + ulong(2u * sub4) * 34ul;
         device const uchar* b1 = b0 + 34u;
@@ -1692,6 +1845,36 @@ static inline void a10_sb_quant_4th(device const uchar* w_base, int abs_row, int
         dst2[20u + sub4] = a10_q6_pair_pack(ql1_1, qh_1, 1u, ds1.y);
         dst2[24u + sub4] = a10_q6_pair_pack(ql0_1, qh_1, 2u, ds1.z);
         dst2[28u + sub4] = a10_q6_pair_pack(ql1_1, qh_1, 3u, ds1.w);
+    } else if constexpr (FMT == A10_FMT_Q6_K_N8) {
+        const uint g  = uint(abs_row >> 3);
+        const uint tr = uint(abs_row & 7);
+        device const uchar* tile = w_base + (ulong(g) * ulong(n_sb) + ulong(sb)) * 1680ul;
+        device const uint4* body = reinterpret_cast<device const uint4*>(tile + ulong(tr) * 208ul);
+        float d_f = float(*reinterpret_cast<device const half*>(tile + 1664ul + ulong(tr) * 2ul));
+        if (!isfinite(d_f)) d_f = 0.0f;
+        const uint4 ql0 = body[sub4], ql1 = body[4u + sub4], qhp = body[8u + sub4], sc = body[12];
+        const float s = d_f * inv;
+        const float4 ds0_lo = float4(as_type<char4>(sc.x)) * s;
+        const float4 ds0_hi = float4(as_type<char4>(sc.y)) * s;
+        const float4 ds1_lo = float4(as_type<char4>(sc.z)) * s;
+        const float4 ds1_hi = float4(as_type<char4>(sc.w)) * s;
+        device uint* dst_u = reinterpret_cast<device uint*>(dst_sb);
+        dst_u[ 0u + sub4] = a10_pack_q6_4((ql0.x & 0x0F0F0F0Fu)        | ((qhp.x << 4u) & 0x30303030u), ds0_lo.x);
+        dst_u[ 4u + sub4] = a10_pack_q6_4((ql0.y & 0x0F0F0F0Fu)        | ((qhp.y << 4u) & 0x30303030u), ds0_lo.y);
+        dst_u[ 8u + sub4] = a10_pack_q6_4((ql0.z & 0x0F0F0F0Fu)        | ((qhp.x << 2u) & 0x30303030u), ds0_lo.z);
+        dst_u[12u + sub4] = a10_pack_q6_4((ql0.w & 0x0F0F0F0Fu)        | ((qhp.y << 2u) & 0x30303030u), ds0_lo.w);
+        dst_u[16u + sub4] = a10_pack_q6_4(((ql0.x >> 4u) & 0x0F0F0F0Fu) | (qhp.x & 0x30303030u),        ds0_hi.x);
+        dst_u[20u + sub4] = a10_pack_q6_4(((ql0.y >> 4u) & 0x0F0F0F0Fu) | (qhp.y & 0x30303030u),        ds0_hi.y);
+        dst_u[24u + sub4] = a10_pack_q6_4(((ql0.z >> 4u) & 0x0F0F0F0Fu) | ((qhp.x >> 2u) & 0x30303030u), ds0_hi.z);
+        dst_u[28u + sub4] = a10_pack_q6_4(((ql0.w >> 4u) & 0x0F0F0F0Fu) | ((qhp.y >> 2u) & 0x30303030u), ds0_hi.w);
+        dst_u[32u + sub4] = a10_pack_q6_4((ql1.x & 0x0F0F0F0Fu)        | ((qhp.z << 4u) & 0x30303030u), ds1_lo.x);
+        dst_u[36u + sub4] = a10_pack_q6_4((ql1.y & 0x0F0F0F0Fu)        | ((qhp.w << 4u) & 0x30303030u), ds1_lo.y);
+        dst_u[40u + sub4] = a10_pack_q6_4((ql1.z & 0x0F0F0F0Fu)        | ((qhp.z << 2u) & 0x30303030u), ds1_lo.z);
+        dst_u[44u + sub4] = a10_pack_q6_4((ql1.w & 0x0F0F0F0Fu)        | ((qhp.w << 2u) & 0x30303030u), ds1_lo.w);
+        dst_u[48u + sub4] = a10_pack_q6_4(((ql1.x >> 4u) & 0x0F0F0F0Fu) | (qhp.z & 0x30303030u),        ds1_hi.x);
+        dst_u[52u + sub4] = a10_pack_q6_4(((ql1.y >> 4u) & 0x0F0F0F0Fu) | (qhp.w & 0x30303030u),        ds1_hi.y);
+        dst_u[56u + sub4] = a10_pack_q6_4(((ql1.z >> 4u) & 0x0F0F0F0Fu) | ((qhp.z >> 2u) & 0x30303030u), ds1_hi.z);
+        dst_u[60u + sub4] = a10_pack_q6_4(((ql1.w >> 4u) & 0x0F0F0F0Fu) | ((qhp.w >> 2u) & 0x30303030u), ds1_hi.w);
     } else if constexpr (FMT == A10_FMT_Q8_0) {
         device const uchar* b0 = w_base + ulong(sb) * 272ul + ulong(2u * sub4) * 34ul;
         device const uchar* b1 = b0 + 34u;
@@ -1778,7 +1961,9 @@ kernel void poly_a10_moe_dq_i8_row_dn(constant MoeA10DqSlcArgs& a [[buffer(0)]],
         const uint sub4 = lane8 & 3u;            // 0..3
         const bool valid_row = (row < a.nr);
         const uint safe_row = valid_row ? row : 0u;
-        device const uchar* w_base = w_down_base + ulong(safe_row) * ulong(a.row_bytes);
+        device const uchar* w_base = (FMT == A10_FMT_Q6_K_N8)
+            ? w_down_base
+            : (w_down_base + ulong(safe_row) * ulong(a.row_bytes));
         const ulong out_row = ulong(local_e) * ulong(a.nr) + ulong(safe_row);
         device int8_t* dst_sb = static_cast<device int8_t*>(a.p[2]) + out_row * 512ul + ulong(sb) * 256ul;
         device float*  dst_s  = static_cast<device float*>(a.p[3]) + out_row;
@@ -1789,7 +1974,9 @@ kernel void poly_a10_moe_dq_i8_row_dn(constant MoeA10DqSlcArgs& a [[buffer(0)]],
 
     const uint row = tg.x * 8u + uint(sg);
     if (row >= a.nr) return;
-    device const uchar* w_base = w_down_base + ulong(row) * ulong(a.row_bytes);
+    device const uchar* w_base = (FMT == A10_FMT_Q6_K_N8)
+        ? w_down_base
+        : (w_down_base + ulong(row) * ulong(a.row_bytes));
     const ulong out_row = ulong(local_e) * ulong(a.nr) + ulong(row);
     device int8_t* dst_row = static_cast<device int8_t*>(a.p[2]) + out_row * ulong(a.nc);
     device float*  dst_s   = static_cast<device float*>(a.p[3]) + out_row;
@@ -2031,6 +2218,7 @@ A10_MOE_SLC_INST(q6_K, A10_FMT_Q6_K)
 A10_MOE_SLC_INST(q8_0, A10_FMT_Q8_0)
 #undef A10_MOE_SLC_INST
 
+template [[host_name("poly_a10_moe_dq_i8_row_dn_q6_K_n8")]] kernel decltype(poly_a10_moe_dq_i8_row_dn<A10_FMT_Q6_K_N8>) poly_a10_moe_dq_i8_row_dn<A10_FMT_Q6_K_N8>;
 template [[host_name("poly_a10_moe_gemm_i8_slc_gu")]] kernel decltype(poly_a10_moe_gemm_i8_slc_role<0>) poly_a10_moe_gemm_i8_slc_role<0>;
 template [[host_name("poly_a10_moe_gemm_i8_slc_dn")]] kernel decltype(poly_a10_moe_gemm_i8_slc_role<1>) poly_a10_moe_gemm_i8_slc_role<1>;
 
@@ -2160,6 +2348,127 @@ kernel void poly_a10_moe_plan_scan_slc4(constant MoeA10PlanSlcArgs& a [[buffer(0
 }
 
 // ---- 7.2. Optimized Bit-Exact FP32 Per-Row INT8 Weight Decoders (mode=4, fast_math=false) --------------------------
+
+kernel void poly_a10_moe_dq_i8_row_dn_q6_K_n8_v4(constant MoeA10DqSlcArgs& a [[buffer(0)]],
+                                                 uint3 tg [[threadgroup_position_in_grid]],
+                                                 ushort sg [[simdgroup_index_in_threadgroup]],
+                                                 ushort lane [[thread_index_in_simdgroup]]) {
+    const uint local_e = tg.y;
+    const uint e = a.e_begin + local_e;
+    if (e >= a.n_expert || static_cast<device const uint*>(a.p[1])[e] == 0u) return;
+
+    device const uchar* device const* table = static_cast<device const uchar* device const*>(a.p[0]);
+    device const uchar* w_down_base = table[e] + a.down_off;
+    const uint n_sb = a.nc >> 8u;
+
+    if (n_sb == 2u) {
+        const uint row_in_sg = uint(lane) >> 3u; // 0..3
+        const uint row = tg.x * 32u + uint(sg) * 4u + row_in_sg;
+        const uint lane8 = uint(lane) & 7u;      // 0..7
+        const uint sb   = lane8 >> 2u;           // 0..1
+        const uint sub4 = lane8 & 3u;            // 0..3
+        const bool valid_row = (row < a.nr);
+        const uint safe_row = valid_row ? row : 0u;
+        const ulong out_row = ulong(local_e) * ulong(a.nr) + ulong(safe_row);
+        device int8_t* dst_sb = static_cast<device int8_t*>(a.p[2]) + out_row * 512ul + ulong(sb) * 256ul;
+        device float*  dst_s  = static_cast<device float*>(a.p[3]) + out_row;
+
+        uint w[16] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        float4 ds0_lo = float4(0.0f), ds0_hi = float4(0.0f), ds1_lo = float4(0.0f), ds1_hi = float4(0.0f);
+        float amax = 0.0f;
+        if (valid_row) {
+            const uint g  = uint(safe_row >> 3u);
+            const uint tr = uint(safe_row & 7u);
+            device const uchar* tile = w_down_base + (ulong(g) * 2ul + ulong(sb)) * 1680ul;
+            device const uint4* body = reinterpret_cast<device const uint4*>(tile + ulong(tr) * 208ul);
+            float d_f = float(*reinterpret_cast<device const half*>(tile + 1664ul + ulong(tr) * 2ul));
+            if (!isfinite(d_f)) d_f = 0.0f;
+            const uint4 ql0 = body[sub4];
+            const uint4 ql1 = body[4u + sub4];
+            const uint4 qhp = body[8u + sub4];
+            const uint4 sc  = body[12];
+            ds0_lo = float4(as_type<char4>(sc.x)) * d_f;
+            ds0_hi = float4(as_type<char4>(sc.y)) * d_f;
+            ds1_lo = float4(as_type<char4>(sc.z)) * d_f;
+            ds1_hi = float4(as_type<char4>(sc.w)) * d_f;
+
+            w[ 0] = (ql0.x & 0x0F0F0F0Fu)        | ((qhp.x << 4u) & 0x30303030u);
+            w[ 1] = (ql0.y & 0x0F0F0F0Fu)        | ((qhp.y << 4u) & 0x30303030u);
+            w[ 2] = (ql0.z & 0x0F0F0F0Fu)        | ((qhp.x << 2u) & 0x30303030u);
+            w[ 3] = (ql0.w & 0x0F0F0F0Fu)        | ((qhp.y << 2u) & 0x30303030u);
+            w[ 4] = ((ql0.x >> 4u) & 0x0F0F0F0Fu) | (qhp.x & 0x30303030u);
+            w[ 5] = ((ql0.y >> 4u) & 0x0F0F0F0Fu) | (qhp.y & 0x30303030u);
+            w[ 6] = ((ql0.z >> 4u) & 0x0F0F0F0Fu) | ((qhp.x >> 2u) & 0x30303030u);
+            w[ 7] = ((ql0.w >> 4u) & 0x0F0F0F0Fu) | ((qhp.y >> 2u) & 0x30303030u);
+            w[ 8] = (ql1.x & 0x0F0F0F0Fu)        | ((qhp.z << 4u) & 0x30303030u);
+            w[ 9] = (ql1.y & 0x0F0F0F0Fu)        | ((qhp.w << 4u) & 0x30303030u);
+            w[10] = (ql1.z & 0x0F0F0F0Fu)        | ((qhp.z << 2u) & 0x30303030u);
+            w[11] = (ql1.w & 0x0F0F0F0Fu)        | ((qhp.w << 2u) & 0x30303030u);
+            w[12] = ((ql1.x >> 4u) & 0x0F0F0F0Fu) | (qhp.z & 0x30303030u);
+            w[13] = ((ql1.y >> 4u) & 0x0F0F0F0Fu) | (qhp.w & 0x30303030u);
+            w[14] = ((ql1.z >> 4u) & 0x0F0F0F0Fu) | ((qhp.z >> 2u) & 0x30303030u);
+            w[15] = ((ql1.w >> 4u) & 0x0F0F0F0Fu) | ((qhp.w >> 2u) & 0x30303030u);
+
+            const float4 qm0 = float4(a10_q6_word_qmax(w[ 0]), a10_q6_word_qmax(w[ 1]),
+                                      a10_q6_word_qmax(w[ 2]), a10_q6_word_qmax(w[ 3])) * fabs(ds0_lo);
+            const float4 qm1 = float4(a10_q6_word_qmax(w[ 4]), a10_q6_word_qmax(w[ 5]),
+                                      a10_q6_word_qmax(w[ 6]), a10_q6_word_qmax(w[ 7])) * fabs(ds0_hi);
+            const float4 qm2 = float4(a10_q6_word_qmax(w[ 8]), a10_q6_word_qmax(w[ 9]),
+                                      a10_q6_word_qmax(w[10]), a10_q6_word_qmax(w[11])) * fabs(ds1_lo);
+            const float4 qm3 = float4(a10_q6_word_qmax(w[12]), a10_q6_word_qmax(w[13]),
+                                      a10_q6_word_qmax(w[14]), a10_q6_word_qmax(w[15])) * fabs(ds1_hi);
+            const float4 qm = max(max(qm0, qm1), max(qm2, qm3));
+            amax = max(max(qm.x, qm.y), max(qm.z, qm.w));
+        }
+        amax = a10_reduce_amax_8(amax);
+        if (valid_row) {
+            if (lane8 == 0u) *dst_s = amax * (1.0f / 127.0f);
+            const float inv = a10_inv_amax_safe(amax);
+            const float4 s0_lo = ds0_lo * inv;
+            const float4 s0_hi = ds0_hi * inv;
+            const float4 s1_lo = ds1_lo * inv;
+            const float4 s1_hi = ds1_hi * inv;
+            device uint* dst_u = reinterpret_cast<device uint*>(dst_sb);
+            dst_u[ 0u + sub4] = a10_pack_q6_4(w[ 0], s0_lo.x);
+            dst_u[ 4u + sub4] = a10_pack_q6_4(w[ 1], s0_lo.y);
+            dst_u[ 8u + sub4] = a10_pack_q6_4(w[ 2], s0_lo.z);
+            dst_u[12u + sub4] = a10_pack_q6_4(w[ 3], s0_lo.w);
+            dst_u[16u + sub4] = a10_pack_q6_4(w[ 4], s0_hi.x);
+            dst_u[20u + sub4] = a10_pack_q6_4(w[ 5], s0_hi.y);
+            dst_u[24u + sub4] = a10_pack_q6_4(w[ 6], s0_hi.z);
+            dst_u[28u + sub4] = a10_pack_q6_4(w[ 7], s0_hi.w);
+            dst_u[32u + sub4] = a10_pack_q6_4(w[ 8], s1_lo.x);
+            dst_u[36u + sub4] = a10_pack_q6_4(w[ 9], s1_lo.y);
+            dst_u[40u + sub4] = a10_pack_q6_4(w[10], s1_lo.z);
+            dst_u[44u + sub4] = a10_pack_q6_4(w[11], s1_lo.w);
+            dst_u[48u + sub4] = a10_pack_q6_4(w[12], s1_hi.x);
+            dst_u[52u + sub4] = a10_pack_q6_4(w[13], s1_hi.y);
+            dst_u[56u + sub4] = a10_pack_q6_4(w[14], s1_hi.z);
+            dst_u[60u + sub4] = a10_pack_q6_4(w[15], s1_hi.w);
+        }
+        return;
+    }
+
+    const uint row = tg.x * 8u + uint(sg);
+    if (row >= a.nr) return;
+    const ulong out_row = ulong(local_e) * ulong(a.nr) + ulong(row);
+    device int8_t* dst_row = static_cast<device int8_t*>(a.p[2]) + out_row * ulong(a.nc);
+    device float*  dst_s   = static_cast<device float*>(a.p[3]) + out_row;
+    const uint sub4 = uint(lane) & 3u;
+
+    float amax = 0.0f;
+    for (uint sb_base = 0u; sb_base < n_sb; sb_base += 8u) {
+        const uint sb = sb_base + (uint(lane) >> 2u);
+        if (sb < n_sb) amax = max(amax, a10_sb_amax_4th<A10_FMT_Q6_K_N8>(w_down_base, int(row), int(n_sb), sb, sub4));
+    }
+    amax = simd_max(amax);
+    if (lane == 0u) *dst_s = amax * (1.0f / 127.0f);
+    const float inv = a10_inv_amax_safe(amax);
+    for (uint sb_base = 0u; sb_base < n_sb; sb_base += 8u) {
+        const uint sb = sb_base + (uint(lane) >> 2u);
+        if (sb < n_sb) a10_sb_quant_4th<A10_FMT_Q6_K_N8>(w_down_base, int(row), int(n_sb), sb, sub4, inv, dst_row + ulong(sb) * 256ul);
+    }
+}
 
 template <bool REDUCE_32>
 static inline void a10_dq_i8_row_1pass_4th_q5_v4(device const uchar* w_base, uint sb, uint sub4,

@@ -8,6 +8,7 @@
 #include "../src/poly/gdn_mpp_v2.hpp"
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/quantized.hpp"
+#include "gdn_state_bf16.hpp"
 #include "mmq.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
@@ -100,6 +101,21 @@ int check_accuracy(const std::vector<float>& got, const std::vector<float>& ref,
 
 void poison_buffer(const Buffer& buf, size_t bytes) {
     ck(g::memset_device(buf.ptr, 0xFF, bytes));
+}
+
+std::vector<uint16_t> pack_bf16_vec(const std::vector<float>& v) {
+    std::vector<uint16_t> out(v.size());
+    for (size_t i = 0; i < v.size(); ++i) out[i] = p::gdn_f32_to_bf16_rtne(v[i]);
+    return out;
+}
+
+std::vector<float> unpack_bf16_vec(const std::vector<uint16_t>& v) {
+    std::vector<float> out(v.size());
+    for (size_t i = 0; i < v.size(); ++i) {
+        const uint32_t u = p::gdn_bf16_to_f32_bits(v[i]);
+        std::memcpy(&out[i], &u, sizeof(float));
+    }
+    return out;
 }
 
 struct PolicyOverrideGuard {
@@ -684,12 +700,13 @@ void cpu_gdn_reference(const std::vector<float>& qg, int qkv_stride, int z_off, 
     }
 }
 
-int test_wy_v3_parity(g::Stream s) {
+int test_wy_v3_parity(g::Stream s, const md::MetalHwTopo& topo) {
     int bad = 0;
     PolicyOverrideGuard guard;
     const size_t initial_store_bytes = md::gdn_mpp_store_allocated_bytes();
+    const bool hw_bf16 = topo.is_apple10 || topo.gpu_gen >= 15;
 
-    // 1) Compile & max_threads >= 128 check for V3 FP32 pipeline (fast_math=false).
+    // 1) Compile & max_threads >= 128 check for V3 FP32 and V2/V3 BF16 pipelines (fast_math=false).
     {
         const std::string& src = md::gdn_mpp_v2_source();
         std::string err;
@@ -700,7 +717,27 @@ int test_wy_v3_parity(g::Stream s) {
                         static_cast<void*>(p3), p3 ? g::metal::max_threads(p3) : 0u, err.c_str());
             return 1;
         }
-        std::printf("PASS wy_v3 compile-check: v3 (max_threads=%u)\n", g::metal::max_threads(p3));
+        if (hw_bf16) {
+            const std::string bf16_src = std::string("#define STRATA_GDN_BF16 1\n") + src;
+            err.clear();
+            auto* p2b = g::metal::pipeline("poly_gdn_mpp_v2_bf16", bf16_src.c_str(),
+                                           "poly_a10_gdn_wy_state_scan_v2_bf16", err, /*fast_math=*/false);
+            if (!p2b || g::metal::max_threads(p2b) < 128u) {
+                std::printf("FAIL wy_v3 compile: poly_a10_gdn_wy_state_scan_v2_bf16 p=%p max_t=%u err=%s\n",
+                            static_cast<void*>(p2b), p2b ? g::metal::max_threads(p2b) : 0u, err.c_str());
+                return 1;
+            }
+            err.clear();
+            auto* p3b = g::metal::pipeline("poly_gdn_mpp_v2_bf16", bf16_src.c_str(),
+                                           "poly_a10_gdn_wy_state_scan_v3_bf16", err, /*fast_math=*/false);
+            if (!p3b || g::metal::max_threads(p3b) < 128u) {
+                std::printf("FAIL wy_v3 compile: poly_a10_gdn_wy_state_scan_v3_bf16 p=%p max_t=%u err=%s\n",
+                            static_cast<void*>(p3b), p3b ? g::metal::max_threads(p3b) : 0u, err.c_str());
+                return 1;
+            }
+        }
+        std::printf("PASS wy_v3 compile-check: v3 (max_threads=%u)%s\n",
+                    g::metal::max_threads(p3), hw_bf16 ? " + v2_bf16 + v3_bf16" : " (bf16 skipped)");
     }
 
     struct V3CaseSpec {
@@ -709,33 +746,38 @@ int test_wy_v3_parity(g::Stream s) {
         int k_heads;
         int v_heads;
         bool sigmoid_gate;
+        bool state_bf16;
         bool out_h16;
         bool check_cpu_ref;
         uint32_t seed;
     };
 
     const V3CaseSpec cases[] = {
-        {"v3_qwen4_n16_f32_f32_sig",   16,  16, 32, true,  false, false, 3001},
-        {"v3_qwen4_n63_f32_f32_sig",   63,  16, 32, true,  false, false, 3002},
-        {"v3_qwen4_n64_f32_f32_sig",   64,  16, 32, true,  false, false, 3003},
-        {"v3_qwen4_n65_f32_f32_sig",   65,  16, 32, true,  false, false, 3004},
-        {"v3_qwen4_n130_f32_f32_sig",  130, 16, 32, true,  false, false, 3005},
-        {"v3_qwen4_n512_f32_f32_sig",  512, 16, 32, true,  false, false, 3006},
-        {"v3_qwen4_n65_f32_h16_sig",   65,  16, 32, true,  true,  false, 3007},
-        {"v3_qwen4_n130_f32_f32_silu", 130, 16, 32, false, false, false, 3008},
-        {"v3_qwen4_n65_f32_h16_silu",  65,  16, 32, false, true,  false, 3009},
-        {"v3_gqa8x4_n16_f32_f32_sig",  16,  4,  8,  true,  false, true,  3013},
-        {"v3_gqa8x4_n63_f32_h16_silu", 63,  4,  8,  false, true,  false, 3014},
-        {"v3_gqa8x4_n64_f32_f32_silu", 64,  4,  8,  false, false, true,  3015},
-        {"v3_gqa8x4_n65_f32_f32_sig",  65,  4,  8,  true,  false, true,  3016},
-        {"v3_gqa8x4_n130_f32_f32_sig", 130, 4,  8,  true,  false, true,  3017},
-        {"v3_gqa8x4_n512_f32_h16_sig", 512, 4,  8,  true,  true,  false, 3018},
+        {"v3_qwen4_n16_f32_f32_sig",    16,  16, 32, true,  false, false, false, 3001},
+        {"v3_qwen4_n63_f32_f32_sig",    63,  16, 32, true,  false, false, false, 3002},
+        {"v3_qwen4_n64_f32_f32_sig",    64,  16, 32, true,  false, false, false, 3003},
+        {"v3_qwen4_n65_f32_f32_sig",    65,  16, 32, true,  false, false, false, 3004},
+        {"v3_qwen4_n130_f32_f32_sig",   130, 16, 32, true,  false, false, false, 3005},
+        {"v3_qwen4_n512_f32_f32_sig",   512, 16, 32, true,  false, false, false, 3006},
+        {"v3_qwen4_n65_f32_h16_sig",    65,  16, 32, true,  false, true,  false, 3007},
+        {"v3_qwen4_n130_f32_f32_silu",  130, 16, 32, false, false, false, false, 3008},
+        {"v3_qwen4_n65_f32_h16_silu",   65,  16, 32, false, false, true,  false, 3009},
+        {"v3_qwen4_n65_bf16_f32_sig",   65,  16, 32, true,  true,  false, false, 3010},
+        {"v3_qwen4_n130_bf16_h16_sig",  130, 16, 32, true,  true,  true,  false, 3011},
+        {"v3_qwen4_n512_bf16_f32_silu", 512, 16, 32, false, true,  false, false, 3012},
+        {"v3_gqa8x4_n16_f32_f32_sig",   16,  4,  8,  true,  false, false, true,  3013},
+        {"v3_gqa8x4_n63_bf16_h16_silu", 63,  4,  8,  false, true,  true,  false, 3014},
+        {"v3_gqa8x4_n64_f32_f32_silu",  64,  4,  8,  false, false, false, true,  3015},
+        {"v3_gqa8x4_n65_f32_f32_sig",   65,  4,  8,  true,  false, false, true,  3016},
+        {"v3_gqa8x4_n130_bf16_f32_sig", 130, 4,  8,  true,  true,  false, true,  3017},
+        {"v3_gqa8x4_n512_f32_h16_sig",  512, 4,  8,  true,  false, true,  false, 3018},
     };
 
     constexpr int kDim = 128;
     constexpr float eps = 1e-6f;
 
     for (const auto& tc : cases) {
+        if (tc.state_bf16 && !hw_bf16) continue;
         const int bad_before = bad;
         const int conv_dim = (2 * tc.k_heads + tc.v_heads) * kDim;
         const int d_inner = tc.v_heads * kDim;
@@ -743,7 +785,7 @@ int test_wy_v3_parity(g::Stream s) {
         const int ab_stride = 2 * tc.v_heads;
         const size_t n_out = size_t(tc.rows) * size_t(d_inner);
         const size_t n_state = size_t(tc.v_heads) * 128ULL * 128ULL;
-        const size_t state_bytes = n_state * sizeof(float);
+        const size_t state_bytes = n_state * (tc.state_bf16 ? sizeof(uint16_t) : sizeof(float));
         const size_t out_bytes = n_out * (tc.out_h16 ? sizeof(uint16_t) : sizeof(float));
         const size_t work_b = md::gdn_mpp_v2_work_bytes(tc.rows, tc.v_heads, tc.k_heads);
 
@@ -756,13 +798,20 @@ int test_wy_v3_parity(g::Stream s) {
         auto h_a_vec = rand_vec(size_t(tc.v_heads), rng, -0.6f, -0.05f);
         auto h_state0 = rand_vec(n_state, rng, -0.4f, 0.4f);
         auto h_o_norm = rand_vec(128ULL, rng, 0.5f, 1.6f);
+        std::vector<uint16_t> h_state0_bf16;
+        if (tc.state_bf16) h_state0_bf16 = pack_bf16_vec(h_state0);
 
         Buffer d_qg(h_qg), d_ba(h_ba), d_conv_w(h_conv_w), d_dt(h_dt), d_a_vec(h_a_vec), d_o_norm(h_o_norm);
         Buffer d_work(work_b);
         Buffer d_past_v2(h_past0), d_past_v3(h_past0);
         Buffer d_state_v2(state_bytes), d_state_v3(state_bytes);
-        d_state_v2.put(h_state0.data(), state_bytes);
-        d_state_v3.put(h_state0.data(), state_bytes);
+        if (tc.state_bf16) {
+            d_state_v2.put(h_state0_bf16.data(), state_bytes);
+            d_state_v3.put(h_state0_bf16.data(), state_bytes);
+        } else {
+            d_state_v2.put(h_state0.data(), state_bytes);
+            d_state_v3.put(h_state0.data(), state_bytes);
+        }
         Buffer d_out_v2(out_bytes), d_out_v3(out_bytes);
         Buffer d_out_v2_f32(tc.out_h16 ? n_out * sizeof(float) : 4ULL);
         Buffer d_out_v3_f32(tc.out_h16 ? n_out * sizeof(float) : 4ULL);
@@ -781,13 +830,13 @@ int test_wy_v3_parity(g::Stream s) {
                     qkv_src, qkv_stride, z_src, qkv_stride, a_src, b_src, ab_stride,
                     d_conv_w.as(), d_past.as(), d_dt.as(), d_a_vec.as(), d_state.as(),
                     d_o_norm.as(), d_out.ptr, d_work.ptr, work_b,
-                    kDim, tc.v_heads, tc.k_heads, tc.rows, eps, tc.sigmoid_gate, s);
+                    kDim, tc.v_heads, tc.k_heads, tc.rows, eps, tc.sigmoid_gate, s, tc.state_bf16);
             }
             return md::gdn_mpp_v2_prefill_raw(
                 qkv_src, qkv_stride, z_src, qkv_stride, a_src, b_src, ab_stride,
                 d_conv_w.as(), d_past.as(), d_dt.as(), d_a_vec.as(), d_state.as(),
                 d_o_norm.as(), d_out.as(), d_work.ptr, work_b,
-                kDim, tc.v_heads, tc.k_heads, tc.rows, eps, tc.sigmoid_gate, s);
+                kDim, tc.v_heads, tc.k_heads, tc.rows, eps, tc.sigmoid_gate, s, tc.state_bf16);
         };
 
         const bool ok_v2 = run_mode(0, d_past_v2, d_state_v2, d_out_v2);
@@ -807,8 +856,8 @@ int test_wy_v3_parity(g::Stream s) {
 
         auto out_v2 = tc.out_h16 ? d_out_v2_f32.read<float>(n_out) : d_out_v2.read<float>(n_out);
         auto out_v3 = tc.out_h16 ? d_out_v3_f32.read<float>(n_out) : d_out_v3.read<float>(n_out);
-        auto st_v2 = d_state_v2.read<float>(n_state);
-        auto st_v3 = d_state_v3.read<float>(n_state);
+        auto st_v2 = tc.state_bf16 ? unpack_bf16_vec(d_state_v2.read<uint16_t>(n_state)) : d_state_v2.read<float>(n_state);
+        auto st_v3 = tc.state_bf16 ? unpack_bf16_vec(d_state_v3.read<uint16_t>(n_state)) : d_state_v3.read<float>(n_state);
         auto past_v2 = d_past_v2.read<float>(size_t(conv_dim) * 3ULL);
         auto past_v3 = d_past_v3.read<float>(size_t(conv_dim) * 3ULL);
 
@@ -822,18 +871,21 @@ int test_wy_v3_parity(g::Stream s) {
 
         if (tc.check_cpu_ref) {
             std::vector<float> cpu_past = h_past0;
-            std::vector<float> cpu_state = h_state0;
+            std::vector<float> cpu_state = tc.state_bf16 ? unpack_bf16_vec(h_state0_bf16) : h_state0;
             std::vector<float> cpu_out;
             cpu_gdn_reference(h_qg, qkv_stride, conv_dim, qkv_stride,
                               h_ba, tc.v_heads, 0, ab_stride,
                               h_conv_w, cpu_past, h_dt, h_a_vec, cpu_state, h_o_norm, cpu_out,
                               tc.v_heads, tc.k_heads, tc.rows, eps, tc.sigmoid_gate);
+            const double out_tol = tc.state_bf16 ? 2e-2 : 2e-3;
+            const double st_tol = tc.state_bf16 ? 2e-2 : 2e-3;
+            const double min_cos = tc.state_bf16 ? 0.999 : 0.99995;
             std::snprintf(lbl, sizeof(lbl), "%s [vs CPU past]", tc.name);
             bad += check_accuracy(past_v3, cpu_past, lbl, 1e-6, 0.999999, 1e-6);
             std::snprintf(lbl, sizeof(lbl), "%s [vs CPU out]", tc.name);
-            bad += check_accuracy(out_v3, cpu_out, lbl, 2e-3, 0.99995);
+            bad += check_accuracy(out_v3, cpu_out, lbl, out_tol, min_cos);
             std::snprintf(lbl, sizeof(lbl), "%s [vs CPU state]", tc.name);
-            bad += check_accuracy(st_v3, cpu_state, lbl, 2e-3, 0.99995);
+            bad += check_accuracy(st_v3, cpu_state, lbl, st_tol, min_cos);
         }
 
         if (bad == bad_before) {
@@ -1215,7 +1267,7 @@ int main(int argc, char** argv) {
         }
         bad += test_fp16_out_parity(s);
         bad += test_h16_clears_dense_i8_prequant_pending(s);
-        bad += test_wy_v3_parity(s);
+        bad += test_wy_v3_parity(s, topo);
         bad += test_two_call_continuity_and_public_entry(s);
     }
 

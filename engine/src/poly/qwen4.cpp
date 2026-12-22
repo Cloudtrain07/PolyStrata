@@ -5238,7 +5238,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             if (poly::metal_gdn_mpp_v2_prefill_h16(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
                                                    fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
                                                    mqx_, s_dim_, v_heads_, k_heads_, n, rms_eps_,
-                                                   /*sigmoid_gate=*/true, st_)) {
+                                                   /*sigmoid_gate=*/true, st_, gdn_state_bf16_)) {
                 same.reset();
                 lin_half(B.wo, gated_, ao_, n, mqx_);
                 return;
@@ -5247,7 +5247,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         if (poly::metal_gdn_mpp_v2_prefill(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
                                            fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
                                            gated_, s_dim_, v_heads_, k_heads_, n, rms_eps_,
-                                           /*sigmoid_gate=*/true, st_)) {
+                                           /*sigmoid_gate=*/true, st_, gdn_state_bf16_)) {
             same.reset();
             lin(B.wo, gated_, ao_, n);
             return;

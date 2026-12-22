@@ -2,7 +2,7 @@
 // and A/B microbenchmarks for Apple10 Metal 4 prefill Gated Residual acceleration
 // (STRATA_METAL_PREFILL_A10_GR, STRATA_METAL_GR_PREFILL_I8, STRATA_METAL_GR_PREFILL_I8_V2):
 //  1) Policy & zero-VRAM gates (PREFILL_A10=0, PREFILL_A10_GR=0/1, GR_PREFILL_I8=0/1, V2=0/1, non-Apple10, optimize=false).
-//  2) Compile-check & occupancy check all 17 gr_mpp_i8.metal pipelines (works on Apple9 & Apple10).
+//  2) Compile-check & occupancy check all 18 gr_mpp_i8.metal pipelines (works on Apple9 & Apple10).
 //  3) Live GPU parity for 1-TG-per-row 4-stream norm_half_4s & write_norm_half_4s vs legacy q4_gr_*norm_half.
 //  4) Dual-output norm_half_4s_i8 bit-exactness + DenseI8XCache hit/miss/one-shot/invalidation/DqStore release & capture pin.
 //  5) Live GPU parity for Step A (split_silu_h, silu_h), Step B (dequant_q8_0_to_half), and full
@@ -11,6 +11,7 @@
 #include "../src/poly/gr_mpp_i8.hpp"
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/quantized.hpp"
+#include "../src/poly/repack.hpp"
 #include "mmq.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
@@ -56,6 +57,7 @@ constexpr const char* kI8SafePipelines[] = {
     "poly_a10_gr_split_silu_i8_k256",
     "poly_a10_gr_silu_i8_k256",
     "poly_a10_dequant_q8_0_to_i8_k256",
+    "poly_a10_dequant_q8_0_k8_to_i8_k256",
 };
 
 struct HalfToI8ArgsHost {
@@ -284,7 +286,7 @@ int test_policy_and_zero_vram(g::Stream s, bool is_a10) {
     return bad;
 }
 
-// 2) Compile-check & occupancy check all 17 gr_mpp_i8.metal pipelines (8 FP16 + 9 INT8; works on Apple9 & Apple10).
+// 2) Compile-check & occupancy check all 18 gr_mpp_i8.metal pipelines (8 FP16 + 10 INT8; works on Apple9 & Apple10).
 int test_compile_all_pipelines() {
     const auto& src = md::gr_mpp_i8_source();
     int bad = 0;
@@ -1939,6 +1941,167 @@ void run_bench(g::Stream s, bool is_a10) {
     md::set_prefill_a10_for_test(-1);
 }
 
+// 4d) TileQ8_0_K8 parity for gr_mpp_dequant_q8_0_to_i8_k256_raw(is_k8=true), planar_q8_k8_dq_to_f16,
+//     format/alignment rejection guards, and end-to-end metal_gr_mpp_up_gate_mean across FP16, INT8 V1, and INT8 V2.
+int test_q8_k8_parity(g::Stream s, bool is_a10) {
+    int bad = 0;
+    const float eps = 1e-6f;
+    std::mt19937 rng(25282026u);
+
+    md::set_prefill_a10_for_test(1, 0, /*force_non_a10=*/!is_a10);
+    p::metal_prefill_a10_gr_set_override(1);
+
+    // 1) Raw kernel parity: poly_a10_dequant_q8_0_k8_to_i8_k256 must be bit-exact with poly_a10_dequant_q8_0_to_i8_k256,
+    //    and planar_q8_k8_dq_to_f16 must match CPU FP32 reference.
+    {
+        const int no = 1024, ni = 256;
+        auto w_up = make_q8_weight(ni, no, rng, 0.12f);
+        Buffer d_raw(w_up.raw.size()), d_k8(w_up.raw.size());
+        d_raw.put(w_up.raw.data(), w_up.raw.size());
+        d_k8.put(w_up.raw.data(), w_up.raw.size());
+        p::repack_q8_0_to_k8_inplace_gpu(d_k8.ptr, ni, no, s);
+
+        Buffer i8_raw(size_t(no) * size_t(ni)), i8_k8(size_t(no) * size_t(ni));
+        Buffer s_raw(size_t(no) * sizeof(float)), s_k8(size_t(no) * sizeof(float));
+        Buffer f16_k8(size_t(no) * size_t(ni) * sizeof(uint16_t));
+        md::gr_mpp_dequant_q8_0_to_i8_k256_raw(d_raw.ptr, i8_raw.ptr, s_raw.ptr, no, ni, s, /*is_k8=*/false);
+        md::gr_mpp_dequant_q8_0_to_i8_k256_raw(d_k8.ptr, i8_k8.ptr, s_k8.ptr, no, ni, s, /*is_k8=*/true);
+        p::planar_q8_k8_dq_to_f16(d_k8.ptr, f16_k8.ptr, no, ni, s);
+        ck(g::stream_synchronize(s));
+
+        if (i8_raw.read<int8_t>(size_t(no) * size_t(ni)) != i8_k8.read<int8_t>(size_t(no) * size_t(ni)) ||
+            s_raw.read<uint32_t>(size_t(no)) != s_k8.read<uint32_t>(size_t(no))) {
+            std::printf("FAIL q8_k8 raw gr_mpp_dequant_q8_0_k8_to_i8_k256 mismatch vs raw Q8_0\n");
+            ++bad;
+        }
+        auto got_f32 = fp16_to_f32_vec(f16_k8.read<uint16_t>(size_t(no) * size_t(ni)));
+        auto e = eval_err(got_f32, w_up.fp32);
+        if (!e.finite || e.max_abs > 5e-3f) {
+            std::printf("FAIL q8_k8 raw planar_q8_k8_dq_to_f16: finite=%d max=%.4e\n", int(e.finite), e.max_abs);
+            ++bad;
+        }
+        if (bad == 0) {
+            std::printf("PASS q8_k8 raw dequant (i8_k256 bit-exact vs Q8_0, dq_to_f16 max=%.3e)\n", e.max_abs);
+        }
+    }
+
+    // 2) End-to-end metal_gr_mpp_up_gate_mean on GPU-repacked TileQ8_0_K8 weights across FP16, INT8 V1, and INT8 V2,
+    //    plus fail-closed rejection on non-k8 planar format (Q8_0_Legacy) and misaligned Q8_0_K8 pointer.
+    {
+        const int rows = 256, n_embd = 2048, hc = 4, hc_dim = hc * n_embd, hc_lr = 256;
+        auto r_h = rand_vec(size_t(rows) * size_t(hc_dim), rng, 1.2f);
+        auto wn_h = rand_vec(size_t(hc_dim), rng, 0.25f);
+        for (float& v : wn_h) v += 1.0f;
+        auto lo_in_h = rand_vec(size_t(rows) * size_t(hc_lr + hc), rng, 2.0f);
+        auto w_up = make_q8_weight(hc_lr, hc_dim, rng, 0.10f);
+
+        Buffer d_r(r_h), d_wn(wn_h), d_lo_in(lo_in_h);
+        Buffer d_mq(size_t(rows) * size_t(hc_dim) * sizeof(uint16_t));
+        Buffer d_inv(size_t(rows) * size_t(hc) * sizeof(float));
+        Buffer d_lo_sc(size_t(rows) * size_t(hc_lr + hc) * sizeof(float));
+        Buffer d_gate(size_t(rows) * size_t(hc_dim) * sizeof(float));
+        Buffer d_mix(size_t(rows) * size_t(n_embd) * sizeof(float));
+        Buffer d_inj(size_t(rows) * size_t(hc) * sizeof(float));
+        Buffer d_wup(w_up.raw.size() + 16u);
+        d_wup.put(w_up.raw.data(), w_up.raw.size());
+        p::repack_q8_0_to_k8_inplace_gpu(d_wup.ptr, hc_lr, hc_dim, s);
+        ck(g::stream_synchronize(s));
+
+        // Fail-closed guard: Q8_0_Legacy registration must be rejected.
+        p::metal_planar_pack_register(d_wup.ptr, w_up.raw.size(), p::PlanarPackFormat::Q8_0_Legacy, hc_lr, hc_dim);
+        if (p::metal_gr_mpp_up_gate_mean(true, d_lo_in.as(), d_lo_sc.ptr, d_inj.as(),
+                                         d_wup.ptr, d_gate.ptr, d_mq.ptr, d_mix.as(),
+                                         n_embd, hc, hc_lr, rows, s)) {
+            std::printf("FAIL q8_k8: Q8_0_Legacy must fail closed\n");
+            ++bad;
+        }
+        p::metal_planar_pack_unregister_range(d_wup.ptr, w_up.raw.size());
+
+        // Fail-closed guard: misaligned Q8_0_K8 pointer must be rejected.
+        void* mis_wup = static_cast<uint8_t*>(d_wup.ptr) + 8u;
+        p::metal_planar_pack_register(mis_wup, w_up.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_lr, hc_dim);
+        if (p::metal_gr_mpp_up_gate_mean(true, d_lo_in.as(), d_lo_sc.ptr, d_inj.as(),
+                                         mis_wup, d_gate.ptr, d_mq.ptr, d_mix.as(),
+                                         n_embd, hc, hc_lr, rows, s)) {
+            std::printf("FAIL q8_k8: misaligned Q8_0_K8 pointer must fail closed\n");
+            ++bad;
+        }
+        p::metal_planar_pack_unregister_range(mis_wup, w_up.raw.size());
+
+        p::metal_planar_pack_register(d_wup.ptr, w_up.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_lr, hc_dim);
+
+        p::metal_gr_prefill_i8_set_override(0);
+        p::metal_gr_prefill_i8_v2_set_override(0);
+        p::q4_gr_norm_half(d_r.as(), d_wn.as(), nullptr, d_mq.ptr, n_embd, hc, rows, eps, s, d_inv.as());
+        ck(g::stream_synchronize(s));
+        auto inv_host = d_inv.read(size_t(rows) * size_t(hc));
+
+        std::vector<int> srows = {0, 1, 31, 64, rows / 2, rows - 2, rows - 1};
+        std::vector<float> cpu_ref(srows.size() * size_t(n_embd));
+        std::vector<double> lo_row(static_cast<size_t>(hc_lr));
+        for (size_t ri = 0; ri < srows.size(); ++ri) {
+            const int t = srows[ri];
+            for (int k = 0; k < hc_lr; ++k) {
+                const double v = double(lo_in_h[size_t(t) * size_t(hc_lr + hc) + size_t(k)]) * 0.25;
+                lo_row[size_t(k)] = v * sig64(v);
+            }
+            for (int d = 0; d < n_embd; ++d) {
+                double acc = 0.0;
+                for (int c = 0; c < hc; ++c) {
+                    const size_t x_off = (size_t(t) * 4u + size_t(c)) * size_t(n_embd) + size_t(d);
+                    const double xn_v = double(r_h[x_off]) * double(inv_host[size_t(t) * 4u + size_t(c)]) *
+                                        double(wn_h[size_t(c) * size_t(n_embd) + size_t(d)]);
+                    const float* wu = w_up.fp32.data() + (size_t(c) * size_t(n_embd) + size_t(d)) * size_t(hc_lr);
+                    double g_val = 0.0;
+                    for (int k = 0; k < hc_lr; ++k) g_val += double(wu[k]) * lo_row[size_t(k)];
+                    acc += xn_v * sig64(g_val);
+                }
+                cpu_ref[ri * size_t(n_embd) + size_t(d)] = float(0.25 * acc);
+            }
+        }
+
+        const struct { int i8; int v2; const char* tag; float rel_lim; } modes[] = {
+            {0, 0, "FP16",    2e-3f},
+            {1, 0, "INT8_V1", 0.025f},
+            {1, 1, "INT8_V2", 0.025f},
+        };
+        for (const auto& m : modes) {
+            p::metal_gr_prefill_i8_set_override(m.i8);
+            p::metal_gr_prefill_i8_v2_set_override(m.v2);
+            ck(g::memset_async(d_mix.ptr, 0xFF, size_t(rows) * size_t(n_embd) * sizeof(float), s));
+            const bool ran = p::metal_gr_mpp_up_gate_mean(
+                true, d_lo_in.as(), d_lo_sc.ptr, d_inj.as(),
+                d_wup.ptr, d_gate.ptr, d_mq.ptr, d_mix.as(),
+                n_embd, hc, hc_lr, rows, s);
+            ck(g::stream_synchronize(s));
+            if (!ran) {
+                std::printf("FAIL q8_k8 gr_mpp_up_gate_mean(%s) returned false\n", m.tag);
+                ++bad;
+                continue;
+            }
+            auto mix_got = d_mix.read(size_t(rows) * size_t(n_embd));
+            std::vector<float> got_sub(srows.size() * size_t(n_embd));
+            for (size_t ri = 0; ri < srows.size(); ++ri) {
+                std::memcpy(got_sub.data() + ri * size_t(n_embd),
+                            mix_got.data() + size_t(srows[ri]) * size_t(n_embd),
+                            size_t(n_embd) * sizeof(float));
+            }
+            auto e = eval_err(got_sub, cpu_ref);
+            const bool ok = e.finite && e.cos >= 0.999 && e.rel_err <= m.rel_lim;
+            std::printf("%s q8_k8 gr_mpp_up_gate_mean (%s): cos=%.6f rel=%.3e max=%.3e\n",
+                        ok ? "PASS" : "FAIL", m.tag, e.cos, e.rel_err, e.max_abs);
+            if (!ok) ++bad;
+        }
+        p::metal_planar_pack_unregister_range(d_wup.ptr, w_up.raw.size());
+    }
+
+    p::metal_gr_prefill_i8_v2_set_override(-1);
+    p::metal_gr_prefill_i8_set_override(-1);
+    p::metal_prefill_a10_gr_set_override(-1);
+    md::set_prefill_a10_for_test(-1);
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1969,6 +2132,7 @@ int main(int argc, char** argv) {
     bad += test_up_gate_mean_mpp_parity(s, is_a10);
     bad += test_up_gate_mean_i8_parity(s, is_a10);
     bad += test_up_gate_mean_i8_v2_parity(s, is_a10);
+    bad += test_q8_k8_parity(s, is_a10);
 
     if (bench && bad == 0) {
         run_bench(s, is_a10);

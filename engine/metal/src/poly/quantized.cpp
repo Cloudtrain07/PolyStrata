@@ -3154,6 +3154,7 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
     if(__builtin_expect(type==8 && poly::metal_planar_pack_registry_active() &&
                         poly::metal_planar_pack_query(w)==poly::PlanarPackFormat::Q8_0_K8,0)) {
         if(bounds || ids || from || ld!=nr || n!=1) {
+            dense_i8_x_cache().prequant_pending = false;
             poly::metal_planar_q8_k8_abort_unsupported("Mmq::mul(batched/indexed/strided)",w);
         }
         if(mm_rows(nc)) {
@@ -3162,6 +3163,7 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
                try_dense_i8_mul(i8_cfg,w,type,nr,nc,x,total,y,s,/*is_q8_k8=*/true)) {
                 return;
             }
+            dense_i8_x_cache().prequant_pending = false;
             if(half_bytes>kDqMax) poly::metal_planar_q8_k8_abort_unsupported("Mmq::mul(half_bytes>kDqMax)",w);
             void* cur_dq=nullptr;
             bool dq_hit=false;
@@ -3170,7 +3172,12 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
                 cur_dq=layer_dq_cache().lookup_or_alloc(s,key,half_bytes,dq_hit);
             }
             const bool in_layer_cache=cur_dq!=nullptr;
-            if(!cur_dq) cur_dq=dq_store_ensure(half_bytes);
+            DqStore::Lease dq_lease;
+            if(!cur_dq) {
+                dq_lease=dq_store().ensure_leased(half_bytes,s);
+                cur_dq=dq_lease.ptr;
+                if(cur_dq) invalidate_dense_i8_x_cache();
+            }
             if(!cur_dq) poly::metal_planar_q8_k8_abort_unsupported("Mmq::mul(dq_store OOM)",w);
             if(!dq_hit) {
                 try {
@@ -3183,12 +3190,14 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
             mm_gemm(x,cur_dq,y,int(total),int(nr),int(nc),false,s);
             return;
         }
+        dense_i8_x_cache().prequant_pending = false;
         poly::planar_q8_k8_mmvq(w,x,y,int(nc),int(nr),int(total),s);
         return;
     }
     if(__builtin_expect(type==14 && poly::metal_planar_pack_registry_active(),0)) {
         int64_t n_in_reg=0, n_out_reg=0;
         if(poly::metal_planar_pack_query_entry(w,&n_in_reg,&n_out_reg)==poly::PlanarPackFormat::Q6_K_N8) {
+            dense_i8_x_cache().prequant_pending = false;
             if(bounds || ids || from || ld!=nr || n!=1) {
                 poly::metal_planar_q6_n8_abort_unsupported("Mmq::mul(batched/indexed/strided)",w);
             }

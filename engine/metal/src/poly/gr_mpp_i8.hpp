@@ -54,10 +54,10 @@ bool metal_gr_mpp_write_norm_half_4s(float* r, const float* block_out, const flo
                                      const float* w_norm, float* xn, void* mq,
                                      int n_embd, int hc, int rows, float eps, void* stream, float* inv = nullptr);
 
-/// Zero-extra-VRAM fused GR (split+)SiLU + native Q8_0 dequant(w_up) + Metal 4 MPP up+gate-mean.
+/// Zero-extra-VRAM fused GR (split+)SiLU + Q8_0 / TileQ8_0_K8 dequant(w_up) + Metal 4 MPP up+gate-mean.
 /// - has_split == true: reads FP32 lo_in[rows, hc_lr + hc], writes optional out_inj[rows, hc] and lo into lo_h_scratch.
 /// - has_split == false: reads FP32 lo_in[rows, hc_lr], writes lo into lo_h_scratch (must not alias lo_in).
-/// - w_up_q8: native Q8_0 weights [4 * n_embd, hc_lr]; dequantized into w_up_h_scratch (reuses gr_gate_; requires 2*rows >= hc_lr).
+/// - w_up_q8: Q8_0 or TileQ8_0_K8 weights [4 * n_embd, hc_lr]; dequantized into w_up_h_scratch (reuses gr_gate_; requires 2*rows >= hc_lr).
 /// - xn_h: FP16 normalized streams [rows, 4, n_embd] (reuses mqx_ left intact after lin(w.down_inject / w.down)).
 /// Returns false before dispatching anything if disabled or any precondition fails.
 bool metal_gr_mpp_up_gate_mean(bool has_split, const float* lo_in, void* lo_h_scratch, float* out_inj,
@@ -103,7 +103,7 @@ void gr_mpp_split_silu_i8_k256_raw(const float* lo_inj, void* lo_i8, void* lo_s,
 void gr_mpp_silu_i8_k256_raw(const float* lo, void* lo_i8, void* lo_s,
                              int hc_lr, int hc, int rows, void* stream);
 void gr_mpp_dequant_q8_0_to_i8_k256_raw(const void* w_q8, void* dst_i8, void* dst_s,
-                                        int no, int ni, void* stream);
+                                        int no, int ni, void* stream, bool is_k8 = false);
 void gr_mpp_up_gate_mean_i8_raw(const void* lo_i8, const void* lo_s, const void* w_up_i8, const void* w_up_s,
                                 const void* xn_h, float* out_mixed, int n_embd, int hc_lr, int rows, void* stream);
 void gr_mpp_up_gate_mean_i8_v2_raw(const void* lo_i8, const void* lo_s, const void* w_up_i8, const void* w_up_s,

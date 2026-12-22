@@ -40,7 +40,7 @@ bool metal_gdn_wy_v3_enabled() noexcept;
 void warm_gdn_mpp_v2_pipelines();
 
 /// Fused zero-split_2d GDN prefill for Qwen4 / Qwen3.5 (s_dim == 128, rows >= 16, v_heads % k_heads == 0).
-/// Reads strided qkv_src / z_src / a_src / b_src directly, updates S.past and FP32 S.s in place, and writes gated out.
+/// Reads strided qkv_src / z_src / a_src / b_src directly, updates S.past and S.s (FP32 or BF16) in place, and writes gated out.
 /// Reuses the shared GdnMppStore scratch (aliased o_raw on dead vh, eliminating s_chunks -> 0 extra persistent VRAM).
 /// Returns true if executed; returns false cleanly on disabled/ineligible/scratch failure so caller falls back.
 bool metal_gdn_mpp_v2_prefill(const float* qkv_src, int qkv_stride,
@@ -50,7 +50,7 @@ bool metal_gdn_mpp_v2_prefill(const float* qkv_src, int qkv_stride,
                               const float* dt, const float* a_vec, float* state,
                               const float* o_norm, float* out,
                               int s_dim, int v_heads, int k_heads, int rows, float eps,
-                              bool sigmoid_gate, void* stream);
+                              bool sigmoid_gate, void* stream, bool state_bf16 = false);
 
 /// Opt-in direct-FP16 output variant (STRATA_METAL_GDN_V2_FP16_OUT, default 0).
 /// Same as metal_gdn_mpp_v2_prefill() except Stage 3 clamps output to [-65504, 65504] and writes half4 directly
@@ -63,7 +63,7 @@ bool metal_gdn_mpp_v2_prefill_h16(const float* qkv_src, int qkv_stride,
                                   const float* dt, const float* a_vec, float* state,
                                   const float* o_norm, void* out_h,
                                   int s_dim, int v_heads, int k_heads, int rows, float eps,
-                                  bool sigmoid_gate, void* stream);
+                                  bool sigmoid_gate, void* stream, bool state_bf16 = false);
 
 namespace metal_detail {
 
@@ -87,7 +87,7 @@ bool gdn_mpp_v2_prefill_raw(const float* qkv_src, int qkv_stride,
                             const float* o_norm, float* out,
                             void* work, size_t work_bytes,
                             int s_dim, int v_heads, int k_heads, int rows, float eps,
-                            bool sigmoid_gate, void* stream);
+                            bool sigmoid_gate, void* stream, bool state_bf16 = false);
 
 /// Direct raw launcher writing clamped FP16 output to out_h (8-byte aligned, rows * v_heads * 128 * 2 bytes).
 /// Bypasses Apple10 policy gates for parity & microbench on Apple9 and Apple10.
@@ -99,7 +99,7 @@ bool gdn_mpp_v2_prefill_h16_raw(const float* qkv_src, int qkv_stride,
                                 const float* o_norm, void* out_h,
                                 void* work, size_t work_bytes,
                                 int s_dim, int v_heads, int k_heads, int rows, float eps,
-                                bool sigmoid_gate, void* stream);
+                                bool sigmoid_gate, void* stream, bool state_bf16 = false);
 
 }  // namespace metal_detail
 }  // namespace strata::poly

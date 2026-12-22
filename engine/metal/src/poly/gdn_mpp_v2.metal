@@ -497,9 +497,19 @@ kernel void poly_a10_gdn_wy_prepare_v2(constant GdnMppV2Args& a [[buffer(0)]],
 // Grid: {heads * 4, 1, 1}, Threads: 128 (4 SIMD groups).
 // Computes O_raw = pref * (Q @ S_prev) + M_qk @ Delta while S and Delta are hot in TGSM and writes O_raw into
 // dead vh_oraw[c, h, 64, 128] (eliminating s_chunks and Delta DRAM roundtrips!).
-kernel void poly_a10_gdn_wy_state_scan_v2(constant GdnMppV2Args& a [[buffer(0)]],
-                                          uint tg [[threadgroup_position_in_grid]],
-                                          ushort tid [[thread_index_in_threadgroup]]) {
+#ifdef STRATA_GDN_BF16
+inline ushort gdn_v2_f32_to_bf16_rtne(float v) {
+    uint u = as_type<uint>(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return ushort(0x7FC0u);
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return ushort(u >> 16u);
+}
+#endif
+
+template <bool STATE_BF16>
+kernel void poly_a10_gdn_wy_state_scan_v2_t(constant GdnMppV2Args& a [[buffer(0)]],
+                                            uint tg [[threadgroup_position_in_grid]],
+                                            ushort tid [[thread_index_in_threadgroup]]) {
     // Total TGSM = 8,192 + 4,096 + 256 + 256 = 12,800 B (12.5 KiB <= 16 KiB).
     threadgroup float4 Sh_raw[512];  // 8,192 B: half[128*32] (tSh) | float[64*32] (tWs_f32) | half[64*32]+half[64*32] (tO_h + tDhSuf)
     threadgroup half4 Dh_raw[512];   // 4,096 B: half[64*32] (U -> Delta)
@@ -550,7 +560,11 @@ kernel void poly_a10_gdn_wy_state_scan_v2(constant GdnMppV2Args& a [[buffer(0)]]
         if (cS.is_valid_element(i)) {
             const auto ids = cS.get_multidimensional_index(i);
             const ulong elem = ulong(c0 + ids[0]) * 128ul + ulong(ids[1]);
+#ifdef STRATA_GDN_BF16
+            cS[i] = STATE_BF16 ? float(reinterpret_cast<device const bfloat*>(a.p[7])[elem]) : state[elem];
+#else
             cS[i] = state[elem];
+#endif
         }
     }
 
@@ -659,19 +673,33 @@ kernel void poly_a10_gdn_wy_state_scan_v2(constant GdnMppV2Args& a [[buffer(0)]]
         if (cS.is_valid_element(i)) {
             const auto ids = cS.get_multidimensional_index(i);
             const ulong elem = ulong(c0 + ids[0]) * 128ul + ulong(ids[1]);
+#ifdef STRATA_GDN_BF16
+            if (STATE_BF16) reinterpret_cast<device ushort*>(a.p[7])[elem] = gdn_v2_f32_to_bf16_rtne(cS[i]);
+            else state[elem] = cS[i];
+#else
             state[elem] = cS[i];
+#endif
         }
     }
 }
+
+#ifdef STRATA_GDN_BF16
+template [[host_name("poly_a10_gdn_wy_state_scan_v2_bf16")]]
+kernel decltype(poly_a10_gdn_wy_state_scan_v2_t<true>) poly_a10_gdn_wy_state_scan_v2_t<true>;
+#else
+template [[host_name("poly_a10_gdn_wy_state_scan_v2")]]
+kernel decltype(poly_a10_gdn_wy_state_scan_v2_t<false>) poly_a10_gdn_wy_state_scan_v2_t<false>;
+#endif
 
 // ---- Stage 2 (opt-in STRATA_METAL_GDN_WY_V3): v_tile=16 4-barrier TGSM-persistent State Recurrence ----
 // Grid: {heads * 8, 1, 1}, Threads: 128 (4 SIMD groups), 22.5 KiB TGSM.
 // Keeps FP32 state S[128, 16] persistent in TGSM (zero cooperative_tensor::get_multidimensional_index scalar loops),
 // overlaps NAX matmuls into 2 bursts (4 barriers/chunk), and pre-scales BufB (Q@S) by s_pref in Step 3 so Step 5
 // (O_raw export) only reads BufAB_4 (zero cross-chunk WAR hazards with next chunk's Step 1).
-kernel void poly_a10_gdn_wy_state_scan_v3(constant GdnMppV2Args& a [[buffer(0)]],
-                                          uint tg [[threadgroup_position_in_grid]],
-                                          ushort tid [[thread_index_in_threadgroup]]) {
+template <bool STATE_BF16>
+kernel void poly_a10_gdn_wy_state_scan_v3_t(constant GdnMppV2Args& a [[buffer(0)]],
+                                            uint tg [[threadgroup_position_in_grid]],
+                                            ushort tid [[thread_index_in_threadgroup]]) {
     // Total TGSM = 8,192 + 8,192 + 4,096 + 2,048 + 256 + 256 = 23,040 B (22.5 KiB <= 32 KiB).
     threadgroup float4 S_f32_4[512];  // 8,192 B: persistent FP32 state S[128, 16]
     threadgroup float4 BufAB_4[512];  // 8,192 B: BufA[64, 16] (WS then MD) | BufB[64, 16] (QS -> pref*QS)
@@ -722,7 +750,12 @@ kernel void poly_a10_gdn_wy_state_scan_v3(constant GdnMppV2Args& a [[buffer(0)]]
     // Load initial state[h, v0..v0+15, 0..127] (coalesced along k = tid) into TGSM S_f32[k * 16 + d].
     for (int d = 0; d < 16; ++d) {
         const ulong elem = ulong(c0 + uint(d)) * 128ul + ulong(tid);
+#ifdef STRATA_GDN_BF16
+        S_f32[int(tid) * 16 + d] =
+            STATE_BF16 ? float(reinterpret_cast<device const bfloat*>(a.p[7])[elem]) : state[elem];
+#else
         S_f32[int(tid) * 16 + d] = state[elem];
+#endif
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -813,9 +846,23 @@ kernel void poly_a10_gdn_wy_state_scan_v3(constant GdnMppV2Args& a [[buffer(0)]]
     // Store final state[h, v0..v0+15, 0..127] (coalesced along k = tid) back to device memory.
     for (int d = 0; d < 16; ++d) {
         const ulong elem = ulong(c0 + uint(d)) * 128ul + ulong(tid);
-        state[elem] = S_f32[int(tid) * 16 + d];
+        const float v = S_f32[int(tid) * 16 + d];
+#ifdef STRATA_GDN_BF16
+        if (STATE_BF16) reinterpret_cast<device ushort*>(a.p[7])[elem] = gdn_v2_f32_to_bf16_rtne(v);
+        else state[elem] = v;
+#else
+        state[elem] = v;
+#endif
     }
 }
+
+#ifdef STRATA_GDN_BF16
+template [[host_name("poly_a10_gdn_wy_state_scan_v3_bf16")]]
+kernel decltype(poly_a10_gdn_wy_state_scan_v3_t<true>) poly_a10_gdn_wy_state_scan_v3_t<true>;
+#else
+template [[host_name("poly_a10_gdn_wy_state_scan_v3")]]
+kernel decltype(poly_a10_gdn_wy_state_scan_v3_t<false>) poly_a10_gdn_wy_state_scan_v3_t<false>;
+#endif
 
 // ---- Stage 3: Strided-z Fused RMSNorm + Gate Epilogue (0 TGSM, 0 barriers) ----
 // Grid: {num_chunks, heads, 1}, Threads: 128 (4 warps; each warp handles 16 rows x 128 dims).
