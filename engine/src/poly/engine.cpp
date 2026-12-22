@@ -14636,11 +14636,11 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         hip_f16_wmma_dense_takes((int) w1.type, w1.n_out, w1.n_in) &&
         hip_f16_wmma_dense_takes((int) w2.type, w2.n_out, w2.n_in) &&
         (size_t) n * (size_t) w1.n_in * sizeof(uint16_t) <= mqx_bytes_) {
-        const bool reuse = (x == xn_ && hip_xn_f16_rows_ == n && w1.n_in == n_embd_);
+        const bool reuse = (!recording_ && x == xn_ && hip_xn_f16_rows_ == n && w1.n_in == n_embd_);
         if (!reuse) {
             hip_xn_f16_rows_ = 0;
             hip_f32_to_f16_rows(x, mqx_, n, w1.n_in, w1.n_in, st_);
-            if (x == xn_ && w1.n_in == n_embd_) hip_xn_f16_rows_ = n;
+            if (!recording_ && x == xn_ && w1.n_in == n_embd_) hip_xn_f16_rows_ = n;
         }
         if (hip_f16_wmma_dense((int) w1.type, w1.p, w1.n_out, w1.n_in, mqx_, n, y1, w1.n_out, st_) &&
             hip_f16_wmma_dense((int) w2.type, w2.p, w2.n_out, w2.n_in, mqx_, n, y2, w2.n_out, st_)) {
@@ -14925,16 +14925,16 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
                 hip_f16_wmma_dense_takes((int) w.type, w.n_out, w.n_in) &&
                 (size_t) n * (size_t) w.n_in * sizeof(uint16_t) <= mqx_bytes_) {
                 void* x_buf = mqx_;
-                if (x == xn_ && hip_xn_f16_rows_ == n && w.n_in == n_embd_) {
+                if (!recording_ && x == xn_ && hip_xn_f16_rows_ == n && w.n_in == n_embd_) {
                     // Reuse piggybacked xn_ F16 directly!
-                } else if (hip_xn_f16_rows_ == n &&
+                } else if (!recording_ && hip_xn_f16_rows_ == n &&
                            (size_t) n * (size_t) (n_embd_ + w.n_in) * sizeof(uint16_t) <= mqx_bytes_) {
                     x_buf = static_cast<uint16_t*>(mqx_) + (size_t) n * (size_t) n_embd_;
                     hip_f32_to_f16_rows(x, x_buf, n, w.n_in, w.n_in, st_);
                 } else {
                     hip_xn_f16_rows_ = 0;
                     hip_f32_to_f16_rows(x, mqx_, n, w.n_in, w.n_in, st_);
-                    if (x == xn_ && w.n_in == n_embd_) hip_xn_f16_rows_ = n;
+                    if (!recording_ && x == xn_ && w.n_in == n_embd_) hip_xn_f16_rows_ = n;
                 }
                 if (hip_f16_wmma_dense((int) w.type, w.p, w.n_out, w.n_in, x_buf, n, y, per, st_)) return;
             }
@@ -14982,16 +14982,16 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
             hip_f16_wmma_dense_takes((int) w.type, w.n_out, w.n_in) &&
             (size_t) n * (size_t) w.n_in * sizeof(uint16_t) <= mqx_bytes_) {
             void* x_buf = mqx_;
-            if (x == xn_ && hip_xn_f16_rows_ == n && w.n_in == n_embd_) {
+            if (!recording_ && x == xn_ && hip_xn_f16_rows_ == n && w.n_in == n_embd_) {
                 // Reuse piggybacked xn_ F16 directly!
-            } else if (hip_xn_f16_rows_ == n &&
+            } else if (!recording_ && hip_xn_f16_rows_ == n &&
                        (size_t) n * (size_t) (n_embd_ + w.n_in) * sizeof(uint16_t) <= mqx_bytes_) {
                 x_buf = static_cast<uint16_t*>(mqx_) + (size_t) n * (size_t) n_embd_;
                 hip_f32_to_f16_rows(x, x_buf, n, w.n_in, w.n_in, st_);
             } else {
                 hip_xn_f16_rows_ = 0;
                 hip_f32_to_f16_rows(x, mqx_, n, w.n_in, w.n_in, st_);
-                if (x == xn_ && w.n_in == n_embd_) hip_xn_f16_rows_ = n;
+                if (!recording_ && x == xn_ && w.n_in == n_embd_) hip_xn_f16_rows_ = n;
             }
             if (hip_f16_wmma_dense((int) w.type, w.p, w.n_out, w.n_in, x_buf, n, y, w.n_out, st_)) return;
         }
@@ -15053,7 +15053,7 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
             x_buf = static_cast<uint16_t*>(mqx_) + (size_t) n * (size_t) n_embd_;
             hip_f32_to_f16_rows(x, x_buf, n, w.n_in, w.n_in, st_);
         } else {
-            if (!recording_) hip_xn_f16_rows_ = 0;
+            hip_xn_f16_rows_ = 0;
             hip_f32_to_f16_rows(x, mqx_, n, w.n_in, w.n_in, st_);
             if (!recording_ && x == xn_ && w.n_in == n_embd_) hip_xn_f16_rows_ = n;
         }
@@ -21165,7 +21165,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 #if defined(STRATA_POLY_HIP_F16_WMMA)
         if (f16_moe) {
             const void* x_f16_src = mq_;
-            if (hip_xn_f16_rows_ == n && mqx_) {
+            if (!recording_ && hip_xn_f16_rows_ == n && mqx_) {
                 x_f16_src = mqx_;
             } else {
                 hip_f32_to_f16_rows(xn_, mq_, n, n_embd_, n_embd_, st_);
@@ -23517,6 +23517,7 @@ void* Engine::record(F&& work, bool run_if_not) {
     const float* const left_scale = moe_left_scale_;
 #endif
     cudaGraph_t g = nullptr;
+    hip_xn_f16_rows_ = 0;
     on_before_capture();
     ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
     recording_ = recorded_ = true;
@@ -23524,6 +23525,7 @@ void* Engine::record(F&& work, bool run_if_not) {
         work();
     } catch (...) {
         recording_ = false;
+        hip_xn_f16_rows_ = 0;
         try { on_end_capture(); } catch (...) {}
         if (cudaStreamEndCapture(cs(st_), &g) == cudaSuccess && g) cudaGraphDestroy(g);
         cudaGetLastError();   // a capture the failure broke does not end cleanly: the work's exception says why
@@ -23531,6 +23533,7 @@ void* Engine::record(F&& work, bool run_if_not) {
     }
     on_end_capture();
     recording_ = false;
+    hip_xn_f16_rows_ = 0;
     ck(cudaStreamEndCapture(cs(st_), &g), "cudaStreamEndCapture");
     void* exec = nullptr;
 #if defined(STRATA_GPU_METAL)
@@ -23561,13 +23564,23 @@ void* Engine::record(F&& work, bool run_if_not) {
 // What a recording of `work` holds, launched one by one: the same launches, reading their positions from at_.
 // (direct_: a whole pass answers the doorbell layer by layer then, as run()'s layer by layer path does: the card waits
 // for each layer's answer, and a pass's launches would fill the queue the host hands them to before it answered)
+void Engine::launch_graph(void* g, const char* what) {
+    hip_xn_f16_rows_ = 0;
+    ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), what);
+}
+
 template <class F>
 void Engine::run_direct(F&& work) {
     struct Off {
         bool& on;
         bool& direct;
-        ~Off() { on = direct = false; }
-    } off{recording_, direct_};
+        int& xn_f16_rows;
+        ~Off() {
+            on = direct = false;
+            xn_f16_rows = 0;
+        }
+    } off{recording_, direct_, hip_xn_f16_rows_};
+    hip_xn_f16_rows_ = 0;
     recording_ = direct_ = true;
     work();
 }
@@ -23726,7 +23739,7 @@ bool Engine::step_replay(std::map<std::vector<int>, void*>& in, const std::vecto
         return false;
     }
     on_graph_launch();
-    ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "layer graph");
+    launch_graph(g, "layer graph");
     step_used_[g] = step_no_;
     return true;
 }
@@ -23750,6 +23763,7 @@ void* Engine::record_step(const std::function<void()>& work) {
         return v ? std::max(0, std::atoi(v)) : 0;
     }();
     cudaGraph_t g = nullptr;
+    hip_xn_f16_rows_ = 0;
     on_before_capture();
     ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
     recording_ = recorded_ = true;
@@ -23757,6 +23771,7 @@ void* Engine::record_step(const std::function<void()>& work) {
         work();
     } catch (...) {
         recording_ = false;
+        hip_xn_f16_rows_ = 0;
         try { on_end_capture(); } catch (...) {}
         if (cudaStreamEndCapture(cs(st_), &g) == cudaSuccess && g) cudaGraphDestroy(g);
         cudaGetLastError();
@@ -23764,6 +23779,7 @@ void* Engine::record_step(const std::function<void()>& work) {
     }
     on_end_capture();
     recording_ = false;
+    hip_xn_f16_rows_ = 0;
     ck(cudaStreamEndCapture(cs(st_), &g), "cudaStreamEndCapture");
     const bool forced = fail_every > 0 && ++step_tries_ % (uint64_t) fail_every == 0;
     size_t f0 = 0, f1 = 0, total = 0;
@@ -23974,7 +23990,7 @@ void Engine::run(const int32_t* tokens, int n) {
         if (!made[key]) made[key] = record(work);
         if (made[key]) {
             on_graph_launch();
-            ck(cudaGraphLaunch((cudaGraphExec_t) made[key], cs(st_)), "layer graph");   // null: run
+            launch_graph(made[key], "layer graph");   // null: run
             return true;
         }
         return false;
@@ -24441,7 +24457,7 @@ void Engine::run(const int32_t* tokens, int n) {
             }
             const auto launch_chunk = [&](size_t idx) {
                 on_graph_launch();
-                ck(cudaGraphLaunch((cudaGraphExec_t) chunks[idx].exec, cs(st_)), "layer graph");
+                launch_graph(chunks[idx].exec, "layer graph");
                 if (bell_ && chunks[idx].s1 > chunks[idx].s0) bell_pending_ = true;
                 ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "layer graph");
             };
@@ -24521,13 +24537,13 @@ void Engine::run(const int32_t* tokens, int n) {
         if (pass) {
             if (pass_graph_cap_ > 0) pass_used_[key] = ++pass_clock_;
             on_graph_launch();
-            ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
+            launch_graph(pass, "layer graph");
             if (bell_) bell_pending_ = true;
         }
         if (rest && *rest) {
             if (pass_graph_cap_ > 0) pass_used_[rest_key] = ++pass_clock_;
             on_graph_launch();
-            ck(cudaGraphLaunch((cudaGraphExec_t) *rest, cs(st_)), "layer graph");
+            launch_graph(*rest, "layer graph");
             if (bell_) bell_pending_ = true;
         } else if (rest) {
             run_direct(rest_work);
@@ -25194,7 +25210,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         if (!made[key]) made[key] = record(work);
         if (made[key]) {
             on_graph_launch();
-            ck(cudaGraphLaunch((cudaGraphExec_t) made[key], cs(st_)), "layer graph");   // null: run
+            launch_graph(made[key], "layer graph");   // null: run
             return true;
         }
         return false;
@@ -25270,6 +25286,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     // The output of rows [r0, r0 + m), whose rows of the buffers are at xn_ (shift_rows()), into their logits
     const auto logits_rows = [&](int r0, int m) {
         float* lg = wlogits_ + (size_t) r0 * n_vocab_;
+        hip_xn_f16_rows_ = 0;
         output_rows(0, m, xn_);
         if (picks && !keep_logits && try_bitplane_picks(xn_, m, d_picks_ + r0)) {
             ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost,
@@ -25494,7 +25511,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                 metal_bell_active_slots_ = n_bell_layers;
                 const auto launch_chunk = [&](size_t idx) {
                     on_graph_launch();
-                    ck(cudaGraphLaunch((cudaGraphExec_t) chunks[idx].exec, cs(st_)), "layer graph");
+                    launch_graph(chunks[idx].exec, "layer graph");
                     if (tail_by_rows()) step_used_[chunks[idx].exec] = step_no_;
                     if (chunks[idx].s1 > chunks[idx].s0) bell_pending_ = true;
                     ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "layer graph");
@@ -25546,7 +25563,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                     metal_bell_active_slots_ = n_bell_layers;
                 }
                 on_graph_launch();
-                ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
+                launch_graph(pass, "layer graph");
                 if (tail_by_rows()) step_used_[pass] = step_no_;
                 if (n_bell_layers > 0) bell_pending_ = true;
                 ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "metal bell step submit");
@@ -25566,7 +25583,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                 if (!pass) pass = record(whole_work);
                 if (pass) {
                     on_graph_launch();
-                    ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
+                    launch_graph(pass, "layer graph");
                 }
             }
             runs_done();
@@ -25633,7 +25650,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             if (pass) {
                 step_used_[pass] = step_no_;
                 on_graph_launch();
-                ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
+                launch_graph(pass, "layer graph");
                 if (bell_) bell_pending_ = true;
             }
         }
@@ -25712,7 +25729,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                 if (!made) made = record([&] { layer_head(L, il, m); });
                 if (made) {
                     on_graph_launch();
-                    ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+                    launch_graph(made, "layer graph");
                 }
             } else {
                 layer_head(L, il, m);
@@ -25826,7 +25843,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                 if (!made) made = record([&] { layer_head(L, il, R); });
                 if (made) {
                     on_graph_launch();
-                    ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+                    launch_graph(made, "layer graph");
                 }
             } else {
                 layer_head(L, il, R);
@@ -26301,7 +26318,7 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
         if (!made[key]) made[key] = record(work);
         if (made[key]) {
             on_graph_launch();
-            ck(cudaGraphLaunch((cudaGraphExec_t) made[key], cs(st_)), "layer graph");
+            launch_graph(made[key], "layer graph");
             return true;
         }
         return false;
@@ -26348,6 +26365,7 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
 
     const auto logits_rows = [&](int r0, int m) {
         float* lg = wlogits_ + (size_t) r0 * n_vocab_;
+        hip_xn_f16_rows_ = 0;
         output_rows(0, m, xn_);
         if (picks && !keep_logits && try_bitplane_picks(xn_, m, d_picks_ + r0)) {
             ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost,
@@ -26439,7 +26457,7 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
         if (pass) {
             step_used_[pass] = step_no_;
             on_graph_launch();
-            ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "step_batch graph");
+            launch_graph(pass, "step_batch graph");
             if (bell_) bell_pending_ = true;
         }
         for (int il = lo_; il < hi_; il = next_layer(il))
@@ -26980,6 +26998,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
                 }
                 layer_tail(L, il, 1);
             }
+            hip_xn_f16_rows_ = 0;
             const void* out_xq = output_rows_q8(0, 1, xn_, xq_);
             if (picks && !keep_logits && try_bitplane_picks(xn_, 1, d_picks_)) {
                 if (!picks_uma) {
@@ -27007,7 +27026,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
     }
     if (g) {
         on_graph_launch();
-        ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "full eval graph");
+        launch_graph(g, "full eval graph");
     }
     picks_ = picks;
     picks_has_logits_ = picks && keep_logits;
@@ -27052,6 +27071,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
                 moe_card(L, il, 1);
                 layer_tail(L, il, 1);
             }
+            hip_xn_f16_rows_ = 0;
             output_rows(0, 1, xn_);
             if (picks && !keep_logits && try_bitplane_picks(xn_, 1, d_picks_)) {
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
@@ -27073,7 +27093,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
     }
     if (g) {
         on_graph_launch();
-        ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "full eval graph");
+        launch_graph(g, "full eval graph");
     }
     picks_ = picks;
     picks_has_logits_ = picks && keep_logits;
@@ -27240,6 +27260,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
                 copy2(r_, hn_ + dh, t * (int) dh, nullptr, nullptr, 0, st_);
             }
             float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
+            hip_xn_f16_rows_ = 0;
             output_rows(0, t, h);
             lin(output_, h, wlogits_, t);
             finish_logits(wlogits_, t);
@@ -27261,7 +27282,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     }
     if (g) {
         on_whole_window_graph_launch();
-        ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "full window graph");
+        launch_graph(g, "full window graph");
     }
     std::copy(tokens, tokens + t, win_tok_);
     win_ro_verify_ = use_ro;
@@ -27353,6 +27374,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
                 if (!want_logits) return;
             }
             const void* out_xq = nullptr;
+            hip_xn_f16_rows_ = 0;
             if (want_logits && m == 1) out_xq = output_rows_q8(n - 1, 1, h, xq_);
             else output_rows(n - m, m, h);
             dbg("out_norm", n_layer_, h, n_embd_);
@@ -27377,7 +27399,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
         if (replay) {
             void*& graph = picks ? (keep_logits ? tail_picks_logits_ : tail_picks_) : tail_;
             if (!graph) graph = record(tail);
-            if (graph) ck(cudaGraphLaunch((cudaGraphExec_t) graph, cs(st_)), "logits graph");
+            if (graph) launch_graph(graph, "logits graph");
         } else {
             tail();
         }
@@ -27447,6 +27469,7 @@ void Engine::eval_all_logits(const int32_t* tokens, int n,
         ck(cudaMemcpyAsync(hn_ + dh, r_, (size_t) n * dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "draft");
     }
     float* const h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
+    hip_xn_f16_rows_ = 0;
     output_rows(0, n, h);
     const int slice_cap = std::max(1, std::min(wlogits_rows_, 32));
     for (int off = 0; off < n; off += slice_cap) {
@@ -28888,6 +28911,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
                 "draft");
     }
     float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
+    hip_xn_f16_rows_ = 0;
     output_rows(0, t, h);
     if (picks && !keep_logits && try_bitplane_picks(h, t, d_picks_)) {
 #if defined(STRATA_GPU_METAL)
@@ -29107,6 +29131,7 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
         ck(cudaMemcpyAsync(hn_ + dh, r_, (size_t) t * dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "draft");
     }
     float* const h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
+    hip_xn_f16_rows_ = 0;
     output_rows(0, t, h);
 
     const bool use_picks = picks && d_picks_ != nullptr;
@@ -29352,6 +29377,7 @@ void Engine::guess_block(int32_t token) {
     block_pass_ = false;
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
+    hip_xn_f16_rows_ = 0;
     output_rows(1, n - 1, xn_);
     lin(head, xn_, wlogits_, n - 1);
     finish_logits(wlogits_, n - 1);

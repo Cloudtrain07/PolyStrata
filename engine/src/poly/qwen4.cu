@@ -52,20 +52,45 @@ __device__ __forceinline__ uint16_t q4_bf16_rne(float v) {
     return (uint16_t) ((u + 0x00007fffu + ((u >> 16) & 1u)) >> 16);
 }
 
-__device__ __forceinline__ float q4_xor_lane_f(float v, int offset) {
+__device__ __forceinline__ int q4_xor_lane_i(int v, int offset) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__)
-    int bits = __float_as_int(v);
-    int res;
-    if (offset == 1) res = __builtin_amdgcn_mov_dpp(bits, 0xB1, 0xF, 0xF, false);
-    else if (offset == 2) res = __builtin_amdgcn_mov_dpp(bits, 0x4E, 0xF, 0xF, false);
-    else if (offset == 4) res = __builtin_amdgcn_update_dpp(bits, bits, 0x164, 0xF, 0xF, false);
-    else if (offset == 8) res = __builtin_amdgcn_update_dpp(bits, bits, 0x168, 0xF, 0xF, false);
-    else if (offset == 16) res = __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xFEDCBA98u, false, false);
-    else res = __shfl_xor_sync(0xffffffffu, bits, offset, WARP);
-    return __int_as_float(res);
+    if (offset == 1) return __builtin_amdgcn_mov_dpp(v, 0xB1, 0xF, 0xF, false);
+    if (offset == 2) return __builtin_amdgcn_mov_dpp(v, 0x4E, 0xF, 0xF, false);
+    if (offset == 4) return __builtin_amdgcn_update_dpp(v, v, 0x164, 0xF, 0xF, false);
+    if (offset == 8) return __builtin_amdgcn_update_dpp(v, v, 0x168, 0xF, 0xF, false);
+    if (offset == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xFEDCBA98u, false, false);
+    return __shfl_xor_sync(0xffffffffu, v, offset, WARP);
 #else
     return __shfl_xor_sync(0xffffffffu, v, offset, WARP);
+#endif
+}
+
+__device__ __forceinline__ float q4_xor_lane_f(float v, int offset) {
+    return __int_as_float(q4_xor_lane_i(__float_as_int(v), offset));
+}
+
+bool q4_hip_is_wave32() {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    static std::atomic<int> w32[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int v = w32[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        v = (p.warpSize == 32) ? 1 : -1;
+        w32[dev].store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+#else
+    return true;
 #endif
 }
 
@@ -362,6 +387,7 @@ q4_gr_norm_kernel(float* r, const float* block_out,
     if (n_embd == 2048 && (xn_row != nullptr || rs != nullptr) &&
         ((reinterpret_cast<uintptr_t>(r_row) & 15u) == 0u) &&
         (xn_row == nullptr || ((reinterpret_cast<uintptr_t>(xn_row) & 15u) == 0u)) &&
+        (i8m_xq == nullptr || ((reinterpret_cast<uintptr_t>(i8m_xq) & 15u) == 0u)) &&
         ((reinterpret_cast<uintptr_t>(wn) & 15u) == 0u) &&
         (!WRITE_PREV || ((reinterpret_cast<uintptr_t>(bo) & 15u) == 0u))) {
         float4* r4 = reinterpret_cast<float4*>(r_row);
@@ -4526,6 +4552,8 @@ q4_mul_sigmoid_q8_1_kernel(const float* att, const float* qg, QB* q8, int head_d
 #if !defined(STRATA_HIP_GFX906)
 void q4_draft_head_indexed_gemv(const void* w, uint32_t type, const int32_t* ids, const float* x,
                                 const void* xq, float* y, int width, int count, int cols, void* stream) {
+    if (!q4_hip_is_wave32())
+        throw std::runtime_error("indexed draft head requires warpSize == 32");
     if (cols < 1 || cols > 8) throw std::invalid_argument("indexed draft head expects 1..8 columns");
     const QB* q = static_cast<const QB*>(xq);
     switch (type) {
@@ -4548,6 +4576,20 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
     if (rows <= 0) return;
     if (xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_norm_quant: quantized path requires n_embd % 32 == 0");
+    if (!xq && (xn_f16 != nullptr || i8m_xq != nullptr)) {
+#if !defined(__HIPCC__)
+        throw std::invalid_argument("q4_gr_norm_quant: xn_f16/i8m_xq fast path requires HIP");
+#else
+        void* const fast_out = xn_f16 ? xn_f16 : i8m_xq;
+        if (n_embd != 2048 || !xn ||
+            ((reinterpret_cast<uintptr_t>(r) & 15u) != 0u) ||
+            ((reinterpret_cast<uintptr_t>(xn) & 15u) != 0u) ||
+            ((reinterpret_cast<uintptr_t>(w_norm) & 15u) != 0u) ||
+            ((reinterpret_cast<uintptr_t>(fast_out) & 15u) != 0u)) {
+            throw std::invalid_argument("q4_gr_norm_quant: xn_f16/i8m_xq requires n_embd==2048 and 16B-aligned pointers");
+        }
+#endif
+    }
     if (xq) {
         launch_pdl(q4_gr_norm_kernel<false, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
                    const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) xq,
@@ -4577,6 +4619,21 @@ void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_
     if (rows <= 0) return;
     if (xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_write_norm_quant: quantized path requires n_embd % 32 == 0");
+    if (!xq && (xn_f16 != nullptr || i8m_xq != nullptr)) {
+#if !defined(__HIPCC__)
+        throw std::invalid_argument("q4_gr_write_norm_quant: xn_f16/i8m_xq fast path requires HIP");
+#else
+        void* const fast_out = xn_f16 ? xn_f16 : i8m_xq;
+        if (n_embd != 2048 || !xn ||
+            ((reinterpret_cast<uintptr_t>(r) & 15u) != 0u) ||
+            ((reinterpret_cast<uintptr_t>(block_out) & 15u) != 0u) ||
+            ((reinterpret_cast<uintptr_t>(xn) & 15u) != 0u) ||
+            ((reinterpret_cast<uintptr_t>(w_norm) & 15u) != 0u) ||
+            ((reinterpret_cast<uintptr_t>(fast_out) & 15u) != 0u)) {
+            throw std::invalid_argument("q4_gr_write_norm_quant: xn_f16/i8m_xq requires n_embd==2048 and 16B-aligned pointers");
+        }
+#endif
+    }
     if (xq) {
         launch_pdl(q4_gr_norm_kernel<true, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
                    r, block_out, prev_inject, w_norm, xn, (QB*) xq, (void*) nullptr, n_embd, hc, rows, eps, (float*) nullptr);
@@ -5680,7 +5737,7 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
         if (w_type == kTypeQ8_0_Id) {
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP)
             if ((!lo_xq && !lo_f32) || (hc_lr % 32) != 0) return false;
-            if (hc == 4 && hc_lr == 256 && ((n_embd & 31) == 0)) {
+            if (q4_hip_is_wave32() && hc == 4 && hc_lr == 256 && ((n_embd & 31) == 0)) {
                 if (rows == 1) launch_gr_up_q8_w32_fast<1>(w_up, lo_xq, lo_f32, xn, mixed, mixed_xq, blocks32, n_embd, rows, stream);
                 else if (rows <= 2) launch_gr_up_q8_w32_fast<2>(w_up, lo_xq, lo_f32, xn, mixed, mixed_xq, blocks32, n_embd, rows, stream);
                 else if (rows <= 4) launch_gr_up_q8_w32_fast<4>(w_up, lo_xq, lo_f32, xn, mixed, mixed_xq, blocks32, n_embd, rows, stream);
@@ -6251,7 +6308,7 @@ __global__ void __launch_bounds__(256) q4_head2_score_kernel(const uint4* __rest
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
             const float ov = q4_xor_lane_f(bv, o);
-            const int oi = __float_as_int(q4_xor_lane_f(__int_as_float(bi), o));
+            const int oi = q4_xor_lane_i(bi, o);
             if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
         }
         if (lane == 0) wv[warp * 2 + k] = bv, wi[warp * 2 + k] = bi;
@@ -6297,7 +6354,9 @@ __global__ void __launch_bounds__(256) q4_head2_score_batch_kernel(const uint4* 
         for (int i = tid; i < kH2In / 2; i += 256) {
             const int l = i >> 5;   // 0..31
             const int p = i & 31;   // 0..31 (pair of floats within lane l's 64 values)
-            sx[b][p][l] = __floats2half2_rn(xb[2 * i], xb[2 * i + 1]);
+            const float x0 = fminf(fmaxf(xb[2 * i], -65504.0f), 65504.0f);
+            const float x1 = fminf(fmaxf(xb[2 * i + 1], -65504.0f), 65504.0f);
+            sx[b][p][l] = __floats2half2_rn(x0, x1);
         }
     }
     __syncthreads();
@@ -6382,7 +6441,7 @@ __global__ void __launch_bounds__(256) q4_head2_score_batch_kernel(const uint4* 
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
                 const float ov = q4_xor_lane_f(bv, o);
-                const int oi = __float_as_int(q4_xor_lane_f(__int_as_float(bi), o));
+                const int oi = q4_xor_lane_i(bi, o);
                 if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
             }
             if (lane == 0) wv[warp * 2 + k] = bv, wi[warp * 2 + k] = bi;

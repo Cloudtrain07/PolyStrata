@@ -376,9 +376,13 @@ q4_qsa_attend_wmma_g8_kernel(const float* __restrict__ q,
 
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
     int qe = 0;
-    if (qm > 0.0f) frexpf(qm, &qe);
-    const float qup = ldexpf(1.0f, 14 - qe);
-    const float qdown = ldexpf(scale_log2, qe - 14);
+    const bool qm_valid = (qm > 0.0f && isfinite(qm));
+    if (qm_valid) frexpf(qm, &qe);
+    // Clamp shift to [-120, 120] so both qup = 2^shift and qdown = scale_log2 * 2^-shift remain finite normal
+    // float32 even for tiny non-zero queries (0 < qm < 2^-114), preventing 0 * +Inf = NaN on padding lanes.
+    const int qshift = qm_valid ? min(120, max(-120, 14 - qe)) : 0;
+    const float qup = ldexpf(1.0f, qshift);
+    const float qdown = ldexpf(scale_log2, -qshift);
 
     // Preload Q A-fragments for this wave's 64 dims (rows 0..7 active, 8..15 zero).
     wmma_f16_vec qh[4], ql[4];
@@ -969,9 +973,13 @@ q4_attend_packed4_wmma_kernel(const float* __restrict__ q,
     qm = fmaxf(fmaxf(fmaxf(row_sum[0], row_sum[1]), fmaxf(row_sum[2], row_sum[3])),
                fmaxf(fmaxf(row_sum[4], row_sum[5]), fmaxf(row_sum[6], row_sum[7])));
     int qe = 0;
-    if (qm > 0.0f) frexpf(qm, &qe);
-    const float qup = ldexpf(1.0f, 14 - qe);
-    const float qdown = ldexpf(scale_log2, qe - 14);
+    const bool qm_valid = (qm > 0.0f && isfinite(qm));
+    if (qm_valid) frexpf(qm, &qe);
+    // Clamp shift to [-120, 120] so both qup = 2^shift and qdown = scale_log2 * 2^-shift remain finite normal
+    // float32 even for tiny non-zero queries (0 < qm < 2^-114), preventing 0 * +Inf = NaN on padding lanes.
+    const int qshift = qm_valid ? min(120, max(-120, 14 - qe)) : 0;
+    const float qup = ldexpf(1.0f, qshift);
+    const float qdown = ldexpf(scale_log2, -qshift);
 
     wmma_f16_vec q_frag[4];
     {
