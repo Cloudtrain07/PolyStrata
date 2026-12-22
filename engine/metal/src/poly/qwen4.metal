@@ -17,6 +17,28 @@ struct Q4Args {
 };
 static_assert(sizeof(Q4Args) == 232, "Q4Args size mismatch");
 
+struct alignas(16) MetalPolyTreeSpec16 {
+    uchar  n;
+    uchar  is_linear;
+    uchar  max_branch_slot;
+    uchar  _pad[5];
+    char   parent[16];
+    uchar  depth[16];
+    char   branch_slot[16];
+    ushort mask[16];
+    uchar  anc[16][16];
+    char   gdn_anc[16][3];
+    char   ple_anc[16][3];
+    uchar  _tail_pad[8];
+};
+static_assert(sizeof(MetalPolyTreeSpec16) == 448, "MetalPolyTreeSpec16 size mismatch");
+
+static inline int q4_path_at(ulong lo, ulong hi, int step) {
+    const ulong w = (step < 8) ? lo : hi;
+    const uint sh = uint((step & 7) * 8);
+    return int(char((w >> sh) & 0xFFul));
+}
+
 struct Q4GdnSeqsArgs {
     device void* p[10];
     device void* state[16];
@@ -117,6 +139,37 @@ inline ushort q4_snap_pack_bf16(float v) {
     u += 0x7FFFu + ((u >> 16u) & 1u);
     return ushort(u >> 16u);
 }
+
+#ifdef STRATA_GDN_BF16
+inline float q4_gdn_bf16_to_f32(ushort b) {
+    return as_type<float>(uint(b) << 16u);
+}
+template <bool STATE_BF16>
+inline float q4_gdn_state_load(device const float* base, ulong off) {
+    if constexpr (STATE_BF16) {
+        return q4_gdn_bf16_to_f32(reinterpret_cast<device const ushort*>(base)[off]);
+    } else {
+        return base[off];
+    }
+}
+template <bool STATE_BF16>
+inline void q4_gdn_state_store(device float* base, ulong off, float v) {
+    if constexpr (STATE_BF16) {
+        reinterpret_cast<device ushort*>(base)[off] = q4_snap_pack_bf16(v);
+    } else {
+        base[off] = v;
+    }
+}
+#else
+template <bool STATE_BF16>
+inline float q4_gdn_state_load(device const float* base, ulong off) {
+    return base[off];
+}
+template <bool STATE_BF16>
+inline void q4_gdn_state_store(device float* base, ulong off, float v) {
+    base[off] = v;
+}
+#endif
 
 inline ushort q4_snap_pack_f16(float v, thread bool& ovf) {
     if (!(v >= -kHalfMax && v <= kHalfMax)) {
@@ -4437,9 +4490,10 @@ kernel void q4_gdn_conv_l2_gates_kernel(constant Q4Args& a [[buffer(0)]],
 }
 
 // 4 columns (4 simdgroups = 128 threads) per threadgroup for s_dim == 128.
-kernel void q4_gdn_state_reg_128_kernel(constant Q4Args& a [[buffer(0)]],
-                                        uint tg [[threadgroup_position_in_grid]],
-                                        uint tid [[thread_index_in_threadgroup]]) {
+template <bool STATE_BF16>
+kernel void q4_gdn_state_reg_128_kernel_t(constant Q4Args& a [[buffer(0)]],
+                                          uint tg [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]]) {
     const int dim = 128;
     const int n_head = a.n[1];
     const int k_heads = a.n[2];
@@ -4464,11 +4518,10 @@ kernel void q4_gdn_state_reg_128_kernel(constant Q4Args& a [[buffer(0)]],
     const ulong d_inner = ulong(dim) * ulong(n_head);
     const ulong row_n = 2ul * keys + d_inner;
     const ulong mine = (ulong(h) * ulong(dim) + ulong(j)) * ulong(dim);
-    device float* col = s + mine;
 
     float c[4];
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; ++k) c[k] = col[lane + uint(k) * 32u];
+    for (int k = 0; k < 4; ++k) c[k] = q4_gdn_state_load<STATE_BF16>(s, mine + lane + uint(k) * 32u);
 
     bool ovf = false;
     for (int row = 0; row < rows; ++row) {
@@ -4491,8 +4544,8 @@ kernel void q4_gdn_state_reg_128_kernel(constant Q4Args& a [[buffer(0)]],
 
         float o = 0.0f;
         device void* m = snap_slot_of(snap, a.stride, a.snaps, row, snap_fmt);
-        device float* mf = (m && snap_fmt == 0) ? (static_cast<device float*>(m) + mine) : nullptr;
-        device ushort* mh = (m && snap_fmt != 0) ? (static_cast<device ushort*>(m) + mine) : nullptr;
+        device float* mf = (m && snap_fmt == 0 && !STATE_BF16) ? (static_cast<device float*>(m) + mine) : nullptr;
+        device ushort* mh = (m && (snap_fmt != 0 || STATE_BF16)) ? (static_cast<device ushort*>(m) + mine) : nullptr;
 #pragma clang loop unroll(full)
         for (int k = 0; k < 4; ++k) {
             const uint i = lane + uint(k) * 32u;
@@ -4507,8 +4560,15 @@ kernel void q4_gdn_state_reg_128_kernel(constant Q4Args& a [[buffer(0)]],
     }
     if (ovf) q4_snap_mark_ovf(snap_ovf);
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; ++k) col[lane + uint(k) * 32u] = c[k];
+    for (int k = 0; k < 4; ++k) q4_gdn_state_store<STATE_BF16>(s, mine + lane + uint(k) * 32u, c[k]);
 }
+#ifdef STRATA_GDN_BF16
+template [[host_name("q4_gdn_state_reg_128_kernel_bf16")]]
+kernel decltype(q4_gdn_state_reg_128_kernel_t<true>) q4_gdn_state_reg_128_kernel_t<true>;
+#else
+template [[host_name("q4_gdn_state_reg_128_kernel")]]
+kernel decltype(q4_gdn_state_reg_128_kernel_t<false>) q4_gdn_state_reg_128_kernel_t<false>;
+#endif
 
 template <bool QUANT>
 kernel void q4_gdn_out_sigmoid_quant_kernel(constant Q4Args& a [[buffer(0)]],
@@ -4645,9 +4705,10 @@ kernel void q4_gdn_conv_l2_gates_seqs_kernel(constant Q4GdnSeqsArgs& a [[buffer(
 
 // Kernel 2: Register-resident state update for up to 16 sequences (4 columns = 128 threads per TG).
 // Grid: {v_heads * 32, n_seqs, 1}, Threads: 128.
-kernel void q4_gdn_state_reg_128_seqs_kernel(constant Q4GdnSeqsArgs& a [[buffer(0)]],
-                                             uint2 group [[threadgroup_position_in_grid]],
-                                             uint tid [[thread_index_in_threadgroup]]) {
+template <bool STATE_BF16>
+kernel void q4_gdn_state_reg_128_seqs_kernel_t(constant Q4GdnSeqsArgs& a [[buffer(0)]],
+                                               uint2 group [[threadgroup_position_in_grid]],
+                                               uint tid [[thread_index_in_threadgroup]]) {
     const int dim = 128;
     const int n_head = a.v_heads;
     const int k_heads = a.k_heads;
@@ -4676,11 +4737,10 @@ kernel void q4_gdn_state_reg_128_seqs_kernel(constant Q4GdnSeqsArgs& a [[buffer(
     const ulong d_inner = ulong(dim) * ulong(n_head);
     const ulong row_n = 2ul * keys + d_inner;
     const ulong mine = (ulong(h) * ulong(dim) + ulong(j)) * ulong(dim);
-    device float* col = s + mine;
 
     float c[4];
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; ++k) c[k] = col[lane + uint(k) * 32u];
+    for (int k = 0; k < 4; ++k) c[k] = q4_gdn_state_load<STATE_BF16>(s, mine + lane + uint(k) * 32u);
 
     bool ovf = false;
     for (int t = 0; t < m; ++t) {
@@ -4704,8 +4764,8 @@ kernel void q4_gdn_state_reg_128_seqs_kernel(constant Q4GdnSeqsArgs& a [[buffer(
 
         float o = 0.0f;
         const bool do_snap = (snap != nullptr && t == 0);
-        device float* snf = (do_snap && snap_fmt == 0) ? (static_cast<device float*>(snap) + mine) : nullptr;
-        device ushort* snh = (do_snap && snap_fmt != 0) ? (static_cast<device ushort*>(snap) + mine) : nullptr;
+        device float* snf = (do_snap && snap_fmt == 0 && !STATE_BF16) ? (static_cast<device float*>(snap) + mine) : nullptr;
+        device ushort* snh = (do_snap && (snap_fmt != 0 || STATE_BF16)) ? (static_cast<device ushort*>(snap) + mine) : nullptr;
 #pragma clang loop unroll(full)
         for (int k = 0; k < 4; ++k) {
             const uint i = lane + uint(k) * 32u;
@@ -4720,8 +4780,15 @@ kernel void q4_gdn_state_reg_128_seqs_kernel(constant Q4GdnSeqsArgs& a [[buffer(
     }
     if (ovf) q4_snap_mark_ovf(snap_ovf);
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; ++k) col[lane + uint(k) * 32u] = c[k];
+    for (int k = 0; k < 4; ++k) q4_gdn_state_store<STATE_BF16>(s, mine + lane + uint(k) * 32u, c[k]);
 }
+#ifdef STRATA_GDN_BF16
+template [[host_name("q4_gdn_state_reg_128_seqs_kernel_bf16")]]
+kernel decltype(q4_gdn_state_reg_128_seqs_kernel_t<true>) q4_gdn_state_reg_128_seqs_kernel_t<true>;
+#else
+template [[host_name("q4_gdn_state_reg_128_seqs_kernel")]]
+kernel decltype(q4_gdn_state_reg_128_seqs_kernel_t<false>) q4_gdn_state_reg_128_seqs_kernel_t<false>;
+#endif
 
 // ---- 6. Fused Shared-Expert Scalar Gate + In-Place Multiply ----
 
@@ -7808,9 +7875,10 @@ kernel void q4_gdn_conv_l2_gates_ro_kernel(constant Q4Args& a [[buffer(0)]],
     }
 }
 
-kernel void q4_gdn_state_reg_ro_128_kernel(constant Q4Args& a [[buffer(0)]],
-                                           uint tg [[threadgroup_position_in_grid]],
-                                           uint tid [[thread_index_in_threadgroup]]) {
+template <bool STATE_BF16>
+kernel void q4_gdn_state_reg_ro_128_kernel_t(constant Q4Args& a [[buffer(0)]],
+                                             uint tg [[threadgroup_position_in_grid]],
+                                             uint tid [[thread_index_in_threadgroup]]) {
     const int dim = 128;
     const int n_head = a.n[1];
     const int k_heads = a.n[2];
@@ -7832,11 +7900,10 @@ kernel void q4_gdn_state_reg_ro_128_kernel(constant Q4Args& a [[buffer(0)]],
     const ulong d_inner = ulong(dim) * ulong(n_head);
     const ulong row_n = 2ul * keys + d_inner;
     const ulong mine = (ulong(h) * ulong(dim) + ulong(j)) * ulong(dim);
-    device const float* col = s + mine;
 
     float c[4];
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; ++k) c[k] = col[lane + uint(k) * 32u];
+    for (int k = 0; k < 4; ++k) c[k] = q4_gdn_state_load<STATE_BF16>(s, mine + lane + uint(k) * 32u);
 
     for (int row = 0; row < rows; ++row) {
         device const float* x = qkv + ulong(row) * row_n;
@@ -7867,10 +7934,18 @@ kernel void q4_gdn_state_reg_ro_128_kernel(constant Q4Args& a [[buffer(0)]],
         if (lane == 0u) out[ulong(row) * d_inner + ulong(h) * ulong(dim) + ulong(j)] = o;
     }
 }
+#ifdef STRATA_GDN_BF16
+template [[host_name("q4_gdn_state_reg_ro_128_kernel_bf16")]]
+kernel decltype(q4_gdn_state_reg_ro_128_kernel_t<true>) q4_gdn_state_reg_ro_128_kernel_t<true>;
+#else
+template [[host_name("q4_gdn_state_reg_ro_128_kernel")]]
+kernel decltype(q4_gdn_state_reg_ro_128_kernel_t<false>) q4_gdn_state_reg_ro_128_kernel_t<false>;
+#endif
 
-kernel void q4_gdn_commit_all_layers_kernel(constant Q4Args& a [[buffer(0)]],
-                                            uint2 tg [[threadgroup_position_in_grid]],
-                                            uint tid [[thread_index_in_threadgroup]]) {
+template <bool STATE_BF16>
+kernel void q4_gdn_commit_all_layers_kernel_t(constant Q4Args& a [[buffer(0)]],
+                                              uint2 tg [[threadgroup_position_in_grid]],
+                                              uint tid [[thread_index_in_threadgroup]]) {
     device const Q4GdnRoLayerMetal* layers = static_cast<device const Q4GdnRoLayerMetal*>(a.p[0]);
     const Q4GdnRoLayerMetal info = layers[tg.y];
     const int dim = 128;
@@ -7879,7 +7954,6 @@ kernel void q4_gdn_commit_all_layers_kernel(constant Q4Args& a [[buffer(0)]],
     const int n_keep = a.n[3];
     const int state_blocks = a.n[4];
     const bool use_path = (a.n[5] != 0);
-    const ulong path_bits = as_type<ulong>(a.pos);
 
     const int bx = int(tg.x);
     if (bx >= state_blocks) {
@@ -7891,7 +7965,7 @@ kernel void q4_gdn_commit_all_layers_kernel(constant Q4Args& a [[buffer(0)]],
         device float* st = info.past + ulong(c) * 3ul;
         float s0 = st[0], s1 = st[1], s2 = st[2];
         for (int step = 0; step < n_keep; ++step) {
-            const int row = use_path ? int((path_bits >> uint(step * 8)) & 0xFFul) : step;
+            const int row = use_path ? q4_path_at(a.stride, a.kv_rs, step) : step;
             const float v = info.raw_qkv[ulong(row) * ulong(conv_dim) + ulong(c)];
             s0 = s1;
             s1 = s2;
@@ -7914,14 +7988,13 @@ kernel void q4_gdn_commit_all_layers_kernel(constant Q4Args& a [[buffer(0)]],
     const ulong d_inner = ulong(dim) * ulong(n_head);
     const ulong row_n = 2ul * keys + d_inner;
     const ulong mine = (ulong(h) * ulong(dim) + ulong(j)) * ulong(dim);
-    device float* col = info.state + mine;
 
     float c[4];
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; ++k) c[k] = col[lane + uint(k) * 32u];
+    for (int k = 0; k < 4; ++k) c[k] = q4_gdn_state_load<STATE_BF16>(info.state, mine + lane + uint(k) * 32u);
 
     for (int step = 0; step < n_keep; ++step) {
-        const int row = use_path ? int((path_bits >> uint(step * 8)) & 0xFFul) : step;
+        const int row = use_path ? q4_path_at(a.stride, a.kv_rs, step) : step;
         device const float* x = info.qkv + ulong(row) * row_n;
         float ka[4];
 #pragma clang loop unroll(full)
@@ -7938,8 +8011,15 @@ kernel void q4_gdn_commit_all_layers_kernel(constant Q4Args& a [[buffer(0)]],
         for (int k = 0; k < 4; ++k) c[k] = fma(da, c[k], ka[k] * delta);
     }
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; ++k) col[lane + uint(k) * 32u] = c[k];
+    for (int k = 0; k < 4; ++k) q4_gdn_state_store<STATE_BF16>(info.state, mine + lane + uint(k) * 32u, c[k]);
 }
+#ifdef STRATA_GDN_BF16
+template [[host_name("q4_gdn_commit_all_layers_kernel_bf16")]]
+kernel decltype(q4_gdn_commit_all_layers_kernel_t<true>) q4_gdn_commit_all_layers_kernel_t<true>;
+#else
+template [[host_name("q4_gdn_commit_all_layers_kernel")]]
+kernel decltype(q4_gdn_commit_all_layers_kernel_t<false>) q4_gdn_commit_all_layers_kernel_t<false>;
+#endif
 
 // ---- Lattice-DDTree (B <= 8) Native Metal Kernels (unified with Track 2) ----
 
@@ -7965,12 +8045,6 @@ struct MetalKvCompactLayer {
     device void* k_q4;
     device void* v_q4;
 };
-
-static inline int q4_path_at(ulong lo, ulong hi, int step) {
-    const ulong w = (step < 8) ? lo : hi;
-    const uint sh = uint((step & 7) * 8);
-    return int(char((w >> sh) & 0xFFul));
-}
 
 
 kernel void q4_ple_conv_res_ro_tree_kernel(constant Q4Args& a [[buffer(0)]],
@@ -8188,9 +8262,10 @@ kernel void q4_gdn_conv_l2_gates_ro_tree_kernel(constant Q4Args& a [[buffer(0)]]
     }
 }
 
-kernel void q4_gdn_state_reg_ro_tree_128_kernel(constant Q4Args& a [[buffer(0)]],
-                                                uint bx [[threadgroup_position_in_grid]],
-                                                uint tid [[thread_index_in_threadgroup]]) {
+template <bool STATE_BF16>
+kernel void q4_gdn_state_reg_ro_tree_128_kernel_t(constant Q4Args& a [[buffer(0)]],
+                                                  uint bx [[threadgroup_position_in_grid]],
+                                                  uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float s_branch_c[3][4][128];
     const int dim = a.n[0], n_head = a.n[1], k_heads = a.n[2], rows = a.n[3];
     device const float* qkv   = static_cast<device const float*>(a.p[0]);
@@ -8208,10 +8283,10 @@ kernel void q4_gdn_state_reg_ro_tree_128_kernel(constant Q4Args& a [[buffer(0)]]
     const ulong keys = ulong(dim) * ulong(k_heads);
     const ulong d_inner = ulong(dim) * ulong(n_head);
     const ulong row_n = 2ul * keys + d_inner;
-    device const float* col = s + (ulong(h) * ulong(dim) + ulong(j)) * ulong(dim);
+    const ulong mine = (ulong(h) * ulong(dim) + ulong(j)) * ulong(dim);
 
     float c[4];
-    for (int k = 0; k < 4; ++k) c[k] = col[lane + k * 32];
+    for (int k = 0; k < 4; ++k) c[k] = q4_gdn_state_load<STATE_BF16>(s, mine + ulong(lane + k * 32));
 
     const bool is_tree = (d_tree != nullptr && d_tree->is_linear == 0);
     for (int row = 0; row < rows; ++row) {
@@ -8251,6 +8326,188 @@ kernel void q4_gdn_state_reg_ro_tree_128_kernel(constant Q4Args& a [[buffer(0)]]
         }
     }
 }
+#ifdef STRATA_GDN_BF16
+template [[host_name("q4_gdn_state_reg_ro_tree_128_kernel_bf16")]]
+kernel decltype(q4_gdn_state_reg_ro_tree_128_kernel_t<true>) q4_gdn_state_reg_ro_tree_128_kernel_t<true>;
+#else
+template [[host_name("q4_gdn_state_reg_ro_tree_128_kernel")]]
+kernel decltype(q4_gdn_state_reg_ro_tree_128_kernel_t<false>) q4_gdn_state_reg_ro_tree_128_kernel_t<false>;
+#endif
+
+kernel void q4_gdn_conv_l2_gates_ro_tree16_kernel(constant Q4Args& a [[buffer(0)]],
+                                                  uint b [[threadgroup_position_in_grid]],
+                                                  uint ngx [[threadgroups_per_grid]],
+                                                  uint d [[thread_index_in_threadgroup]]) {
+    const int s_dim = a.n[0], k_heads = a.n[1], v_heads = a.n[2], rows = a.n[3];
+    const float eps = a.f[0];
+    const int conv_heads = 2 * k_heads + v_heads;
+    device const float* qkv_gate   = static_cast<device const float*>(a.p[0]);
+    device const float* beta_alpha = static_cast<device const float*>(a.p[1]);
+    device const float* conv_w     = static_cast<device const float*>(a.p[2]);
+    device const float* past       = static_cast<device const float*>(a.p[3]);
+    device float* ro_raw_qkv       = static_cast<device float*>(a.p[4]);
+    device float* qkv_out          = static_cast<device float*>(a.p[5]);
+    device float* alpha_out        = static_cast<device float*>(a.p[6]);
+    device float* beta_out         = static_cast<device float*>(a.p[7]);
+    device const float* dt         = static_cast<device const float*>(a.p[8]);
+    device const float* av         = static_cast<device const float*>(a.p[9]);
+    device const MetalPolyTreeSpec16* d_tree = static_cast<device const MetalPolyTreeSpec16*>(a.p[10]);
+
+    if (int(b) == conv_heads) {
+        const int total = rows * v_heads;
+        for (int at = int(d); at < total; at += 128) {
+            const int t = at / v_heads;
+            const int h = at - t * v_heads;
+            device const float* ba = beta_alpha + ulong(t) * ulong(2 * v_heads);
+            const float raw_b = ba[h];
+            const float raw_a = ba[v_heads + h];
+            const float g = raw_a + dt[h];
+            alpha_out[at] = exp((g > 20.0f ? g : log(1.0f + exp(g))) * av[h]);
+            beta_out[at] = q4_sig(raw_b);
+        }
+        return;
+    }
+
+    threadgroup float part[4];
+    const int conv_dim = conv_heads * s_dim;
+    const int d_inner = v_heads * s_dim;
+    const ulong qg_stride = ulong(conv_dim + d_inner);
+    const int c = int(b) * s_dim + int(d);
+    const bool is_q = (int(b) < k_heads);
+    const bool is_qk = (int(b) < 2 * k_heads);
+    const float q_scale = rsqrt(float(s_dim));
+
+    device const float* wc = conv_w + ulong(c) * 4ul;
+    const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+    device const float* st = past + ulong(c) * 3ul;
+    const float st0 = st[0], st1 = st[1], st2 = st[2];
+
+    float vr[16];
+    for (int t = 0; t < rows; ++t) {
+        const float v = qkv_gate[ulong(t) * qg_stride + ulong(c)];
+        vr[t] = v;
+        ro_raw_qkv[ulong(t) * ulong(conv_dim) + ulong(c)] = v;
+    }
+
+    for (int t = 0; t < rows; ++t) {
+        const int a0 = int(d_tree->gdn_anc[t][0]);
+        const int a1 = int(d_tree->gdn_anc[t][1]);
+        const int a2 = int(d_tree->gdn_anc[t][2]);
+        const float x0 = (a0 >= 0) ? vr[a0] : (a0 == -3 ? st0 : (a0 == -2 ? st1 : st2));
+        const float x1 = (a1 >= 0) ? vr[a1] : (a1 == -2 ? st1 : st2);
+        const float x2 = (a2 >= 0) ? vr[a2] : st2;
+        const float sum = x0 * w0 + x1 * w1 + x2 * w2 + vr[t] * w3;
+        float y = sum * q4_sig(sum);
+        if (is_qk) {
+            const float ss = block_sum_128(y * y, part, d);
+            y *= rsqrt(ss + eps);
+            if (is_q) y *= q_scale;
+        }
+        qkv_out[ulong(t) * ulong(conv_dim) + ulong(c)] = y;
+    }
+
+    if (int(ngx) == conv_heads && !is_qk) {
+        const int h = int(b) - 2 * k_heads;
+        if (h < v_heads) {
+            const float dt_h = dt[h];
+            const float a_h = av[h];
+            for (int t = int(d); t < rows; t += s_dim) {
+                device const float* ba = beta_alpha + ulong(t) * ulong(2 * v_heads);
+                const float raw_b = ba[h];
+                const float raw_a = ba[v_heads + h];
+                const float g = raw_a + dt_h;
+                const ulong at = ulong(t) * ulong(v_heads) + ulong(h);
+                alpha_out[at] = exp((g > 20.0f ? g : log(1.0f + exp(g))) * a_h);
+                beta_out[at] = q4_sig(raw_b);
+            }
+        }
+    }
+}
+
+template <bool STATE_BF16>
+kernel void q4_gdn_state_reg_ro_tree16_128_kernel_t(constant Q4Args& a [[buffer(0)]],
+                                                    uint bx [[threadgroup_position_in_grid]],
+                                                    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_branch_c[7][4][128];
+    const int dim = a.n[0], n_head = a.n[1], k_heads = a.n[2], rows = a.n[3];
+    device const float* qkv   = static_cast<device const float*>(a.p[0]);
+    device const float* decay = static_cast<device const float*>(a.p[1]);
+    device const float* share = static_cast<device const float*>(a.p[2]);
+    device const float* s     = static_cast<device const float*>(a.p[3]);
+    device float* out         = static_cast<device float*>(a.p[4]);
+    device const MetalPolyTreeSpec16* d_tree = static_cast<device const MetalPolyTreeSpec16*>(a.p[5]);
+
+    const int per_head = dim / 4;
+    const int h = int(bx) / per_head, hk = h % k_heads;
+    const int j = (int(bx) % per_head) * 4 + int(tid >> 5u);
+    const int lane = int(tid & 31u);
+    if (j >= dim) return;
+    const ulong keys = ulong(dim) * ulong(k_heads);
+    const ulong d_inner = ulong(dim) * ulong(n_head);
+    const ulong row_n = 2ul * keys + d_inner;
+    const ulong mine = (ulong(h) * ulong(dim) + ulong(j)) * ulong(dim);
+
+    float c[4];
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 4; ++k) c[k] = q4_gdn_state_load<STATE_BF16>(s, mine + ulong(lane + k * 32));
+
+    const bool is_tree = (d_tree != nullptr && d_tree->is_linear == 0);
+    const int n_valid = (d_tree != nullptr) ? min(rows, int(d_tree->n)) : rows;
+    for (int row = 0; row < rows; ++row) {
+        if (row >= n_valid) {
+            if (lane == 0) out[ulong(row) * d_inner + ulong(h) * ulong(dim) + ulong(j)] = 0.0f;
+            continue;
+        }
+        if (is_tree && row > 0) {
+            const int par = int(d_tree->parent[row]);
+            if (par >= 0 && par != row - 1) {
+                const int slot = int(d_tree->branch_slot[par]);
+                if (slot >= 0 && slot < 7) {
+#pragma clang loop unroll(full)
+                    for (int k = 0; k < 4; ++k) c[k] = s_branch_c[slot][k][tid];
+                }
+            }
+        }
+        device const float* x = qkv + ulong(row) * row_n;
+        float qa[4], ka[4];
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 4; ++k) {
+            qa[k] = x[ulong(hk) * ulong(dim) + ulong(lane + k * 32)];
+            ka[k] = x[keys + ulong(hk) * ulong(dim) + ulong(lane + k * 32)];
+        }
+        const float va = x[2ul * keys + ulong(h) * ulong(dim) + ulong(j)];
+        const float da = decay[ulong(row) * ulong(n_head) + ulong(h)];
+        const float sa = share[ulong(row) * ulong(n_head) + ulong(h)];
+        float sk = 0.0f;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 4; ++k) sk = fma(da * c[k], ka[k], sk);
+        sk = simd_sum(sk);
+        const float delta = (va - sk) * sa;
+        float o = 0.0f;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 4; ++k) {
+            const float nv = fma(da, c[k], ka[k] * delta);
+            c[k] = nv;
+            o = fma(nv, qa[k], o);
+        }
+        o = simd_sum(o);
+        if (lane == 0) out[ulong(row) * d_inner + ulong(h) * ulong(dim) + ulong(j)] = o;
+        if (is_tree) {
+            const int bslot = int(d_tree->branch_slot[row]);
+            if (bslot >= 0 && bslot < 7) {
+#pragma clang loop unroll(full)
+                for (int k = 0; k < 4; ++k) s_branch_c[bslot][k][tid] = c[k];
+            }
+        }
+    }
+}
+#ifdef STRATA_GDN_BF16
+template [[host_name("q4_gdn_state_reg_ro_tree16_128_kernel_bf16")]]
+kernel decltype(q4_gdn_state_reg_ro_tree16_128_kernel_t<true>) q4_gdn_state_reg_ro_tree16_128_kernel_t<true>;
+#else
+template [[host_name("q4_gdn_state_reg_ro_tree16_128_kernel")]]
+kernel decltype(q4_gdn_state_reg_ro_tree16_128_kernel_t<false>) q4_gdn_state_reg_ro_tree16_128_kernel_t<false>;
+#endif
 
 // ---- 14. Multi-Sequence Read-Only GDN Verify + Single-Launch Commit (up to 16 seqs, total_rows <= 64) ----
 
@@ -8326,9 +8583,10 @@ kernel void q4_gdn_conv_l2_gates_ro_seqs_kernel(constant Q4GdnSeqsArgs& a [[buff
     }
 }
 
-kernel void q4_gdn_state_reg_ro_128_seqs_kernel(constant Q4GdnSeqsArgs& a [[buffer(0)]],
-                                                uint2 group [[threadgroup_position_in_grid]],
-                                                uint tid [[thread_index_in_threadgroup]]) {
+template <bool STATE_BF16>
+kernel void q4_gdn_state_reg_ro_128_seqs_kernel_t(constant Q4GdnSeqsArgs& a [[buffer(0)]],
+                                                  uint2 group [[threadgroup_position_in_grid]],
+                                                  uint tid [[thread_index_in_threadgroup]]) {
     const int dim = 128;
     const int n_head = a.v_heads;
     const int k_heads = a.k_heads;
@@ -8354,11 +8612,10 @@ kernel void q4_gdn_state_reg_ro_128_seqs_kernel(constant Q4GdnSeqsArgs& a [[buff
     const ulong d_inner = ulong(dim) * ulong(n_head);
     const ulong row_n = 2ul * keys + d_inner;
     const ulong mine = (ulong(h) * ulong(dim) + ulong(j)) * ulong(dim);
-    device const float* col = s + mine;
 
     float c[4];
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; ++k) c[k] = col[lane + uint(k) * 32u];
+    for (int k = 0; k < 4; ++k) c[k] = q4_gdn_state_load<STATE_BF16>(s, mine + lane + uint(k) * 32u);
 
     for (int t = 0; t < m; ++t) {
         const int row = first + t;
@@ -8390,6 +8647,13 @@ kernel void q4_gdn_state_reg_ro_128_seqs_kernel(constant Q4GdnSeqsArgs& a [[buff
         if (lane == 0u) out[ulong(row) * d_inner + ulong(h) * ulong(dim) + ulong(j)] = o;
     }
 }
+#ifdef STRATA_GDN_BF16
+template [[host_name("q4_gdn_state_reg_ro_128_seqs_kernel_bf16")]]
+kernel decltype(q4_gdn_state_reg_ro_128_seqs_kernel_t<true>) q4_gdn_state_reg_ro_128_seqs_kernel_t<true>;
+#else
+template [[host_name("q4_gdn_state_reg_ro_128_seqs_kernel")]]
+kernel decltype(q4_gdn_state_reg_ro_128_seqs_kernel_t<false>) q4_gdn_state_reg_ro_128_seqs_kernel_t<false>;
+#endif
 
 struct Q4GdnRoSeqLayerMetal {
     ulong past_off;
@@ -8408,9 +8672,10 @@ struct Q4GdnCommitSeqsArgs {
     int n_layers, n_seqs, v_heads, k_heads, state_blocks, pad0;
 };
 
-kernel void q4_gdn_commit_seqs_all_layers_kernel(constant Q4GdnCommitSeqsArgs& a [[buffer(0)]],
-                                                 uint3 tg [[threadgroup_position_in_grid]],
-                                                 uint tid [[thread_index_in_threadgroup]]) {
+template <bool STATE_BF16>
+kernel void q4_gdn_commit_seqs_all_layers_kernel_t(constant Q4GdnCommitSeqsArgs& a [[buffer(0)]],
+                                                   uint3 tg [[threadgroup_position_in_grid]],
+                                                   uint tid [[thread_index_in_threadgroup]]) {
     const int si = int(tg.z);
     if (si >= a.n_seqs) return;
     const int n_keep = a.keep[si];
@@ -8456,11 +8721,11 @@ kernel void q4_gdn_commit_seqs_all_layers_kernel(constant Q4GdnCommitSeqsArgs& a
     const ulong d_inner = ulong(dim) * ulong(n_head);
     const ulong row_n = 2ul * keys + d_inner;
     const ulong mine = (ulong(h) * ulong(dim) + ulong(j)) * ulong(dim);
-    device float* col = (base + info.state_off) + mine;
+    device float* s_base = base + info.state_off;
 
     float c[4];
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; ++k) c[k] = col[lane + uint(k) * 32u];
+    for (int k = 0; k < 4; ++k) c[k] = q4_gdn_state_load<STATE_BF16>(s_base, mine + lane + uint(k) * 32u);
 
     for (int step = 0; step < n_keep; ++step) {
         const int row = first + step;
@@ -8480,5 +8745,12 @@ kernel void q4_gdn_commit_seqs_all_layers_kernel(constant Q4GdnCommitSeqsArgs& a
         for (int k = 0; k < 4; ++k) c[k] = fma(da, c[k], ka[k] * delta);
     }
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; ++k) col[lane + uint(k) * 32u] = c[k];
+    for (int k = 0; k < 4; ++k) q4_gdn_state_store<STATE_BF16>(s_base, mine + lane + uint(k) * 32u, c[k]);
 }
+#ifdef STRATA_GDN_BF16
+template [[host_name("q4_gdn_commit_seqs_all_layers_kernel_bf16")]]
+kernel decltype(q4_gdn_commit_seqs_all_layers_kernel_t<true>) q4_gdn_commit_seqs_all_layers_kernel_t<true>;
+#else
+template [[host_name("q4_gdn_commit_seqs_all_layers_kernel")]]
+kernel decltype(q4_gdn_commit_seqs_all_layers_kernel_t<false>) q4_gdn_commit_seqs_all_layers_kernel_t<false>;
+#endif

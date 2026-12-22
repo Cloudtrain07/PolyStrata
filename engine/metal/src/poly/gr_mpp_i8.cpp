@@ -4,6 +4,7 @@
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include "quantized.hpp"
+#include "repack.hpp"
 #include "strata/quant/types.hpp"
 
 #include <atomic>
@@ -45,6 +46,7 @@ static constexpr const char* kI8SafeKernels[] = {
     "poly_a10_gr_split_silu_i8_k256",
     "poly_a10_gr_silu_i8_k256",
     "poly_a10_dequant_q8_0_to_i8_k256",
+    "poly_a10_dequant_q8_0_k8_to_i8_k256",
 };
 
 bool gr_mpp_i8_ready() noexcept {
@@ -544,8 +546,9 @@ void gr_mpp_silu_i8_k256_raw(const float* lo, void* lo_i8, void* lo_s,
 }
 
 void gr_mpp_dequant_q8_0_to_i8_k256_raw(const void* w_q8, void* dst_i8, void* dst_s,
-                                        int no, int ni, void* stream) {
+                                        int no, int ni, void* stream, bool is_k8) {
     if (!w_q8 || !dst_i8 || !dst_s || no <= 0 || ni < 256 || (ni % 256) != 0) return;
+    if (is_k8 && (reinterpret_cast<uintptr_t>(w_q8) & 15u) != 0u) return;
 
     const uint64_t rb = quant::row_bytes(8, ni);
     GrMppDqI8Args a{};
@@ -570,7 +573,8 @@ void gr_mpp_dequant_q8_0_to_i8_k256_raw(const void* w_q8, void* dst_i8, void* ds
     const size_t sizes[3] = {w_b, dst_i8_b, dst_s_b};
     const uint64_t total_grps = uint64_t(no) * uint64_t(ngrp);
     const uint32_t gx = uint32_t((total_grps + 7ULL) / 8ULL);
-    dispatch(kLibName, gr_mpp_i8_source(), "poly_a10_dequant_q8_0_to_i8_k256", a, stream,
+    const char* kname = is_k8 ? "poly_a10_dequant_q8_0_k8_to_i8_k256" : "poly_a10_dequant_q8_0_to_i8_k256";
+    dispatch(kLibName, gr_mpp_i8_source(), kname, a, stream,
              {gx, 1u, 1u}, 256u, {ptrs, 3u, true, nullptr, modes, sizes});
 }
 
@@ -783,6 +787,13 @@ bool metal_gr_mpp_up_gate_mean(bool has_split, const float* lo_in, void* lo_h_sc
     if (!lo_in || !lo_h_scratch || !w_up_q8 || !w_up_h_scratch || !xn_h || !out_mixed) return false;
     if (hc != 4 || n_embd <= 0 || (n_embd & 3) != 0 || hc_lr <= 0 || (hc_lr & 31) != 0 || rows <= 0) return false;
     if (size_t(rows) * 2ULL < size_t(hc_lr)) return false;
+    const PlanarPackFormat w_up_fmt =
+        metal_planar_pack_registry_active() ? metal_planar_pack_query(w_up_q8) : PlanarPackFormat::None;
+    if (w_up_fmt != PlanarPackFormat::None && w_up_fmt != PlanarPackFormat::Q8_0_K8) return false;
+    if (w_up_fmt == PlanarPackFormat::Q8_0_K8 &&
+        (hc_lr < 256 || (hc_lr % 256) != 0 || (reinterpret_cast<uintptr_t>(w_up_q8) & 15u) != 0u)) {
+        return false;
+    }
 
     // Non-aliasing checks between reused scratch buffers and outputs.
     const void* p_lo_in = static_cast<const void*>(lo_in);
@@ -822,9 +833,9 @@ bool metal_gr_mpp_up_gate_mean(bool has_split, const float* lo_in, void* lo_h_sc
             // Step A1: (Split +) scaled SiLU -> K=256 INT8 + scales in lo_h_scratch
             launch_silu_i8_k256(has_split, lo_in, lo_i8, lo_s, out_inj, hc_lr, hc, rows, stream);
 
-            // Step A2: Native Q8_0 -> K=256 INT8 + scales in w_up_h_scratch
+            // Step A2: Q8_0 / TileQ8_0_K8 -> K=256 INT8 + scales in w_up_h_scratch
             metal_detail::gr_mpp_dequant_q8_0_to_i8_k256_raw(
-                w_up_q8, w_i8, w_s, 4 * n_embd, hc_lr, stream);
+                w_up_q8, w_i8, w_s, 4 * n_embd, hc_lr, stream, w_up_fmt == PlanarPackFormat::Q8_0_K8);
 
             // Step A3: INT8 MPP up+gate-mean -> out_mixed (V2 64x64x256 TGSM-staged when opted in & eligible, else V1)
             if (metal_gr_prefill_i8_v2_enabled() && hc_lr == 256 && (n_embd & 7) == 0 &&
@@ -842,8 +853,12 @@ bool metal_gr_mpp_up_gate_mean(bool has_split, const float* lo_in, void* lo_h_sc
     // Step A: (Split +) scaled SiLU -> FP16 lo_h inside non-aliasing scratch (gr_lo_ or gr_lo_inj_)
     launch_silu_h(has_split, lo_in, lo_h_scratch, out_inj, hc_lr, hc, rows, stream);
 
-    // Step B: Dequantize native Q8_0 w_up [4 * n_embd, hc_lr] -> FP16 w_up_h inside gr_gate_
-    metal_detail::gr_mpp_dequant_q8_0_to_half_raw(w_up_q8, w_up_h_scratch, 4 * n_embd, hc_lr, stream);
+    // Step B: Dequantize Q8_0 / TileQ8_0_K8 w_up [4 * n_embd, hc_lr] -> FP16 w_up_h inside gr_gate_
+    if (w_up_fmt == PlanarPackFormat::Q8_0_K8) {
+        planar_q8_k8_dq_to_f16(w_up_q8, w_up_h_scratch, int64_t(4) * int64_t(n_embd), int64_t(hc_lr), stream);
+    } else {
+        metal_detail::gr_mpp_dequant_q8_0_to_half_raw(w_up_q8, w_up_h_scratch, 4 * n_embd, hc_lr, stream);
+    }
 
     // Step C: Fused 4-stream Metal 4 MPP up-projection + sigmoid gate-mean -> out_mixed
     metal_detail::gr_mpp_up_gate_mean_f16_raw(lo_h_scratch, w_up_h_scratch, xn_h, out_mixed,

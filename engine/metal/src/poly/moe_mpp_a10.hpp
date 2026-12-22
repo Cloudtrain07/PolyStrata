@@ -4,7 +4,7 @@
 // M_CAP=128, 0 extra VRAM via ye_h/xs_i8 weight chunk aliasing, auto-fallback to mode=2 on small chunks),
 // and opt-in SLC-Hot Persistent M_CAP=64 INT8 + static-K NAX + coalesced TGSM epilogue (mode=4;
 // M_CAP=64, 2-slot ping-pong e_chunk<=16, block_th=512, 0 extra VRAM <= mode=3, auto-fallback to mode=2 on small chunks),
-// hoisted superblock weight decoders (Q4_K/Q5_K/Q6_K/Q8_0), FP16 YE, and vectorized FP16 combine.
+// hoisted superblock weight decoders (Q4_K/Q5_K/Q6_K/Q8_0/TileQ6K_N8), FP16 YE, and vectorized FP16 combine.
 #pragma once
 
 #include <cstddef>
@@ -31,7 +31,7 @@ bool metal_moe_mpp_a10_enabled() noexcept;
 void metal_moe_mpp_a10_set_override(int mode) noexcept;
 
 /// Eligibility check for (gu_type, d_type, n_expert, n_embd, n_ff) under current gate state.
-/// When `planar_q6_n8` is true, fails closed (returns false) because planar Q6_K N8 repack is not enabled here.
+/// When `planar_q6_n8` is true, also requires d_type == 14 and the active mode's q6_K_n8 Down kernel ready.
 bool metal_moe_mpp_a10_ready_for(int gu_type, int d_type, int n_expert, int n_embd, int n_ff,
                                  bool planar_q6_n8 = false) noexcept;
 
@@ -46,7 +46,7 @@ void metal_moe_mpp_a10_release_scratch(void* stream) noexcept;
 /// Execute zero-sync Apple10 prefill routed MoE (Gate+Up+SwiGLU -> Down -> Combine into fo).
 /// Matches metal_moe_mpp_run semantics: when add_to_out is true (default), adds weighted routed
 /// expert output into existing fo (after moe_shared). Optional xn_h_pre bypasses FP32->FP16 conversion.
-/// Returns false with zero side effects on fo if disabled, ineligible, planar_q6_n8 is true, or scratch allocation fails.
+/// Returns false with zero side effects on fo if disabled, ineligible, or scratch allocation fails.
 bool metal_moe_mpp_a10_run(const void* const* table, int gu_type, int d_type,
                            size_t up_off, size_t down_off, int n_expert, int n_used,
                            int n_embd, int n_ff, int n, float clamp_limit,

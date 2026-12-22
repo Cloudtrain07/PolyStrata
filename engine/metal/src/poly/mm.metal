@@ -502,6 +502,183 @@ kernel void poly_dq_i8_row_q8_0(constant DqI8Args& a [[buffer(0)]],
     }
 }
 
+kernel void poly_dq_i8_k256_q8_0_k8(constant DqI8Args& a [[buffer(0)]],
+                                    uint3 tg [[threadgroup_position_in_grid]],
+                                    ushort tid [[thread_index_in_threadgroup]]) {
+    const uint ngrp = uint(a.ni >> 8);
+    const ulong gid = ulong(tg.x) * 16ul + ulong(tid >> 4);
+    if (gid >= ulong(a.no) * ulong(ngrp)) return;
+    const uint sub = uint(tid & 15u);
+    const uint p = sub >> 2u;
+    const uint q = sub & 3u;
+    const ulong row = gid / ulong(ngrp);
+    const uint g = uint(gid % ulong(ngrp));
+    device const uint4* tile = reinterpret_cast<device const uint4*>(
+        static_cast<device const uchar*>(a.p[0]) + row * a.row_bytes + ulong(g) * 272ul);
+    const uint4 u = tile[sub];
+    const half2 dp = reinterpret_cast<device const half2*>(tile + 16)[p];
+    float d0 = float(dp.x);
+    float d1 = float(dp.y);
+    if (!isfinite(d0)) d0 = 0.0f;
+    if (!isfinite(d1)) d1 = 0.0f;
+    const char4 c0 = as_type<char4>(u.x);
+    const char4 c1 = as_type<char4>(u.y);
+    const char4 c2 = as_type<char4>(u.z);
+    const char4 c3 = as_type<char4>(u.w);
+    const short4 m0 = max(abs(short4(c0)), abs(short4(c1)));
+    const int qm0 = int(max(max(m0[0], m0[1]), max(m0[2], m0[3])));
+    const short4 m1 = max(abs(short4(c2)), abs(short4(c3)));
+    const int qm1 = int(max(max(m1[0], m1[1]), max(m1[2], m1[3])));
+    float amax = max(fabs(d0) * float(qm0), fabs(d1) * float(qm1));
+    amax = max(amax, simd_shuffle_xor(amax, 8u));
+    amax = max(amax, simd_shuffle_xor(amax, 4u));
+    amax = max(amax, simd_shuffle_xor(amax, 2u));
+    amax = max(amax, simd_shuffle_xor(amax, 1u));
+    const float scale = amax * (1.0f / 127.0f);
+    if (sub == 0u) static_cast<device float*>(a.p[2])[gid] = scale;
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (!isfinite(inv)) inv = 0.0f;
+    float sc0 = d0 * inv;
+    float sc1 = d1 * inv;
+    if (!isfinite(sc0)) sc0 = 0.0f;
+    if (!isfinite(sc1)) sc1 = 0.0f;
+    device uchar* dst = reinterpret_cast<device uchar*>(static_cast<device int8_t*>(a.p[1]) + gid * 256ul)
+                      + ulong(2u * p) * 32ul + ulong(q) * 4ul;
+    *reinterpret_cast<device uint*>(dst)        = q8_rescale_pack4(c0, sc0);
+    *reinterpret_cast<device uint*>(dst + 16ul) = q8_rescale_pack4(c1, sc0);
+    *reinterpret_cast<device uint*>(dst + 32ul) = q8_rescale_pack4(c2, sc1);
+    *reinterpret_cast<device uint*>(dst + 48ul) = q8_rescale_pack4(c3, sc1);
+}
+
+kernel void poly_dq_i8_row_q8_0_k8(constant DqI8Args& a [[buffer(0)]],
+                                   uint3 tg [[threadgroup_position_in_grid]],
+                                   ushort tid [[thread_index_in_threadgroup]],
+                                   ushort sg [[simdgroup_index_in_threadgroup]],
+                                   ushort lane [[thread_index_in_simdgroup]],
+                                   ushort nsg [[simdgroups_per_threadgroup]]) {
+    const ulong row = ulong(tg.x);
+    if (row >= ulong(a.no)) return;
+    threadgroup float s_max[8];
+    device const uchar* w_row = static_cast<device const uchar*>(a.p[0]) + row * a.row_bytes;
+    device uchar* dst_row = reinterpret_cast<device uchar*>(static_cast<device int8_t*>(a.p[1]) + row * ulong(a.ni));
+    const uint total_words = uint(a.ni >> 4);
+    const uint stride = uint(nsg) * 32u;
+    if (total_words <= stride) {
+        float d0 = 0.0f, d1 = 0.0f;
+        char4 c0 = char4(0), c1 = char4(0), c2 = char4(0), c3 = char4(0);
+        uint sb = 0u, p = 0u, q = 0u;
+        float amax = 0.0f;
+        if (uint(tid) < total_words) {
+            sb = uint(tid) >> 4u;
+            const uint word = uint(tid) & 15u;
+            p = word >> 2u;
+            q = word & 3u;
+            device const uint4* tile = reinterpret_cast<device const uint4*>(w_row + ulong(sb) * 272ul);
+            const uint4 u = tile[word];
+            const half2 dp = reinterpret_cast<device const half2*>(tile + 16)[p];
+            d0 = float(dp.x);
+            d1 = float(dp.y);
+            if (!isfinite(d0)) d0 = 0.0f;
+            if (!isfinite(d1)) d1 = 0.0f;
+            c0 = as_type<char4>(u.x);
+            c1 = as_type<char4>(u.y);
+            c2 = as_type<char4>(u.z);
+            c3 = as_type<char4>(u.w);
+            const short4 m0 = max(abs(short4(c0)), abs(short4(c1)));
+            const int qm0 = int(max(max(m0[0], m0[1]), max(m0[2], m0[3])));
+            const short4 m1 = max(abs(short4(c2)), abs(short4(c3)));
+            const int qm1 = int(max(max(m1[0], m1[1]), max(m1[2], m1[3])));
+            amax = max(fabs(d0) * float(qm0), fabs(d1) * float(qm1));
+        }
+        amax = simd_max(amax);
+        if (lane == 0u) s_max[sg] = amax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float m = (lane < nsg) ? s_max[lane] : 0.0f;
+            m = simd_max(m);
+            if (lane == 0u) s_max[0] = m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float row_max = s_max[0];
+        if (tid == 0u) static_cast<device float*>(a.p[2])[row] = row_max * (1.0f / 127.0f);
+        float inv = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+        if (!isfinite(inv)) inv = 0.0f;
+        if (uint(tid) < total_words) {
+            float sc0 = d0 * inv;
+            float sc1 = d1 * inv;
+            if (!isfinite(sc0)) sc0 = 0.0f;
+            if (!isfinite(sc1)) sc1 = 0.0f;
+            device uchar* dst = dst_row + (ulong(sb) << 8) + ulong(2u * p) * 32ul + ulong(q) * 4ul;
+            *reinterpret_cast<device uint*>(dst)        = q8_rescale_pack4(c0, sc0);
+            *reinterpret_cast<device uint*>(dst + 16ul) = q8_rescale_pack4(c1, sc0);
+            *reinterpret_cast<device uint*>(dst + 32ul) = q8_rescale_pack4(c2, sc1);
+            *reinterpret_cast<device uint*>(dst + 48ul) = q8_rescale_pack4(c3, sc1);
+        }
+        return;
+    }
+    float amax = 0.0f;
+    for (uint i = uint(tid); i < total_words; i += stride) {
+        const uint sb = i >> 4u;
+        const uint word = i & 15u;
+        const uint p = word >> 2u;
+        device const uint4* tile = reinterpret_cast<device const uint4*>(w_row + ulong(sb) * 272ul);
+        const uint4 u = tile[word];
+        const half2 dp = reinterpret_cast<device const half2*>(tile + 16)[p];
+        float d0 = float(dp.x);
+        float d1 = float(dp.y);
+        if (!isfinite(d0)) d0 = 0.0f;
+        if (!isfinite(d1)) d1 = 0.0f;
+        const char4 c0 = as_type<char4>(u.x);
+        const char4 c1 = as_type<char4>(u.y);
+        const char4 c2 = as_type<char4>(u.z);
+        const char4 c3 = as_type<char4>(u.w);
+        const short4 m0 = max(abs(short4(c0)), abs(short4(c1)));
+        const int qm0 = int(max(max(m0[0], m0[1]), max(m0[2], m0[3])));
+        const short4 m1 = max(abs(short4(c2)), abs(short4(c3)));
+        const int qm1 = int(max(max(m1[0], m1[1]), max(m1[2], m1[3])));
+        amax = max(amax, max(fabs(d0) * float(qm0), fabs(d1) * float(qm1)));
+    }
+    amax = simd_max(amax);
+    if (lane == 0u) s_max[sg] = amax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float m = (lane < nsg) ? s_max[lane] : 0.0f;
+        m = simd_max(m);
+        if (lane == 0u) s_max[0] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float row_max = s_max[0];
+    if (tid == 0u) static_cast<device float*>(a.p[2])[row] = row_max * (1.0f / 127.0f);
+    float inv = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+    if (!isfinite(inv)) inv = 0.0f;
+    for (uint i = uint(tid); i < total_words; i += stride) {
+        const uint sb = i >> 4u;
+        const uint word = i & 15u;
+        const uint p = word >> 2u;
+        const uint q = word & 3u;
+        device const uint4* tile = reinterpret_cast<device const uint4*>(w_row + ulong(sb) * 272ul);
+        const uint4 u = tile[word];
+        const half2 dp = reinterpret_cast<device const half2*>(tile + 16)[p];
+        float d0 = float(dp.x);
+        float d1 = float(dp.y);
+        if (!isfinite(d0)) d0 = 0.0f;
+        if (!isfinite(d1)) d1 = 0.0f;
+        float sc0 = d0 * inv;
+        float sc1 = d1 * inv;
+        if (!isfinite(sc0)) sc0 = 0.0f;
+        if (!isfinite(sc1)) sc1 = 0.0f;
+        const char4 c0 = as_type<char4>(u.x);
+        const char4 c1 = as_type<char4>(u.y);
+        const char4 c2 = as_type<char4>(u.z);
+        const char4 c3 = as_type<char4>(u.w);
+        device uchar* dst = dst_row + (ulong(sb) << 8) + ulong(2u * p) * 32ul + ulong(q) * 4ul;
+        *reinterpret_cast<device uint*>(dst)        = q8_rescale_pack4(c0, sc0);
+        *reinterpret_cast<device uint*>(dst + 16ul) = q8_rescale_pack4(c1, sc0);
+        *reinterpret_cast<device uint*>(dst + 32ul) = q8_rescale_pack4(c2, sc1);
+        *reinterpret_cast<device uint*>(dst + 48ul) = q8_rescale_pack4(c3, sc1);
+    }
+}
+
 kernel void poly_half_to_i8_k256(constant HalfToI8Args& a [[buffer(0)]],
                                  uint3 tg [[threadgroup_position_in_grid]],
                                  ushort tid [[thread_index_in_threadgroup]]) {

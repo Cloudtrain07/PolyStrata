@@ -8,6 +8,7 @@
 #include "../src/poly/moe_mpp.hpp"
 #include "../src/poly/moe_mpp_a10.hpp"
 #include "../src/poly/quantized.hpp"
+#include "../src/poly/repack.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/quant/types.hpp"
 
@@ -181,6 +182,7 @@ void make_zipf_routing(int n, int n_exp, int n_used, uint64_t seed,
 struct ExpertPool {
     int gu_type = kT_Q4_K;
     int d_type = kT_Q6_K;
+    bool planar_q6_n8 = false;
     int n_exp = 256;
     int n_embd = 2048;
     int n_ff = 512;
@@ -195,9 +197,11 @@ struct ExpertPool {
     std::vector<const void*> h_table;
     std::unique_ptr<Buffer> d_table;
 
-    void init(int gu_t, int d_t, int ne, int embd, int ff, int distinct, uint64_t seed) {
+    void init(int gu_t, int d_t, int ne, int embd, int ff, int distinct, uint64_t seed,
+              bool use_planar_q6_n8 = false) {
         gu_type = gu_t;
         d_type = d_t;
+        planar_q6_n8 = use_planar_q6_n8;
         n_exp = ne;
         n_embd = embd;
         n_ff = ff;
@@ -205,7 +209,7 @@ struct ExpertPool {
         gu_bytes = q::row_bytes(gu_type, n_embd) * size_t(n_ff);
         d_bytes = q::row_bytes(d_type, n_ff) * size_t(n_embd);
         up_off = gu_bytes;
-        down_off = 2ULL * gu_bytes;
+        down_off = planar_q6_n8 ? ((2ULL * gu_bytes + 15ULL) & ~15ULL) : (2ULL * gu_bytes);
         expert_bytes = down_off + d_bytes;
 
         g_mats.resize(size_t(n_distinct));
@@ -220,7 +224,11 @@ struct ExpertPool {
             d_mats[size_t(i)] = make_quant_mat(d_type, n_embd, n_ff, seed + uint64_t(i) * 97ULL + 3ULL, 0.25f);
             std::memcpy(blob.data(), g_mats[size_t(i)].raw.data(), gu_bytes);
             std::memcpy(blob.data() + up_off, u_mats[size_t(i)].raw.data(), gu_bytes);
-            std::memcpy(blob.data() + down_off, d_mats[size_t(i)].raw.data(), d_bytes);
+            if (planar_q6_n8) {
+                p::repack_q6_k_to_n8_cpu(d_mats[size_t(i)].raw.data(), blob.data() + down_off, n_ff, n_embd);
+            } else {
+                std::memcpy(blob.data() + down_off, d_mats[size_t(i)].raw.data(), d_bytes);
+            }
             distinct_bufs.push_back(std::make_unique<Buffer>(expert_bytes));
             distinct_bufs.back()->put(blob.data(), expert_bytes);
         }
@@ -371,59 +379,51 @@ int test_policy_and_zero_vram(g::Stream s) {
 
     // 5. Enabled (force_non_a10=true) + warm_moe_mpp_a10_pipelines() must allocate 0 scratch bytes (strictly lazy),
     //    must stay disabled (mode=0, ready_for=false) when Metal 4 MPP is unavailable,
-    //    and planar_q6_n8=true MUST fail closed across all modes.
+    //    and planar_q6_n8=true must be supported on Q6_K and fail closed on non-Q6_K.
     const bool has_m4 = (md::mm_backend() == md::MmBackend::Metal4Mpp);
     md::set_prefill_a10_for_test(1, -1, /*force_non_a10=*/true);
     p::metal_moe_mpp_a10_set_override(1);
     expect(p::metal_moe_mpp_a10_mode() == (has_m4 ? 1 : 0),
            has_m4 ? "override=1 must select mode 1" : "override=1 must stay 0 without Metal 4 MPP");
-    if (!has_m4) {
-        expect(!p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q6_K, 256, 2048, 512),
-               "mode=1 ready_for must be false without Metal 4 MPP");
-    }
-    expect(!p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q6_K, 256, 2048, 512, /*planar_q6_n8=*/true),
-           "mode=1 ready_for(planar_q6_n8=true) must fail closed");
+    expect(p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q6_K, 256, 2048, 512, /*planar_q6_n8=*/true) == has_m4,
+           "mode=1 ready_for(planar_q6_n8=true, Q6_K) must match has_m4");
+    expect(!p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q4_K, 256, 2048, 512, /*planar_q6_n8=*/true),
+           "mode=1 ready_for(planar_q6_n8=true, non-Q6_K) must fail closed");
     p::warm_moe_mpp_a10_pipelines();
     expect(md::moe_mpp_a10_scratch_allocated_bytes() == 0, "warm_moe_mpp_a10_pipelines(mode=1) must allocate 0 scratch");
     p::metal_moe_mpp_a10_set_override(2);
     expect(p::metal_moe_mpp_a10_mode() == (has_m4 ? 2 : 0),
            has_m4 ? "override=2 must select mode 2" : "override=2 must stay 0 without Metal 4 MPP");
-    if (!has_m4) {
-        expect(!p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q6_K, 256, 2048, 512),
-               "mode=2 ready_for must be false without Metal 4 MPP");
-    }
-    expect(!p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q6_K, 256, 2048, 512, /*planar_q6_n8=*/true),
-           "mode=2 ready_for(planar_q6_n8=true) must fail closed");
+    expect(p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q6_K, 256, 2048, 512, /*planar_q6_n8=*/true) == has_m4,
+           "mode=2 ready_for(planar_q6_n8=true, Q6_K) must match has_m4");
+    expect(!p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q4_K, 256, 2048, 512, /*planar_q6_n8=*/true),
+           "mode=2 ready_for(planar_q6_n8=true, non-Q6_K) must fail closed");
     p::warm_moe_mpp_a10_pipelines();
     expect(md::moe_mpp_a10_scratch_allocated_bytes() == 0, "warm_moe_mpp_a10_pipelines(mode=2) must allocate 0 scratch");
     p::metal_moe_mpp_a10_set_override(3);
     expect(p::metal_moe_mpp_a10_mode() == (has_m4 ? 3 : 0),
            has_m4 ? "override=3 must select mode 3" : "override=3 must stay 0 without Metal 4 MPP");
-    if (!has_m4) {
-        expect(!p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q6_K, 256, 2048, 512),
-               "mode=3 ready_for must be false without Metal 4 MPP");
-    }
-    expect(!p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q6_K, 256, 2048, 512, /*planar_q6_n8=*/true),
-           "mode=3 ready_for(planar_q6_n8=true) must fail closed");
-    expect(!md::moe_mpp_a10_run_mode(3, dummy_table.as<const void*>(), kT_Q4_K, kT_Q6_K, 0, 0, 16, 8, 256, 256, 16,
+    expect(p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q6_K, 256, 2048, 512, /*planar_q6_n8=*/true) == has_m4,
+           "mode=3 ready_for(planar_q6_n8=true, Q6_K) must match has_m4");
+    expect(!p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q4_K, 256, 2048, 512, /*planar_q6_n8=*/true),
+           "mode=3 ready_for(planar_q6_n8=true, non-Q6_K) must fail closed");
+    expect(!md::moe_mpp_a10_run_mode(3, dummy_table.as<const void*>(), kT_Q4_K, kT_Q4_K, 0, 0, 16, 8, 256, 256, 16,
                                      0.0f, dummy_x.as(), dummy_ids.as<int32_t>(), dummy_wts.as(), dummy_fo.as(), s,
                                      nullptr, true, false, /*planar_q6_n8=*/true),
-           "mode=3 run_mode(planar_q6_n8=true) must fail closed");
+           "mode=3 run_mode(planar_q6_n8=true, non-Q6_K) must fail closed");
     p::warm_moe_mpp_a10_pipelines();
     expect(md::moe_mpp_a10_scratch_allocated_bytes() == 0, "warm_moe_mpp_a10_pipelines(mode=3) must allocate 0 scratch");
     p::metal_moe_mpp_a10_set_override(4);
     expect(p::metal_moe_mpp_a10_mode() == (has_m4 ? 4 : 0),
            has_m4 ? "override=4 must select mode 4" : "override=4 must stay 0 without Metal 4 MPP");
-    if (!has_m4) {
-        expect(!p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q6_K, 256, 2048, 512),
-               "mode=4 ready_for must be false without Metal 4 MPP");
-    }
-    expect(!p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q6_K, 256, 2048, 512, /*planar_q6_n8=*/true),
-           "mode=4 ready_for(planar_q6_n8=true) must fail closed");
-    expect(!p::metal_moe_mpp_a10_run(dummy_table.as<const void*>(), kT_Q4_K, kT_Q6_K, 0, 0, 16, 8, 256, 256, 16, 0.0f,
+    expect(p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q6_K, 256, 2048, 512, /*planar_q6_n8=*/true) == has_m4,
+           "mode=4 ready_for(planar_q6_n8=true, Q6_K) must match has_m4");
+    expect(!p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q4_K, 256, 2048, 512, /*planar_q6_n8=*/true),
+           "mode=4 ready_for(planar_q6_n8=true, non-Q6_K) must fail closed");
+    expect(!p::metal_moe_mpp_a10_run(dummy_table.as<const void*>(), kT_Q4_K, kT_Q6_K, 0, 8, 16, 8, 256, 256, 16, 0.0f,
                                      dummy_x.as(), dummy_ids.as<int32_t>(), dummy_wts.as(), dummy_fo.as(), s,
                                      nullptr, true, /*planar_q6_n8=*/true),
-           "mode=4 public run(planar_q6_n8=true) must fail closed");
+           "mode=4 public run(planar_q6_n8=true, unaligned down_off) must fail closed");
     p::warm_moe_mpp_a10_pipelines();
     expect(md::moe_mpp_a10_scratch_allocated_bytes() == 0, "warm_moe_mpp_a10_pipelines(mode=4) must allocate 0 scratch");
     if (!std::getenv("STRATA_METAL_PREFILL_A10_MOE")) {
@@ -531,7 +531,9 @@ int test_compile_all_pipelines() {
         }
         std::printf("\n");
     }
-    for (const char* kn : {"poly_a10_moe_dq_i8_row_gu_q5_K_v4",
+    for (const char* kn : {"poly_a10_moe_dq_i8_row_dn_q6_K_n8",
+                           "poly_a10_moe_dq_i8_row_dn_q6_K_n8_v4",
+                           "poly_a10_moe_dq_i8_row_gu_q5_K_v4",
                            "poly_a10_moe_dq_i8_row_dn_q5_K_v4"}) {
         auto* pipe = g::metal::pipeline("poly_moe_mpp_a10", src.c_str(), kn, err, false);
         if (!pipe) {
@@ -566,7 +568,8 @@ int test_compile_all_pipelines() {
         }
         std::printf("\n");
     }
-    for (const char* kn : {"poly_a10_moe_gemm_i8_slc_gu",
+    for (const char* kn : {"poly_a10_moe_down_f16_q6_K_n8",
+                           "poly_a10_moe_gemm_i8_slc_gu",
                            "poly_a10_moe_gemm_i8_slc_dn",
                            "poly_a10_moe_gemm_i8_slc4_k512",
                            "poly_a10_moe_gemm_i8_slc4_k2048",
@@ -578,7 +581,8 @@ int test_compile_all_pipelines() {
         } else {
             const uint32_t mt = g::metal::max_threads(pipe);
             const std::string_view sv(kn);
-            const uint32_t need = (sv == "poly_a10_moe_gemm_i8_slc_gu" || sv == "poly_a10_moe_gemm_i8_slc_dn") ? 512u : 128u;
+            const uint32_t need = (sv == "poly_a10_moe_down_f16_q6_K_n8") ? 256u
+                : ((sv == "poly_a10_moe_gemm_i8_slc_gu" || sv == "poly_a10_moe_gemm_i8_slc_dn") ? 512u : 128u);
             std::printf("  %-42s: max_threads=%u\n", kn, mt);
             if (mt < need) {
                 std::printf("FAIL occupancy [%s]: max_threads=%u < %u\n", kn, mt, need);
@@ -586,7 +590,7 @@ int test_compile_all_pipelines() {
             }
         }
     }
-    if (bad == 0) std::printf("PASS compile_all_pipelines (40 kernels, all >= required th/TG)\n");
+    if (bad == 0) std::printf("PASS compile_all_pipelines (43 kernels, all >= required th/TG)\n");
     return bad;
 }
 
@@ -674,7 +678,7 @@ int run_parity_case_routing(g::Stream s, const ExpertPool& pool, int n, int n_us
             pool.up_off, pool.down_off, pool.n_exp, n_used, pool.n_embd, pool.n_ff,
             n, clamp_limit, use_xn_h_pre ? nullptr : d_xn.as(), d_ids.as<int32_t>(),
             d_wts.as(), fo_ptr, s, use_xn_h_pre ? d_xnh->ptr : nullptr, add_to_out,
-            unchunked, /*planar_q6_n8=*/false);
+            unchunked, pool.planar_q6_n8);
         const uint64_t syncs_after = g::metal::stats().host_syncs;
         const size_t scratch_after = md::moe_mpp_a10_scratch_allocated_bytes();
         if (!ok) {
@@ -1519,6 +1523,24 @@ int main(int argc, char** argv) {
         bad += run_exact_boundary_slc_case(s, pool_46, 256,  30005ULL, "Q4K+Q6K exact_slc_buckets(n=256,ec=1,1s)");
         bad += run_exact_boundary_slc_case(s, pool_46, 512,  30006ULL, "Q4K+Q6K exact_slc_buckets(n=512,ec=1,2s)");
         bad += run_exact_boundary_slc_case(s, pool_46, 2048, 30007ULL, "Q4K+Q6K exact_slc_buckets(n=2048,ec=7,2s)");
+    }
+
+    // TileQ6K_N8 (planar_q6_n8=true) parity across fallback + SLC single/double-buffered Zipf + exact buckets + xn_h_pre + clamp.
+    {
+        ExpertPool pool_46_n8;
+        pool_46_n8.init(kT_Q4_K, kT_Q6_K, 256, 2048, 512, /*distinct=*/16, 15001ULL, /*use_planar_q6_n8=*/true);
+        for (int n : {16, 63, 128, 256}) {
+            char tag[96];
+            std::snprintf(tag, sizeof(tag), "Q4K+Q6K_N8 zipf n=%d", n);
+            bad += run_parity_case(s, pool_46_n8, n, 8, 0.0f, true, false, (n == 63), 25000ULL + uint64_t(n), tag);
+        }
+        bad += run_parity_case(s, pool_46_n8, 512,  8, 0.0f, true, false, false, 25512ULL, "Q4K+Q6K_N8 zipf n=512(ec=1,2s)",  /*unchunked=*/true);
+        bad += run_parity_case(s, pool_46_n8, 2048, 8, 0.0f, true, false, false, 27048ULL, "Q4K+Q6K_N8 zipf n=2048(ec=7,2s)", /*unchunked=*/true);
+        bad += run_parity_case(s, pool_46_n8, 4096, 8, 0.0f, true, false, false, 29096ULL, "Q4K+Q6K_N8 zipf n=4096(ec=12,2s)",/*unchunked=*/true);
+        bad += run_parity_case(s, pool_46_n8, 256, 8, 3.5f, false, true, false, 35001ULL, "Q4K+Q6K_N8 clamp=3.5 add=0 xn_h_pre n=256");
+        bad += run_exact_boundary_slc_case(s, pool_46_n8, 256,  35002ULL, "Q4K+Q6K_N8 exact_slc_buckets(n=256,ec=1,1s)");
+        bad += run_exact_boundary_slc_case(s, pool_46_n8, 512,  35003ULL, "Q4K+Q6K_N8 exact_slc_buckets(n=512,ec=1,2s)");
+        bad += run_exact_boundary_slc_case(s, pool_46_n8, 2048, 35004ULL, "Q4K+Q6K_N8 exact_slc_buckets(n=2048,ec=7,2s)");
     }
 
     // Remaining format pairs covering all 4 types in BOTH GU and Down roles (including Q5_K+Q5_K).

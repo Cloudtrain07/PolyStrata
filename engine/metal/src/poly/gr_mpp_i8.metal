@@ -2,7 +2,7 @@
 //   - poly_a10_gr_{write_}norm_half_4s{_xn}: 1-TG-per-row 4-stream register-resident RMSNorm (+optional write) -> FP16 mqx_
 //   - poly_a10_gr_{write_}norm_half_4s_i8{_xn}: dual-output RMSNorm -> FP16 mqx_ + row-INT8 (X_i8, Xs) in DqStore
 //   - poly_a10_gr_{split_}silu_h / _i8_k256: (split +) scaled SiLU -> FP16 or K=256 INT8 (reusing gr_lo_ / gr_lo_inj_)
-//   - poly_a10_dequant_q8_0_to_{half,i8_k256}: native Q8_0 w_up -> FP16 or K=256 INT8 (reusing gr_gate_)
+//   - poly_a10_dequant_q8_0{_k8}_to_{half,i8_k256}: Q8_0 / TileQ8_0_K8 w_up -> FP16 or K=256 INT8 (reusing gr_gate_)
 //   - poly_a10_gr_up_gate_mean_mpp_{f16,i8,i8_v2}: fused 4-stream Metal 4 MPP up-projection + sigmoid + mqx_ gate-mean -> out_mixed
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -688,7 +688,7 @@ kernel decltype(poly_a10_gr_silu_i8_k256_kernel<true>) poly_a10_gr_silu_i8_k256_
 template [[host_name("poly_a10_gr_silu_i8_k256")]]
 kernel decltype(poly_a10_gr_silu_i8_k256_kernel<false>) poly_a10_gr_silu_i8_k256_kernel<false>;
 
-// ---- 7. Step A2: Zero-Barrier, Zero-TGSM Q8_0 -> K=256 INT8 + Scales ----
+// ---- 7. Step A2: Zero-Barrier, Zero-TGSM Q8_0 / TileQ8_0_K8 -> K=256 INT8 + Scales ----
 // Grid: {ceil(no * (ni / 256) / 8), 1, 1}, Threads: 256 (1 SG = 32 lanes per 256-elem group, 4 lanes/block).
 static inline uint gr_q8_rescale_pack4(char4 q, float sc) {
     const char4 r = char4(clamp(rint(float4(q) * sc), float4(-127.0f), float4(127.0f)));
@@ -726,6 +726,49 @@ kernel void poly_a10_dequant_q8_0_to_i8_k256(constant GrMppDqI8Args& a [[buffer(
     if (!isfinite(sc)) sc = 0.0f;
     *reinterpret_cast<device uint2*>(a.dst_i8 + gid * 256ul + ulong(lane) * 8ul) =
         uint2(gr_q8_rescale_pack4(c0, sc), gr_q8_rescale_pack4(c1, sc));
+}
+
+// PlanarPackFormat::Q8_0_K8 layout (repack.metal):
+// Each 256-elem tile is 272 B = 16 uint4s (tile[4*p + q], p=0..3, q=0..3) + 8 half scales d8[0..7].
+//   tile[4*p + q].xy -> blk = 2*p   (elems blk*32 + 4*q .. +3, blk*32 + 16 + 4*q .. +3)
+//   tile[4*p + q].zw -> blk = 2*p+1 (elems blk*32 + 4*q .. +3, blk*32 + 16 + 4*q .. +3)
+kernel void poly_a10_dequant_q8_0_k8_to_i8_k256(constant GrMppDqI8Args& a [[buffer(0)]],
+                                                uint tg [[threadgroup_position_in_grid]],
+                                                ushort sg [[simdgroup_index_in_threadgroup]],
+                                                ushort lane [[thread_index_in_simdgroup]]) {
+    const uint ngrp = uint(a.ni >> 8);
+    const ulong gid = ulong(tg) * 8ul + ulong(sg);
+    if (gid >= ulong(a.no) * ulong(ngrp)) return;
+
+    device const uint4* tile = reinterpret_cast<device const uint4*>(a.w_q8 + gid * 272ul);
+    device const half* d8 = reinterpret_cast<device const half*>(tile + 16);
+
+    const uint blk = uint(lane) >> 2u;    // 0..7
+    const uint q = uint(lane) & 3u;       // 0..3
+    const uint p = blk >> 1u;             // 0..3
+    const uint is_hi = blk & 1u;          // 0..1
+    const uint word = (p << 2u) + q;      // 0..15
+
+    const uint2 u2 = reinterpret_cast<device const uint2*>(tile)[(word << 1u) + is_hi];
+    const char4 c0 = as_type<char4>(u2.x);
+    const char4 c1 = as_type<char4>(u2.y);
+
+    float d = float(d8[blk]);
+    if (!isfinite(d)) d = 0.0f;
+
+    const short4 m4 = max(abs(short4(c0)), abs(short4(c1)));
+    const int qmax = int(max(max(m4[0], m4[1]), max(m4[2], m4[3])));
+    float amax = fabs(d) * float(qmax);
+    amax = simd_max(amax);
+    if (lane == 0u) a.dst_s[gid] = amax * (1.0f / 127.0f);
+
+    float inv = (amax > 0.0f && isfinite(amax)) ? (127.0f / amax) : 0.0f;
+    float sc = d * inv;
+    if (!isfinite(sc)) sc = 0.0f;
+
+    device uint* dst_u = reinterpret_cast<device uint*>(a.dst_i8 + gid * 256ul);
+    dst_u[(blk << 3u) + q] = gr_q8_rescale_pack4(c0, sc);
+    dst_u[(blk << 3u) + 4u + q] = gr_q8_rescale_pack4(c1, sc);
 }
 
 // ---- 8. Step A3: Zero-TGSM, Zero-Barrier INT8 MPP Up-Projection + Sigmoid Gate-Mean ----
