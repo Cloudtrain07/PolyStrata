@@ -37,23 +37,25 @@ std::atomic<int> g_qsa_hip_override{-1};
 
 // Cached per-device WMMA architecture class: 0 = unknown, 1 = gfx11 (RDNA3/3.5), 2 = gfx12 (RDNA4), 3 = unsupported.
 int qsa_hip_wmma_arch() {
-    static int arch[64] = {};
+    static std::atomic<int> arch[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return 3;
     }
-    if (arch[dev] == 0) {
+    int cached = arch[dev].load(std::memory_order_relaxed);
+    if (cached == 0) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
             (void) cudaGetLastError();
             return 3;
         }
-        if (strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName)) arch[dev] = 2;
-        else if (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName)) arch[dev] = 1;
-        else arch[dev] = 3;
+        if (strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName)) cached = 2;
+        else if (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName)) cached = 1;
+        else cached = 3;
+        arch[dev].store(cached, std::memory_order_relaxed);
     }
-    return arch[dev];
+    return cached;
 }
 
 bool qsa_hip_wmma_on() {
@@ -1272,6 +1274,7 @@ q4_attend_packed4_wmma_kernel(const float* __restrict__ q,
     }
 
     // 4. Epilogue: normalize by (run_sum * kPUp) and optionally fuse attn_gate * sigmoid!
+    qsa_sync_lds();
     if (tid < 128 && sm_seg == 0) {
         row_sum[sm_rg] = (run_sum > 0.0f) ? (1.0f / (run_sum * kPUp)) : 0.0f;
     }
@@ -1321,7 +1324,7 @@ bool q4_qsa_attend_packed_hip(const float* q, const uint16_t* keys, const uint16
                               float* out, int dim, int n_head, int n_kv, int rows, float scale, int idx_block,
                               const float* qg_gate, void* stream) {
     if (!q4_qsa_hip_wmma_enabled() || !qsa_hip_packed_on() || qsa_hip_wmma_arch() != 1) return false;
-    if (rows < 4 || dim != kAttnHD || n_kv <= 0 || n_head != n_kv * kAttnG) return false;
+    if (rows < 4 || ((rows + 3) >> 2) > 65535 || dim != kAttnHD || n_kv <= 0 || n_head != n_kv * kAttnG) return false;
     if (idx_block < 4 || idx_block > 32 || (idx_block & (idx_block - 1)) != 0) return false;
     if ((reinterpret_cast<uintptr_t>(q) & 15u) != 0) return false;
     const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
@@ -1355,7 +1358,8 @@ bool q4_dense_attend_hip(const float* q, const uint16_t* keys, const uint16_t* v
                          int64_t pos, int rows, float* out, int dim, int n_head, int n_kv, float scale,
                          const float* qg_gate, void* stream) {
     if (!q4_qsa_hip_wmma_enabled() || !qsa_hip_packed_on() || qsa_hip_wmma_arch() != 1) return false;
-    if (rows < 16 || dim != kAttnHD || n_kv <= 0 || n_head != n_kv * kAttnG) return false;
+    if (pos < 0 || rows < 16 || ((rows + 3) >> 2) > 65535 || dim != kAttnHD || n_kv <= 0 || n_head != n_kv * kAttnG)
+        return false;
     if ((reinterpret_cast<uintptr_t>(q) & 15u) != 0) return false;
     const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
     if (!is_q8 && (!keys || !vals)) return false;

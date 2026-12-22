@@ -437,7 +437,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_library(strata_poly_qwen4_opt STATIC src/poly/qwen4_qsa_hip.cu src/poly/qwen4_gdn_hip.cu)
     target_include_directories(strata_poly_qwen4_opt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                              ${_strata_gpu_include_directories})
-    target_link_libraries(strata_poly_qwen4_opt PUBLIC strata_kernels ${_strata_gpu_runtime_target})
+    target_link_libraries(strata_poly_qwen4_opt PUBLIC ${_strata_poly_upstream_lib} ${_strata_gpu_runtime_target})
     target_link_libraries(strata_poly_mmq PUBLIC strata_poly_qwen4_opt)
   endif()
 
@@ -829,12 +829,12 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                         ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME poly_qsa_gdn_opt_test COMMAND poly_qsa_gdn_opt_test)
     set_tests_properties(poly_qsa_gdn_opt_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-  elseif(STRATA_ENABLE_HIP AND TARGET strata_poly_qwen4_opt)
+  elseif(STRATA_ENABLE_HIP AND TARGET strata_poly_qwen4_opt AND NOT STRATA_POLY_MMQ)
     add_executable(poly_qwen4_hip_wmma_test src/poly/qwen4_hip_wmma_test.cu src/poly/qwen4.cu src/poly/kernels.cu)
     target_include_directories(poly_qwen4_hip_wmma_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                 ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                                 ${_strata_gpu_include_directories})
-    target_link_libraries(poly_qwen4_hip_wmma_test PRIVATE strata_poly_mmq strata_poly_qwen4_opt strata_kernels
+    target_link_libraries(poly_qwen4_hip_wmma_test PRIVATE strata_poly_mmq strata_poly_qwen4_opt ${_strata_poly_upstream_lib}
                                                            ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME poly_qwen4_hip_wmma_test COMMAND poly_qwen4_hip_wmma_test)
     set_tests_properties(poly_qwen4_hip_wmma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)

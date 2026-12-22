@@ -31,22 +31,23 @@ namespace {
 std::atomic<int> g_hip_f16_wmma_override{-1};
 
 int hip_f16_wmma_arch() {
-    static int arch[64] = {};
+    static std::atomic<int> arch[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return 3;
     }
-    if (arch[dev] == 0) {
+    int cached = arch[dev].load(std::memory_order_relaxed);
+    if (cached == 0) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
             (void) cudaGetLastError();
             return 3;
         }
-        if (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName)) arch[dev] = 1;
-        else arch[dev] = 3;
+        cached = strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName) ? 1 : 3;
+        arch[dev].store(cached, std::memory_order_relaxed);
     }
-    return arch[dev];
+    return cached;
 }
 
 #if defined(STRATA_WMMA_GFX11)
@@ -150,6 +151,22 @@ moe_sum_f16_vec4_kernel(const uint2* __restrict__ dx_f16, const float* __restric
     out[out_idx] = make_float4(cur.x + a0, cur.y + a1, cur.z + a2, cur.w + a3);
 }
 
+__global__ void __launch_bounds__(256)
+moe_sum_f16_scalar_kernel(const __half* __restrict__ dx_f16, const float* __restrict__ weights,
+                          float* __restrict__ out, int n_embd, int n_used, int n_tok) {
+    const int t = static_cast<int>(blockIdx.y);
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (t >= n_tok || c >= n_embd) return;
+    const size_t base = static_cast<size_t>(t) * static_cast<size_t>(n_used) * static_cast<size_t>(n_embd) +
+                        static_cast<size_t>(c);
+    const float* w = weights + static_cast<size_t>(t) * static_cast<size_t>(n_used);
+    float acc = 0.0f;
+    for (int k = 0; k < n_used; ++k) {
+        acc = fmaf(w[k], __half2float(dx_f16[base + static_cast<size_t>(k) * static_cast<size_t>(n_embd)]), acc);
+    }
+    out[static_cast<size_t>(t) * static_cast<size_t>(n_embd) + static_cast<size_t>(c)] += acc;
+}
+
 #if F16W_GFX11
 
 using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
@@ -179,6 +196,7 @@ __device__ __forceinline__ v8f wmma_f16(v16h a, v16h b, v8f c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
     (void) a; (void) b;
+    __builtin_trap();
     return c;
 #endif
 }
@@ -201,6 +219,7 @@ __device__ __forceinline__ uint32_t swap_halves(uint32_t v) {
         __builtin_amdgcn_permlanex16(static_cast<int>(old), static_cast<int>(v),
                                      0x76543210, 0xfedcba98, false, false));
 #else
+    __builtin_trap();
     return v;
 #endif
 }
@@ -218,6 +237,7 @@ __device__ __forceinline__ void codes_to_halves(uint32_t codes, __half2 magic, _
     hi = __hfma2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale2, bias2);
 #else
     (void) codes; (void) magic; (void) scale2; (void) bias2;
+    __builtin_trap();
     lo = __floats2half2_rn(0.0f, 0.0f);
     hi = __floats2half2_rn(0.0f, 0.0f);
 #endif
@@ -235,12 +255,13 @@ __device__ __forceinline__ float sigmoid_f(float x) {
     return 1.0f / (1.0f + __expf(-x));
 }
 
-__device__ __forceinline__ void q6k_codes_half(const uint8_t* sb, int b, int part, uint32_t (&codes)[4]) {
+__device__ __forceinline__ void q6k_codes_half(GPtr sb, int b, int part, uint32_t (&codes)[4]) {
     const int n = b >> 2;
     const int q = b & 3;
-    uint32_t ql[4], qh[4];
-    __builtin_memcpy(ql, sb + 64 * n + 32 * (q & 1) + 16 * part, 16);
-    __builtin_memcpy(qh, sb + 128 + 32 * n + 16 * part, 16);
+    const uint4 qlv = ld_g128a2(sb + 64 * n + 32 * (q & 1) + 16 * part);
+    const uint4 qhv = ld_g128a2(sb + 128 + 32 * n + 16 * part);
+    const uint32_t ql[4] = {qlv.x, qlv.y, qlv.z, qlv.w};
+    const uint32_t qh[4] = {qhv.x, qhv.y, qhv.z, qhv.w};
     const uint32_t lo_shift = 4u * static_cast<uint32_t>(q >> 1);
     const uint32_t hi_shift = 2u * static_cast<uint32_t>(q);
 #pragma unroll
@@ -250,10 +271,9 @@ __device__ __forceinline__ void q6k_codes_half(const uint8_t* sb, int b, int par
     }
 }
 
-__device__ __forceinline__ float q6k_scale_at(const uint8_t* sb, int g) {
+__device__ __forceinline__ float q6k_scale_at(GPtr sb, int g) {
     const auto sc = static_cast<int8_t>(sb[192 + g]);
-    uint16_t d;
-    __builtin_memcpy(&d, sb + 208, 2);
+    const uint16_t d = *reinterpret_cast<GPtr16>(sb + 208);
     return __half2float(__ushort_as_half(d)) * static_cast<float>(sc);
 }
 
@@ -1409,7 +1429,7 @@ void hip_f16_wmma_moe_down_kernel(const uint8_t* __restrict__ slot0,
 #pragma unroll
             for (int b = 0; b < BK; ++b) {
                 const int blk = kb0 + b;
-                const uint8_t* sb = (const uint8_t*)(w_row) + static_cast<size_t>(blk >> 3) * kQ6KBlockBytes;
+                GPtr sb = w_row + static_cast<size_t>(blk >> 3) * kQ6KBlockBytes;
                 uint32_t cds[4];
                 q6k_codes_half(sb, blk & 7, f_c, cds);
                 w_codes[S][b] = make_uint4(cds[0], cds[1], cds[2], cds[3]);
@@ -1636,6 +1656,9 @@ void hip_f16_wmma_moe_down_kernel(const uint8_t* __restrict__ slot0,
 }  // namespace
 
 bool hip_f16_wmma_enabled() {
+#if !F16W_GFX11
+    return false;
+#else
     const int ov = g_hip_f16_wmma_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0 && hip_f16_wmma_arch() == 1;
     static const bool env_on = [] {
@@ -1643,6 +1666,7 @@ bool hip_f16_wmma_enabled() {
         return !(v != nullptr && v[0] == '0');
     }();
     return env_on && hip_f16_wmma_arch() == 1;
+#endif
 }
 
 void hip_f16_wmma_override(int mode) { g_hip_f16_wmma_override.store(mode, std::memory_order_relaxed); }
@@ -1683,17 +1707,23 @@ void hip_f32_to_f16_rows(const float* x, void* dst_f16, int rows, int K, int64_t
     const bool vec4 = ((K & 3) == 0) && ((ld & 3) == 0) &&
                       ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
                       ((reinterpret_cast<uintptr_t>(dst_f16) & 7u) == 0u);
-    if (vec4) {
-        const unsigned bx = static_cast<unsigned>(std::max(1, ((K >> 2) + 255) >> 8));
-        f32_to_f16_vec4_kernel<<<dim3(bx, static_cast<unsigned>(rows)), 256, 0, s>>>(
-            x, static_cast<__half*>(dst_f16), ids, rows, K, ld);
-    } else {
-        const unsigned bx = static_cast<unsigned>(std::max(1, (K + 255) >> 8));
-        f32_to_f16_scalar_kernel<<<dim3(bx, static_cast<unsigned>(rows)), 256, 0, s>>>(
-            x, static_cast<__half*>(dst_f16), ids, rows, K, ld);
+    for (int r0 = 0; r0 < rows; r0 += 65535) {
+        const int chunk = std::min(65535, rows - r0);
+        const float* x_chunk = ids ? x : (x + static_cast<size_t>(r0) * static_cast<size_t>(ld));
+        const int32_t* ids_chunk = ids ? (ids + r0) : nullptr;
+        __half* dst_chunk = static_cast<__half*>(dst_f16) + static_cast<size_t>(r0) * static_cast<size_t>(K);
+        if (vec4) {
+            const unsigned bx = static_cast<unsigned>(std::max(1, ((K >> 2) + 255) >> 8));
+            f32_to_f16_vec4_kernel<<<dim3(bx, static_cast<unsigned>(chunk)), 256, 0, s>>>(
+                x_chunk, dst_chunk, ids_chunk, chunk, K, ld);
+        } else {
+            const unsigned bx = static_cast<unsigned>(std::max(1, (K + 255) >> 8));
+            f32_to_f16_scalar_kernel<<<dim3(bx, static_cast<unsigned>(chunk)), 256, 0, s>>>(
+                x_chunk, dst_chunk, ids_chunk, chunk, K, ld);
+        }
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+            throw std::runtime_error(std::string("hip_f32_to_f16_rows: ") + cudaGetErrorString(e));
     }
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("hip_f32_to_f16_rows: ") + cudaGetErrorString(e));
 }
 
 bool hip_f16_wmma_dense(int ty, const void* W, int n_out, int K, const void* x_f16,
@@ -1912,12 +1942,30 @@ bool hip_f16_wmma_moe_down(int d_type, const void* slot0, const int64_t* slot_at
 void hip_moe_sum_f16(const void* dx_f16, const float* weights, float* out,
                      int n_embd, int n_used, int n_tok, void* stream) {
     if (n_tok <= 0 || n_used <= 0 || n_embd <= 0) return;
-    const int n4 = n_embd >> 2;
-    const unsigned bx = static_cast<unsigned>((n4 + 255) >> 8);
-    moe_sum_f16_vec4_kernel<<<dim3(bx, static_cast<unsigned>(n_tok)), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const uint2*>(dx_f16), weights, reinterpret_cast<float4*>(out), n4, n_used, n_tok);
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("hip_moe_sum_f16: ") + cudaGetErrorString(e));
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const bool vec4 = ((n_embd & 3) == 0) &&
+                      ((reinterpret_cast<uintptr_t>(dx_f16) & 7u) == 0u) &&
+                      ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
+    for (int t0 = 0; t0 < n_tok; t0 += 65535) {
+        const int chunk = std::min(65535, n_tok - t0);
+        const __half* dx_chunk = static_cast<const __half*>(dx_f16) +
+                                 static_cast<size_t>(t0) * static_cast<size_t>(n_used) * static_cast<size_t>(n_embd);
+        const float* w_chunk = weights + static_cast<size_t>(t0) * static_cast<size_t>(n_used);
+        float* out_chunk = out + static_cast<size_t>(t0) * static_cast<size_t>(n_embd);
+        if (vec4) {
+            const int n4 = n_embd >> 2;
+            const unsigned bx = static_cast<unsigned>((n4 + 255) >> 8);
+            moe_sum_f16_vec4_kernel<<<dim3(bx, static_cast<unsigned>(chunk)), 256, 0, s>>>(
+                reinterpret_cast<const uint2*>(dx_chunk), w_chunk, reinterpret_cast<float4*>(out_chunk),
+                n4, n_used, chunk);
+        } else {
+            const unsigned bx = static_cast<unsigned>((n_embd + 255) >> 8);
+            moe_sum_f16_scalar_kernel<<<dim3(bx, static_cast<unsigned>(chunk)), 256, 0, s>>>(
+                dx_chunk, w_chunk, out_chunk, n_embd, n_used, chunk);
+        }
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+            throw std::runtime_error(std::string("hip_moe_sum_f16: ") + cudaGetErrorString(e));
+    }
 }
 
 // =================================================================================================
@@ -1938,6 +1986,7 @@ struct HipQ8ManyDev {
     int count;
 };
 
+#if F16W_GFX11
 __device__ __forceinline__ int q8_sdot4(int a, int b, int c) {
 #if F16W_DEV_GFX11
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
@@ -2114,15 +2163,20 @@ void hip_q8_mmvq_w32_kernel(HipQ8ManyDev m, const Q81Block* __restrict__ xq, int
         }
     }
 }
+#endif  // F16W_GFX11
 
 }  // namespace
 
 bool hip_q8_gemv_enabled() {
+#if !F16W_GFX11
+    return false;
+#else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_POLY_HIP_Q8_GEMV");
         return !(v != nullptr && v[0] == '0');
     }();
     return on && hip_f16_wmma_arch() == 1;
+#endif
 }
 
 bool hip_q8_mmvq_many_ahead(const HipQ8Many& many, const void* x_q8_1,
@@ -2213,6 +2267,7 @@ template <int GROUPS>
 __launch_bounds__(64 * GROUPS) __global__
 void hip_q6k_head_wmma_kernel(const uint8_t* __restrict__ weights, const Q81Block* __restrict__ input,
                               float* __restrict__ output, int k, int rows, int input_stride, int tokens) {
+#if F16W_DEV_GFX11
     using Int4 = __attribute__((ext_vector_type(4))) int;
     using Int8 = __attribute__((ext_vector_type(8))) int;
     __shared__ int lds_w[kHeadWmmaRows * kHeadWmmaStride];
@@ -2318,6 +2373,10 @@ void hip_q6k_head_wmma_kernel(const uint8_t* __restrict__ weights, const Q81Bloc
         const int token = group * 16 + 2 * i + half;
         if (token < tokens) output[static_cast<size_t>(token) * static_cast<size_t>(rows) + row] = acc[i];
     }
+#else
+    (void) weights; (void) input; (void) output; (void) k; (void) rows; (void) input_stride; (void) tokens;
+    __builtin_trap();
+#endif
 }
 
 // 0-LDS Wave32 Q6_K LM Head GEMV for K == 2048 and 1..2 tokens (each wave handles 4 head rows, reusing x in VGPRs).
@@ -2425,11 +2484,15 @@ void hip_q6k_head_gemv_k2048_kernel(const uint8_t* __restrict__ weights, const Q
 }  // namespace
 
 bool hip_q6k_head_enabled() {
+#if !F16W_GFX11
+    return false;
+#else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_POLY_HIP_Q6K_HEAD");
         return !(v != nullptr && v[0] == '0');
     }();
     return on && hip_f16_wmma_arch() == 1;
+#endif
 }
 
 bool hip_q6k_head_gemv(const void* W_q6k, const void* x_q8_1, float* Y,
