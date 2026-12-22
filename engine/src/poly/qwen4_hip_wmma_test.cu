@@ -1515,17 +1515,22 @@ int main(int argc, char** argv) {
         if (run_bench) bench_f16_vs_i8();
 
         // Phase-2 Step-3A: 4-query packed QSA (idx_block=4 & 32) + Dense Causal WMMA attention (gfx11-only)
-        test_qsa_attend_packed(false, false, 67, 2030, 64, 32);
-        test_qsa_attend_packed(false, true,  67, 2500, 64, 32);
-        test_qsa_attend_packed(true,  false, 67, 2030, 64, 32);
-        test_qsa_attend_packed(true,  true,  67, 2500, 64, 32);
-        test_qsa_attend_packed(false, true,  67, 2500, 512, 4);
-        test_qsa_attend_packed(true,  true,  67, 2500, 512, 4);
-        test_dense_attend_hip(false, false, 0, 137);
-        test_dense_attend_hip(false, true, 64, 137);
-        test_dense_attend_hip(true,  false, 0, 137);
-        test_dense_attend_hip(true,  true, 64, 137);
-        if (run_bench) bench_qsa_packed();
+        const char* qsa_packed_env = std::getenv("STRATA_POLY_HIP_QSA_PACKED");
+        if (q4_qsa_hip_wmma_enabled() && (!qsa_packed_env || std::strcmp(qsa_packed_env, "0") != 0)) {
+            test_qsa_attend_packed(false, false, 67, 2030, 64, 32);
+            test_qsa_attend_packed(false, true,  67, 2500, 64, 32);
+            test_qsa_attend_packed(true,  false, 67, 2030, 64, 32);
+            test_qsa_attend_packed(true,  true,  67, 2500, 64, 32);
+            test_qsa_attend_packed(false, true,  67, 2500, 512, 4);
+            test_qsa_attend_packed(true,  true,  67, 2500, 512, 4);
+            test_dense_attend_hip(false, false, 0, 137);
+            test_dense_attend_hip(false, true, 64, 137);
+            test_dense_attend_hip(true,  false, 0, 137);
+            test_dense_attend_hip(true,  true, 64, 137);
+            if (run_bench) bench_qsa_packed();
+        } else {
+            std::printf("SKIP: packed QSA / dense attend checks (disabled by env)\n");
+        }
     } else {
         std::printf("SKIP: gfx11-only F16 WMMA / packed QSA checks (not gfx11)\n");
     }

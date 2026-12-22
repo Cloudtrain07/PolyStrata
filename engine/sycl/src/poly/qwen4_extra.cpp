@@ -267,9 +267,9 @@ struct Float2 {   // CUDA's float2 in the scratch: the rows' max and sum of a sc
 size_t q4_head2_bytes(int64_t n_rows) { return (size_t) n_rows * (kH2RowCodes + 2 * kH2RowScales); }
 
 size_t q4_head2_scratch_bytes(int64_t n_rows, int max_rows) {
+    (void) max_rows;  // SYCL q4_head2_pick_batch runs sequentially on an in-order queue, reusing 1 row of scratch.
     const size_t nb = (size_t) ((n_rows + kH2BlockRows - 1) / kH2BlockRows);
-    const size_t mr = (size_t) (max_rows > 0 ? max_rows : 1);
-    return mr * (nb * kH2Keep * (sizeof(float) + sizeof(int32_t)) + nb * sizeof(Float2)) + 64;
+    return nb * kH2Keep * (sizeof(float) + sizeof(int32_t)) + nb * sizeof(Float2) + 64;
 }
 
 void q4_head2_pack(const void* head_q6k, int n_in, int64_t n_rows, void* copy, void* stream) {

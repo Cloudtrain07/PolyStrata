@@ -28,8 +28,22 @@
 namespace strata::poly {
 namespace {
 
+#if defined(STRATA_WMMA_GFX11)
+#define F16W_GFX11 1
+#else
+#define F16W_GFX11 0
+#endif
+
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+#define F16W_DEV_GFX11 1
+#else
+#define F16W_DEV_GFX11 0
+#endif
+
 std::atomic<int> g_hip_f16_wmma_override{-1};
 
+#if F16W_GFX11
 int hip_f16_wmma_arch() {
     static std::atomic<int> arch[64] = {};
     int dev = 0;
@@ -49,18 +63,6 @@ int hip_f16_wmma_arch() {
     }
     return cached;
 }
-
-#if defined(STRATA_WMMA_GFX11)
-#define F16W_GFX11 1
-#else
-#define F16W_GFX11 0
-#endif
-
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__)
-#define F16W_DEV_GFX11 1
-#else
-#define F16W_DEV_GFX11 0
 #endif
 
 constexpr float kHalfMax = 65504.0f;
@@ -2246,8 +2248,8 @@ bool hip_q8_mmvq_ahead(const void* W, const void* x_q8_1, float* Y,
 // =================================================================================================
 namespace {
 
+#if F16W_GFX11
 constexpr int kHeadWmmaRows = 32;
-constexpr int kHeadWmmaStride = 36;  // 32 ints (128 int8) + 4 pad to eliminate LDS bank conflicts
 constexpr int kQ6KHeadBlockBytes = 210;
 
 __device__ __forceinline__ uint2 q6k_head_load8(const uint8_t* p) {
@@ -2262,12 +2264,12 @@ __device__ __forceinline__ int q6k_sub32(uint32_t v) {
     return static_cast<int>((v + 0x60606060u) ^ 0x80808080u);
 }
 
-#if F16W_GFX11
 template <int GROUPS>
 __launch_bounds__(64 * GROUPS) __global__
 void hip_q6k_head_wmma_kernel(const uint8_t* __restrict__ weights, const Q81Block* __restrict__ input,
                               float* __restrict__ output, int k, int rows, int input_stride, int tokens) {
 #if F16W_DEV_GFX11
+    constexpr int kHeadWmmaStride = 36;  // 32 ints (128 int8) + 4 pad to eliminate LDS bank conflicts
     using Int4 = __attribute__((ext_vector_type(4))) int;
     using Int8 = __attribute__((ext_vector_type(8))) int;
     __shared__ int lds_w[kHeadWmmaRows * kHeadWmmaStride];
