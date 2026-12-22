@@ -7292,6 +7292,15 @@ def _rmtree_retry(path: Path, *, ignore_errors: bool = False) -> None:
             raise
 
 
+def _replace_retry(src: Path, dst: Path) -> None:
+    """Move `src` to `dst` without nesting into an existing directory, retrying briefly on Windows WinError 5."""
+    _win_retry_access_denied(lambda: src.replace(dst))
+
+
+class IncompleteRollbackError(OSError):
+    """An engine swap failed and rollback could not restore every file."""
+
+
 def install_unpacked(tmp: Path, eng: Path) -> None:
     """#670: the unpacked engine (tmp) replaces the installed one in `eng`, which is kept, one generation, in
     eng/.previous (about 210 MiB): a new engine that turns out bad has a way back (`setup.py --rollback-engine`).  The
@@ -7316,28 +7325,56 @@ def install_unpacked(tmp: Path, eng: Path) -> None:
             prev.mkdir()
             created_prev = True
         for dst in old:
-            _win_retry_access_denied(lambda dst=dst: shutil.move(str(dst), str(prev / dst.name)))
+            _replace_retry(dst, prev / dst.name)
             moved.append(dst)
         for p in new:
-            _win_retry_access_denied(lambda p=p: p.replace(eng / p.name))
+            _replace_retry(p, eng / p.name)
             placed.append(eng / p.name)
-    except OSError:
-        for dst in placed:                             # back to the old engine, whole
-            if dst.is_dir():
-                _rmtree_retry(dst, ignore_errors=True)
+    except OSError as exc:
+        rollback_errors: list[str] = []
+        for dst in placed:                             # remove newly placed entries before restoring old ones
+            try:
+                if dst.is_dir():
+                    _rmtree_retry(dst, ignore_errors=False)
+                elif dst.exists():
+                    _win_retry_access_denied(lambda dst=dst: dst.unlink())
+            except OSError as err:
+                rollback_errors.append(f"could not remove {dst.name}: {err}")
+            if dst.exists() and not any(dst.name in msg for msg in rollback_errors):
+                rollback_errors.append(f"{dst.name} still exists after removal")
+        for dst in reversed(moved):
+            src = prev / dst.name
+            if not src.exists():
+                continue
+            if dst.exists():                           # never move into an existing path (prevents directory nesting)
+                rollback_errors.append(f"kept {src} because {dst.name} could not be cleared")
+                continue
+            try:
+                _replace_retry(src, dst)
+            except OSError as err:
+                rollback_errors.append(f"could not restore {dst.name}: {err}")
+        if created_prev and prev.exists():
+            if not rollback_errors and not any(prev.iterdir()):
+                try:
+                    _rmtree_retry(prev, ignore_errors=False)
+                except OSError as err:
+                    rollback_errors.append(f"could not remove {prev.name}: {err}")
+            elif any(prev.iterdir()) and not rollback_errors:
+                rollback_errors.append(f"un-restored files remain in {prev}")
+        if not rollback_errors and stashed is not None and stashed.exists():
+            if prev.exists():
+                rollback_errors.append(f"could not restore {prev.name}: destination still exists")
             else:
                 try:
-                    _win_retry_access_denied(lambda dst=dst: dst.unlink(missing_ok=True))
-                except OSError:
-                    pass
-        for dst in reversed(moved):
-            _win_retry_access_denied(lambda dst=dst: shutil.move(str(prev / dst.name), str(dst)))
-        if created_prev:
-            _rmtree_retry(prev, ignore_errors=True)
-        if stashed is not None and stashed.exists():
-            _win_retry_access_denied(lambda: stashed.rename(prev))
-        if stash_parent is not None:
+                    _replace_retry(stashed, prev)
+                except OSError as err:
+                    rollback_errors.append(f"could not restore previous backup: {err}")
+        if not rollback_errors and stash_parent is not None:
             _rmtree_retry(stash_parent, ignore_errors=True)
+        if rollback_errors:
+            raise IncompleteRollbackError(
+                f"{exc}; rollback incomplete ({'; '.join(rollback_errors)}); check {prev}"
+            ) from exc
         raise
     if stash_parent is not None:
         _rmtree_retry(stash_parent, ignore_errors=True)
@@ -7347,7 +7384,7 @@ def install_unpacked(tmp: Path, eng: Path) -> None:
     if kept.exists():
         try:
             if moved and not (prev / "BUILD.json").exists():
-                _win_retry_access_denied(lambda: shutil.move(str(kept), str(prev / "BUILD.json")))
+                _replace_retry(kept, prev / "BUILD.json")
             else:
                 kept.unlink()
         except OSError:
@@ -7358,6 +7395,55 @@ def install_unpacked(tmp: Path, eng: Path) -> None:
            f"{' --cuda 12' if eng.name == ENGINE12_DIR else ''} puts it back")
 
 
+def _has_dir_entries(folder: Path) -> bool:
+    return folder.is_dir() and any(folder.iterdir())
+
+
+def _recover_interrupted_rollback(eng: Path, prev: Path, swap: Path) -> str:
+    """Recover a non-empty `.swap` directory left by an interrupted `rollback_engine` call.
+    Returns 'completed' (Phase 2 finished cleanly), 'undone' (Phase 1 undone back to pre-rollback state),
+    or 'failed' (ambiguous or blocked; `.swap` is never deleted while non-empty)."""
+    pending = list(swap.iterdir())
+    if not pending:
+        _rmtree_retry(swap, ignore_errors=True)
+        return "undone"
+    phase1_entries, phase2_entries, ambiguous = [], [], []
+    for item in pending:
+        in_eng = (eng / item.name).exists()
+        in_prev = (prev / item.name).exists()
+        if in_eng and not in_prev:
+            phase2_entries.append(item)
+        elif not in_eng and in_prev:
+            phase1_entries.append(item)
+        else:
+            ambiguous.append(item.name)
+    if ambiguous:
+        warn(f"previous rollback was interrupted with ambiguous files in {swap} ({', '.join(sorted(ambiguous))}); "
+             f"inspect {eng} and {swap} before retrying")
+        return "failed"
+    try:
+        if not phase1_entries:                         # pure Phase 2 completion (v1 already in eng, v2 waiting in swap)
+            prev.mkdir(exist_ok=True)
+            for item in phase2_entries:
+                _replace_retry(item, prev / item.name)
+            if not any(swap.iterdir()):
+                _rmtree_retry(swap, ignore_errors=True)
+            return "completed"
+        # Interrupted Phase 1: undo any entries already placed in eng, then restore every entry from swap back to eng
+        prev.mkdir(exist_ok=True)
+        for item in phase2_entries:
+            _replace_retry(eng / item.name, prev / item.name)
+        for item in pending:
+            if not (eng / item.name).exists():
+                _replace_retry(item, eng / item.name)
+        if not any(swap.iterdir()):
+            _rmtree_retry(swap, ignore_errors=True)
+        return "undone"
+    except OSError as err:
+        warn(f"could not finish recovering interrupted rollback in {swap} ({err}); files remain in {swap}")
+        return "failed"
+
+
 def rollback_engine(toolkit=13, *, target: str | None = None) -> int:
     """Exchange an installed engine with its saved generation."""
     engines = {"engine": engine_dir(toolkit)}
@@ -7365,7 +7451,7 @@ def rollback_engine(toolkit=13, *, target: str | None = None) -> int:
         engines.update({name: ROOT / name for name in (ENGINE_POLY_DIR, OLD_ENGINE_POLY_DIR)})
     if target is None:
         available = [name for name, folder in engines.items()
-                     if (previous := folder / PREVIOUS_ENGINE).is_dir() and any(previous.iterdir())]
+                     if _has_dir_entries(folder / PREVIOUS_ENGINE) or _has_dir_entries(folder / ".swap")]
         if len(available) > 1:
             warn(f"more than one earlier engine is kept. Run --rollback-engine with one of: {', '.join(available)}")
             return 1
@@ -7375,21 +7461,68 @@ def rollback_engine(toolkit=13, *, target: str | None = None) -> int:
         target = available[0]
     eng = engines[target]
     prev = eng / PREVIOUS_ENGINE
-    if not prev.is_dir() or not any(prev.iterdir()):
+    swap = eng / ".swap"
+    if swap.exists():
+        if _has_dir_entries(swap):
+            state = _recover_interrupted_rollback(eng, prev, swap)
+            if state == "failed":
+                return 1
+            if state == "completed":
+                ok(f"completed interrupted rollback: engine {engine_version_of(eng)} is installed (previous engine kept in {prev})")
+                return 0
+        else:
+            _rmtree_retry(swap, ignore_errors=True)
+    if not _has_dir_entries(prev):
         warn(f"no earlier engine is kept in {prev} (one is kept when an update replaces the engine)")
         return 1
-    swap = eng / ".swap"
-    _rmtree_retry(swap, ignore_errors=True)
-    swap.mkdir()
+    swap.mkdir(exist_ok=True)
     was = engine_version_of(eng)
-    for p in list(prev.iterdir()):                     # what the earlier engine has: the current copy goes aside
-        cur = eng / p.name
-        if cur.exists():
-            _win_retry_access_denied(lambda cur=cur, dst=swap / p.name: shutil.move(str(cur), str(dst)))
-        _win_retry_access_denied(lambda p=p, cur=cur: shutil.move(str(p), str(cur)))
-    for p in list(swap.iterdir()):
-        _win_retry_access_denied(lambda p=p, dst=prev / p.name: shutil.move(str(p), str(dst)))
-    _rmtree_retry(swap, ignore_errors=True)
+    prev_entries = list(prev.iterdir())
+    moved_cur: list[Path] = []
+    moved_prev: list[Path] = []
+    try:
+        for p in prev_entries:                         # Phase 1a: move active entries aside into .swap
+            cur = eng / p.name
+            if cur.exists():
+                _replace_retry(cur, swap / p.name)
+                moved_cur.append(cur)
+        for p in prev_entries:                         # Phase 1b: move saved generation into active folder
+            _replace_retry(p, eng / p.name)
+            moved_prev.append(eng / p.name)
+    except OSError as err:
+        undo_errors: list[str] = []
+        for dst in reversed(moved_prev):
+            if dst.exists() and not (prev / dst.name).exists():
+                try:
+                    _replace_retry(dst, prev / dst.name)
+                except OSError as undo_err:
+                    undo_errors.append(f"{dst.name}: {undo_err}")
+        for dst in reversed(moved_cur):
+            src = swap / dst.name
+            if src.exists() and not dst.exists():
+                try:
+                    _replace_retry(src, dst)
+                except OSError as undo_err:
+                    undo_errors.append(f"{dst.name}: {undo_err}")
+        if swap.exists() and not any(swap.iterdir()):
+            _rmtree_retry(swap, ignore_errors=True)
+        if undo_errors or _has_dir_entries(swap):
+            warn(f"rollback failed ({err}) and recovery left files in {swap}; run --rollback-engine again to recover")
+        else:
+            warn(f"rollback failed ({err}); kept the installed engine")
+        return 1
+    try:
+        for p in list(swap.iterdir()):                 # Phase 2: move displaced generation from .swap into .previous
+            dst = prev / p.name
+            if dst.exists():
+                raise FileExistsError(f"{dst} already exists while finishing rollback")
+            _replace_retry(p, dst)
+    except OSError as err:
+        warn(f"rollback restored {engine_version_of(eng)}, but saving the replaced engine into {prev} was interrupted "
+             f"({err}); run --rollback-engine again to finish (remaining files are kept in {swap})")
+        return 1
+    if swap.exists() and not any(swap.iterdir()):
+        _rmtree_retry(swap, ignore_errors=True)
     ok(f"engine {engine_version_of(eng)} is installed again (it replaced {was}, which is kept in {prev})")
     return 0
 
@@ -11211,6 +11344,9 @@ def _install_poly_hip_release(eng: Path, base: str, full: str, src: str, family:
                     continue
                 try:
                     install_unpacked(staging, eng)
+                except IncompleteRollbackError as error:
+                    warn(f"the engine could not be replaced and rollback was incomplete ({error})")
+                    return False
                 except OSError as error:
                     warn(f"the engine could not be replaced ({error}); keeping the installed engine")
                     return False
@@ -11219,7 +11355,7 @@ def _install_poly_hip_release(eng: Path, base: str, full: str, src: str, family:
                 ok(f"verified {'incremental' if asset == delta else 'full'} AMD HIP engine installed")
                 return True
             finally:
-                _rmtree_retry(staging, ignore_errors=True)
+                _rmtree_retry(work, ignore_errors=True)
     return False
 
 

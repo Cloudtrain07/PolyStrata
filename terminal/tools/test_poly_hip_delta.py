@@ -316,6 +316,44 @@ class HipDelta(unittest.TestCase):
         self.assertEqual((prior / "strata-poly.exe").read_bytes(), b"earlier backup")
         self.assertEqual(list(self.engine.glob(".hip-release-*")), [])
 
+    def test_ce1_incomplete_rollback_warns_accurately_without_false_kept_message(self):
+        self.install_old()
+        # Force full-archive fallback (modified runtime) so staged/ contains rocm/
+        (self.engine / "rocm/bin/amdhip64_7.dll").write_bytes(b"modified")
+        self.package()
+        real_replace = type(self.engine).replace
+        real_rmtree = shutil.rmtree
+        real_iterdir = type(self.engine).iterdir
+        warnings = []
+
+        def ordered_iterdir(self_):
+            items = list(real_iterdir(self_))
+            if self_.name == "staged":
+                items.sort(key=lambda p: (0 if p.name == "rocm" else 1, p.name))
+            return iter(items)
+
+        def fail_exe(path, target):
+            if path.parent.name == "staged" and path.name == "strata-poly.exe":
+                raise self._win_denied()
+            return real_replace(path, target)
+
+        def fail_rocm_rm(path, *args, **kwargs):
+            if Path(path) == self.engine / "rocm":
+                raise self._win_denied()
+            return real_rmtree(path, *args, **kwargs)
+
+        with mock.patch.object(setup.time, "sleep", lambda _: None), \
+                mock.patch.object(setup, "warn", warnings.append), \
+                mock.patch.object(type(self.engine), "iterdir", ordered_iterdir), \
+                mock.patch.object(type(self.engine), "replace", fail_exe), \
+                mock.patch.object(shutil, "rmtree", fail_rocm_rm):
+            self.assertFalse(setup.get_poly_prebuilt_hip(self.gpu))
+
+        self.assertFalse((self.engine / "rocm" / "rocm").exists())
+        self.assertEqual((self.engine / ".previous/rocm/bin/amdhip64_7.dll").read_bytes(), b"modified")
+        self.assertTrue(any("incomplete" in w.lower() for w in warnings), warnings)
+        self.assertFalse(any("keeping the installed engine" in w.lower() for w in warnings), warnings)
+
 
 if __name__ == "__main__":
     unittest.main()

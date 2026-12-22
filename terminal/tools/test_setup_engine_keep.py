@@ -6,6 +6,7 @@ nothing, and `setup.py --rollback-engine` puts the kept one back.
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -277,6 +278,189 @@ class KeepPrevious(unittest.TestCase):
             self.assertEqual(setup.rollback_engine(), 0)
             self.assertEqual(setup.engine_version_of(self.eng), "0.1.39")
             self.assertEqual((self.eng / "strata.exe").read_bytes(), b"old")
+
+    def _make_hip_tree(self, folder: Path, version: str, exe_bytes: bytes, dll_name: str, dll_bytes: bytes) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "BUILD.json").write_text(json.dumps({"version": version}), encoding="utf-8")
+        (folder / "strata-poly.exe").write_bytes(exe_bytes)
+        (folder / "rocm").mkdir(exist_ok=True)
+        (folder / "rocm" / dll_name).write_bytes(dll_bytes)
+
+    def test_ce1_blocked_rollback_never_nests_rocm_and_preserves_previous(self):
+        for has_prior in (False, True):
+            with self.subTest(has_prior=has_prior), tempfile.TemporaryDirectory() as tmp:
+                eng = Path(tmp) / "engine-poly"
+                unpack = eng / "_unpack"
+                if has_prior:
+                    self._make_hip_tree(eng / ".previous", "v0", b"v0-exe", "v0.dll", b"v0-rocm")
+                self._make_hip_tree(eng, "v1", b"v1-exe", "old.dll", b"v1-rocm")
+                self._make_hip_tree(unpack, "v2", b"v2-exe", "new.dll", b"v2-rocm")
+
+                real_replace = Path.replace
+                real_rmtree = shutil.rmtree
+                real_iterdir = Path.iterdir
+
+                def ordered_iterdir(self_):
+                    items = list(real_iterdir(self_))
+                    if self_ == unpack:
+                        items.sort(key=lambda p: (0 if p.name == "rocm" else 1, p.name))
+                    return iter(items)
+
+                def fail_exe_replace(self_, target):
+                    if self_.parent == unpack and self_.name == "strata-poly.exe":
+                        raise win_access_denied("Access is denied on strata-poly.exe")
+                    return real_replace(self_, target)
+
+                def fail_rocm_rmtree(path, *args, **kwargs):
+                    if Path(path) == eng / "rocm":
+                        raise win_access_denied("Access is denied removing eng/rocm")
+                    return real_rmtree(path, *args, **kwargs)
+
+                with mock.patch.object(setup, "WIN", True), \
+                        mock.patch.object(setup.time, "sleep", lambda _: None), \
+                        mock.patch.object(Path, "iterdir", ordered_iterdir), \
+                        mock.patch.object(Path, "replace", fail_exe_replace), \
+                        mock.patch.object(shutil, "rmtree", fail_rocm_rmtree), \
+                        self.assertRaises(setup.IncompleteRollbackError):
+                    setup.install_unpacked(unpack, eng)
+
+                # Never nest eng/rocm/rocm; un-restored v1 rocm stays preserved in eng/.previous/rocm
+                self.assertFalse((eng / "rocm" / "rocm").exists())
+                self.assertEqual((eng / "rocm" / "new.dll").read_bytes(), b"v2-rocm")
+                self.assertEqual((eng / ".previous" / "rocm" / "old.dll").read_bytes(), b"v1-rocm")
+                self.assertEqual((eng / "strata-poly.exe").read_bytes(), b"v1-exe")
+                self.assertEqual(setup.engine_version_of(eng), "v1")
+                if has_prior:
+                    stashes = list(eng.glob(".previous-bak-*"))
+                    self.assertEqual(len(stashes), 1)
+                    self.assertEqual((stashes[0] / ".previous" / "rocm" / "v0.dll").read_bytes(), b"v0-rocm")
+
+    def test_ce1_blocked_file_unlink_still_restores_other_entries(self):
+        self._make_hip_tree(self.eng, "v1", b"v1-exe", "old.dll", b"v1-rocm")
+        self._make_hip_tree(self.new, "v2", b"v2-exe", "new.dll", b"v2-rocm")
+        real_replace = Path.replace
+        real_unlink = Path.unlink
+        real_iterdir = Path.iterdir
+
+        def ordered_iterdir(self_):
+            items = list(real_iterdir(self_))
+            if self_ == self.new:
+                items.sort(key=lambda p: (0 if p.name == "BUILD.json" else (1 if p.name == "strata-poly.exe" else 2), p.name))
+            return iter(items)
+
+        def fail_rocm_replace(self_, target):
+            if self_.parent == self.new and self_.name == "rocm":
+                raise win_access_denied("Access is denied on rocm")
+            return real_replace(self_, target)
+
+        def fail_build_unlink(self_, *args, **kwargs):
+            if self_ == self.eng / "BUILD.json":
+                raise win_access_denied("Access is denied unlinking BUILD.json")
+            return real_unlink(self_, *args, **kwargs)
+
+        with mock.patch.object(setup, "WIN", True), \
+                mock.patch.object(setup.time, "sleep", lambda _: None), \
+                mock.patch.object(Path, "iterdir", ordered_iterdir), \
+                mock.patch.object(Path, "replace", fail_rocm_replace), \
+                mock.patch.object(Path, "unlink", fail_build_unlink), \
+                self.assertRaises(setup.IncompleteRollbackError):
+            setup.install_unpacked(self.new, self.eng)
+
+        # Unblocked entries (rocm and strata-poly.exe) were still restored; blocked BUILD.json kept in .previous
+        self.assertEqual((self.eng / "rocm" / "old.dll").read_bytes(), b"v1-rocm")
+        self.assertEqual((self.eng / "strata-poly.exe").read_bytes(), b"v1-exe")
+        self.assertEqual((self.eng / ".previous" / "BUILD.json").read_text(encoding="utf-8"), json.dumps({"version": "v1"}))
+
+    def test_ce2_rollback_engine_modes_a_b_c_d_and_blocked_undo_never_lose_swap(self):
+        modes = ("mode_a", "mode_b", "mode_b_blocked_undo", "mode_c", "mode_d")
+        for mode in modes:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                eng = root / setup.ENGINE_POLY_DIR
+                self._make_hip_tree(eng / ".previous", "v1", b"v1-exe", "v1.dll", b"v1-rocm")
+                self._make_hip_tree(eng, "v2", b"v2-exe", "v2.dll", b"v2-rocm")
+
+                real_replace = Path.replace
+                real_move = shutil.move
+                real_iterdir = Path.iterdir
+                swap = eng / ".swap"
+                prev = eng / ".previous"
+                injected = False
+
+                def ordered_iterdir(self_):
+                    items = list(real_iterdir(self_))
+                    if self_ in (prev, swap):
+                        items.sort(key=lambda p: (0 if p.name == "rocm" else (1 if p.name == "strata-poly.exe" else 2), p.name))
+                    return iter(items)
+
+                def should_fail(src: Path, dst: Path) -> bool:
+                    nonlocal injected
+                    if mode == "mode_a" and src == eng / "strata-poly.exe" and dst == swap / "strata-poly.exe":
+                        return True
+                    if mode == "mode_b" and src == prev / "rocm" and dst == eng / "rocm":
+                        return True
+                    if mode == "mode_b_blocked_undo":
+                        if (src == prev / "rocm" and dst == eng / "rocm") or (src == swap / "rocm" and dst == eng / "rocm"):
+                            return True
+                    if mode == "mode_c" and src == swap / "rocm" and dst == prev / "rocm":
+                        return True
+                    if mode == "mode_d" and src == swap / "strata-poly.exe" and dst == prev / "strata-poly.exe":
+                        return True
+                    return False
+
+                def flaky_replace(self_, target):
+                    nonlocal injected
+                    if should_fail(self_, Path(target)):
+                        injected = True
+                        raise win_access_denied(f"denied {self_} -> {target}")
+                    return real_replace(self_, target)
+
+                def flaky_move(src, dst, *args, **kwargs):
+                    nonlocal injected
+                    if should_fail(Path(src), Path(dst)):
+                        injected = True
+                        raise win_access_denied(f"denied {src} -> {dst}")
+                    return real_move(src, dst, *args, **kwargs)
+
+                with mock.patch.object(setup, "ROOT", root), \
+                        mock.patch.object(setup, "WIN", True), \
+                        mock.patch.object(setup.time, "sleep", lambda _: None), \
+                        mock.patch.object(Path, "iterdir", ordered_iterdir), \
+                        mock.patch.object(Path, "replace", flaky_replace), \
+                        mock.patch.object(shutil, "move", flaky_move):
+                    try:
+                        rc1 = setup.rollback_engine()
+                    except PermissionError:
+                        rc1 = 1
+
+                self.assertTrue(injected, f"fault did not trigger for {mode}")
+                self.assertEqual(rc1, 1)
+
+                # Run 2 with fault cleared: must complete rollback with ZERO lost files and ZERO hybrid eng/
+                with mock.patch.object(setup, "ROOT", root), \
+                        mock.patch.object(setup, "WIN", True), \
+                        mock.patch.object(setup.time, "sleep", lambda _: None):
+                    rc2 = setup.rollback_engine()
+
+                self.assertEqual(rc2, 0)
+                self.assertFalse(swap.exists())
+                self.assertEqual(setup.engine_version_of(eng), "v1")
+                self.assertEqual((eng / "strata-poly.exe").read_bytes(), b"v1-exe")
+                self.assertEqual((eng / "rocm" / "v1.dll").read_bytes(), b"v1-rocm")
+                self.assertFalse((eng / "rocm" / "v2.dll").exists())
+                self.assertEqual(setup.engine_version_of(prev), "v2")
+                self.assertEqual((prev / "strata-poly.exe").read_bytes(), b"v2-exe")
+                self.assertEqual((prev / "rocm" / "v2.dll").read_bytes(), b"v2-rocm")
+                self.assertFalse((prev / "rocm" / "v1.dll").exists())
+
+    def test_ce2_ambiguous_swap_is_never_deleted(self):
+        eng = self.root / setup.ENGINE_POLY_DIR
+        self._make_hip_tree(eng, "v2", b"v2-exe", "v2.dll", b"v2-rocm")
+        self._make_hip_tree(eng / ".previous", "v1", b"v1-exe", "v1.dll", b"v1-rocm")
+        self._make_hip_tree(eng / ".swap", "v3", b"v3-exe", "v3.dll", b"v3-rocm")
+        with mock.patch.object(setup, "ROOT", self.root):
+            self.assertEqual(setup.rollback_engine(), 1)
+        self.assertEqual((eng / ".swap" / "rocm" / "v3.dll").read_bytes(), b"v3-rocm")
 
 
 if __name__ == "__main__":
