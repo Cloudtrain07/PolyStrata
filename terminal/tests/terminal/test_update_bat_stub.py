@@ -6,17 +6,66 @@ A clone of 0.2.15 or earlier runs its own UPDATE.bat. The whole file is one ( ..
 (USERTEST-WIN K6). The 0.2.16 layout keeps a short UPDATE.bat, so the file is there again; its saved read position lies past the end of
 the short stub and cmd just ends.
 """
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import venv
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 STUB = REPO / "UPDATE.bat"
+START_HERE = REPO / "START-HERE.bat"
 OLD_UPDATE_BAT_BYTES = 4000          # v0.2.15's UPDATE.bat with CRLF line ends: the read position cmd keeps is near its end
+
+
+def _extract_bat_section(text: str, label: str) -> str:
+    """Return the text of a `:label` section up to the next top-level `:label` or EOF."""
+    lines = text.replace("\r\n", "\n").splitlines()
+    start = None
+    for idx, line in enumerate(lines):
+        if line.strip().lower() == f":{label.lower()}":
+            start = idx + 1
+            break
+    if start is None:
+        raise AssertionError(f"missing :{label} section in START-HERE.bat")
+    out = []
+    for line in lines[start:]:
+        stripped = line.strip()
+        if stripped.startswith(":") and not stripped.startswith("::"):
+            break
+        out.append(line)
+    return "\n".join(out)
+
+
+def _extract_outer_paren_block(section: str) -> str:
+    """Return the body inside the section's single top-level `(...)` pre-read block."""
+    lines = section.splitlines()
+    open_idx = None
+    for idx, line in enumerate(lines):
+        if line.strip() == "(":
+            open_idx = idx
+            break
+    if open_idx is None:
+        raise AssertionError(f"missing parenthesized block in section:\n{section}")
+    depth = 0
+    body = []
+    for line in lines[open_idx:]:
+        stripped = line.strip()
+        if stripped.startswith("rem ") or stripped.lower() == "rem":
+            body.append(line)
+            continue
+        depth += stripped.count("(") - stripped.count(")")
+        body.append(line)
+        if depth == 0:
+            break
+    if depth != 0:
+        raise AssertionError(f"unbalanced parentheses in section:\n{section}")
+    return "\n".join(body)
 
 
 def old_shaped_update_bat() -> bytes:
@@ -85,6 +134,174 @@ class Run(unittest.TestCase):
                                   text=True, cwd=d, env=env, timeout=60)
         self.assertEqual(done.returncode, 3)
         self.assertIn("args=--update --yes", done.stdout)
+
+
+class StartHereBatText(unittest.TestCase):
+    """Structural checks on root START-HERE.bat (run on all platforms)."""
+
+    def test_crlf_setlocal_and_no_delayed_expansion(self):
+        raw = START_HERE.read_bytes()
+        self.assertIn(b"\r\n", raw)
+        text = raw.decode("utf-8")
+        lines = [line.strip() for line in text.replace("\r\n", "\n").splitlines()]
+        self.assertEqual(lines[0].lower(), "@echo off")
+        self.assertIn("setlocal", [line.lower() for line in lines])
+        self.assertNotIn("enabledelayedexpansion", text.lower())
+
+    def test_bundled_and_run_preserve_exit_code_after_pause_inside_preread_block(self):
+        text = START_HERE.read_bytes().decode("utf-8")
+        expected = {
+            "bundled": '"python\\python.exe" setup.py %*',
+            "run": '".venv\\Scripts\\python.exe" setup.py %*',
+        }
+        for label, invoke in expected.items():
+            with self.subTest(label=label):
+                section = _extract_bat_section(text, label)
+                block = _extract_outer_paren_block(section)
+                lower = block.lower()
+                self.assertIn(invoke, block)
+                self.assertIn("if errorlevel 1", lower)
+                self.assertIn("pause", lower)
+                # No label seeks inside the pre-read block (--update may overwrite START-HERE.bat on disk)
+                self.assertIsNone(re.search(r"(?im)^\s*(?:goto|call)\s+:", block), block)
+                # Never use parse-time %errorlevel% directly in exit /b inside a parenthesized block
+                self.assertIsNone(re.search(r"(?i)exit\s+/b\s+%errorlevel%", block), block)
+                # Must capture runtime ERRORLEVEL before pause and restore it after pause before exit /b
+                save_match = re.search(r'(?i)call\s+set\s+"([A-Za-z0-9_]+)=%%errorlevel%%"', block)
+                self.assertIsNotNone(save_match, f":{label} must save %%ERRORLEVEL%% before pause:\n{block}")
+                rc_var = save_match.group(1)
+                pause_match = re.search(r"(?im)^\s*pause\s*$", block)
+                self.assertIsNotNone(pause_match, f":{label} missing pause:\n{block}")
+                restore_match = re.search(rf"(?i)call\s+cmd\s+/c\s+exit\s+/b\s+%%{re.escape(rc_var)}%%", block)
+                self.assertIsNotNone(restore_match, f":{label} must restore %%{rc_var}%% after pause:\n{block}")
+                self.assertLess(save_match.start(), pause_match.start())
+                self.assertLess(pause_match.start(), restore_match.start())
+                after_restore = block[restore_match.end():]
+                self.assertRegex(after_restore, r"(?im)^\s*exit\s+/b\s*$")
+
+
+@unittest.skipUnless(sys.platform == "win32" and shutil.which("cmd"), "requires real Windows cmd.exe")
+class StartHereBatRun(unittest.TestCase):
+    """Real Windows cmd.exe execution tests for START-HERE.bat (:bundled and :run)."""
+
+    _seed_tmp = None
+    _seed_venv: Path | None = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls._seed_tmp = tempfile.TemporaryDirectory(prefix="start-here-seed-")
+        cls._seed_venv = Path(cls._seed_tmp.name) / "venv"
+        venv.create(cls._seed_venv, with_pip=False)
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._seed_tmp is not None:
+            cls._seed_tmp.cleanup()
+            cls._seed_tmp = None
+            cls._seed_venv = None
+
+    def _prepare_fixture(self, root: Path, mode: str) -> Path:
+        root.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(START_HERE, root / "START-HERE.bat")
+        term = root / "terminal"
+        term.mkdir(parents=True, exist_ok=True)
+        if mode == "bundled":
+            py_dir = term / "python"
+            py_dir.mkdir(parents=True, exist_ok=True)
+            for item in (self._seed_venv / "Scripts").iterdir():
+                if item.is_file() and item.suffix.lower() in (".exe", ".dll"):
+                    shutil.copyfile(item, py_dir / item.name)
+            cfg = self._seed_venv / "pyvenv.cfg"
+            if cfg.is_file():
+                shutil.copyfile(cfg, term / "pyvenv.cfg")
+                shutil.copyfile(cfg, py_dir / "pyvenv.cfg")
+        elif mode == "run":
+            shutil.copytree(self._seed_venv, term / ".venv")
+        else:
+            raise ValueError(mode)
+        (term / "setup.py").write_text(
+            "import json, os, pathlib, sys\n"
+            "out = pathlib.Path(os.environ['TEST_RESULT_JSON'])\n"
+            "out.write_text(json.dumps({\n"
+            "    'argv': sys.argv[1:],\n"
+            "    'cwd': os.getcwd(),\n"
+            "    'nousersite': os.environ.get('PYTHONNOUSERSITE', ''),\n"
+            "}), encoding='utf-8')\n"
+            "overwrite = os.environ.get('TEST_OVERWRITE_BAT')\n"
+            "if overwrite is not None:\n"
+            "    bat = pathlib.Path(__file__).resolve().parents[1] / 'START-HERE.bat'\n"
+            "    bat.write_bytes(overwrite.encode('ascii'))\n"
+            "sys.exit(int(os.environ['TEST_EXIT_CODE']))\n",
+            encoding="utf-8",
+        )
+        return term
+
+    def _run_start_here(self, work: Path, args: list[str], *, exit_code: int,
+                        overwrite_bat: str | None = None) -> tuple[subprocess.CompletedProcess, dict]:
+        result_json = work / "result.json"
+        if result_json.exists():
+            result_json.unlink()
+        env = {k: v for k, v in os.environ.items() if k not in ("NoDefaultCurrentDirectoryInExePath", "PYTHONNOUSERSITE")}
+        env["_STRATA_RC"] = "99"                                       # must not leak into exit code when child returns 0 or non-zero
+        env["TEST_EXIT_CODE"] = str(exit_code)
+        env["TEST_RESULT_JSON"] = str(result_json)
+        if overwrite_bat is not None:
+            env["TEST_OVERWRITE_BAT"] = overwrite_bat
+        else:
+            env.pop("TEST_OVERWRITE_BAT", None)
+        done = subprocess.run(
+            ["cmd.exe", "/c", "START-HERE.bat", *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            cwd=str(work),
+            env=env,
+            timeout=60,
+        )
+        self.assertTrue(
+            result_json.is_file(),
+            f"setup.py stub did not run (rc={done.returncode}): stdout={done.stdout!r} stderr={done.stderr!r}",
+        )
+        data = json.loads(result_json.read_text(encoding="utf-8"))
+        return done, data
+
+    def test_bundled_and_run_preserve_exact_exit_codes_with_devnull_stdin(self):
+        for mode in ("bundled", "run"):
+            with tempfile.TemporaryDirectory(prefix=f"start-here-{mode}-") as d:
+                work = Path(d)
+                self._prepare_fixture(work, mode)
+                for code in (0, 1, 2, 7):
+                    with self.subTest(mode=mode, exit_code=code):
+                        done, data = self._run_start_here(work, ["--update", "--yes"], exit_code=code)
+                        self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+                        self.assertEqual(data["argv"], ["--update", "--yes"])
+                        self.assertEqual(data["nousersite"], "1" if mode == "bundled" else "")
+
+    def test_spaces_and_exclamation_marks_in_path_and_args_stay_intact(self):
+        for mode in ("bundled", "run"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="start-here-bang-") as d:
+                work = Path(d) / "dir! with spaces"
+                term = self._prepare_fixture(work, mode)
+                data_arg = str(work / "data! folder")
+                done, data = self._run_start_here(
+                    work, ["--update", "--data-dir", data_arg, "--tag!"], exit_code=1
+                )
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertEqual(data["argv"], ["--update", "--data-dir", data_arg, "--tag!"])
+                self.assertEqual(Path(data["cwd"]).resolve(), term.resolve())
+
+    def test_update_self_overwrite_completes_from_preread_block_with_exact_exit_code(self):
+        replacement = "@echo off\r\nrem completely different shorter content\r\nexit /b 99\r\n"
+        for mode in ("bundled", "run"):
+            for code in (0, 1, 7):
+                with self.subTest(mode=mode, exit_code=code), tempfile.TemporaryDirectory(prefix="start-here-ow-") as d:
+                    work = Path(d)
+                    self._prepare_fixture(work, mode)
+                    done, _ = self._run_start_here(
+                        work, ["--update", "--yes"], exit_code=code, overwrite_bat=replacement
+                    )
+                    self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+                    self.assertEqual(done.stderr.strip(), "", done.stderr)
 
 
 if __name__ == "__main__":

@@ -53,7 +53,12 @@ set "PYTHONPATH="
 rem one block, read before it runs: setup.py --update pulls the newest code, which can change this very file
 (
   "python\python.exe" setup.py %*
-  if errorlevel 1 pause
+  if errorlevel 1 (
+    call set "_STRATA_RC=%%ERRORLEVEL%%"
+    pause
+    call cmd /c exit /b %%_STRATA_RC%%
+    exit /b
+  )
   exit /b
 )
 
@@ -61,7 +66,12 @@ rem one block, read before it runs: setup.py --update pulls the newest code, whi
 rem one block, read before it runs: setup.py --update pulls the newest code, which can change this very file
 (
   ".venv\Scripts\python.exe" setup.py %*
-  if errorlevel 1 pause
+  if errorlevel 1 (
+    call set "_STRATA_RC=%%ERRORLEVEL%%"
+    pause
+    call cmd /c exit /b %%_STRATA_RC%%
+    exit /b
+  )
   exit /b
 )
 
