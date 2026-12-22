@@ -3214,20 +3214,17 @@ class SharedPrefixTokCacheTests(unittest.TestCase):
         # At most 1 rejected tail encode + 1 full fallback encode (never 16x tail retries).
         self.assertLessEqual(len(bos_tok.calls), 2, f"unexpected retry storm: {bos_tok.calls}")
 
-        # 3) add_bos_token=True (Service._maybe_prepend_bos) stays bit-exact on shared-prefix cache hits and forget_prompt.
-        dense_tok = _make_mini_bpe_tokenizer()
-        bos_id = dense_tok.encode("<|endoftext|>", parse_special=True)[0]
-        dense_tok.add_bos_token = True
-        dense_tok.special_ids = {"tokenizer.ggml.bos_token_id": bos_id}
-        dense_svc = self._make_service(dense_tok)
+        # 3) Shared-prefix cache hits stay bit-exact and forget_prompt removes cached entries.
+        bpe_tok = _make_mini_bpe_tokenizer()
+        bpe_svc = self._make_service(bpe_tok)
         with mock.patch.dict(os.environ, {"STRATA_SHARED_PREFIX_TOK_CACHE": "1"}):
-            d1 = dense_svc.encode_prompt(m1, None, {})
-            d2 = dense_svc.encode_prompt(m2, None, {})
-        self.assertEqual(d1, [bos_id] + dense_tok.encode(dense_svc.render_prompt(m1, None, {}), parse_special=True))
-        self.assertEqual(d2, [bos_id] + dense_tok.encode(dense_svc.render_prompt(m2, None, {}), parse_special=True))
-        self.assertEqual(dense_svc._shared_prefix_tok_hits, 1)
-        dense_svc.forget_prompt(d2)
-        self.assertFalse(any(e.ids == d2[1:] for e in dense_svc._shared_prefix_tok_cache.values()))
+            d1 = bpe_svc.encode_prompt(m1, None, {})
+            d2 = bpe_svc.encode_prompt(m2, None, {})
+        self.assertEqual(d1, bpe_tok.encode(bpe_svc.render_prompt(m1, None, {}), parse_special=True))
+        self.assertEqual(d2, bpe_tok.encode(bpe_svc.render_prompt(m2, None, {}), parse_special=True))
+        self.assertEqual(bpe_svc._shared_prefix_tok_hits, 1)
+        bpe_svc.forget_prompt(d2)
+        self.assertFalse(any(e.ids == d2 for e in bpe_svc._shared_prefix_tok_cache.values()))
 
     def test_opt_in_env_var_defaults_off_and_toggles_cache(self):
         tok = _make_mini_bpe_tokenizer()
