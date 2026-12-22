@@ -5967,7 +5967,8 @@ int main() {
     }
 
     // 22. Qwen4 unsplit GDN state_: save_state()/load_state(), read() 2048-token checkpoint (save_run/save_slots),
-    //     upstream wire-compatible state_format_tag(), and STRATA_POLY_GDN_RO_VERIFY=1/0 speculative parity across 3 GDN layers.
+    //     upstream wire-compatible state_bytes()/raw_state_bytes()/row_format_tag(), and STRATA_POLY_GDN_RO_VERIFY=1/0
+    //     speculative parity across 3 GDN layers.
     {
         constexpr uint32_t kTrunk = 4, kNextn = 1, kAll = kTrunk + kNextn;
         constexpr uint32_t kEmbd = 256, kVocab = 256, kHc = 4, kHcDim = kHc * kEmbd, kHcLr = 256;
@@ -6101,7 +6102,16 @@ int main() {
                 o.kv_grow = false;
                 o.kv_format = KvFmt::kQ8_0;
                 auto eng = Engine::open(o);
-                const bool tag_ok = eng->state_bytes() > 0;
+                constexpr size_t kPleHist = (size_t) (kPleConvK - 1) * kPleNgram;
+                constexpr size_t kExpectedRecFloats =
+                    size_t(3) * (size_t(3) * kConvDim + (size_t) kVHeads * kSDim * kSDim) + kPleHist * kHcDim;
+                constexpr size_t kExpectedStateFloats = kExpectedRecFloats + kHcDim;  // +1 draft_h_floats() for kNextn=1
+                constexpr size_t kExpectedExtraBytes =
+                    (size_t) (kPleNgram - 1) * sizeof(int32_t) + size_t(4 - 1) * kIdxDim * sizeof(float);
+                constexpr size_t kExpectedStateBytes = kExpectedStateFloats * sizeof(float) + kExpectedExtraBytes;
+                const bool layout_ok = eng->state_bytes() == kExpectedStateBytes &&
+                                       eng->raw_state_bytes() == kExpectedStateBytes &&
+                                       eng->row_format_tag().empty();
 
                 std::vector<uint8_t> ckpt_state(eng->state_bytes(), 0);
                 std::vector<uint8_t> ckpt_rows((size_t) kCkpt * eng->row_bytes(), 0);
@@ -6186,13 +6196,17 @@ int main() {
                 for (int v = 0; v < eng->n_vocab(); ++v)
                     mid_md = std::max(mid_md, std::fabs((double) eng->logits()[v] - (double) ref_post_mid_logits[(size_t) v]));
 
-                ok = tag_ok && read_ok && suffix_ok && ckpt_toks == ref_toks && mid_toks == post_mid_toks &&
+                ok = layout_ok && read_ok && suffix_ok && ckpt_toks == ref_toks && mid_toks == post_mid_toks &&
                      std::isfinite(ckpt_md) && ckpt_md < 1e-3 && std::isfinite(mid_md) && mid_md < 1e-4 &&
                      cudaGetLastError() == cudaSuccess;
                 if (!ok) {
-                    std::fprintf(stderr, "  Qwen4 unsplit GDN ckpt (%s) failed: tag=%d read=%d suf=%d ckpt_tok=%d mid_tok=%d ckpt_md=%g mid_md=%g\n",
-                                 label, tag_ok ? 1 : 0, read_ok ? 1 : 0, suffix_ok ? 1 : 0,
-                                 ckpt_toks == ref_toks ? 1 : 0, mid_toks == post_mid_toks ? 1 : 0, ckpt_md, mid_md);
+                    std::fprintf(stderr,
+                                 "  Qwen4 unsplit GDN ckpt (%s) failed: layout=%d (state=%zu raw=%zu exp=%zu tag='%s') "
+                                 "read=%d suf=%d ckpt_tok=%d mid_tok=%d ckpt_md=%g mid_md=%g\n",
+                                 label, layout_ok ? 1 : 0, eng->state_bytes(), eng->raw_state_bytes(),
+                                 kExpectedStateBytes, eng->row_format_tag().c_str(), read_ok ? 1 : 0,
+                                 suffix_ok ? 1 : 0, ckpt_toks == ref_toks ? 1 : 0,
+                                 mid_toks == post_mid_toks ? 1 : 0, ckpt_md, mid_md);
                 }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "  Qwen4 unsplit GDN ckpt (%s) threw: %s\n", label, e.what());

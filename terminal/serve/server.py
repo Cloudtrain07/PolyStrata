@@ -355,7 +355,7 @@ from serve.frontend import (CALL_END, CALL_START, DSML, FUNC_END, FUNC_START, GE
                             InklingOutputParser, INK_END, INK_MSG, INK_TEXT_OPEN, inkling_forced_call,
                             parser_for_template, anthropic_cache_breakpoints, anthropic_to_messages, anthropic_tools, _filter_empty_turns, _text_of,
                             forced_call, gemma_model_turn, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
-                            tool_arguments, tool_choice_of, unmark_think_literals)
+                            tool_choice_of, unmark_think_literals)
 try:
     from serve import _fast_stream as _FAST_STREAM_MOD
 except ImportError:
@@ -973,9 +973,8 @@ TURN_OPENERS = {"function": ("<|im_start|>",), "gemma": ("<|turn>",),
                 "dsml": ("<｜User｜>", "<｜Assistant｜>"), "lfm2": ("<|im_start|>",),
                 "inkling": ("<|message_system|>", "<|message_user|>", "<|message_tool|>", "<|message_model|>")}
 # A model whose turns are not its call format's: Laguna writes GLM's calls, and of its turn tags only <assistant> is
-# one token (<system>, <user> and <tool_response> are text); Spark-X2.6 opens its turns with <|System|>, <|User|>,
-# <|Bot|>, and <|Tool|>.
-TURN_OPENERS_OF_PRE = {"laguna": ("<assistant>",), "spark2_5": ("<|System|>", "<|User|>", "<|Bot|>", "<|Tool|>")}
+# one token (<system>, <user> and <tool_response> are text)
+TURN_OPENERS_OF_PRE = {"laguna": ("<assistant>",)}
 WARM_MIN_TOKENS = 2048           # a shorter prompt start is quick to read again: not kept
 BEFORE_LOAD_TIMEOUT_S = 120.0  # #1997: how long the before_load command may run (the config's before_load_timeout_s)
 PIN_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -9442,12 +9441,7 @@ class Service:
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))
         im_end = tokenizer.encode(IM_END, parse_special=True)
         if len(im_end) == 1:
-            eot = tokenizer.encode("<|endoftext|>", parse_special=True)
-            self.stop_ids = set(im_end + (eot if len(eot) == 1 else []))
-            special = getattr(tokenizer, "special_ids", None) or {}
-            for k in ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"):
-                if k in special:
-                    self.stop_ids.add(special[k])
+            self.stop_ids = set(im_end + tokenizer.encode("<|endoftext|>", parse_special=True))
         else:   # not a ChatML model (GLM): the ids its GGUF names for the end of the text, the turn and the message
             special = getattr(tokenizer, "special_ids", None) or {}
             self.stop_ids = {special[k] for k in ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id",
@@ -9472,8 +9466,7 @@ class Service:
         pre = getattr(tokenizer, "pre", "")
         self.compact_think = bool(getattr(self.template, "compact_think", False))
         self.qwen4 = (pre == "qwen4") or bool(getattr(self.template, "_is_qwen4", False))
-        self.spark2_5 = (pre == "spark2_5")
-        self.call_format = "glm" if pre in ("glm4", "glm5", "flint", "laguna", "spark2_5") else "gemma" if pre == "gemma4" else \
+        self.call_format = "glm" if pre in ("glm4", "glm5", "flint", "laguna") else "gemma" if pre == "gemma4" else \
             "dsml" if pre in ("joyai-llm", "deepseek-v3") else "lfm2" if pre == "lfm2" else \
             "inkling" if pre == "inkling2" else "function"
         self.text_open_ids = []
@@ -9485,8 +9478,8 @@ class Service:
                         else "qwen4" if self.qwen4 else None)
         openers = TURN_OPENERS_OF_PRE.get(pre) or TURN_OPENERS[self.call_format]
         # templates that read a tool as OpenAI sends it, {"type": "function", "function": {...}}: Gemma's and DeepSeek's
-        # look inside it, Laguna's prints it whole, and Spark-X2.6's reads tool.function
-        self.openai_tools = self.call_format in ("gemma", "dsml") or pre in ("laguna", "spark2_5")
+        # look inside it, and Laguna's prints it whole (vLLM and llama.cpp give it the request's tools as they are)
+        self.openai_tools = self.call_format in ("gemma", "dsml") or pre == "laguna"
         self.turn_ids = frozenset(t[0] for t in (tokenizer.encode(s, parse_special=True)
                                                  for s in openers) if len(t) == 1)
         self.engine.turn_ids = self.turn_ids            # the GEN line's turn_at (StrataEngine.turn_key)
@@ -9570,10 +9563,7 @@ class Service:
             and getattr(self, "call_format", "function") == "function"
             and tok is not None
         ):
-            if getattr(tok, "spm", False):
-                seq = tuple(tok.encode("system\nReasoning effort is set to", parse_special=True, at_start=False))
-            else:
-                seq = tuple(tok.encode("system\nReasoning effort is set to", parse_special=True))
+            seq = tuple(tok.encode("system\nReasoning effort is set to", parse_special=True))
         else:
             seq = ()
         self._effort_tail_ids = seq
@@ -9637,19 +9627,6 @@ class Service:
         first = next_open(0)
         if first is None:
             return None
-        if self.spark2_5:
-            sys_id = self.tok.encode("<|System|>", parse_special=True)
-            sys_tok = sys_id[0] if len(sys_id) == 1 else None
-            if sys_tok is None or ids[first] != sys_tok:
-                return None
-            bos_id = self.tok.encode("<｜start▁of▁sentence｜>", parse_special=True)
-            bos_tok = bos_id[0] if len(bos_id) == 1 else None
-            p = next_open(first + 1)
-            while p is not None and ids[p] == sys_tok:
-                p = next_open(p + 1)
-            if p is None:
-                return None
-            return p - 1 if (bos_tok is not None and p > 0 and ids[p - 1] == bos_tok) else p
         if self.call_format == "inkling":
             sys_id = self.tok.encode("<|message_system|>", parse_special=True)
             sys_tok = sys_id[0] if len(sys_id) == 1 else None
@@ -10659,7 +10636,7 @@ class Service:
         think_end = getattr(parser, "think_end", None)
         if not isinstance(think_end, str) or not think_end:
             return None
-        end_ids = tuple(int(i) for i in self._encode_continuation(think_end))
+        end_ids = tuple(int(i) for i in self.tok.encode(think_end, parse_special=True))
         if not end_ids:
             return None
         inject_ids: tuple[int, ...] = ()
@@ -10668,7 +10645,7 @@ class Service:
             # or unclosed backtick span unless separated by newline boundaries. Keep bare `end_ids` for natural
             # detection & soft bias, and pass newline-bounded `inject_ids` for hard forced closure.
             safe_close = (think_end + "\n") if budget == 0 else ("\n\n" + think_end + "\n")
-            cand = tuple(int(i) for i in self._encode_continuation(safe_close))
+            cand = tuple(int(i) for i in self.tok.encode(safe_close, parse_special=True))
             if cand and cand != end_ids:
                 inject_ids = cand
         if parser.state in ("reasoning", "rcall"):
@@ -12439,58 +12416,6 @@ class Service:
                     self._tpl_cache_put(self._render_inc_cache, (n_msg, cache_key), (_freeze_val(filtered), prompt[:-len(gen_suffix)]))
         return prompt
 
-    @staticmethod
-    def _normalize_spark_tool_args(messages):
-        """Spark-X2.6's template requires every assistant tool_call.function.arguments to be a dict.
-        HTTP routes already normalize via frontend.tool_arguments; this also protects direct render/encode callers."""
-        out = None
-        for idx, m in enumerate(messages):
-            tcs = m.get("tool_calls") if isinstance(m, dict) else None
-            if not tcs:
-                if out is not None:
-                    out.append(m)
-                continue
-            changed = False
-            new_tcs = []
-            for c in tcs:
-                fn = c.get("function") if isinstance(c, dict) else None
-                if isinstance(fn, dict) and not isinstance(fn.get("arguments"), dict):
-                    changed = True
-                    new_tcs.append({**c, "function": {**fn, "arguments": tool_arguments(fn.get("arguments"))}})
-                else:
-                    new_tcs.append(c)
-            if changed:
-                if out is None:
-                    out = list(messages[:idx])
-                out.append({**m, "tool_calls": new_tcs})
-            elif out is not None:
-                out.append(m)
-        return out if out is not None else messages
-
-    @staticmethod
-    def _normalize_spark_effort(kwargs: dict) -> None:
-        """Spark-X2.6's template only accepts reasoning_effort in ('high', 'low') when enable_thinking is true."""
-        if "reasoning_effort" not in kwargs:
-            return
-        eff = str(kwargs["reasoning_effort"] or "").strip().lower()
-        if not eff:
-            kwargs.pop("reasoning_effort", None)
-        elif eff == "low":
-            kwargs["reasoning_effort"] = "low"
-        else:
-            kwargs["reasoning_effort"] = "high"
-
-    def _maybe_prepend_bos(self, ids: list[int]) -> list[int]:
-        if not getattr(self.tok, "add_bos_token", False):
-            return ids
-        special = getattr(self.tok, "special_ids", None) or {}
-        bos = special.get("tokenizer.ggml.bos_token_id")
-        if bos is None:
-            bos = special.get("bos")
-        if bos is not None and (not ids or ids[0] != int(bos)):
-            return [int(bos)] + list(ids)
-        return ids
-
     def render_prompt(self, messages, tools, kwargs) -> str:
         """The template rendered.  #458: with `effort_end`, a request with a non-default effort (low, medium or no
         thinking) is rendered as a default one up to the answer - the same prompt start, so the conversation cache
@@ -12510,10 +12435,6 @@ class Service:
             kwargs.pop("reasoning_effort", None)
         elif self.qwen4 and kwargs.get("reasoning_effort") == "medium":
             kwargs["reasoning_effort"] = "high"
-        elif self.spark2_5:
-            self._normalize_spark_effort(kwargs)
-        if self.spark2_5:
-            messages = self._normalize_spark_tool_args(messages)
         if self.openai_tools and tools:   # their templates read a tool as OpenAI sends it (_read_tokenizer())
             tools = [{"type": "function", "function": t} for t in tools]
         if self.call_format == "inkling":
@@ -12899,12 +12820,10 @@ class Service:
                 else:
                     ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
                         self.tok.encode(prompt, parse_special=True)
-            raw_ids = ids
-            ids = self._maybe_prepend_bos(raw_ids)
             if store:
                 self._tpl_cache_put(self._exact_prompt_cache, exact_key, (list(ids), len(prompt), prefix_sig))
                 if use_sp_cache:
-                    self._shared_prefix_tok_cache_put(prompt, plain, raw_ids, head_hash=prefix_sig, hit_meta=hit_meta)
+                    self._shared_prefix_tok_cache_put(prompt, plain, ids, head_hash=prefix_sig, hit_meta=hit_meta)
         finally:
             if leader_ev is not None:
                 inflight = getattr(self, "_shared_prefix_inflight", None)
@@ -13040,14 +12959,6 @@ class Service:
         return ids[:keep_start] + (ids[-keep_end:] if keep_end else [])
 
     def forget_prompt(self, ids):
-        bos_stripped = None
-        if getattr(self.tok, "add_bos_token", False) and ids:
-            special = getattr(self.tok, "special_ids", None) or {}
-            bos = special.get("tokenizer.ggml.bos_token_id")
-            if bos is None:
-                bos = special.get("bos")
-            if bos is not None and ids[0] == int(bos):
-                bos_stripped = ids[1:]
         with self._prompt_cache_lock:
             stale = [k for k, v in self._exact_prompt_cache.items() if v[0] == ids]
             for k in stale:
@@ -13056,7 +12967,7 @@ class Service:
             if sp_cache is not None:
                 stale_sp = [
                     k for k, e in sp_cache.items()
-                    if e.ids == ids or (bos_stripped is not None and e.ids == bos_stripped)
+                    if e.ids == ids
                 ]
                 for k in stale_sp:
                     self._shared_prefix_tok_bytes -= sp_cache.pop(k).text_bytes
@@ -13064,8 +12975,6 @@ class Service:
                     self._shared_prefix_tok_bytes = sum(e.text_bytes for e in sp_cache.values())
         if self.prompts is not None:
             self.prompts.forget(ids)
-            if bos_stripped is not None:
-                self.prompts.forget(bos_stripped)
 
 
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None,
@@ -13131,7 +13040,7 @@ class Service:
             # (Inkling 2: the forced call is the reply's block, in place of the text block render_prompt() opened)
             if self.text_open_ids and ids[-len(self.text_open_ids):] == self.text_open_ids:
                 ids = ids[:-len(self.text_open_ids)]
-            ids = ids + self._encode_continuation(force)
+            ids = ids + self.tok.encode(force, parse_special=True)
         images = images_of(messages)
         has_any_images = bool(images)
         truncated = False
@@ -13374,10 +13283,6 @@ class Service:
                 kw.pop("reasoning_effort", None)
             elif self.qwen4 and kw.get("reasoning_effort") == "medium":
                 kw["reasoning_effort"] = "high"
-            elif self.spark2_5:
-                self._normalize_spark_effort(kw)
-        if self.spark2_5:
-            marked = self._normalize_spark_tool_args(marked)
         if self.openai_tools and marked_tools:
             marked_tools = [{"type": "function", "function": t} for t in marked_tools]
         kw["add_generation_prompt"] = False
@@ -13391,10 +13296,8 @@ class Service:
                 text = text[:m.start()]
         if changed:
             text, plain = unmark_think_literals(text, self.literals)
-            ids = self.tok.encode(text, parse_special=True, plain=plain)
-        else:
-            ids = self.tok.encode(text, parse_special=True)
-        return self._maybe_prepend_bos(ids)
+            return self.tok.encode(text, parse_special=True, plain=plain)
+        return self.tok.encode(text, parse_special=True)
 
     @staticmethod
     def _lcp_len(a, b) -> int:
@@ -15280,8 +15183,8 @@ class Service:
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
-                            extra = self._encode_continuation(closed_with(REASONING_CLOSE, parser.think_end,
-                                                                          compact=self.compact_think))
+                            extra = self.tok.encode(closed_with(REASONING_CLOSE, parser.think_end,
+                                                                compact=self.compact_think), parse_special=True)
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
@@ -15321,9 +15224,9 @@ class Service:
                                 near = closest_declared(names[0], declared) if names else None
                                 note = tool_retry_note(kind, names[:3], declared, near)
                                 think_off = "<think></think>" if self.compact_think else "<think>\n\n</think>\n\n"
-                                extra = self._encode_continuation(IM_END + "\n<|im_start|>user\n" + note + IM_END
-                                                                  + "\n<|im_start|>assistant\n" + think_off
-                                                                  + (forced_text or ""))
+                                extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
+                                                        + "\n<|im_start|>assistant\n" + think_off
+                                                        + (forced_text or ""), parse_special=True)
                                 if max_new - n - len(extra) >= TOOL_RETRY_MIN_ROOM:
                                     dropped = hold.drop()
                                     hold.armed = False          # one retry: its own reply goes out as it is written
@@ -15388,7 +15291,7 @@ class Service:
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
-                        extra = self._encode_continuation(text)
+                        extra = self.tok.encode(text, parse_special=True)
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
                         if wrap:
