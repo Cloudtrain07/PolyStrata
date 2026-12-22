@@ -56,10 +56,11 @@ rem one block, read before it runs: setup.py --update pulls the newest code, whi
   if errorlevel 1 (
     call set "_STRATA_RC=%%ERRORLEVEL%%"
     pause
-    call cmd /c exit /b %%_STRATA_RC%%
-    exit /b
+    setlocal EnableDelayedExpansion
+    exit /b !_STRATA_RC!
+  ) else (
+    exit /b 0
   )
-  exit /b
 )
 
 :run
@@ -69,10 +70,11 @@ rem one block, read before it runs: setup.py --update pulls the newest code, whi
   if errorlevel 1 (
     call set "_STRATA_RC=%%ERRORLEVEL%%"
     pause
-    call cmd /c exit /b %%_STRATA_RC%%
-    exit /b
+    setlocal EnableDelayedExpansion
+    exit /b !_STRATA_RC!
+  ) else (
+    exit /b 0
   )
-  exit /b
 )
 
 :findpy
