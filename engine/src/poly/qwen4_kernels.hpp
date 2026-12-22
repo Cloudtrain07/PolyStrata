@@ -1010,6 +1010,72 @@ struct Q4GdnRoSeqLayer {
 void q4_gdn_commit_seqs_all_layers(const Q4GdnRoSeqLayer* h_layers, int n_layers, float* const* seq_states,
                                    const int* first, const int* keep, int n_seqs,
                                    int s_dim, int v_heads, int k_heads, void* stream);
+
+/// Opt-in Apple10 QSA decode suite toggles (ALL default OFF / 0).
+bool metal_qsa_a10_fast_enabled() noexcept;
+void metal_qsa_a10_fast_set_override(int v) noexcept;
+bool metal_qsa_a10_fexp_enabled() noexcept;
+void metal_qsa_a10_fexp_set_override(int v) noexcept;
+bool metal_qsa_a10_merge_v2_enabled() noexcept;
+void metal_qsa_a10_merge_v2_set_override(int v) noexcept;
+bool metal_qsa_seqs_split_boost_enabled() noexcept;
+void metal_qsa_seqs_split_boost_set_override(int v) noexcept;
+bool metal_qsa_decode_shared_pfx_enabled() noexcept;
+void metal_qsa_decode_shared_pfx_set_override(int v) noexcept;
+
+/// Opt-in cross-chip parallel decode QSA top-K toggle (STRATA_METAL_QSA_TOPK_DECODE_PAR, default OFF / 0).
+bool q4_metal_qsa_topk_decode_par_enabled() noexcept;
+void set_qsa_topk_decode_par_for_test(int mode) noexcept;
+
+/// Opt-in Apple10 1-dispatch U16 QSA decode score + 2-stage U16 top-K toggle (STRATA_METAL_QSA_DECODE_U16, default OFF / 0).
+bool q4_metal_qsa_decode_u16_enabled() noexcept;
+void set_qsa_decode_u16_for_test(int mode) noexcept;
+
+/// Unified pre-check verifying all combined Score + TopK constraints before launching U16 decode score.
+bool q4_qsa_decode_u16_supported(int score_stride, int max_blocks, int idx_heads, int idx_dim,
+                                 int idx_block, int top_blocks, int rows) noexcept;
+
+/// Opt-in Apple10 1-dispatch FP16-index -> U16 QSA decode score (max_blocks > 16384 only).
+bool q4_qsa_score_decode_u16(const float* idx_q, const uint16_t* idx_pool_f16, uint16_t* score_u16,
+                             int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                             int64_t pos, int rows, void* stream, const long long* at = nullptr);
+
+/// Opt-in Apple10 2-stage 8-bank Zero-Bitset U16 QSA decode top-K (score_stride > 16384 only).
+bool q4_qsa_topk_decode_u16(const uint16_t* score_u16, int score_stride, int32_t* sel_ids, int sel_cap,
+                            int32_t* sel_count, int top_blocks, int idx_block, int64_t pos, int rows,
+                            void* stream, const long long* at = nullptr, bool per_row_at = false);
+
+/// POD descriptor for multi-segment shared-prefix QSA scoring (up to 16 segments, 32 total rows).
+struct QsaA10SharedPfxScoreDesc {
+    static constexpr int kMaxSegs = 16;
+    static constexpr int kMaxRows = 32;
+    const void* pfx_idx_pool = nullptr;
+    int32_t pfx_blocks = 0;
+    int32_t n_segs = 0;
+    int32_t total_rows = 0;
+    int32_t uniform_committed = 0;
+    const void* sfx_idx_pool[kMaxSegs]{};
+    const long long* seg_at[kMaxSegs]{};
+    int64_t seg_pos[kMaxSegs]{};
+    int32_t seg_first[kMaxSegs]{};
+    int32_t seg_rows[kMaxSegs]{};
+};
+
+/// Opt-in Apple10 shared-prefix single-tile QSA score (FP16 or FP32 idx_pool, optional suffix segments).
+bool q4_qsa_a10_score_shared_pfx(const float* idx_q, const QsaA10SharedPfxScoreDesc& desc,
+                                 float* score, int score_stride, int max_blocks,
+                                 int idx_heads, int idx_dim, int idx_block,
+                                 bool f16_idx, void* stream);
+
+/// Opt-in Apple10 multi-sequence QSA attend (Q8_0 or FP16, dim == 256, up to 32 rows).
+bool q4_qsa_a10_attend_seqs(const float* q, const Q4MetalKvSeqs& seqs,
+                            const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                            const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                            float* part_buf, size_t part_floats,
+                            int dim, int n_head, int n_kv, float scale, void* stream);
+
+/// Pre-compile enabled Apple10 QSA decode pipelines (no-op when disabled or on non-Apple10; 0 GPU bytes).
+void q4_qsa_a10_warm_pipelines();
 #endif
 
 // ---- 10. Opt-in host-resident attention K/V with a VRAM block cache (--kv-block-cache N; qwen4_hostkv.cu, CUDA only) ----
