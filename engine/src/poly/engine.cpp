@@ -5686,7 +5686,7 @@ void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {
             }
             if (bytes) ck(cudaMemcpyAsync(bufs_[i].p, b.p, bytes, cudaMemcpyDeviceToDevice, cs(st_)), "copy_seq_many");
         }
-        ck(cudaMemcpyAsync(state_, state, state_n_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "copy_seq_many");
+        ck(cudaMemcpyAsync(state_, state, state_dev_n_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "copy_seq_many");
     }
     sync_st("copy_seq_many");
 

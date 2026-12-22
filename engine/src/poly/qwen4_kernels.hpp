@@ -597,7 +597,7 @@ void q4_gdn_decode_fused_ro_seqs(const float* qkv_gate, const float* beta_alpha,
                                  float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
                                  const float* o_norm, float* out, void* out_xq,
                                  int s_dim, int v_heads, int k_heads, int total_rows,
-                                 float eps, void* stream);
+                                 float eps, void* stream, bool state_bf16 = false);
 
 /// Tree-aware multi-sequence read-only GDN verify descriptor (B <= 8 per sequence, up to 64 sequences).
 struct Q4GdnRoSeqsTree {
@@ -612,12 +612,13 @@ void q4_gdn_decode_fused_ro_seqs_tree(const float* qkv_gate, const float* beta_a
                                       float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
                                       const float* o_norm, float* out, void* out_xq,
                                       int s_dim, int v_heads, int k_heads, int total_rows,
-                                      float eps, void* stream);
+                                      float eps, void* stream, bool state_bf16 = false);
 
 /// Single-launch multi-sequence copy-on-commit of GDN `past` and `state` across `n_items` (layer, seq) items.
 /// Items with `n_keep <= 0` are skipped.
 void q4_gdn_commit_all_layers_seqs(const Q4GdnRoCommitItem* items, int n_items,
-                                   int s_dim, int v_heads, int k_heads, void* stream);
+                                   int s_dim, int v_heads, int k_heads, void* stream,
+                                   bool state_bf16 = false);
 
 /// Multi-sequence B<=8 mini-tree descriptor (up to 64 contiguous segments, each rows <= 8).
 /// `at` is a device pointer to `[total_rows * 2]` int64 pairs where `at[2 * first[si]]` is the dynamic
@@ -668,7 +669,8 @@ static_assert(sizeof(Q4GdnRoCommitPathItem) == 64, "Q4GdnRoCommitPathItem size m
 
 /// Single-launch path-aware multi-sequence copy-on-commit of GDN `past` and `state`.
 void q4_gdn_commit_all_layers_seqs_path(const Q4GdnRoCommitPathItem* items, int n_items,
-                                        int s_dim, int v_heads, int k_heads, void* stream);
+                                        int s_dim, int v_heads, int k_heads, void* stream,
+                                        bool state_bf16 = false);
 
 /// Path-aware multi-sequence PLE history commit item (`path_packed` byte `step` in 0..7, `n_keep <= 8`).
 struct Q4PleCommitPathItem {

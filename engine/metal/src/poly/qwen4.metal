@@ -11313,9 +11313,10 @@ kernel void q4_ple_hist_commit_seqs_kernel(constant Q4Args& a [[buffer(0)]],
     for (int r = 0; r < hlen; ++r) hc_ptr[r] = h[r];
 }
 
-kernel void q4_gdn_commit_all_layers_seqs_kernel(constant Q4Args& a [[buffer(0)]],
-                                                 uint2 tg [[threadgroup_position_in_grid]],
-                                                 uint tid [[thread_index_in_threadgroup]]) {
+template <bool STATE_BF16>
+kernel void q4_gdn_commit_all_layers_seqs_kernel_t(constant Q4Args& a [[buffer(0)]],
+                                                   uint2 tg [[threadgroup_position_in_grid]],
+                                                   uint tid [[thread_index_in_threadgroup]]) {
     device const Q4GdnRoCommitItemMetal* items = static_cast<device const Q4GdnRoCommitItemMetal*>(a.p[0]);
     const Q4GdnRoCommitItemMetal info = items[tg.y];
     const int n_keep = info.n_keep;
@@ -11361,7 +11362,7 @@ kernel void q4_gdn_commit_all_layers_seqs_kernel(constant Q4Args& a [[buffer(0)]
 
     float c[4];
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; ++k) c[k] = info.state[mine + lane + uint(k) * 32u];
+    for (int k = 0; k < 4; ++k) c[k] = q4_gdn_state_load<STATE_BF16>(info.state, mine + lane + uint(k) * 32u);
 
     for (int step = 0; step < n_keep; ++step) {
         device const float* x = info.qkv + ulong(step) * row_n;
@@ -11380,8 +11381,15 @@ kernel void q4_gdn_commit_all_layers_seqs_kernel(constant Q4Args& a [[buffer(0)]
         for (int k = 0; k < 4; ++k) c[k] = fma(da, c[k], ka[k] * delta);
     }
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; ++k) info.state[mine + lane + uint(k) * 32u] = c[k];
+    for (int k = 0; k < 4; ++k) q4_gdn_state_store<STATE_BF16>(info.state, mine + lane + uint(k) * 32u, c[k]);
 }
+#ifdef STRATA_GDN_BF16
+template [[host_name("q4_gdn_commit_all_layers_seqs_kernel_bf16")]]
+kernel decltype(q4_gdn_commit_all_layers_seqs_kernel_t<true>) q4_gdn_commit_all_layers_seqs_kernel_t<true>;
+#else
+template [[host_name("q4_gdn_commit_all_layers_seqs_kernel")]]
+kernel decltype(q4_gdn_commit_all_layers_seqs_kernel_t<false>) q4_gdn_commit_all_layers_seqs_kernel_t<false>;
+#endif
 
 static inline int q4_path8_at(ulong path_packed, int step) {
     return int((path_packed >> ulong(step * 8)) & 0xFFul);
@@ -11643,9 +11651,10 @@ kernel void q4_gdn_conv_l2_gates_ro_seqs_tree_kernel(constant Q4GdnRoSeqsTreeArg
     }
 }
 
-kernel void q4_gdn_state_reg_ro_seqs_tree_128_kernel(constant Q4GdnRoSeqsTreeArgs& a [[buffer(0)]],
-                                                     uint2 group [[threadgroup_position_in_grid]],
-                                                     uint tid [[thread_index_in_threadgroup]]) {
+template <bool STATE_BF16>
+kernel void q4_gdn_state_reg_ro_seqs_tree_128_kernel_t(constant Q4GdnRoSeqsTreeArgs& a [[buffer(0)]],
+                                                       uint2 group [[threadgroup_position_in_grid]],
+                                                       uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float s_branch_c[3][4][128];
     const int dim = 128;
     const int n_head = a.v_heads;
@@ -11674,10 +11683,10 @@ kernel void q4_gdn_state_reg_ro_seqs_tree_128_kernel(constant Q4GdnRoSeqsTreeArg
     const ulong keys = ulong(dim) * ulong(k_heads);
     const ulong d_inner = ulong(dim) * ulong(n_head);
     const ulong row_n = 2ul * keys + d_inner;
-    device const float* col = s + (ulong(h) * ulong(dim) + ulong(j)) * ulong(dim);
+    const ulong mine = (ulong(h) * ulong(dim) + ulong(j)) * ulong(dim);
 
     float c[4];
-    for (int k = 0; k < 4; ++k) c[k] = col[lane + k * 32];
+    for (int k = 0; k < 4; ++k) c[k] = q4_gdn_state_load<STATE_BF16>(s, mine + ulong(lane + k * 32));
 
     const bool is_tree = (d_tree != nullptr && d_tree->is_linear == 0);
     for (int t_loc = 0; t_loc < srows; ++t_loc) {
@@ -11718,6 +11727,13 @@ kernel void q4_gdn_state_reg_ro_seqs_tree_128_kernel(constant Q4GdnRoSeqsTreeArg
         }
     }
 }
+#ifdef STRATA_GDN_BF16
+template [[host_name("q4_gdn_state_reg_ro_seqs_tree_128_kernel_bf16")]]
+kernel decltype(q4_gdn_state_reg_ro_seqs_tree_128_kernel_t<true>) q4_gdn_state_reg_ro_seqs_tree_128_kernel_t<true>;
+#else
+template [[host_name("q4_gdn_state_reg_ro_seqs_tree_128_kernel")]]
+kernel decltype(q4_gdn_state_reg_ro_seqs_tree_128_kernel_t<false>) q4_gdn_state_reg_ro_seqs_tree_128_kernel_t<false>;
+#endif
 
 kernel void q4_tree_build_dense_sel_seqs_kernel(constant Q4TreeSeqsArgs& a [[buffer(0)]],
                                                 uint b [[threadgroup_position_in_grid]],
@@ -11902,9 +11918,10 @@ kernel void q4_tree_remap_sel_ids_seqs_kernel(constant Q4TreeSeqsArgs& a [[buffe
     }
 }
 
-kernel void q4_gdn_commit_all_layers_seqs_path_kernel(constant Q4Args& a [[buffer(0)]],
-                                                      uint2 tg [[threadgroup_position_in_grid]],
-                                                      uint tid [[thread_index_in_threadgroup]]) {
+template <bool STATE_BF16>
+kernel void q4_gdn_commit_all_layers_seqs_path_kernel_t(constant Q4Args& a [[buffer(0)]],
+                                                        uint2 tg [[threadgroup_position_in_grid]],
+                                                        uint tid [[thread_index_in_threadgroup]]) {
     device const Q4GdnRoCommitPathItemMetal* items = static_cast<device const Q4GdnRoCommitPathItemMetal*>(a.p[0]);
     const Q4GdnRoCommitPathItemMetal info = items[tg.y];
     const int n_keep = info.n_keep;
@@ -11951,7 +11968,7 @@ kernel void q4_gdn_commit_all_layers_seqs_path_kernel(constant Q4Args& a [[buffe
 
     float c[4];
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; ++k) c[k] = info.state[mine + lane + uint(k) * 32u];
+    for (int k = 0; k < 4; ++k) c[k] = q4_gdn_state_load<STATE_BF16>(info.state, mine + lane + uint(k) * 32u);
 
     for (int step = 0; step < n_keep; ++step) {
         const int src_row = q4_path8_at(info.path_packed, step);
@@ -11971,8 +11988,15 @@ kernel void q4_gdn_commit_all_layers_seqs_path_kernel(constant Q4Args& a [[buffe
         for (int k = 0; k < 4; ++k) c[k] = fma(da, c[k], ka[k] * delta);
     }
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; ++k) info.state[mine + lane + uint(k) * 32u] = c[k];
+    for (int k = 0; k < 4; ++k) q4_gdn_state_store<STATE_BF16>(info.state, mine + lane + uint(k) * 32u, c[k]);
 }
+#ifdef STRATA_GDN_BF16
+template [[host_name("q4_gdn_commit_all_layers_seqs_path_kernel_bf16")]]
+kernel decltype(q4_gdn_commit_all_layers_seqs_path_kernel_t<true>) q4_gdn_commit_all_layers_seqs_path_kernel_t<true>;
+#else
+template [[host_name("q4_gdn_commit_all_layers_seqs_path_kernel")]]
+kernel decltype(q4_gdn_commit_all_layers_seqs_path_kernel_t<false>) q4_gdn_commit_all_layers_seqs_path_kernel_t<false>;
+#endif
 
 kernel void q4_ple_hist_commit_seqs_path_kernel(constant Q4Args& a [[buffer(0)]],
                                                 uint2 gid [[thread_position_in_grid]]) {

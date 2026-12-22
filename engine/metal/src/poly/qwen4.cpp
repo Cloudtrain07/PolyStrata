@@ -2123,16 +2123,16 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
     const int G = n_head / n_kv;
     if (dim <= 0 || dim > 256 || (dim % 32) != 0 || G < 1 || G > 16 || n_head % n_kv != 0)
         throw std::invalid_argument("q4_qsa_attend: unsupported head geometry");
-    if (metal_qsa_a10_fast_enabled() &&
+    const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
+    const bool has_pfx = (is_q8 && pfx != nullptr && pfx->pfx_len > 0);
+    if (has_pfx && (!pfx->k.codes || !pfx->k.scales || !pfx->v.codes || !pfx->v.scales))
+        throw std::invalid_argument("q4_qsa_attend: null pfx Q8 plane with pfx_len > 0");
+    if (!has_pfx && metal_qsa_a10_fast_enabled() &&
         q4_qsa_a10_attend(q, keys, vals, kq8, vq8, sel_ids, sel_cap, sel_count,
                           nullptr, nullptr, out, nullptr, part_buf, part_floats,
                           dim, n_head, n_kv, rows, scale, ring, stream)) {
         return;
     }
-    const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
-    const bool has_pfx = (is_q8 && pfx != nullptr && pfx->pfx_len > 0);
-    if (has_pfx && (!pfx->k.codes || !pfx->k.scales || !pfx->v.codes || !pfx->v.scales))
-        throw std::invalid_argument("q4_qsa_attend: null pfx Q8 plane with pfx_len > 0");
     const int n_chunks = (sel_cap + kQsaChunk - 1) / kQsaChunk;
     const size_t acc_floats = size_t(rows) * size_t(n_head) * size_t(n_chunks) * size_t(dim);
     const size_t ml_floats = size_t(rows) * size_t(n_head) * size_t(n_chunks);
@@ -2170,7 +2170,7 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
     const size_t ids_b = 4ULL * size_t(rows) * size_t(sel_cap);
     const size_t cnt_b = 4ULL * size_t(rows);
 
-    if (qsa_prefill_v3_enabled() && metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp &&
+    if (!has_pfx && qsa_prefill_v3_enabled() && metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp &&
         rows > 16 && dim == 256 && G <= 8 && gpu::metal::optimize() &&
         ((uintptr_t(q) & 15u) == 0u) && ((uintptr_t(sel_ids) & 3u) == 0u) &&
         metal_detail::q4_qsa_attend_v3_raw(q, keys, vals, kq8, vq8, sel_ids, sel_cap, sel_count,
@@ -2315,7 +2315,7 @@ bool q4_qsa_attend_gated_try(const float* q, const uint16_t* keys, const uint16_
     const bool has_pfx = (is_q8 && pfx != nullptr && pfx->pfx_len > 0);
     if (has_pfx && (!pfx->k.codes || !pfx->k.scales || !pfx->v.codes || !pfx->v.scales)) return false;
 
-    if (metal_qsa_a10_fast_enabled() &&
+    if (!has_pfx && metal_qsa_a10_fast_enabled() &&
         q4_qsa_a10_attend(q, keys, vals, kq8, vq8, sel_ids, sel_cap, sel_count,
                           qg, nullptr, out, q8, part_buf, part_floats,
                           dim, n_head, n_kv, rows, scale, ring, stream)) {
@@ -5742,7 +5742,7 @@ void q4_gdn_decode_fused_ro_seqs(const float* qkv_gate, const float* beta_alpha,
                                  float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
                                  const float* o_norm, float* out, void* out_xq,
                                  int s_dim, int v_heads, int k_heads, int total_rows,
-                                 float eps, void* stream) {
+                                 float eps, void* stream, bool state_bf16) {
     if (total_rows <= 0 || segs.n <= 0) return;
     if (s_dim != 128)
         throw std::invalid_argument("q4_gdn_decode_fused_ro_seqs: requires s_dim == 128");
@@ -5767,7 +5767,7 @@ void q4_gdn_decode_fused_ro_seqs(const float* qkv_gate, const float* beta_alpha,
     const size_t qkv_b = 4ULL * size_t(total_rows) * size_t(conv_dim);
     const size_t ab_b = 4ULL * size_t(total_rows) * size_t(v_heads);
     const size_t vh_b = 4ULL * size_t(v_heads);
-    const size_t st_b = 4ULL * size_t(v_heads) * size_t(s_dim) * size_t(s_dim);
+    const size_t st_b = (state_bf16 ? 2ULL : 4ULL) * size_t(v_heads) * size_t(s_dim) * size_t(s_dim);
     const size_t out_b = 4ULL * size_t(total_rows) * size_t(d_inner);
     const size_t on_b = 4ULL * size_t(s_dim);
     const size_t xq_b = out_xq ? q8_bytes(d_inner, total_rows) : 0ULL;
@@ -5841,9 +5841,15 @@ void q4_gdn_decode_fused_ro_seqs(const float* qkv_gate, const float* beta_alpha,
         for (int si = 0; si < segs.n; ++si) {
             r2[nr] = segs.state[si]; m2[nr] = gpu::metal::Access::R; s2[nr++] = st_b;
         }
-        run("q4_gdn_state_reg_ro_128_seqs_kernel", a, stream,
-            {uint32_t(v_heads * (s_dim / 4)), uint32_t(segs.n), 1u}, 128u,
-            {r2, nr, true, nullptr, m2, s2});
+        if (state_bf16) {
+            run_bf16("q4_gdn_state_reg_ro_128_seqs_kernel_bf16", a, stream,
+                     {uint32_t(v_heads * (s_dim / 4)), uint32_t(segs.n), 1u}, 128u,
+                     {r2, nr, true, nullptr, m2, s2});
+        } else {
+            run("q4_gdn_state_reg_ro_128_seqs_kernel", a, stream,
+                {uint32_t(v_heads * (s_dim / 4)), uint32_t(segs.n), 1u}, 128u,
+                {r2, nr, true, nullptr, m2, s2});
+        }
     }
 
     Q4Args a3;
@@ -5869,7 +5875,7 @@ void q4_gdn_decode_fused_ro_seqs_tree(const float* qkv_gate, const float* beta_a
                                       float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
                                       const float* o_norm, float* out, void* out_xq,
                                       int s_dim, int v_heads, int k_heads, int total_rows,
-                                      float eps, void* stream) {
+                                      float eps, void* stream, bool state_bf16) {
     if (total_rows <= 0 || segs.base.n <= 0) return;
     if (s_dim != 128)
         throw std::invalid_argument("q4_gdn_decode_fused_ro_seqs_tree: requires s_dim == 128");
@@ -5901,7 +5907,7 @@ void q4_gdn_decode_fused_ro_seqs_tree(const float* qkv_gate, const float* beta_a
     const size_t qkv_b = 4ULL * size_t(total_rows) * size_t(conv_dim);
     const size_t ab_b = 4ULL * size_t(total_rows) * size_t(v_heads);
     const size_t vh_b = 4ULL * size_t(v_heads);
-    const size_t st_b = 4ULL * size_t(v_heads) * size_t(s_dim) * size_t(s_dim);
+    const size_t st_b = (state_bf16 ? 2ULL : 4ULL) * size_t(v_heads) * size_t(s_dim) * size_t(s_dim);
     const size_t out_b = 4ULL * size_t(total_rows) * size_t(d_inner);
     const size_t on_b = 4ULL * size_t(s_dim);
     const size_t xq_b = out_xq ? q8_bytes(d_inner, total_rows) : 0ULL;
@@ -5970,9 +5976,15 @@ void q4_gdn_decode_fused_ro_seqs_tree(const float* qkv_gate, const float* beta_a
         for (int si = 0; si < segs.base.n; ++si) {
             r2[nr] = segs.base.state[si]; m2[nr] = gpu::metal::Access::R; s2[nr++] = st_b;
         }
-        run("q4_gdn_state_reg_ro_seqs_tree_128_kernel", a, stream,
-            {uint32_t(v_heads * (s_dim / 4)), uint32_t(segs.base.n), 1u}, 128u,
-            {r2, nr, true, nullptr, m2, s2});
+        if (state_bf16) {
+            run_bf16("q4_gdn_state_reg_ro_seqs_tree_128_kernel_bf16", a, stream,
+                     {uint32_t(v_heads * (s_dim / 4)), uint32_t(segs.base.n), 1u}, 128u,
+                     {r2, nr, true, nullptr, m2, s2});
+        } else {
+            run("q4_gdn_state_reg_ro_seqs_tree_128_kernel", a, stream,
+                {uint32_t(v_heads * (s_dim / 4)), uint32_t(segs.base.n), 1u}, 128u,
+                {r2, nr, true, nullptr, m2, s2});
+        }
     }
 
     Q4Args a3;
@@ -5994,7 +6006,8 @@ void q4_gdn_decode_fused_ro_seqs_tree(const float* qkv_gate, const float* beta_a
 }
 
 void q4_gdn_commit_all_layers_seqs(const Q4GdnRoCommitItem* items, int n_items,
-                                   int s_dim, int v_heads, int k_heads, void* stream) {
+                                   int s_dim, int v_heads, int k_heads, void* stream,
+                                   bool state_bf16) {
     if (!items || n_items <= 0) return;
     if (s_dim != 128)
         throw std::invalid_argument("q4_gdn_commit_all_layers_seqs: requires s_dim == 128");
@@ -6044,13 +6057,20 @@ void q4_gdn_commit_all_layers_seqs(const Q4GdnRoCommitItem* items, int n_items,
     a.n[2] = k_heads;
     a.n[4] = state_blocks;
     if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        const uint64_t st_b = 4ULL * uint64_t(active) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim);
+        const uint64_t st_b =
+            (state_bf16 ? 2ULL : 4ULL) * uint64_t(active) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim);
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, 2ULL * st_b,
                                     4ULL * uint64_t(total_keep) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim)});
     }
-    run("q4_gdn_commit_all_layers_seqs_kernel", a, stream,
-        {uint32_t(state_blocks + conv_heads), uint32_t(n_items), 1u}, 128u,
-        {ring.refs.data(), ring.refs.size(), true, nullptr, ring.modes.data(), nullptr});
+    if (state_bf16) {
+        run_bf16("q4_gdn_commit_all_layers_seqs_kernel_bf16", a, stream,
+                 {uint32_t(state_blocks + conv_heads), uint32_t(n_items), 1u}, 128u,
+                 {ring.refs.data(), ring.refs.size(), true, nullptr, ring.modes.data(), nullptr});
+    } else {
+        run("q4_gdn_commit_all_layers_seqs_kernel", a, stream,
+            {uint32_t(state_blocks + conv_heads), uint32_t(n_items), 1u}, 128u,
+            {ring.refs.data(), ring.refs.size(), true, nullptr, ring.modes.data(), nullptr});
+    }
 }
 
 void q4_ple_conv_res_ro_seqs_tree(const float* conv_in, const float* gated, const float* w_conv,
@@ -6272,7 +6292,8 @@ void q4_tree_remap_sel_ids_seqs(int32_t* sel_ids, const int32_t* sel_count, cons
 }
 
 void q4_gdn_commit_all_layers_seqs_path(const Q4GdnRoCommitPathItem* items, int n_items,
-                                        int s_dim, int v_heads, int k_heads, void* stream) {
+                                        int s_dim, int v_heads, int k_heads, void* stream,
+                                        bool state_bf16) {
     if (!items || n_items <= 0) return;
     if (s_dim != 128)
         throw std::invalid_argument("q4_gdn_commit_all_layers_seqs_path: requires s_dim == 128");
@@ -6329,13 +6350,20 @@ void q4_gdn_commit_all_layers_seqs_path(const Q4GdnRoCommitPathItem* items, int 
     a.n[2] = k_heads;
     a.n[4] = state_blocks;
     if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        const uint64_t st_b = 4ULL * uint64_t(active) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim);
+        const uint64_t st_b =
+            (state_bf16 ? 2ULL : 4ULL) * uint64_t(active) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim);
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, 2ULL * st_b,
                                     4ULL * uint64_t(total_keep) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim)});
     }
-    run("q4_gdn_commit_all_layers_seqs_path_kernel", a, stream,
-        {uint32_t(state_blocks + conv_heads), uint32_t(n_items), 1u}, 128u,
-        {ring.refs.data(), ring.refs.size(), true, nullptr, ring.modes.data(), nullptr});
+    if (state_bf16) {
+        run_bf16("q4_gdn_commit_all_layers_seqs_path_kernel_bf16", a, stream,
+                 {uint32_t(state_blocks + conv_heads), uint32_t(n_items), 1u}, 128u,
+                 {ring.refs.data(), ring.refs.size(), true, nullptr, ring.modes.data(), nullptr});
+    } else {
+        run("q4_gdn_commit_all_layers_seqs_path_kernel", a, stream,
+            {uint32_t(state_blocks + conv_heads), uint32_t(n_items), 1u}, 128u,
+            {ring.refs.data(), ring.refs.size(), true, nullptr, ring.modes.data(), nullptr});
+    }
 }
 
 void q4_ple_hist_commit_seqs_path(const Q4PleCommitPathItem* items, int n_items,

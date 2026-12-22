@@ -17,12 +17,17 @@
 //  10) BatchDraftCapTracker state machine
 //  11) commit_batch_after() Layer-36 early batch commit + df2_kv_ring_batch_f16 parity (partial accepts, wrap, abort)
 //  12) draft_batch_mini_tree() parity vs graph-OFF + BatchGraphKey isolation (mini_tree, tree_m, df2_attn_batch)
+//  13) Q6_K compact head (N=2048, non-multiple-of-8 draft_vocab=4099): Planar Q6_K + DF2_A10/Q8_V2 + orig_head_w
+//      fallback + TileQ6K_N8 (head_pad_rows=4104) parity for draft_batch() & draft_batch_mini_tree() vs solo draft()
 #include "batch_budget.hpp"
+#include "dense_a10.hpp"
+#include "dflash2_a10_test.hpp"
 #include "dflash2_poly.hpp"
 #include "ggml.h"
 #include "gguf_types.hpp"
 #include "hw_topo.hpp"
 #include "qwen4_kernels.hpp"
+#include "repack.hpp"
 #include "runtime.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -2447,6 +2452,361 @@ int test_df2_mini_tree_and_graph_key_isolation(const std::string& model_dir) {
     return bad;
 }
 
+// ============================================================================
+// 13. Q6_K Compact Head (N=2048, draft_vocab=4099) Batch Parity:
+//     Case 1: STRATA_METAL_DENSE_A10=1 (head_planar_q6k=true) + DF2_A10=1 + DF2_Q8_V2=1
+//             (n_reqs=4, nd=4 + D=2 + dense_a10=0 orig_head_w fallback + mini-tree)
+//     Case 2: STRATA_METAL_DF2_HEAD_TILE_Q6K_N8=1 (head_tile_q6k_n8=true, head_pad_rows=4104)
+//             (non-multiple-of-8 padding, df2_topk_part stride, draft_batch + mini-tree)
+// ============================================================================
+
+int test_dflash2_batch_q6k_compact_head_a10() {
+    using p::DFlash2Drafter;
+    namespace md = p::metal_detail;
+
+    const bool prev_opt = g::metal::optimize();
+    g::metal::set_optimize(true);
+    struct RestoreGuard {
+        bool prev_opt;
+        ~RestoreGuard() {
+            p::metal_dense_a10_set_override(-1);
+            md::df2_a10_set_override(-1);
+            md::df2_q8_v2_set_override(-1);
+            g::metal::set_optimize(prev_opt);
+        }
+    } restore_guard{prev_opt};
+
+    p::metal_dense_a10_set_override(1);
+    const bool has_dense_a10 = p::metal_dense_a10_enabled();
+    p::metal_dense_a10_set_override(-1);
+    const bool has_tile_q6k_n8 =
+        p::metal_planar_pack_a10_available() ||
+        (g::metal::optimize() && md::hw_topo().gpu_gen >= 16 && p::metal_planar_q6_n8_msl_ready());
+    if (!has_dense_a10 && !has_tile_q6k_n8) {
+        std::printf("[SKIP] Q6_K compact head batch parity (dense_a10=0, tile_q6k_n8=0 on this GPU)\n");
+        return 0;
+    }
+
+    int bad = 0;
+    const int N = 2048, L = 1, NH = 16, NKV = 4, I = 2048, V = 4200, B = 8, TAP_N = 2 * N;
+    const int n_dvocab = 4099;  // non-multiple of 8 -> head_pad_rows == 4104 under TileQ6K_N8
+
+    const std::string tmp_dir =
+        (std::filesystem::temp_directory_path() / "poly_batch_df2_q6k_compact_model").string();
+    struct DirGuard {
+        std::string dir;
+        ~DirGuard() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } dir_guard{tmp_dir};
+    write_synth_dflash2_dir(tmp_dir, N, L, NH, NKV, I, V, B, {0, 1});
+
+    std::vector<int32_t> curated_vocab;
+    curated_vocab.reserve(size_t(n_dvocab));
+    for (int i = 0; i < V; ++i) {
+        if ((i % 41) == 7 && int(curated_vocab.size()) + (V - i) > n_dvocab) continue;
+        if (int(curated_vocab.size()) < n_dvocab) curated_vocab.push_back(i);
+    }
+    if (int(curated_vocab.size()) != n_dvocab) {
+        std::printf("FAIL q6k_compact_head: curated_vocab size=%zu != %d\n", curated_vocab.size(), n_dvocab);
+        return 1;
+    }
+
+    auto h_embed = rand_f32(size_t(V) * N, 9001u, 0.35f);
+    // Realistic Zipf-like LM head scale: 16 spaced rows spanning curated_vocab[0..4098] (including the
+    // non-multiple-of-8 tail row 4098) have moderate ~1.4-2.6x norm boost over the 0.25-0.60x background so
+    // argmax has a clean margin over ~1e-3 FP16 accumulation delta while keeping non-trivial top-2 probs for mini-tree.
+    auto h_head_f32 = rand_f32(size_t(V) * N, 9002u, 0.05f);
+    std::vector<float> row_scales(size_t(V), 0.25f);
+    for (int r = 0; r < V; ++r) {
+        row_scales[size_t(r)] = 0.25f + 0.35f * float((r * 131 + 17) % 1000) / 1000.0f;
+    }
+    for (int k = 0; k < 16; ++k) {
+        const int dv_idx = (k * (n_dvocab - 1)) / 15;
+        const int r = curated_vocab[size_t(dv_idx)];
+        row_scales[size_t(r)] = 1.40f + 0.08f * float(k);
+    }
+    for (int r = 0; r < V; ++r) {
+        const float rs = row_scales[size_t(r)];
+        float* row = h_head_f32.data() + size_t(r) * size_t(N);
+        for (int c = 0; c < N; ++c) row[c] *= rs;
+    }
+    const size_t q6_bytes = strata::kernels::native_mmvq_weight_bytes(14, N, V);
+    std::vector<uint8_t> h_head_q6(q6_bytes);
+    ggml_quantize_init(GGML_TYPE_Q6_K);
+    std::vector<float> imat(size_t(N), 1.0f);
+    ggml_quantize_chunk(GGML_TYPE_Q6_K, h_head_f32.data(), h_head_q6.data(), 0, V, N, imat.data());
+
+    Buffer d_embed(h_embed);
+    Buffer d_head_q6(q6_bytes);
+    d_head_q6.put(h_head_q6.data(), q6_bytes);
+
+    const int pref_len = 8;
+    auto h_pref = rand_f32(size_t(pref_len) * TAP_N, 9100u, 0.4f);
+    Buffer d_pref(h_pref);
+
+    auto setup_drafter = [&](DFlash2Drafter& d, DFlash2Drafter::WeightQuant wq, bool graphs_on, const char* tag) -> bool {
+        DFlash2Drafter::LoadOptions opts;
+        opts.quant = wq;
+        std::string err;
+        if (!d.load(tmp_dir, 0, err, opts)) {
+            std::printf("FAIL %s: load: %s\n", tag, err.c_str());
+            return false;
+        }
+        d.set_graphs_enabled(graphs_on);
+        if (!d.bind_device_embed(d_embed.ptr, p::kTypeF32, V, err)) {
+            std::printf("FAIL %s: bind_device_embed: %s\n", tag, err.c_str());
+            return false;
+        }
+        if (!d.bind_head(d_head_q6.ptr, 14u, V, curated_vocab, err)) {
+            std::printf("FAIL %s: bind_head Q6_K(4099): %s\n", tag, err.c_str());
+            return false;
+        }
+        return true;
+    };
+
+    auto verify_batch_vs_solo = [&](const char* cname, DFlash2Drafter::WeightQuant wq,
+                                    bool enable_dense_a10, bool enable_df2_a10,
+                                    bool enable_tile_q6k_n8, bool test_dense_fallback) -> int {
+        int cbad = 0;
+        ScopedEnv e_tile("STRATA_METAL_DF2_HEAD_TILE_Q6K_N8", enable_tile_q6k_n8 ? "1" : "0");
+        ScopedEnv e_plan("STRATA_METAL_DF2_PLANAR_HEAD", "1");
+        ScopedEnv e_solo("STRATA_METAL_DF2_A10_SOLO_HEAD", "1");
+        ScopedEnv e_kv16("STRATA_POLY_DF2_KV_FP16", "1");
+        ScopedEnv e_ab("STRATA_METAL_DF2_ATTN_BATCH", "1");
+        p::metal_dense_a10_set_override(enable_dense_a10 ? 1 : 0);
+        md::df2_a10_set_override(enable_df2_a10 ? 1 : 0);
+        md::df2_q8_v2_set_override(enable_df2_a10 ? 1 : 0);
+
+        DFlash2Drafter b_on, b_off;
+        std::vector<DFlash2Drafter> refs(4);
+        if (!setup_drafter(b_on, wq, true, cname) || !setup_drafter(b_off, wq, false, cname)) return 1;
+        for (int i = 0; i < 4; ++i) {
+            if (!setup_drafter(refs[size_t(i)], wq, false, cname)) return 1;
+        }
+
+        std::string err;
+        if (!b_on.context_slot(0, d_pref.as(), pref_len, 0, err) ||
+            !b_off.context_slot(0, d_pref.as(), pref_len, 0, err)) {
+            std::printf("FAIL %s: context_slot(0): %s\n", cname, err.c_str());
+            return 1;
+        }
+        for (int i = 0; i < 4; ++i) {
+            if (!b_on.copy_slot(0, i + 1, err) || !b_off.copy_slot(0, i + 1, err) ||
+                !refs[size_t(i)].context(d_pref.as(), pref_len, 0, err)) {
+                std::printf("FAIL %s: copy/context slot %d: %s\n", cname, i + 1, err.c_str());
+                return 1;
+            }
+        }
+        float* land_on = b_on.batch_landing(err);
+        float* land_off = b_off.batch_landing(err);
+        if (!land_on || !land_off) {
+            std::printf("FAIL %s: batch_landing: %s\n", cname, err.c_str());
+            return 1;
+        }
+
+        const int nd4 = 4;
+        const int nd_solo = B - 1;
+        int64_t pos[4] = {pref_len, pref_len, pref_len, pref_len};
+        int tok_mismatch = 0;
+        float max_perr = 0.0f;
+
+        // Two rounds of n_reqs=4, nd=4 (D=16: capture + graph replay).
+        // Every non-zero n_new >= 4 so solo refs[i] and draft_batch both take the same FP16 a10_fc/a10_kv path.
+        const int r_nnew[2][4] = {{4, 4, 4, 4}, {4, 0, 4, 4}};
+        const int32_t r_anc[2][4] = {{17, 513, 2041, 3999}, {23, 701, 1888, 3511}};
+        for (int rd = 0; rd < 2; ++rd) {
+            std::vector<float> h_land(size_t(32) * TAP_N, 0.0f);
+            DFlash2Drafter::BatchSlotReq reqs[4]{};
+            int off = 0;
+            std::vector<std::vector<float>> ref_taps(4);
+            for (int i = 0; i < 4; ++i) {
+                const int nn = r_nnew[rd][i];
+                reqs[i] = {i + 1, off, nn, pos[i], r_anc[rd][i]};
+                if (nn > 0) {
+                    ref_taps[size_t(i)] = rand_f32(size_t(nn) * TAP_N, 9200u + uint32_t(rd * 100 + i * 19), 0.4f);
+                    std::memcpy(h_land.data() + size_t(off) * TAP_N, ref_taps[size_t(i)].data(),
+                                ref_taps[size_t(i)].size() * 4u);
+                    off += nn;
+                }
+            }
+            ck(g::memcpy_sync(land_on, h_land.data(), h_land.size() * 4u, g::kHostToDevice));
+            ck(g::memcpy_sync(land_off, h_land.data(), h_land.size() * 4u, g::kHostToDevice));
+
+            std::vector<int32_t> ton(size_t(4 * nd4), 0), toff(size_t(4 * nd4), 0);
+            std::vector<float> pon(size_t(4 * nd4), 0.0f), poff(size_t(4 * nd4), 0.0f);
+            if (!b_on.draft_batch(land_on, reqs, 4, ton.data(), pon.data(), nd4, err, nd4) ||
+                !b_off.draft_batch(land_off, reqs, 4, toff.data(), poff.data(), nd4, err, nd4)) {
+                std::printf("FAIL %s rd=%d draft_batch(4x4): %s\n", cname, rd, err.c_str());
+                return cbad + 1;
+            }
+            for (int i = 0; i < 4; ++i) {
+                std::vector<int32_t> rt(size_t(nd_solo), 0);
+                std::vector<float> rp(size_t(nd_solo), 0.0f);
+                Buffer dtap(std::max<size_t>(ref_taps[size_t(i)].size(), 1u) * 4u);
+                if (!ref_taps[size_t(i)].empty())
+                    dtap.put(ref_taps[size_t(i)].data(), ref_taps[size_t(i)].size() * 4u);
+                if (!refs[size_t(i)].draft(ref_taps[size_t(i)].empty() ? nullptr : dtap.as(),
+                                           r_nnew[rd][i], pos[i], r_anc[rd][i],
+                                           rt.data(), rp.data(), err)) {
+                    std::printf("FAIL %s rd=%d ref[%d].draft: %s\n", cname, rd, i, err.c_str());
+                    return cbad + 1;
+                }
+                pos[i] += r_nnew[rd][i];
+                for (int j = 0; j < nd4; ++j) {
+                    const size_t idx = size_t(i * nd4 + j);
+                    const float pe_g = std::fabs(pon[idx] - poff[idx]);
+                    const float pe_r = std::fabs(pon[idx] - rp[size_t(j)]);
+                    max_perr = std::max({max_perr, pe_g, pe_r});
+                    if (ton[idx] != toff[idx] || ton[idx] != rt[size_t(j)]) {
+                        ++tok_mismatch;
+                        ++cbad;
+                        if (tok_mismatch <= 8) {
+                            std::printf("  MISMATCH %s rd=%d req=%d j=%d on=%d off=%d ref=%d (p=%.5f/%.5f/%.5f)\n",
+                                        cname, rd, i, j, ton[idx], toff[idx], rt[size_t(j)],
+                                        pon[idx], poff[idx], rp[size_t(j)]);
+                        }
+                    }
+                    if (!std::isfinite(pon[idx]) || pe_g > 1e-5f || pe_r > 2e-3f) ++cbad;
+                    if (!std::binary_search(curated_vocab.begin(), curated_vocab.end(), ton[idx])) {
+                        std::printf("  OOV %s rd=%d tok=%d\n", cname, rd, ton[idx]);
+                        ++cbad;
+                    }
+                }
+            }
+        }
+
+        // Mini-tree parity (4 reqs, tree_m=5, max_width=2, graph ON vs OFF)
+        {
+            DFlash2Drafter::BatchSlotReq mt_reqs[4]{};
+            for (int i = 0; i < 4; ++i) mt_reqs[i] = {i + 1, 0, 0, pos[i], r_anc[1][i]};
+            std::vector<int32_t> mt_on(size_t(4 * nd4), 0), mt_off(size_t(4 * nd4), 0);
+            std::vector<float> mp_on(size_t(4 * nd4), 0.0f), mp_off(size_t(4 * nd4), 0.0f);
+            int cnt_on[4]{}, cnt_off[4]{};
+            p::PolyTreeSpec tr_on[4]{}, tr_off[4]{};
+            if (!b_on.draft_batch_mini_tree(nullptr, mt_reqs, 4, 5, 2, 1.0f, 0.9f,
+                                            mt_on.data(), mp_on.data(), nd4, cnt_on, tr_on, err, nd4) ||
+                !b_off.draft_batch_mini_tree(nullptr, mt_reqs, 4, 5, 2, 1.0f, 0.9f,
+                                             mt_off.data(), mp_off.data(), nd4, cnt_off, tr_off, err, nd4)) {
+                std::printf("FAIL %s draft_batch_mini_tree: %s\n", cname, err.c_str());
+                ++cbad;
+            } else {
+                for (int i = 0; i < 4; ++i) {
+                    if (cnt_on[i] != cnt_off[i] || tr_on[i].n < 2 || tr_on[i].n > 5 ||
+                        std::memcmp(&tr_on[i], &tr_off[i], sizeof(p::PolyTreeSpec)) != 0) {
+                        std::printf("FAIL %s mini_tree spec mismatch req=%d\n", cname, i);
+                        ++cbad;
+                    }
+                    for (int j = 0; j < tr_on[i].n - 1; ++j) {
+                        const size_t idx = size_t(i * nd4 + j);
+                        const float pe = std::fabs(mp_on[idx] - mp_off[idx]);
+                        max_perr = std::max(max_perr, pe);
+                        if (mt_on[idx] != mt_off[idx] || !std::isfinite(mp_on[idx]) || pe > 1e-5f ||
+                            !std::binary_search(curated_vocab.begin(), curated_vocab.end(), mt_on[idx])) {
+                            std::printf("FAIL %s mini_tree tok/prob mismatch req=%d j=%d\n", cname, i, j);
+                            ++cbad;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Small-D check (n_reqs=1, nd=2 -> D=2 < 4) + dense_a10=0 fallback on planar-repacked head (orig_head_w!)
+        {
+            DFlash2Drafter::BatchSlotReq r1{1, 0, 0, pos[0], 311};
+            std::vector<int32_t> t1_on(2, 0), t1_off(2, 0), rt_solo(size_t(nd_solo), 0);
+            std::vector<float> p1_on(2, 0.0f), p1_off(2, 0.0f), rp_solo(size_t(nd_solo), 0.0f);
+            if (!b_on.draft_batch(nullptr, &r1, 1, t1_on.data(), p1_on.data(), 2, err, 2) ||
+                !b_off.draft_batch(nullptr, &r1, 1, t1_off.data(), p1_off.data(), 2, err, 2) ||
+                !refs[0].draft(nullptr, 0, pos[0], 311, rt_solo.data(), rp_solo.data(), err)) {
+                std::printf("FAIL %s small-D(1x2): %s\n", cname, err.c_str());
+                ++cbad;
+            } else {
+                for (int j = 0; j < 2; ++j) {
+                    const float pe_g = std::fabs(p1_on[size_t(j)] - p1_off[size_t(j)]);
+                    const float pe_r = std::fabs(p1_on[size_t(j)] - rp_solo[size_t(j)]);
+                    max_perr = std::max({max_perr, pe_g, pe_r});
+                    if (t1_on[size_t(j)] != t1_off[size_t(j)] || t1_on[size_t(j)] != rt_solo[size_t(j)] ||
+                        pe_g > 1e-5f || pe_r > 5e-3f) {
+                        ++tok_mismatch;
+                        ++cbad;
+                    }
+                }
+            }
+
+            if (test_dense_fallback) {
+                // Disable dense_a10 AFTER bind_head(head_planar_q6k=true): forces !a10_head fallback onto orig_head_w
+                // via mmvq_rows_indexed (must NOT feed planar head_w to native_mmvq) and verifies BatchGraphKey::dense_a10!
+                p::metal_dense_a10_set_override(0);
+                DFlash2Drafter ref_fb;
+                if (!setup_drafter(ref_fb, wq, false, "q6k_planar_fallback_ref") ||
+                    !ref_fb.context(d_pref.as(), pref_len, 0, err)) {
+                    ++cbad;
+                } else {
+                    // Sync ref_fb slot to slot 1's exact context via fresh reset on slot 1 + pref_len
+                    b_on.reset_slot(1);
+                    if (!b_on.copy_slot(0, 1, err)) {
+                        ++cbad;
+                    } else {
+                        DFlash2Drafter::BatchSlotReq rfb{1, 0, 0, pref_len, 409};
+                        const double cap_before = b_on.ms_capture;
+                        std::vector<int32_t> tfb(2, 0), rtf(size_t(nd_solo), 0);
+                        std::vector<float> pfb(2, 0.0f), rpf(size_t(nd_solo), 0.0f);
+                        if (!b_on.draft_batch(nullptr, &rfb, 1, tfb.data(), pfb.data(), 2, err, 2) ||
+                            !ref_fb.draft(nullptr, 0, pref_len, 409, rtf.data(), rpf.data(), err)) {
+                            std::printf("FAIL %s orig_head_w fallback: %s\n", cname, err.c_str());
+                            ++cbad;
+                        } else {
+                            if (b_on.ms_capture <= cap_before) {
+                                std::printf("FAIL %s expected BatchGraphKey::dense_a10 recapture\n", cname);
+                                ++cbad;
+                            }
+                            for (int j = 0; j < 2; ++j) {
+                                const float pe = std::fabs(pfb[size_t(j)] - rpf[size_t(j)]);
+                                max_perr = std::max(max_perr, pe);
+                                if (tfb[size_t(j)] != rtf[size_t(j)] || !std::isfinite(pfb[size_t(j)]) || pe > 5e-3f) {
+                                    std::printf("FAIL %s orig_head_w fallback j=%d got=%d(%.5f) ref=%d(%.5f)\n",
+                                                cname, j, tfb[size_t(j)], pfb[size_t(j)], rtf[size_t(j)], rpf[size_t(j)]);
+                                    ++cbad;
+                                }
+                            }
+                        }
+                    }
+                }
+                p::metal_dense_a10_set_override(enable_dense_a10 ? 1 : 0);
+            }
+        }
+
+        std::printf("[%s] Q6_K compact head (N=%d, dvocab=%d) %s: tok_mismatch=%d max_perr=%.2e bad=%d\n",
+                    cbad == 0 ? "PASS" : "FAIL", N, n_dvocab, cname, tok_mismatch, max_perr, cbad);
+        return cbad;
+    };
+
+    if (has_dense_a10) {
+        bad += verify_batch_vs_solo("planar_q6k_head_only", DFlash2Drafter::WeightQuant::kBF16,
+                                    /*dense_a10=*/true, /*df2_a10=*/false,
+                                    /*tile_q6k_n8=*/false, /*test_dense_fallback=*/false);
+        bad += verify_batch_vs_solo("planar_q6k_a10_v2", DFlash2Drafter::WeightQuant::kQ8_0,
+                                    /*dense_a10=*/true, /*df2_a10=*/true,
+                                    /*tile_q6k_n8=*/false, /*test_dense_fallback=*/true);
+    } else {
+        std::printf("[SKIP] Q6_K compact head Case 1 (planar_q6k requires Apple10 dense_a10)\n");
+    }
+    if (has_tile_q6k_n8) {
+        bad += verify_batch_vs_solo("tile_q6k_n8_head_only", DFlash2Drafter::WeightQuant::kBF16,
+                                    /*dense_a10=*/has_dense_a10, /*df2_a10=*/false,
+                                    /*tile_q6k_n8=*/true, /*test_dense_fallback=*/false);
+        bad += verify_batch_vs_solo("tile_q6k_n8_pad4104", DFlash2Drafter::WeightQuant::kQ8_0,
+                                    /*dense_a10=*/has_dense_a10, /*df2_a10=*/has_dense_a10,
+                                    /*tile_q6k_n8=*/true, /*test_dense_fallback=*/false);
+    } else {
+        std::printf("[SKIP] Q6_K compact head Case 2 (tile_q6k_n8_pad4104 requires Apple9+ TileQ6K_N8)\n");
+    }
+
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -2482,6 +2842,7 @@ int main() {
     bad += test_batch_draft_cap_tracker_state_machine();
     bad += test_dflash2_batch_early_commit_parity(s, tmp_dir);
     bad += test_df2_mini_tree_and_graph_key_isolation(tmp_dir);
+    bad += test_dflash2_batch_q6k_compact_head_a10();
 
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);

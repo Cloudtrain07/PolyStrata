@@ -5227,14 +5227,14 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                     q4_gdn_decode_fused_ro_seqs_tree(qkv_gate_, beta_alpha_, fp(B.conv), tsegs,
                                                      rl.raw_qkv, rl.qkv, rl.alpha, rl.beta,
                                                      fp(B.dt), fp(B.a), fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
-                                                     s_dim_, v_heads_, k_heads_, n, rms_eps_, st_);
+                                                     s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, gdn_state_bf16_);
                     lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
                     return;
                 }
                 q4_gdn_decode_fused_ro_seqs(qkv_gate_, beta_alpha_, fp(B.conv), segs,
                                             rl.raw_qkv, rl.qkv, rl.alpha, rl.beta,
                                             fp(B.dt), fp(B.a), fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
-                                            s_dim_, v_heads_, k_heads_, n, rms_eps_, st_);
+                                            s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, gdn_state_bf16_);
                 lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
                 return;
             }
@@ -5563,7 +5563,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                 fp(B.dt), fp(B.a), fp(B.o_norm),
                 gated_ + (size_t) off * (size_t) d_inner_,
                 q_wo ? (static_cast<uint8_t*>(q8_) + (size_t) off * xq_row_b) : nullptr,
-                s_dim_, v_heads_, k_heads_, cnt, rms_eps_, st_, snap_stride_);
+                s_dim_, v_heads_, k_heads_, cnt, rms_eps_, st_, snap_stride_, gdn_state_bf16_);
             off = end;
         }
         lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
@@ -9487,18 +9487,34 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
                     s_dim_, v_heads_, k_heads_, m, rms_eps_, true, st_);
             }
 #elif defined(STRATA_GPU_METAL)
-            if (m >= 64 && metal_gdn_strided_enabled()) {
-                call_done = gdn_conv4_step_sigmoid_strided_try(
-                    qkv_src, qkv_str, S.past, fp(B.conv), a_src, b_src, ab_str,
-                    fp(B.dt), fp(B.a), S.s, z_src, z_str, fp(B.o_norm), gated_dst, nullptr,
-                    s_dim_, v_heads_, k_heads_, m, rms_eps_, st_);
+            if (opt_.metal_optimize && poly::metal_prefill_a10_gdn_enabled() && m >= 16 && s_dim_ == 128 &&
+                k_heads_ > 0 && v_heads_ > 0 && (v_heads_ % k_heads_) == 0) {
+                call_done = poly::metal_gdn_mpp_v2_prefill(
+                    qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
+                    fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                    gated_dst, s_dim_, v_heads_, k_heads_, m, rms_eps_, /*sigmoid_gate=*/true, st_, gdn_state_bf16_);
+            }
+            if (!call_done && m >= 64 && metal_gdn_strided_enabled()) {
+                call_done = gdn_state_bf16_
+                    ? metal_gdn_conv4_step_sigmoid_strided_bf16_try(
+                        qkv_src, qkv_str, S.past, fp(B.conv), a_src, b_src, ab_str,
+                        fp(B.dt), fp(B.a), S.s, z_src, z_str, fp(B.o_norm), gated_dst, nullptr,
+                        s_dim_, v_heads_, k_heads_, m, rms_eps_, st_)
+                    : gdn_conv4_step_sigmoid_strided_try(
+                        qkv_src, qkv_str, S.past, fp(B.conv), a_src, b_src, ab_str,
+                        fp(B.dt), fp(B.a), S.s, z_src, z_str, fp(B.o_norm), gated_dst, nullptr,
+                        s_dim_, v_heads_, k_heads_, m, rms_eps_, st_);
             }
 #endif
             if (!call_done && B.wqkv_gate.p && B.beta_alpha.p && s_dim_ == 128 && m < 16) {
                 q4_gdn_decode_fused(qkv_src, b_src, fp(B.conv), S.past, qkv_, alpha_, beta_,
                                     fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_dst, nullptr,
                                     s_dim_, v_heads_, k_heads_, m, rms_eps_, st_, nullptr, nullptr,
-                                    0, 0, (int) snap_dtype_, d_snap_ovf_);
+                                    0, 0, (int) snap_dtype_, d_snap_ovf_
+#if defined(STRATA_GPU_METAL)
+                                    , gdn_state_bf16_
+#endif
+                                    );
                 call_done = true;
             }
             if (!call_done) {
@@ -9531,6 +9547,13 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
                 if (!(gdn_mma_.enabled() &&
                       gdn_mma_step_sigmoid(c_qkv, c_alpha, c_beta, fp(B.dt), fp(B.a), S.s, c_z, fp(B.o_norm),
                                            gated_dst, s_dim_, v_heads_, k_heads_, m, rms_eps_, st_, false)))
+#endif
+#if defined(STRATA_GPU_METAL)
+                if (gdn_state_bf16_) {
+                    metal_gdn_step_sigmoid_bf16(c_qkv, c_alpha, c_beta, fp(B.dt), fp(B.a), S.s, c_z, fp(B.o_norm),
+                                                gated_dst, s_dim_, v_heads_, k_heads_, m, rms_eps_, st_, nullptr, 0, 0,
+                                                (int) snap_dtype_, d_snap_ovf_);
+                } else
 #endif
                 gdn_step_sigmoid(c_qkv, c_alpha, c_beta, fp(B.dt), fp(B.a), S.s, c_z, fp(B.o_norm), gated_dst,
                                  s_dim_, v_heads_, k_heads_, m, rms_eps_, st_, nullptr, 0, 0,
@@ -12324,7 +12347,8 @@ void Qwen4::commit_ro_step_verify(const int* seqs, const int32_t* tokens, const 
             }
         }
         if (!gdn_items.empty()) {
-            q4_gdn_commit_all_layers_seqs_path(gdn_items.data(), (int) gdn_items.size(), s_dim_, v_heads_, k_heads_, st_);
+            q4_gdn_commit_all_layers_seqs_path(gdn_items.data(), (int) gdn_items.size(), s_dim_, v_heads_, k_heads_,
+                                               st_, gdn_state_bf16_);
             enqueued_commit = true;
         }
         if (has_ple_ && runs(ple_layer_) && ple_ro_in_) {
@@ -12488,7 +12512,8 @@ void Qwen4::commit_ro_step_verify(const int* seqs, const int32_t* tokens, const 
         }
     }
     if (!gdn_items.empty()) {
-        q4_gdn_commit_all_layers_seqs(gdn_items.data(), (int) gdn_items.size(), s_dim_, v_heads_, k_heads_, st_);
+        q4_gdn_commit_all_layers_seqs(gdn_items.data(), (int) gdn_items.size(), s_dim_, v_heads_, k_heads_,
+                                      st_, gdn_state_bf16_);
         enqueued_commit = true;
     }
     if (has_ple_ && runs(ple_layer_) && ple_ro_in_) {

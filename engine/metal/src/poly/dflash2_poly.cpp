@@ -2349,17 +2349,34 @@ struct DFlash2Drafter::Impl {
         int nd = 0;
         uint32_t head_type = 0;
         bool head_indexed = false;
+        bool head_planar_q6k = false;
+        bool head_tile_q6k_n8 = false;
+        int64_t head_pad_rows = 0;
+        bool planar_q6k_tm32_ft1 = false;
+        bool head_q6k_n8_reg = false;
         int64_t n_dvocab = 0;
         int embed_kind = 0;
         bool kv_fp16 = false;
         bool df2_attn_batch = false;
+        bool df2_a10 = false;
+        bool dense_a10 = false;
+        int df2_q8_v2 = 0;
+        bool df2_conv_vec = false;
+        bool df2_ctx_mpp = false;
+        bool par_sel_head = false;
         bool df2_mini_tree = false;
         int tree_m = 0;
         int slots[kMaxBatchReqs] = {};
         bool operator==(const BatchGraphKey& o) const noexcept {
             if (n_reqs != o.n_reqs || nd != o.nd || head_type != o.head_type ||
-                head_indexed != o.head_indexed || n_dvocab != o.n_dvocab || embed_kind != o.embed_kind ||
+                head_indexed != o.head_indexed || head_planar_q6k != o.head_planar_q6k ||
+                head_tile_q6k_n8 != o.head_tile_q6k_n8 || head_pad_rows != o.head_pad_rows ||
+                planar_q6k_tm32_ft1 != o.planar_q6k_tm32_ft1 || head_q6k_n8_reg != o.head_q6k_n8_reg ||
+                n_dvocab != o.n_dvocab || embed_kind != o.embed_kind ||
                 kv_fp16 != o.kv_fp16 || df2_attn_batch != o.df2_attn_batch ||
+                df2_a10 != o.df2_a10 || dense_a10 != o.dense_a10 ||
+                df2_q8_v2 != o.df2_q8_v2 || df2_conv_vec != o.df2_conv_vec ||
+                df2_ctx_mpp != o.df2_ctx_mpp || par_sel_head != o.par_sel_head ||
                 df2_mini_tree != o.df2_mini_tree || tree_m != o.tree_m)
                 return false;
             for (int i = 0; i < n_reqs; ++i) {
@@ -2380,10 +2397,14 @@ struct DFlash2Drafter::Impl {
         int n_reqs = 0;
         int total_ctx = 0;
         bool kv_fp16 = false;
+        bool df2_a10 = false;
+        int df2_q8_v2 = 0;
+        bool df2_ctx_mpp = false;
         int slots[kMaxBatchReqs] = {};
         bool operator==(const BatchCommitGraphKey& o) const noexcept {
             if (taps_dev != o.taps_dev || n_reqs != o.n_reqs || total_ctx != o.total_ctx ||
-                kv_fp16 != o.kv_fp16)
+                kv_fp16 != o.kv_fp16 || df2_a10 != o.df2_a10 ||
+                df2_q8_v2 != o.df2_q8_v2 || df2_ctx_mpp != o.df2_ctx_mpp)
                 return false;
             for (int i = 0; i < n_reqs; ++i) {
                 if (slots[i] != o.slots[i]) return false;
@@ -2452,6 +2473,8 @@ struct DFlash2Drafter::Impl {
         float* rt_blk = nullptr;
         uint8_t* xqp = nullptr;
         float* xdp = nullptr;
+        uint16_t* xh = nullptr;
+        size_t xh_elems = 0;
         float *h = nullptr, *xn = nullptr, *xc = nullptr, *dyn = nullptr;
         float *q = nullptr, *qn = nullptr, *k = nullptr, *v = nullptr, *kblk = nullptr;
         float *ao = nullptr, *o = nullptr, *gate = nullptr, *up = nullptr, *swi = nullptr, *mlp = nullptr;
@@ -2708,6 +2731,7 @@ struct DFlash2Drafter::Impl {
         fr(bw->ctx_taps); fr(bw->rt_ctx); fr(bw->xqc); fr(bw->xdc);
         fr(bw->fcy); fr(bw->hctx); fr(bw->kc); fr(bw->vc);
         fr(bw->rt_blk); fr(bw->xqp); fr(bw->xdp);
+        fr(bw->xh); bw->xh = nullptr; bw->xh_elems = 0;
         fr(bw->h); fr(bw->xn); fr(bw->xc); fr(bw->dyn);
         fr(bw->q); fr(bw->qn); fr(bw->k); fr(bw->v); fr(bw->kblk);
         fr(bw->ao); fr(bw->o); fr(bw->gate); fr(bw->up); fr(bw->swi); fr(bw->mlp);
@@ -2829,8 +2853,26 @@ struct DFlash2Drafter::Impl {
             err = "dflash2_poly: draft_batch n_reqs out of range";
             return false;
         }
+        const int64_t need_logits_cols = (this->logits_cols > 0) ? this->logits_cols : std::max<int64_t>(n_dvocab, 1);
+        const bool want_xh = df2_a10_enabled_impl() || poly::metal_dense_a10_enabled() || head_tile_q6k_n8;
+        const size_t N = size_t(cfg.hidden_size);
+        const size_t I = size_t(cfg.intermediate_size);
+        const size_t HQ = size_t(cfg.num_heads) * size_t(kHd);
+        const size_t KV = size_t(cfg.num_kv_heads) * size_t(kHd);
+        const size_t TAP_N = std::max<size_t>(cfg.tap_layers.size(), 1) * N;
+        const size_t DYN_R = 2u * size_t(cfg.conv_kernel_size) * (N / size_t(cfg.conv_group_size));
+        const size_t R = size_t(cfg.selector_rank);
+        const size_t B = size_t(cfg.block_size);
+        const size_t cap_ctx = size_t(kBatchLandingRows);
+        const size_t max_k_act = std::max({N, I, HQ});
+        auto calc_xh_elems = [&](int cap_r) -> size_t {
+            const size_t cap_M_r = size_t(cap_r) * B;
+            const size_t cap_D_r = size_t(cap_r) * size_t(kMaxDrafts);
+            return std::max({cap_M_r * max_k_act, cap_ctx * TAP_N, cap_D_r * N});
+        };
+
         if (batch_work && batch_work->cap_reqs >= n_reqs) {
-            if (batch_work->logits_cols < n_dvocab) {
+            if (batch_work->logits_cols < need_logits_cols) {
                 if (early_inflight && commit_cs) {
                     (void) cudaStreamSynchronize(commit_cs);
                     early_inflight = false;
@@ -2840,7 +2882,7 @@ struct DFlash2Drafter::Impl {
             } else {
                 if (embed_kind == EmbedKind::kHostFn && !batch_work->h_anchors) {
                     void *hd = nullptr, *dd = nullptr;
-                    const size_t ab = size_t(batch_work->cap_reqs) * size_t(cfg.hidden_size) * sizeof(float);
+                    const size_t ab = size_t(batch_work->cap_reqs) * N * sizeof(float);
                     if (!alloc_mapped(ab, &hd, &dd)) {
                         err = "dflash2_poly: batch host anchor alloc failed";
                         return false;
@@ -2848,6 +2890,18 @@ struct DFlash2Drafter::Impl {
                     batch_work->h_anchors = static_cast<float*>(hd);
                     batch_work->m_anchors = static_cast<float*>(dd);
                 }
+                if (want_xh && !batch_work->xh) {
+                    const size_t xh_el = calc_xh_elems(batch_work->cap_reqs);
+                    const size_t xh_bytes = xh_el * sizeof(uint16_t);
+                    if (cudaMalloc((void**) &batch_work->xh, xh_bytes) != cudaSuccess) {
+                        err = "dflash2_poly: failed allocating BatchWork xh scratch";
+                        return false;
+                    }
+                    batch_work->xh_elems = xh_el;
+                    batch_work->vram_bytes += xh_bytes;
+                    vram += xh_bytes;
+                }
+                if (poly::metal_dense_a10_enabled()) poly::warm_dense_a10_pipelines();
                 return true;
             }
         }
@@ -2860,23 +2914,14 @@ struct DFlash2Drafter::Impl {
             free_batch_work();
         }
         const int cap = std::min(kMaxBatchReqs, std::max(4, n_reqs));
-        const int64_t bw_logits_cols = std::max<int64_t>(n_dvocab, 1);
+        const int64_t bw_logits_cols = need_logits_cols;
         auto* bw = new BatchWork();
         bw->cap_reqs = cap;
         bw->logits_cols = bw_logits_cols;
 
-        const size_t N = size_t(cfg.hidden_size);
-        const size_t I = size_t(cfg.intermediate_size);
-        const size_t HQ = size_t(cfg.num_heads) * size_t(kHd);
-        const size_t KV = size_t(cfg.num_kv_heads) * size_t(kHd);
-        const size_t TAP_N = std::max<size_t>(cfg.tap_layers.size(), 1) * N;
-        const size_t DYN_R = 2u * size_t(cfg.conv_kernel_size) * (N / size_t(cfg.conv_group_size));
-        const size_t R = size_t(cfg.selector_rank);
-        const size_t B = size_t(cfg.block_size);
-        const size_t cap_ctx = size_t(kBatchLandingRows);
         const size_t cap_M = size_t(cap) * B;
         const size_t cap_D = size_t(cap) * size_t(kMaxDrafts);
-        const size_t max_k_act = std::max({N, I, HQ});
+        const size_t xh_el = calc_xh_elems(cap);
         const size_t gqa = size_t(cfg.num_heads / cfg.num_kv_heads);
         const size_t n_tiles = size_t(cfg.num_kv_heads) * ((gqa + 3u) / 4u);
         const size_t part_per_req = size_t(kMaxAttnChunks) * n_tiles * 32u * 130u;
@@ -2916,6 +2961,7 @@ struct DFlash2Drafter::Impl {
             dev(&bw->rt_blk, cap_M * 128u) &&
             dev(&bw->xqp, cap_M * max_k_act + 4096u) &&
             dev(&bw->xdp, cap_M * (max_k_act / 32u) + 64u) &&
+            (!want_xh || dev(&bw->xh, xh_el)) &&
             dev(&bw->h, cap_M * N) &&
             dev(&bw->xn, cap_M * N) &&
             dev(&bw->xc, cap_M * N) &&
@@ -2948,8 +2994,10 @@ struct DFlash2Drafter::Impl {
             err = "dflash2_poly: failed allocating BatchWork scratch";
             return false;
         }
+        if (want_xh) bw->xh_elems = xh_el;
         vram += bw->vram_bytes;
         batch_work = bw;
+        if (poly::metal_dense_a10_enabled()) poly::warm_dense_a10_pipelines();
         return true;
     }
 
@@ -7179,6 +7227,7 @@ bool DFlash2Drafter::commit_batch_after(void* ev_after, const float* batch_taps_
         }
         impl_->launched = false;
     }
+    impl_->sync_runtime_mode();
     for (int i = 0; i < n_reqs; ++i) {
         if (!impl_->ensure_slot(reqs[i].slot, err)) return false;
     }
@@ -7202,25 +7251,35 @@ bool DFlash2Drafter::commit_batch_after(void* ev_after, const float* batch_taps_
     const int KV = C.num_kv_heads * kHd;
     const int TAP_N = (int) C.tap_layers.size() * N;
     const bool bf16 = (impl_->wquant == WeightQuant::kBF16);
+    const bool a10_fc = impl_->can_a10_gemm(total_ctx, TAP_N, bw->xh, bw->xh_elems);
+    const bool a10_kv = impl_->can_a10_gemm(total_ctx, N, bw->xh, bw->xh_elems);
     cudaStream_t st = impl_->commit_cs;
 
     auto emit_step_a = [&]() -> bool {
         impl_->launch_rope_table(bw->d_bc_pos, total_ctx, bw->rt_ctx, st);
-        if (!bf16) impl_->launch_quant_rows(batch_taps_dev, TAP_N, bw->xqc, bw->xdc, total_ctx, st);
+        if (a10_fc) {
+            impl_->launch_f32_to_half(batch_taps_dev, bw->xh, int64_t(total_ctx) * int64_t(TAP_N), st);
+        } else if (!bf16) {
+            impl_->launch_quant_rows(batch_taps_dev, TAP_N, bw->xqc, bw->xdc, total_ctx, st);
+        }
         {
             const Impl::MatSlot* fcm[1] = {&impl_->fc_w};
             float* fco[1] = {bw->fcy};
-            impl_->launch_gemm(fcm, fco, 1, batch_taps_dev, bw->xqc, bw->xdc, total_ctx, st);
+            impl_->launch_gemm(fcm, fco, 1, batch_taps_dev, bw->xqc, bw->xdc, total_ctx, st,
+                               a10_fc ? bw->xh : nullptr);
         }
         impl_->launch_rms_quant(bw->fcy, impl_->hidden_norm, bf16 ? bw->hctx : nullptr, N, C.rms_norm_eps,
-                                bf16 ? nullptr : bw->xqc, bf16 ? nullptr : bw->xdc, total_ctx, st);
+                                (bf16 || a10_kv) ? nullptr : bw->xqc,
+                                (bf16 || a10_kv) ? nullptr : bw->xdc,
+                                total_ctx, st, a10_kv ? bw->xh : nullptr);
 
         const size_t kv_ring_b = impl_->kv_ring_bytes();
         for (int l = 0; l < C.num_layers; ++l) {
             const Impl::LayerWeights& L = impl_->layers[(size_t) l];
             const Impl::MatSlot* ms[2] = {&L.k_proj, &L.v_proj};
             float* os[2] = {bw->kc, bw->vc};
-            impl_->launch_gemm(ms, os, 2, bw->hctx, bw->xqc, bw->xdc, total_ctx, st);
+            impl_->launch_gemm(ms, os, 2, bw->hctx, bw->xqc, bw->xdc, total_ctx, st,
+                               a10_kv ? bw->xh : nullptr);
             if (impl_->kv_fp16) {
                 impl_->launch_kv_ring_batch_f16(l, slots_arr, n_reqs, total_ctx,
                                                 bw->kc, bw->vc, L.k_norm,
@@ -7278,6 +7337,9 @@ bool DFlash2Drafter::commit_batch_after(void* ev_after, const float* batch_taps_
             key.n_reqs = n_reqs;
             key.total_ctx = total_ctx;
             key.kv_fp16 = impl_->kv_fp16;
+            key.df2_a10 = (impl_->wquant == WeightQuant::kQ8_0) && df2_a10_enabled_impl();
+            key.df2_q8_v2 = key.df2_a10 ? df2_q8_v2_mode_impl() : 0;
+            key.df2_ctx_mpp = (impl_->wquant == WeightQuant::kQ8_0) && df2_ctx_mpp_enabled_impl();
             for (int i = 0; i < n_reqs; ++i) key.slots[i] = reqs[i].slot;
 
             Impl::BatchCommitGraphEntry* victim = &bw->commit_graphs[0];
@@ -7441,6 +7503,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
         }
         launched = false;
     }
+    sync_runtime_mode();
     for (int i = 0; i < n_reqs; ++i) {
         if (!ensure_slot(reqs[i].slot, err)) return false;
     }
@@ -7464,6 +7527,8 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
     const int M = n_reqs * B;
     const int D = n_reqs * nd;
     const bool bf16 = (wquant == WeightQuant::kBF16);
+    const int q8_v2_mode = (wquant == WeightQuant::kQ8_0 && df2_a10_enabled_impl()) ? df2_q8_v2_mode_impl() : 0;
+    const bool allow_par_sel_head = (max_drafts_override > 0) || (q8_v2_mode > 0 && D > 16);
     cudaStream_t st = cs;
 
     const bool use_kv_ring_batch = kv_fp16 && df2_batch_early_commit_enabled();
@@ -7533,21 +7598,31 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                         {a.p, 3, true, nullptr, modes, sizes});
             }
             launch_rope_table(bw->d_ctx_pos, total_ctx, bw->rt_ctx, st);
-            if (!bf16) launch_quant_rows(bw->ctx_taps, TAP_N, bw->xqc, bw->xdc, total_ctx, st);
+            const bool a10_fc = can_a10_gemm(total_ctx, TAP_N, bw->xh, bw->xh_elems);
+            const bool a10_kv = can_a10_gemm(total_ctx, N, bw->xh, bw->xh_elems);
+            if (a10_fc) {
+                launch_f32_to_half(bw->ctx_taps, bw->xh, int64_t(total_ctx) * int64_t(TAP_N), st);
+            } else if (!bf16) {
+                launch_quant_rows(bw->ctx_taps, TAP_N, bw->xqc, bw->xdc, total_ctx, st);
+            }
             {
                 const MatSlot* fcm[1] = {&fc_w};
                 float* fco[1] = {bw->fcy};
-                launch_gemm(fcm, fco, 1, bw->ctx_taps, bw->xqc, bw->xdc, total_ctx, st);
+                launch_gemm(fcm, fco, 1, bw->ctx_taps, bw->xqc, bw->xdc, total_ctx, st,
+                            a10_fc ? bw->xh : nullptr);
             }
             launch_rms_quant(bw->fcy, hidden_norm, bf16 ? bw->hctx : nullptr, N, C.rms_norm_eps,
-                             bf16 ? nullptr : bw->xqc, bf16 ? nullptr : bw->xdc, total_ctx, st);
+                             (bf16 || a10_kv) ? nullptr : bw->xqc,
+                             (bf16 || a10_kv) ? nullptr : bw->xdc,
+                             total_ctx, st, a10_kv ? bw->xh : nullptr);
 
             const size_t kv_ring_b = kv_ring_bytes();
             for (int l = 0; l < C.num_layers; ++l) {
                 const LayerWeights& L = layers[(size_t) l];
                 const MatSlot* ms[2] = {&L.k_proj, &L.v_proj};
                 float* os[2] = {bw->kc, bw->vc};
-                launch_gemm(ms, os, 2, bw->hctx, bw->xqc, bw->xdc, total_ctx, st);
+                launch_gemm(ms, os, 2, bw->hctx, bw->xqc, bw->xdc, total_ctx, st,
+                            a10_kv ? bw->xh : nullptr);
 
                 if (use_kv_ring_batch) {
                     launch_kv_ring_batch_f16(l, slots_arr, n_reqs, total_ctx,
@@ -7623,8 +7698,15 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                 return false;
             }
 
+            const bool a10_blk = can_a10_gemm(M, N, bw->xh, bw->xh_elems) &&
+                                 can_a10_gemm(M, HQ, bw->xh, bw->xh_elems) &&
+                                 can_a10_gemm(M, I, bw->xh, bw->xh_elems);
+            const bool a10_sel = can_a10_gemm(D, N, bw->xh, bw->xh_elems);
+
             launch_rms_quant(bw->h, layers[0].input_norm, bw->xn, N, C.rms_norm_eps,
-                             bf16 ? nullptr : bw->xqp, bf16 ? nullptr : bw->xdp, M, st);
+                             (bf16 || a10_blk) ? nullptr : bw->xqp,
+                             (bf16 || a10_blk) ? nullptr : bw->xdp,
+                             M, st, a10_blk ? bw->xh : nullptr);
 
             const size_t gqa = size_t(C.num_heads / C.num_kv_heads);
             const size_t n_tiles = size_t(C.num_kv_heads) * ((gqa + 3u) / 4u);
@@ -7635,15 +7717,17 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                 {
                     const MatSlot* m[1] = {&L.attn_conv_proj};
                     float* y[1] = {bw->dyn};
-                    launch_gemm(m, y, 1, bw->xn, bw->xqp, bw->xdp, M, st);
+                    launch_gemm(m, y, 1, bw->xn, bw->xqp, bw->xdp, M, st, a10_blk ? bw->xh : nullptr);
                 }
                 launch_conv_quant(bw->xn, bw->dyn, dyn_stride, L.attn_conv_base, N, G,
-                                  bf16 ? bw->xc : nullptr, bf16 ? nullptr : bw->xqp,
-                                  bf16 ? nullptr : bw->xdp, M, st, B);
+                                  bf16 ? bw->xc : nullptr,
+                                  (bf16 || a10_blk) ? nullptr : bw->xqp,
+                                  (bf16 || a10_blk) ? nullptr : bw->xdp,
+                                  M, st, B, a10_blk ? bw->xh : nullptr);
                 {
                     const MatSlot* m[3] = {&L.q_proj, &L.k_proj, &L.v_proj};
                     float* y[3] = {bw->q, bw->k, bw->v};
-                    launch_gemm(m, y, 3, bw->xc, bw->xqp, bw->xdp, M, st);
+                    launch_gemm(m, y, 3, bw->xc, bw->xqp, bw->xdp, M, st, a10_blk ? bw->xh : nullptr);
                 }
                 {
                     Df2Args a;
@@ -7675,7 +7759,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                         bw->d_slot_meta, 4, 1, 2, size_t(n_reqs) * 16u, bw->part, st, 0);
                     launch_attn_merge_batch(
                         n_reqs, bw->part, bw->d_slot_meta, 4, 1, size_t(n_reqs) * 16u,
-                        bw->ao, bw->xqp, bw->xdp, st);
+                        bw->ao, bw->xqp, bw->xdp, st, a10_blk ? bw->xh : nullptr);
                 } else {
                     {
                         gpu::metal::ParallelScope par_part(static_cast<gpu::Stream>(st), n_reqs > 1);
@@ -7700,45 +7784,53 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                                 bw->ao + size_t(i) * size_t(B) * size_t(HQ),
                                 bw->xqp + size_t(i) * size_t(B) * size_t(HQ),
                                 bw->xdp + size_t(i) * size_t(B) * size_t(HQ >> 5),
-                                st);
+                                st, a10_blk ? (bw->xh + size_t(i) * size_t(B) * size_t(HQ)) : nullptr);
                         }
                     }
                 }
                 {
                     const MatSlot* m[1] = {&L.o_proj};
                     float* y[1] = {bw->o};
-                    launch_gemm(m, y, 1, bw->ao, bw->xqp, bw->xdp, M, st);
+                    launch_gemm(m, y, 1, bw->ao, bw->xqp, bw->xdp, M, st, a10_blk ? bw->xh : nullptr);
                 }
                 launch_conv_rms_quant(bw->o, bw->dyn + dyn_half, dyn_stride, L.attn_conv_base + 2 * N, bw->h,
                                       L.post_attn_norm, bw->xn, N, G, C.rms_norm_eps,
-                                      bf16 ? nullptr : bw->xqp, bf16 ? nullptr : bw->xdp, M, st, B);
+                                      (bf16 || a10_blk) ? nullptr : bw->xqp,
+                                      (bf16 || a10_blk) ? nullptr : bw->xdp,
+                                      M, st, B, a10_blk ? bw->xh : nullptr);
                 {
                     const MatSlot* m[1] = {&L.mlp_conv_proj};
                     float* y[1] = {bw->dyn};
-                    launch_gemm(m, y, 1, bw->xn, bw->xqp, bw->xdp, M, st);
+                    launch_gemm(m, y, 1, bw->xn, bw->xqp, bw->xdp, M, st, a10_blk ? bw->xh : nullptr);
                 }
                 launch_conv_quant(bw->xn, bw->dyn, dyn_stride, L.mlp_conv_base, N, G,
-                                  bf16 ? bw->xc : nullptr, bf16 ? nullptr : bw->xqp,
-                                  bf16 ? nullptr : bw->xdp, M, st, B);
+                                  bf16 ? bw->xc : nullptr,
+                                  (bf16 || a10_blk) ? nullptr : bw->xqp,
+                                  (bf16 || a10_blk) ? nullptr : bw->xdp,
+                                  M, st, B, a10_blk ? bw->xh : nullptr);
                 {
                     const MatSlot* m[2] = {&L.gate_proj, &L.up_proj};
                     float* y[2] = {bw->gate, bw->up};
-                    launch_gemm(m, y, 2, bw->xc, bw->xqp, bw->xdp, M, st);
+                    launch_gemm(m, y, 2, bw->xc, bw->xqp, bw->xdp, M, st, a10_blk ? bw->xh : nullptr);
                 }
                 launch_swiglu_quant(bw->gate, bw->up, I, bf16 ? bw->swi : nullptr,
-                                    bf16 ? nullptr : bw->xqp, bf16 ? nullptr : bw->xdp, M, st);
+                                    (bf16 || a10_blk) ? nullptr : bw->xqp,
+                                    (bf16 || a10_blk) ? nullptr : bw->xdp,
+                                    M, st, a10_blk ? bw->xh : nullptr);
                 {
                     const MatSlot* m[1] = {&L.down_proj};
                     float* y[1] = {bw->mlp};
-                    launch_gemm(m, y, 1, bw->swi, bw->xqp, bw->xdp, M, st);
+                    launch_gemm(m, y, 1, bw->swi, bw->xqp, bw->xdp, M, st, a10_blk ? bw->xh : nullptr);
                 }
                 const bool is_last = (l + 1 == C.num_layers);
                 const float* next_gamma = !is_last ? layers[(size_t) (l + 1)].input_norm : final_norm;
                 float* next_out = !is_last ? bw->xn : bw->fn;
-                const bool quant_next = (!bf16) && (!is_last);
+                const bool quant_next = (!bf16) && (!is_last) && (!a10_blk);
+                const bool write_xh_next = (!is_last) && a10_blk;
                 launch_conv_rms_quant(bw->mlp, bw->dyn + dyn_half, dyn_stride, L.mlp_conv_base + 2 * N, bw->h,
                                       next_gamma, next_out, N, G, C.rms_norm_eps,
-                                      quant_next ? bw->xqp : nullptr, quant_next ? bw->xdp : nullptr, M, st, B);
+                                      quant_next ? bw->xqp : nullptr, quant_next ? bw->xdp : nullptr,
+                                      M, st, B, write_xh_next ? bw->xh : nullptr);
             }
 
             {
@@ -7753,44 +7845,199 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                 run_df2("df2_gather_mask_rows", a, st, {grid_div(N, 256), uint32_t(D), 1}, 256,
                         {a.p, 2, true, nullptr, modes, sizes});
             }
-            if (!bf16) launch_quant_rows(bw->fn_mask, N, bw->xqp, bw->xdp, D, st);
-            {
-                const MatSlot* m[1] = {&sel_proj_w};
-                float* y[1] = {bw->hsel};
-                launch_gemm(m, y, 1, bw->fn_mask, bw->xqp, bw->xdp, D, st);
+
+            const int64_t lcols = head_tile_q6k_n8 ? head_pad_rows : n_dvocab;
+            const int head_max_r = poly::metal_a10_max_decode_rows();
+            auto batch_head_fits = [&](int r) noexcept -> bool {
+                return poly::metal_dense_a10_head_fits((int) head_type, N, (int) n_dvocab, r, head_planar_q6k);
+            };
+            auto batch_head_chunk_rows = [&](int rem) noexcept -> int {
+                int nc = std::min(head_max_r, rem);
+                if (rem > head_max_r && !batch_head_fits(rem - head_max_r)) {
+                    const int half = rem / 2;
+                    if (half <= head_max_r && (rem - half) <= head_max_r &&
+                        batch_head_fits(half) && batch_head_fits(rem - half)) {
+                        nc = half;
+                    }
+                }
+                return nc;
+            };
+            bool a10_head = false;
+            if (head_tile_q6k_n8) {
+                a10_head = (bw->xh != nullptr) && size_t(D) * size_t(N) <= bw->xh_elems &&
+                           poly::metal_dense_a10_enabled();
+            } else if (!head_indexed && head_type != 0u && head_type != 30u &&
+                       poly::metal_dense_a10_enabled() && bw->xh != nullptr &&
+                       size_t(D) * size_t(N) <= bw->xh_elems &&
+                       !(head_type == 8u && poly::metal_planar_q8_is_registered(head_w)) &&
+                       (head_planar_q6k || n_dvocab >= 4096)) {
+                bool all_ok = (head_max_r > 0);
+                for (int c0 = 0; all_ok && c0 < D;) {
+                    const int nc = batch_head_chunk_rows(D - c0);
+                    if (nc <= 0 || !batch_head_fits(nc)) {
+                        all_ok = false;
+                        break;
+                    }
+                    c0 += nc;
+                }
+                a10_head = all_ok;
             }
 
-            if (head_type == 0u) {
+            if (a10_sel || a10_head) {
+                launch_f32_to_half(bw->fn_mask, bw->xh, int64_t(D) * int64_t(N), st);
+            }
+            if (!bf16 && !a10_sel) {
+                launch_quant_rows(bw->fn_mask, N, bw->xqp, bw->xdp, D, st);
+            }
+            const auto run_sel_proj = [&]() {
+                const MatSlot* m[1] = {&sel_proj_w};
+                float* y[1] = {bw->hsel};
+                launch_gemm(m, y, 1, bw->fn_mask, bw->xqp, bw->xdp, D, st, a10_sel ? bw->xh : nullptr);
+            };
+            const int sel_max_tile =
+                (a10_sel && q8_v2_mode > 0)
+                    ? df2_a10_q8_v2_max_tile(q8_v2_mode, N, R, uint32_t((R + 15) / 16))
+                    : 16;
+            const bool sel_single_disp =
+                a10_sel ? (D <= sel_max_tile)
+                        : (D <= 8 || (wquant == WeightQuant::kQ8_0 && gpu::metal::optimize() && (N & 63) == 0));
+            const bool par_sel_head_en = allow_par_sel_head && sel_single_disp;
+
+            if (head_tile_q6k_n8) {
+                if (a10_head) {
+                    const bool head_single_disp = (D <= 32);
+                    if (par_sel_head_en && head_single_disp) {
+                        gpu::metal::ParallelScope par_head(static_cast<gpu::Stream>(st), true);
+                        run_sel_proj();
+                        poly::planar_q6_n8_gemm_f16(
+                            head_w, bw->xh, bw->logits, N, (int) head_pad_rows, D, st,
+                            poly::metal_fast_math_enabled());
+                    } else {
+                        run_sel_proj();
+                        for (int c0 = 0; c0 < D; c0 += 32) {
+                            const int nc = std::min(32, D - c0);
+                            poly::planar_q6_n8_gemm_f16(
+                                head_w, bw->xh + size_t(c0) * size_t(N),
+                                bw->logits + size_t(c0) * size_t(lcols),
+                                N, (int) head_pad_rows, nc, st, poly::metal_fast_math_enabled());
+                        }
+                    }
+                } else {
+                    run_sel_proj();
+                    for (int c0 = 0; c0 < D; c0 += 32) {
+                        const int nc = std::min(32, D - c0);
+                        poly::planar_q6_n8_gemm_f32(
+                            head_w, bw->fn_mask + size_t(c0) * size_t(N),
+                            bw->logits + size_t(c0) * size_t(lcols),
+                            N, (int) head_pad_rows, nc, st, poly::metal_fast_math_enabled());
+                    }
+                }
+            } else if (head_type == 0u) {
+                gpu::metal::ParallelScope par_head(static_cast<gpu::Stream>(st), par_sel_head_en);
+                run_sel_proj();
                 gemv_f32(static_cast<const float*>(head_w), bw->fn_mask, bw->logits, N, (int) n_dvocab,
                          (int) n_dvocab, D, st);
             } else if (head_type == 30u) {
+                gpu::metal::ParallelScope par_head(static_cast<gpu::Stream>(st), par_sel_head_en);
+                run_sel_proj();
                 gemv_bf16(static_cast<const uint16_t*>(head_w), bw->fn_mask, bw->logits, N, (int) n_dvocab,
                           (int) n_dvocab, D, st);
             } else {
-                kernels::native_quantize_q8_1(bw->fn_mask, bw->xq_head, N, D, st);
-                const size_t xq_row_b = kernels::native_q8_1_bytes(N);
-                if (head_indexed) {
-                    for (int c0 = 0; c0 < D; c0 += 8) {
-                        const int nc = std::min(8, D - c0);
-                        mmvq_rows_indexed((int) head_type, head_w, dvocab,
-                                          bw->xq_head + size_t(c0) * xq_row_b,
-                                          bw->logits + size_t(c0) * size_t(n_dvocab),
-                                          N, (int) n_dvocab, nc, st);
+                bool head_done = false;
+                bool sel_done = false;
+                if (a10_head) {
+                    const bool head_single_disp = (D <= head_max_r);
+                    if (par_sel_head_en && head_single_disp) {
+                        gpu::metal::ParallelScope par_head(static_cast<gpu::Stream>(st), true);
+                        run_sel_proj();
+                        sel_done = true;
+                        head_done = poly::metal_dense_a10_mul_f16_head(
+                            (int) head_type, head_w, bw->xh, bw->logits, N, (int) n_dvocab, D,
+                            head_planar_q6k, st);
+                    } else {
+                        run_sel_proj();
+                        sel_done = true;
+                        head_done = true;
+                        for (int c0 = 0; c0 < D;) {
+                            const int nc = batch_head_chunk_rows(D - c0);
+                            if (!poly::metal_dense_a10_mul_f16_head(
+                                    (int) head_type, head_w, bw->xh + size_t(c0) * size_t(N),
+                                    bw->logits + size_t(c0) * size_t(n_dvocab), N, (int) n_dvocab,
+                                    nc, head_planar_q6k, st)) {
+                                head_done = false;
+                                break;
+                            }
+                            c0 += nc;
+                        }
                     }
-                } else {
-                    const int chunk_lim =
-                        std::max(1, kernels::native_mmvq_max_rows((int) head_type, N, (int) n_dvocab));
-                    for (int c0 = 0; c0 < D; c0 += chunk_lim) {
-                        const int nc = std::min(chunk_lim, D - c0);
-                        kernels::native_mmvq((int) head_type, head_w,
-                                             bw->xq_head + size_t(c0) * xq_row_b,
-                                             bw->logits + size_t(c0) * size_t(n_dvocab),
-                                             N, (int) n_dvocab, nc, st);
+                }
+                if (!head_done) {
+                    bool planar_done = false;
+                    if (head_type == 14u && poly::metal_planar_pack_registry_active()) {
+                        int64_t no_full = 0;
+                        if (head_indexed || head_planar_q6k) {
+                            const void* idx_w = head_planar_q6k ? orig_head_w : head_w;
+                            if (poly::metal_planar_pack_query_entry(idx_w, nullptr, &no_full) ==
+                                poly::PlanarPackFormat::Q6_K_N8) {
+                                if (!sel_done) {
+                                    run_sel_proj();
+                                    sel_done = true;
+                                }
+                                poly::planar_q6_n8_gemm_f32_indexed(
+                                    idx_w, dvocab, (int) n_dvocab, (int) no_full,
+                                    bw->fn_mask, bw->logits, N, D, st, poly::metal_fast_math_enabled());
+                                planar_done = true;
+                            }
+                        } else if (poly::metal_planar_pack_query_entry(head_w, nullptr, &no_full) ==
+                                   poly::PlanarPackFormat::Q6_K_N8) {
+                            if (n_dvocab != no_full && ((n_dvocab & 7) != 0 || (no_full & 7) != 0)) {
+                                poly::metal_planar_q6_n8_abort_unsupported("dflash2_batch(unaligned head slice)", head_w);
+                            }
+                            if (!sel_done) {
+                                run_sel_proj();
+                                sel_done = true;
+                            }
+                            poly::planar_q6_n8_gemm_f32(
+                                head_w, bw->fn_mask, bw->logits, N, (int) n_dvocab, D, st,
+                                poly::metal_fast_math_enabled());
+                            planar_done = true;
+                        }
+                    }
+                    if (!planar_done) {
+                        {
+                            gpu::metal::ParallelScope par_q(static_cast<gpu::Stream>(st), !sel_done && par_sel_head_en);
+                            if (!sel_done) {
+                                run_sel_proj();
+                                sel_done = true;
+                            }
+                            kernels::native_quantize_q8_1(bw->fn_mask, bw->xq_head, N, D, st);
+                        }
+                        const size_t xq_row_b = kernels::native_q8_1_bytes(N);
+                        if (head_indexed || head_planar_q6k) {
+                            const void* idx_w = head_planar_q6k ? orig_head_w : head_w;
+                            for (int c0 = 0; c0 < D; c0 += 8) {
+                                const int nc = std::min(8, D - c0);
+                                mmvq_rows_indexed((int) head_type, idx_w, dvocab,
+                                                  bw->xq_head + size_t(c0) * xq_row_b,
+                                                  bw->logits + size_t(c0) * size_t(n_dvocab),
+                                                  N, (int) n_dvocab, nc, st);
+                            }
+                        } else {
+                            const int chunk_lim =
+                                std::max(1, kernels::native_mmvq_max_rows((int) head_type, N, (int) n_dvocab));
+                            for (int c0 = 0; c0 < D; c0 += chunk_lim) {
+                                const int nc = std::min(chunk_lim, D - c0);
+                                kernels::native_mmvq((int) head_type, head_w,
+                                                     bw->xq_head + size_t(c0) * xq_row_b,
+                                                     bw->logits + size_t(c0) * size_t(n_dvocab),
+                                                     N, (int) n_dvocab, nc, st);
+                            }
+                        }
                     }
                 }
             }
             if (head_scale != 1.0f) {
-                axpy(bw->logits, head_scale, bw->logits, (int) (D * n_dvocab), false, st);
+                axpy(bw->logits, head_scale, bw->logits, (int) (D * lcols), false, st);
             }
 
             float* cval = reinterpret_cast<float*>(bw->topscratch);
@@ -7802,8 +8049,9 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                 a.p[1] = cval;
                 a.p[2] = cidx;
                 a.n[0] = (int) n_dvocab;
+                a.n[1] = head_tile_q6k_n8 ? (int) head_pad_rows : 0;
                 const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
-                const size_t sizes[3] = {size_t(D) * size_t(n_dvocab) * 4u, top_tmp_b, top_tmp_b};
+                const size_t sizes[3] = {size_t(D) * size_t(lcols) * 4u, top_tmp_b, top_tmp_b};
                 run_df2("df2_topk_part", a, st, {uint32_t(D), uint32_t(kTopBlocks), 1}, 256,
                         {a.p, 3, true, nullptr, modes, sizes});
             }
@@ -7891,10 +8139,21 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             key.nd = nd;
             key.head_type = head_type;
             key.head_indexed = head_indexed;
+            key.head_planar_q6k = head_planar_q6k;
+            key.head_tile_q6k_n8 = head_tile_q6k_n8;
+            key.head_pad_rows = head_pad_rows;
+            key.planar_q6k_tm32_ft1 = poly::metal_planar_q6k_tm32_ft1_enabled();
+            key.head_q6k_n8_reg = head_is_planar_q6k_live();
             key.n_dvocab = n_dvocab;
             key.embed_kind = static_cast<int>(embed_kind);
             key.kv_fp16 = kv_fp16;
             key.df2_attn_batch = can_attn_batch_f16();
+            key.df2_a10 = (wquant == WeightQuant::kQ8_0) && df2_a10_enabled_impl();
+            key.dense_a10 = poly::metal_dense_a10_enabled();
+            key.df2_q8_v2 = q8_v2_mode;
+            key.df2_conv_vec = df2_conv_vec_enabled_impl();
+            key.df2_ctx_mpp = (wquant == WeightQuant::kQ8_0) && df2_ctx_mpp_enabled_impl();
+            key.par_sel_head = allow_par_sel_head;
             key.df2_mini_tree = mini_tree;
             key.tree_m = clamped_tree_m;
             for (int i = 0; i < n_reqs; ++i) key.slots[i] = reqs[i].slot;
@@ -7913,6 +8172,10 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                 }
             }
             if (!hit) {
+                if (!ensure_planar_q6_n8_head_scratch(st, D)) {
+                    err = "dflash2_poly: failed to pre-allocate planar Q6_K_N8 FP16 scratch";
+                    return false;
+                }
                 const Clock::time_point tc = Clock::now();
                 if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
                     bool rec_ok = false;
