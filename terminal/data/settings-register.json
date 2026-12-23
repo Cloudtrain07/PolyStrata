@@ -43365,6 +43365,44 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_BELL_THREAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 13129,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/inkling2_bell_test.hpp",
+     "line": 310
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-20",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-20",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: answer GPU doorbell rings on a dedicated host thread (bell_aside_) while the calling thread records/queries ev_bell_, avoiding multi-GPU Windows CUDA cudaEventRecord() deadlock (#688, based on @yuyoi's patch); opt-in, default OFF leaving the single-card path untouched (engine/src/poly/engine.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CARDS",
    "backends": [
     "cuda-hip"

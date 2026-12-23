@@ -1170,6 +1170,22 @@ struct StageNextTestAccess {
         return !e.h_bell_ && !e.bell_on(1);
 #endif
     }
+    static bool bell_thread_enabled(const Engine& e) {
+#if defined(STRATA_GPU_METAL)
+        (void) e;
+        return false;
+#else
+        return e.bell_thread_;
+#endif
+    }
+    static bool bell_thread_used(const Engine& e) {
+#if defined(STRATA_GPU_METAL)
+        (void) e;
+        return false;
+#else
+        return e.bell_aside_ != nullptr;
+#endif
+    }
     // #800 regression:
     //   1) Options::host_min_free_bytes propagates into Engine::host_min_free_bytes_ at open().
     //   2) shrink_host_ram(SIZE_MAX) skips experts backed by pinned mirror_of_ and initializes host_dropped_
@@ -4073,11 +4089,14 @@ int main() {
                        "P2-B bell: baseline Qwen4 partial-spill logits are finite non-zero");
             }
             // 13a. STRATA_QWEN4_BELL=1 + STRATA_POLY_BELL_MULTI=1 (whole CUDA graph + early ring)
+            std::vector<float> b1, b2, b8;
             {
                 ScopedEnv e1("STRATA_QWEN4_BELL", "1");
                 ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                ScopedEnv bt_unset("STRATA_POLY_BELL_THREAD", nullptr);
                 auto e = Engine::open(make_bell_opts(-1, -1, true));
-                std::vector<float> b1, b2, b8;
+                expect(!StageNextTestAccess::bell_thread_enabled(*e) && !StageNextTestAccess::bell_thread_used(*e),
+                       "#688: STRATA_POLY_BELL_THREAD defaults OFF");
                 run_suite(*e, b1, b2, b8);
                 const float d1 = max_abs_diff(ref1, b1);
                 const float d2 = max_abs_diff(ref2, b2);
@@ -4131,9 +4150,9 @@ int main() {
                        "P2-B bell: Qwen4 doorbell + pool_ (--ram-experts-mib 1) matches baseline");
             }
             // 13c. STRATA_QWEN4_BELL=1 + STRATA_POLY_BELL_MULTI=1 + --ram-experts-mib 1 + --defer-rank 1 vs non-bell defer
+            std::vector<float> dref1, dref2, dref8, dp1, dp2, dp8;
             {
                 ScopedEnv pool("STRATA_COLD_POOL", "1");
-                std::vector<float> dref1, dref2, dref8;
                 {
                     ScopedEnv e1("STRATA_QWEN4_BELL", "0");
                     ScopedEnv e2("STRATA_POLY_BELL_MULTI", "0");
@@ -4142,8 +4161,8 @@ int main() {
                 }
                 ScopedEnv e1("STRATA_QWEN4_BELL", "1");
                 ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                ScopedEnv bt_unset("STRATA_POLY_BELL_THREAD", nullptr);
                 auto e = Engine::open(make_bell_opts(1, 1, true));
-                std::vector<float> dp1, dp2, dp8;
                 run_suite(*e, dp1, dp2, dp8);
                 expect(max_abs_diff(dref1, dp1) < 1e-4f && max_abs_diff(dref2, dp2) < 1e-4f &&
                            max_abs_diff(dref8, dp8) < 1e-4f,
@@ -4183,6 +4202,61 @@ int main() {
                            max_abs_diff(ref8, t8) < 1e-4f,
                        "P2-B vram/lru/async: Qwen4 TRIM_STACK + PASS_GRAPHS=2 + ASYNC_RETURN matches baseline");
             }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            // 13e. #688: Qwen4 STRATA_POLY_BELL_THREAD=1 (bell_serve_aside()) bitwise parity across inline, pool_, defer
+            {
+                {
+                    ScopedEnv e1("STRATA_QWEN4_BELL", "1");
+                    ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                    ScopedEnv bt("STRATA_POLY_BELL_THREAD", "0");
+                    auto e = Engine::open(make_bell_opts(-1, -1, true));
+                    std::vector<float> off1, off2, off8;
+                    run_suite(*e, off1, off2, off8);
+                    expect(!StageNextTestAccess::bell_thread_enabled(*e) &&
+                               !StageNextTestAccess::bell_thread_used(*e) &&
+                               off1 == b1 && off2 == b2 && off8 == b8,
+                           "#688: Qwen4 STRATA_POLY_BELL_THREAD=0 keeps inline bell_serve() path bit-identical");
+                }
+                {
+                    ScopedEnv e1("STRATA_QWEN4_BELL", "1");
+                    ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                    ScopedEnv bt("STRATA_POLY_BELL_THREAD", "1");
+                    auto e = Engine::open(make_bell_opts(-1, -1, true));
+                    std::vector<float> bt1, bt2, bt8;
+                    run_suite(*e, bt1, bt2, bt8);
+                    expect(StageNextTestAccess::bell_thread_enabled(*e) &&
+                               StageNextTestAccess::bell_thread_used(*e) &&
+                               bt1 == b1 && bt2 == b2 && bt8 == b8,
+                           "#688: Qwen4 STRATA_POLY_BELL_THREAD=1 matches inline bell_serve() bit-exactly (n=1/2/8 + replay)");
+                }
+                {
+                    ScopedEnv pool("STRATA_COLD_POOL", "1");
+                    ScopedEnv e1("STRATA_QWEN4_BELL", "1");
+                    ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                    ScopedEnv bt("STRATA_POLY_BELL_THREAD", "1");
+                    auto e = Engine::open(make_bell_opts(1, -1, true));
+                    std::vector<float> tp1, tp2, tp8;
+                    run_suite(*e, tp1, tp2, tp8);
+                    expect(StageNextTestAccess::bell_thread_used(*e) &&
+                               max_abs_diff(ref1, tp1) < 1e-4f && max_abs_diff(ref2, tp2) < 1e-4f &&
+                               max_abs_diff(ref8, tp8) < 1e-4f,
+                           "#688: Qwen4 STRATA_POLY_BELL_THREAD=1 + pool_ (--ram-experts-mib 1) matches baseline");
+                }
+                {
+                    ScopedEnv pool("STRATA_COLD_POOL", "1");
+                    ScopedEnv e1("STRATA_QWEN4_BELL", "1");
+                    ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                    ScopedEnv bt("STRATA_POLY_BELL_THREAD", "1");
+                    auto e = Engine::open(make_bell_opts(1, 1, true));
+                    std::vector<float> td1, td2, td8;
+                    run_suite(*e, td1, td2, td8);
+                    expect(StageNextTestAccess::bell_thread_enabled(*e) &&
+                               StageNextTestAccess::bell_thread_used(*e) &&
+                               td1 == dp1 && td2 == dp2 && td8 == dp8,
+                           "#688: Qwen4 STRATA_POLY_BELL_THREAD=1 + pool_ + --defer-rank 1 matches inline defer bit-exactly");
+                }
+            }
+#endif
         }
     }
 
@@ -5757,6 +5831,16 @@ int main() {
         check_bell(10, -1, "13a Inkling 2 partial-VRAM bell matches solo, host and permuted rows");
         check_bell(10, 2, "13b Inkling 2 bell_add_ink_defer_rows matches solo and host with looped layers");
         check_bell(8, -1, "13c Inkling 2 cold pool bell and STRATA_POLY_BELL=nopool match solo");
+        {
+            bool ok = false;
+            try {
+                test::inkling_bell::check_bell_thread(ink_iq3s_path.string(), default_kv);
+                ok = cudaGetLastError() == cudaSuccess;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  13c2 bell_thread: %s\n", e.what());
+            }
+            expect(ok, "13c2 Inkling 2 STRATA_POLY_BELL_THREAD=1 bitwise parity and default-off check (#688)");
+        }
 #else
         // load_geometry() disables --batch on HIP. Never count a solo run as coverage.
         std::puts("SKIP 13a-c Inkling 2 does not support --batch on HIP");

@@ -1736,6 +1736,9 @@ Engine::~Engine() {
                          cnt[0], cnt[1], pct);
         }
     }
+#if !defined(STRATA_GPU_METAL)
+    bell_aside_.reset();
+#endif
     defer_aside_.reset();
     aside_.reset();
     workers_.reset();
@@ -14400,6 +14403,12 @@ void Engine::load(const Options& o) {
             }
         }
     }
+    // STRATA_POLY_BELL_THREAD: answer doorbell rings on a dedicated host thread (bell_aside_) while the calling
+    // thread runs cudaEventRecord()/cudaEventQuery() (#688); opt-in (=1), default OFF.
+    {
+        const char* v = std::getenv("STRATA_POLY_BELL_THREAD");
+        bell_thread_ = v && v[0] == '1';
+    }
     // STRATA_POLY_ASYNC_RETURN: async post-prefill loan return on up_ with blocking-sync event throttle; default ON on CUDA.
     {
         const char* v = std::getenv("STRATA_POLY_ASYNC_RETURN");
@@ -21215,6 +21224,10 @@ void Engine::bell_serve() {
         bell_pending_ = false;
     }
 #else
+    if (bell_thread_ && h_bell_ && !ecard_) {
+        bell_serve_aside();
+        return;
+    }
     ck(cudaEventRecord((cudaEvent_t) ev_bell_, cs(st_)), "the doorbell");
 #if defined(STRATA_USE_HIP)
     // Under WSL2 (dxg) HIP may hold launches back until the host makes another HIP call: a launch followed only by
@@ -21295,6 +21308,137 @@ void Engine::bell_serve() {
     }
 #endif
 }
+
+#if !defined(STRATA_GPU_METAL)
+// Opt-in dedicated host thread for Engine::bell_serve() (STRATA_POLY_BELL_THREAD=1, default OFF; #688, based on
+// @yuyoi's design and reference patch). On multi-GPU Windows CUDA setups, calling cudaEventRecord() while the GPU
+// is already waiting on the doorbell can block in the driver waiting for the GPU, deadlocking when the calling thread
+// is also the only thread answering doorbell rings. Answering rings on bell_aside_ keeps the doorbell alive while this
+// thread records and queries ev_bell_.
+void Engine::bell_serve_aside() {
+    if (!bell_aside_) bell_aside_ = std::make_unique<Aside>();
+    const auto now_ms = []() -> int64_t {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+    };
+    std::atomic<bool> stop{false}, busy{false}, failed{false};
+    std::atomic<int64_t> moved{now_ms()};
+    const std::function<void()> answer = [&] {
+        try {
+            for (;;) {
+                if (stop.load(std::memory_order_acquire)) return;
+                const uint32_t r = h_bell_->ring;
+                if (r != bell_seen_) {
+                    busy.store(true, std::memory_order_release);
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (bell_defer_) {
+                        uint32_t next_r = bell_seen_ + 1;
+                        if (next_r == 0) next_r = 1;
+                        bell_seen_ = next_r;
+                        bell_job_defer(next_r);
+                    } else {
+                        bell_seen_ = r;
+                        if (!bell_job(r)) {
+                            std::atomic_thread_fence(std::memory_order_release);
+                            h_bell_->ack = r;
+                        }
+                    }
+                    moved.store(now_ms(), std::memory_order_relaxed);
+                    busy.store(false, std::memory_order_release);
+                    continue;
+                }
+                if (h_bell2_) {
+                    const uint32_t r2 = h_bell2_->ring;
+                    if (r2 != bell_seen2_) {
+                        busy.store(true, std::memory_order_release);
+                        std::atomic_thread_fence(std::memory_order_acquire);
+                        bell_seen2_ = r2;
+                        const size_t off = (size_t) bell_chunk_rows_ * (size_t) n_embd_;
+                        if (!bell_job_one(h_bell2_, r2, h_x_ + off, h_cpu_ + off)) {
+                            std::atomic_thread_fence(std::memory_order_release);
+                            h_bell2_->ack = r2;
+                        }
+                        moved.store(now_ms(), std::memory_order_relaxed);
+                        busy.store(false, std::memory_order_release);
+                        continue;
+                    }
+                }
+                strata_cpu_pause();
+            }
+        } catch (...) {
+            // Signal abort to the card before returning so a driver-blocked cudaEventRecord()/cudaEventQuery()
+            // cannot wait forever for a ring this thread will no longer answer (#688).
+            h_bell_->abort = 1;
+            if (h_bell2_) h_bell2_->abort = 1;
+            std::atomic_thread_fence(std::memory_order_release);
+            failed.store(true, std::memory_order_release);
+            throw;
+        }
+    };
+    bool started = false, halted = false;
+    const auto halt = [&]() -> std::exception_ptr {
+        if (halted) return nullptr;
+        halted = true;
+        if (!started) return nullptr;
+        stop.store(true, std::memory_order_release);
+        try {
+            bell_aside_->finish();
+        } catch (...) {
+            return std::current_exception();
+        }
+        return nullptr;
+    };
+    struct HaltGuard {
+        decltype(halt)& fn;
+        ~HaltGuard() { (void) fn(); }
+    } guard{halt};
+
+    bell_aside_->start(answer);
+    started = true;
+    const cudaError_t rec = cudaEventRecord((cudaEvent_t) ev_bell_, cs(st_));
+    if (rec != cudaSuccess) {
+        const std::exception_ptr ex = halt();
+        bell_unwind();
+        if (ex) std::rethrow_exception(ex);
+        ck(rec, "the doorbell");
+    }
+#if defined(STRATA_USE_HIP)
+    (void) cudaStreamQuery(cs(st_));
+#endif
+    for (unsigned idle_spins = 0;;) {
+        if (failed.load(std::memory_order_acquire)) {
+            const std::exception_ptr ex = halt();
+            bell_unwind();
+            if (ex) std::rethrow_exception(ex);
+            throw std::runtime_error("the doorbell: its thread failed");
+        }
+        if (!busy.load(std::memory_order_acquire)) {
+            const cudaError_t q = cudaEventQuery((cudaEvent_t) ev_bell_);
+            if (q == cudaSuccess) break;
+            if (q != cudaErrorNotReady) {
+                const std::exception_ptr ex = halt();
+                if (ex) {
+                    bell_unwind();
+                    std::rethrow_exception(ex);
+                }
+                bell_pending_ = false;
+                ck(q, "the doorbell");
+            }
+            if ((++idle_spins & 4095u) == 0 && now_ms() - moved.load(std::memory_order_relaxed) > 60000) {
+                const std::exception_ptr ex = halt();
+                bell_unwind();
+                if (ex) std::rethrow_exception(ex);
+                throw std::runtime_error("the doorbell: no ring and no end from the card in 60 s");
+            }
+        }
+        strata_cpu_pause();
+    }
+    if (const std::exception_ptr ex = halt()) {
+        bell_unwind();
+        std::rethrow_exception(ex);
+    }
+    bell_pending_ = false;
+}
+#endif
 
 // The card's waits on the bell end at once (abort): what it adds is spoiled.  Then the bell as the card left it.
 void Engine::bell_unwind() {
