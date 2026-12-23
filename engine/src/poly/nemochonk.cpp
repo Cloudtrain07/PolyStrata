@@ -53,7 +53,7 @@ NemoProfile& nprof() {
 const char* const kNemoProfNames[32] = {
     "pre_norm", "mixer", "ffn_pre", "ffn", "post", "gdp_proj", "gdp_conv", "gdp_recur", "gdp_wo",
     "attn_proj", "attn_idx", "attn_core", "attn_wo", "moe_router", "moe_shared", "moe_experts",
-    "moe_out", "dense_ffn", "output", "cpu_host", "event_wait", "gpu_launch", "layer_host", "moe_host",
+    "moe_out", "dense_ffn", "output", "cpu_host", "event_wait", "moe_cached", "layer_host", "moe_host",
     "prompt_copy", "route_host", "layer_total", "prompt_route_host",
 };
 inline double nemo_now_ms() {
@@ -62,6 +62,13 @@ inline double nemo_now_ms() {
 }
 void nemo_prof_add(int idx, double ms) {
     nprof().acc[idx] += ms;
+}
+void nemo_profile_sync(void* stream) {
+    // Mode 1 syncs the stream at phase boundaries for device phase times.  A stream being captured (decode graphs)
+    // cannot be synchronized; skip the sync there so profiling does not abort the request.
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing((cudaStream_t) stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return;
+    (void) cudaStreamSynchronize((cudaStream_t) stream);
 }
 void nemo_prof_frame(int n) {
     NemoProfile& p = nprof();
@@ -251,10 +258,12 @@ void Nemochonk::load_geometry() {
         return v && v[0] != '0';
     }();
     if (host_cache_requested()) {
-        // The host tier serves the cold experts itself: keep the engine's mapped-file read-ahead and its
-        // swap copies from putting those same weights through the page cache (and the disk) again.
+        // The host tier serves the cold experts itself: keep the engine's mapped-file read-ahead from putting
+        // those same weights through the page cache (and the disk) again.  Swaps stay off unless asked for:
+        // STRATA_NEMO_HOST_CACHE_SWAPS=1 lets the cache follow an answer with source pages kept in RAM.
         opt_.prefill_prefetch = false;
-        opt_.expert_swaps = 0;
+        const char* hs = std::getenv("STRATA_NEMO_HOST_CACHE_SWAPS");
+        if (!hs || hs[0] != '1') opt_.expert_swaps = 0;
     }
 #endif
 }
@@ -472,9 +481,12 @@ void Nemochonk::init_host_cache() {
     if (locked == 0) return;
     host_cache_experts_ = locked;
     host_cache_bytes_ = locked_bytes;
+    const char* swap_env = std::getenv("STRATA_NEMO_HOST_CACHE_SWAPS");
+    const bool keep_swaps = swap_env && swap_env[0] == '1';
     std::vector<uint8_t> locked_mask(n_layers * ne, 0);
     for (size_t i = 0; i < locked; ++i) locked_mask[(size_t) chosen[i].il * ne + (size_t) chosen[i].e] = 1;
-    // Drop mapped pages the prompt does not read: the dense weights and the card's experts' source pages.
+    // Drop mapped pages the prompt does not read: the dense weights and, unless swaps keep their source in RAM,
+    // the card's experts' source pages.
     const auto drop_span = [&](const uint8_t* p, size_t n) {
         if (!p || !n) return;
         const uintptr_t a = (uintptr_t) p & ~(uintptr_t) (pg - 1);
@@ -486,15 +498,28 @@ void Nemochonk::init_host_cache() {
         if (t.name.find("_exps") != std::string::npos) return;
         drop_span(gg_->data(t), gg_->payload(t));
     });
+    size_t vram_src_bytes = 0, vram_src_experts = 0;
     for (size_t il = 0; il < n_layers; ++il) {
         if (ffn_of_[il] != Ffn::kMoe) continue;
         const Layer& L = layers_[il];
         for (int e = 0; e < n_expert_; ++e) {
             if (!L.slot[(size_t) e]) continue;
-            drop_span(L.exp_gate + (size_t) e * L.gu_stride, L.gu_bytes);
-            drop_span(L.exp_down + (size_t) e * L.d_bytes, L.d_bytes);
+            const uint8_t* up = L.exp_gate + (size_t) e * L.gu_stride;
+            const uint8_t* dn = L.exp_down + (size_t) e * L.d_bytes;
+            if (keep_swaps) {
+                if (mlock_span(up, L.gu_bytes) && mlock_span(dn, L.d_bytes)) {
+                    vram_src_bytes += (size_t) L.gu_bytes + L.d_bytes;
+                    ++vram_src_experts;
+                }
+            } else {
+                drop_span(up, L.gu_bytes);
+                drop_span(dn, L.d_bytes);
+            }
         }
     }
+    if (keep_swaps && vram_src_experts > 0)
+        std::fprintf(stderr, "nemochonk: host expert cache: %zu VRAM experts' source pages locked for swaps (%.1f GiB)\n",
+                     vram_src_experts, (double) vram_src_bytes / (1 << 30));
     // Fetch the cold experts that are not locked, and the token embedding table, into cache in file order.
     struct SpanJob {
         int file;
@@ -637,7 +662,13 @@ void Nemochonk::alloc_caches() {
         const char* pgpu = std::getenv("STRATA_NEMO_PROMPT_GPU");
         gqa_on_ = any_gqa && !(pgpu && pgpu[0] == '0');
         if (gqa_on_ && latent_ > 0 && n_ff_expert_ > 0) {
-            const size_t chunk = (size_t) kGpuRouteChunk;
+            int route_chunk = 512;
+            if (const char* v = std::getenv("STRATA_NEMO_ROUTE_CHUNK")) {
+                const int x = std::atoi(v);
+                if (x >= 64 && x <= 4096) route_chunk = x;
+            }
+            gqa_route_chunk_ = route_chunk;
+            const size_t chunk = (size_t) gqa_route_chunk_;
             gqa_xq_in_ = dmalloc(chunk * (size_t) latent_ * 5 / 4 + 256, "nemochonk prompt xq in");
             gqa_xq_hid_ = dmalloc(chunk * (size_t) n_ff_expert_ * 5 / 4 + 256, "nemochonk prompt xq hid");
             gqa_hid_ = (float*) dmalloc(chunk * (size_t) n_ff_expert_ * sizeof(float), "nemochonk prompt hid");
@@ -752,7 +783,12 @@ void Nemochonk::assign_scratch() {
         idx_w_ = fb(n * (size_t) idx_heads_);
         sel_ = (int32_t*) fb(n * (size_t) idx_top_k_);
         att_part_ = fb((size_t) n_head_attn_ * 32 * ((size_t) head_dim_ + 2));
-        score_rows_ = (int) std::max<size_t>(1, std::min<size_t>(n, 16));
+        int want_score_rows = 64;
+        if (const char* v = std::getenv("STRATA_NEMO_SCORE_ROWS")) {
+            const int x = std::atoi(v);
+            if (x >= 1 && x <= 256) want_score_rows = x;
+        }
+        score_rows_ = (int) std::max<size_t>(1, std::min<size_t>(n, (size_t) want_score_rows));
         score_ = fb((size_t) score_rows_ * (size_t) opt_.max_context);
     }
     if (n_moe_ > 0) {
@@ -879,7 +915,7 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
     double t0 = host_start;
     auto mark = [&](int slot) {
         if (!prof) return;
-        if (ps) ck(cudaStreamSynchronize(cs(st_)), "profile");
+        if (ps) nemo_profile_sync(cs(st_));
         const double t1 = nemo_now_ms();
         nemo_prof_add(slot, t1 - t0);
         t0 = t1;
@@ -980,7 +1016,7 @@ void Nemochonk::output_rows(int first, int rows, float* h) {
     nemochonk::hc3_head_norm(r_ + (size_t) first * (size_t) streams() * (size_t) n_embd_, fp(hc_head_read_),
                              fp(out_norm_), h, n_embd_, rows, rms_eps_, st_);
     if (prof) {
-        if (nprof().mode == 1) ck(cudaStreamSynchronize(cs(st_)), "profile");
+        if (nprof().mode == 1) nemo_profile_sync(cs(st_));
         nemo_prof_add(18, nemo_now_ms() - t0);
     }
 }
@@ -1003,7 +1039,7 @@ void Nemochonk::dense_ffn(const Block& B, int il, int n) {
         lin(B.ffn_down, h_, fo_, n);
     }
     if (prof) {
-        ck(cudaStreamSynchronize(cs(st_)), "profile");
+        nemo_profile_sync(cs(st_));
         nemo_prof_add(17, nemo_now_ms() - t0);
     }
 }
@@ -1014,7 +1050,7 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
     double t0 = ps ? nemo_now_ms() : 0.0;
     auto mark = [&](int slot) {
         if (!ps) return;
-        ck(cudaStreamSynchronize(cs(st_)), "profile");
+        nemo_profile_sync(cs(st_));
         const double t1 = nemo_now_ms();
         nemo_prof_add(slot, t1 - t0);
         t0 = t1;
@@ -1067,6 +1103,7 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
     nemochonk::gdp_recurrence(qc, kc, vc, gdp_alpha_, gdp_beta_, fp(B.ssm_dt), fp(B.ssm_a), B.gdp_state,
                               gdp_o_, n, (int) h, (int) d, (int) v, (int) r, 1e-6f, st_,
                               snap_bits_ ? snap_at_ + (B.gdp_state - state_) : nullptr, snap_stride_, snap_bits_);
+    mark(7);
     if (decode_fast) {
         nemochonk::gdp_gate_norm_q8(gdp_o_, gdp_gate_, fp(B.ssm_norm), gdp_out_, xq_hid_, 1, (int) h, (int) v,
                                     rms_eps_, st_);
@@ -1084,7 +1121,7 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
     double t0 = ps ? nemo_now_ms() : 0.0;
     auto mark = [&](int slot) {
         if (!ps) return;
-        ck(cudaStreamSynchronize(cs(st_)), "profile");
+        nemo_profile_sync(cs(st_));
         const double t1 = nemo_now_ms();
         nemo_prof_add(slot, t1 - t0);
         t0 = t1;
@@ -1278,7 +1315,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                                          st_);
         }
         if (pmode) {
-            if (ps) ck(cudaStreamSynchronize(cs(st_)), "profile");
+            if (ps) nemo_profile_sync(cs(st_));
             nemo_prof_add(21, nemo_now_ms() - g0);
         }
         const double c0 = pmode ? nemo_now_ms() : 0.0;
@@ -1291,7 +1328,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                                cs(st_)), "latent out");
         }
         if (pmode) {
-            if (ps) ck(cudaStreamSynchronize(cs(st_)), "profile");
+            if (ps) nemo_profile_sync(cs(st_));
             nemo_prof_add(19, nemo_now_ms() - c0);
         }
         const double o0 = pmode ? nemo_now_ms() : 0.0;
@@ -1314,7 +1351,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         }
         decode_wrote_hc3_ = fused_epilogue;
         if (pmode) {
-            if (ps) ck(cudaStreamSynchronize(cs(st_)), "profile");
+            if (ps) nemo_profile_sync(cs(st_));
             nemo_prof_add(16, nemo_now_ms() - o0);
             nemo_prof_add(23, nemo_now_ms() - moe_h0);
         }
@@ -1326,7 +1363,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
     nemochonk::sqrelu_clamp(h_, h_, n * n_ff_shexp_, 16.0f, st_);
     lin(L.sh_down, h_, fo_, n);
     if (pmode) {
-        if (ps) ck(cudaStreamSynchronize(cs(st_)), "profile");
+        if (ps) nemo_profile_sync(cs(st_));
         nemo_prof_add(14, nemo_now_ms() - sh0);
     }
 
@@ -1601,7 +1638,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                                 const std::vector<float>& gw, uintptr_t base, auto&& offset_of, bool streamed) {
             size_t gi = 0;
             int g_at = 0;
-            const size_t chunk_cap = (size_t) kGpuRouteChunk;
+            const size_t chunk_cap = (size_t) gqa_route_chunk_;
             while (gi < groups.size()) {
                 const size_t ci = g_chunks_.size();
                 if (ci >= gqa_max_chunks_) break;
@@ -1800,7 +1837,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         lin(B.latent_up, latent_out_, h_, n);
         axpy(h_, 1.0f, fo_, n * n_embd_, true, st_);
         if (pmode) {
-            if (ps) ck(cudaStreamSynchronize(cs(st_)), "profile");
+            if (ps) nemo_profile_sync(cs(st_));
             nemo_prof_add(16, nemo_now_ms() - o0);
             nemo_prof_add(23, nemo_now_ms() - moe_h0);
         }

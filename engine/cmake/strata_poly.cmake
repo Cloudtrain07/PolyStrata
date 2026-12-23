@@ -777,6 +777,13 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                           ${_strata_gpu_runtime_target})
     add_test(NAME poly_nemochonk_wmma_test COMMAND poly_nemochonk_wmma_test)
     set_tests_properties(poly_nemochonk_wmma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    add_executable(poly_idx_select_test src/poly/idx_select_test.cu)
+    target_include_directories(poly_idx_select_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                             ${_strata_gpu_include_directories})
+    target_link_libraries(poly_idx_select_test PRIVATE strata_poly_kernels ${_strata_gpu_blas_target}
+                                                       ${_strata_gpu_runtime_target})
+    add_test(NAME poly_idx_select_test COMMAND poly_idx_select_test)
+    set_tests_properties(poly_idx_select_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   endif()
   # attend_batch() against attend() with Flint's heads, sinks and window ring; needs a card
   add_executable(poly_sink_attend_test src/poly/sink_attend_test.cu src/poly/kernels.cu)

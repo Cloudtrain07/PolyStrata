@@ -34054,6 +34054,49 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NEMO_HOST_CACHE_SWAPS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/nemochonk.cpp",
+     "line": 265,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/nemochonk.cpp",
+     "line": 484,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/NEMOCHONK.md:90",
+    "docs/NEMOCHONK.md:93",
+    "docs/NEMOCHONK.md:208"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: keep VRAM-expert source pages locked and leave expert swaps on with the NemoChonk host cache (default off; engine/src/poly/nemochonk.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NEMO_IDX4",
    "backends": [
     "cuda-hip"
@@ -34078,6 +34121,43 @@
    "status": "rollback",
    "owner": "poly",
    "note": "0: use the generic NemoChonk indexer scoring path instead of idx_score4 (default on; engine/src/poly/nemochonk.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NEMO_IDX_WMMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/nemochonk_kernels.cu",
+     "line": 1937,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/NEMOCHONK.md:59",
+    "docs/NEMOCHONK.md:176",
+    "docs/NEMOCHONK.md:209"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: run NemoChonk prompt indexer scoring through the RDNA4 WMMA path (default off; engine/src/poly/nemochonk_kernels.cu)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -34224,6 +34304,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NEMO_ROUTE_CHUNK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/nemochonk.cpp",
+     "line": 666,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "512",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/NEMOCHONK.md:63",
+    "docs/NEMOCHONK.md:209"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "rows in one NemoChonk prompt grouped-expert route chunk (default 512, 64..4096; engine/src/poly/nemochonk.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NEMO_ROUTE_GPU",
    "backends": [
     "cuda-hip"
@@ -34248,6 +34364,42 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "1: select a prompt chunk's experts on the card (moe_route; default off, CPU route stays; engine/src/poly/nemochonk.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NEMO_SCORE_ROWS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/nemochonk.cpp",
+     "line": 787,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "64",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/NEMOCHONK.md:62",
+    "docs/NEMOCHONK.md:209"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "NemoChonk prompt indexer rows scored per launch (default 64, 1..256; engine/src/poly/nemochonk.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49763,7 +49915,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "",
-   "note": "Windows CUDA Qwen4 batch decode only. Half-life for recent expert uses in written tokens, 1–4096. Default 128.",
+   "note": "Windows CUDA Qwen4 batch decode only. Half-life for recent expert uses in written tokens, 1\u20134096. Default 128.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49798,7 +49950,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "",
-   "note": "Windows CUDA Qwen4 batch decode only. Cap on new expert trades per step, 1–64. Default 64. Free upload slots and adaptive host-RAM throttling can lower the cap.",
+   "note": "Windows CUDA Qwen4 batch decode only. Cap on new expert trades per step, 1\u201364. Default 64. Free upload slots and adaptive host-RAM throttling can lower the cap.",
    "retire_after": "",
    "retired_in": ""
   },

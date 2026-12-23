@@ -1170,6 +1170,104 @@ __global__ void idx_score4_decode_kernel(const float* __restrict__ q, const floa
     }
 }
 
+// RDNA4 (gfx12) WMMA prompt indexer scorer: score[t, j] = sum_h relu(q[t,h,:] . keys[j,:]) * w[t,h] * wscale.
+// One block handles 16 query rows and 4 warps x 4 iterations x 16 = 256 keys.  Queries are split into FP16 hi+lo
+// pairs in shared memory (22 mantissa bits against the scalar FP32 path) and keys are FP16 as stored.  A tile is
+// keys (rows), B tile is the 16 queries (columns); the gfx12 WMMA output lane l holds query l%16 and key rows
+// l/16 * 8 + i, the same layout as the Qwen4 gfx12 scorer in src/kernels/cuda/qsa_select.cu.
+constexpr int kIdxWqs = 136;   // 272 bytes a row, 16-byte aligned and padded
+constexpr int kIdxWiter = 4;
+__global__ void __launch_bounds__(128) idx_score4_wmma12_kernel(
+    const float* __restrict__ q, const float* __restrict__ w, const uint16_t* __restrict__ keys,
+    float* __restrict__ score, int score_stride, int rows, long long pos, float wscale) {
+#if defined(NEMO_WMMA12) && NEMO_WMMA12
+    const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5, l16 = lane & 15, g = lane >> 4;
+    const int q0 = (int) blockIdx.y * 16;
+    const int nq = rows - q0 < 16 ? rows - q0 : 16;
+    const int n_pool = (int) (pos + rows);
+    if (nq <= 0 || n_pool <= 0) return;
+    const long long last_causal = pos + q0 + nq - 1;
+    const long long b_first = (long long) blockIdx.x * kIdxWiter * 64;
+    if (b_first > last_causal) return;
+
+    __shared__ __align__(16) _Float16 sq_hi[4][16][kIdxWqs];
+    __shared__ __align__(16) _Float16 sq_lo[4][16][kIdxWqs];
+    __shared__ float s_part[4];
+
+    // Power-of-two query scale so the FP16 hi/lo split keeps its full mantissa whatever the query magnitude.
+    float lm = 0.0f;
+    for (int i = t; i < 16 * 4 * 128; i += 128) {
+        const int qr = i >> 9, rem = i & 511, h = rem >> 7, d = rem & 127;
+        if (qr < nq) {
+            const float v = q[((size_t) (q0 + qr) * 4 + (size_t) h) * 128 + (size_t) d];
+            lm = fmaxf(lm, fabsf(v));
+        }
+    }
+    lm = warp_max(lm);
+    if (lane == 0) s_part[warp] = lm;
+    __syncthreads();
+    const float qmax = fmaxf(fmaxf(s_part[0], s_part[1]), fmaxf(s_part[2], s_part[3]));
+    int qe = 0;
+    if (qmax > 0.0f) frexpf(qmax, &qe);
+    const float qup = ldexpf(1.0f, 14 - qe);
+    const float qdown = ldexpf(1.0f, qe - 14);
+    for (int i = t; i < 16 * 4 * 128; i += 128) {
+        const int qr = i >> 9, rem = i & 511, h = rem >> 7, d = rem & 127;
+        const float v = qr < nq ? q[((size_t) (q0 + qr) * 4 + (size_t) h) * 128 + (size_t) d] * qup : 0.0f;
+        const _Float16 hi = (_Float16) v;
+        sq_hi[h][qr][d] = hi;
+        sq_lo[h][qr][d] = (_Float16) (v - (float) hi);
+    }
+    __syncthreads();
+
+    const int qi = q0 + l16;
+    float wq[4] = {0.f, 0.f, 0.f, 0.f};
+    if (qi < rows)
+        for (int h = 0; h < 4; ++h) wq[h] = w[(size_t) qi * 4 + (size_t) h] * wscale;
+
+    for (int it = 0; it < kIdxWiter; ++it) {
+        const long long b0 = (((long long) blockIdx.x * kIdxWiter + it) * 4 + warp) * 16;
+        if (b0 >= n_pool) break;
+        if (b0 > last_causal) continue;
+        const long long key_row = b0 + l16;
+        const bool kv = key_row < n_pool;
+        const uint16_t* krow = keys + (size_t) (kv ? key_row : 0) * 128;
+        nemo_wf8 acc[4];
+#pragma unroll
+        for (int h = 0; h < 4; ++h) acc[h] = nemo_wf8_zero();
+#pragma unroll 2
+        for (int kk = 0; kk < 8; ++kk) {
+            const int koff = kk * 16 + g * 8;
+            const nemo_wh8 a = kv ? *reinterpret_cast<const nemo_wh8*>(krow + koff) : nemo_wh8_zero();
+            for (int h = 0; h < 4; ++h) {
+                const nemo_wh8 bh = *reinterpret_cast<const nemo_wh8*>(&sq_hi[h][l16][koff]);
+                const nemo_wh8 bl = *reinterpret_cast<const nemo_wh8*>(&sq_lo[h][l16][koff]);
+                acc[h] = nemo_wh8_wmma(a, bh, acc[h]);
+                acc[h] = nemo_wh8_wmma(a, bl, acc[h]);
+            }
+        }
+        if (qi < rows) {
+            const long long caus = pos + qi;
+            float* out = score + (size_t) qi * (size_t) score_stride;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const long long b = b0 + g * 8 + i;
+                if (b >= n_pool || b > caus) continue;
+                float s = 0.0f;
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    const float d = acc[h][i];
+                    s += (d > 0.0f ? d : 0.0f) * wq[h];
+                }
+                out[b] = s * qdown;
+            }
+        }
+    }
+#else
+    (void) q; (void) w; (void) keys; (void) score; (void) score_stride; (void) rows; (void) pos; (void) wscale;
+#endif
+}
+
 __global__ void idx_score_f16_kernel(const float* __restrict__ q, const float* __restrict__ w,
                                      const uint16_t* __restrict__ keys, float* __restrict__ score, int score_stride,
                                      int dim, int n_head, long long pos, int rows, float wscale) {
@@ -1812,12 +1910,39 @@ void idx_score_f16(const float* q, const float* w, const uint16_t* keys, float* 
     check_launch("idx_score_f16");
 }
 
+void idx_score4_wmma12(const float* q, const float* w, const uint16_t* keys, float* score, int score_stride,
+                       int rows, int64_t pos, float wscale, void* stream) {
+#if defined(__HIPCC__)
+    if (rows <= 0) return;
+    const long long n_pool = pos + rows;
+    if (n_pool <= 0) return;
+    const dim3 grid((unsigned) ((n_pool + kIdxWiter * 64 - 1) / (kIdxWiter * 64)), (unsigned) ((rows + 15) / 16));
+    idx_score4_wmma12_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(q, w, keys, score, score_stride, rows,
+                                                                       (long long) pos, wscale);
+    check_launch("idx_score4 wmma12");
+#else
+    (void) q; (void) w; (void) keys; (void) score; (void) score_stride; (void) rows; (void) pos; (void) wscale;
+    (void) stream;
+    throw std::runtime_error("nemochonk idx_score4_wmma12: RDNA4 WMMA only");
+#endif
+}
+
 void idx_score4(const float* q, const float* w, const uint16_t* keys, float* score, int score_stride, int rows,
                 int64_t pos, float wscale, void* stream) {
     if (rows <= 0) return;
     const long long n_pool = pos + rows;
     if (n_pool <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
+    static const bool idx_wmma = [] {
+        const char* v = std::getenv("STRATA_NEMO_IDX_WMMA");
+        return v && v[0] == '1';
+    }();
+#if defined(__HIPCC__)
+    if (idx_wmma && rows >= 16 && nemo_wmma12_card()) {
+        idx_score4_wmma12(q, w, keys, score, score_stride, rows, pos, wscale, stream);
+        return;
+    }
+#endif
     if (rows == 1) {
         const unsigned blocks = (unsigned) ((n_pool + kIdxTile - 1) / kIdxTile);
         idx_score4_decode_kernel<<<blocks, 256, 0, s>>>(q, w, keys, score, (long long) pos, wscale);

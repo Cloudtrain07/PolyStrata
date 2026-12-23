@@ -112,6 +112,9 @@ void gdp_gate_norm(const float* o, const float* gate, const float* ssm_norm, flo
 void idx_score4(const float* q, const float* w, const uint16_t* keys, float* score, int score_stride, int rows,
                 int64_t pos, float wscale, void* stream);
 
+/// `idx_score4` on RDNA4 WMMA (gfx1200/gfx1201): same scores, rows >= 16, four heads of 128 values.
+void idx_score4_wmma12(const float* q, const float* w, const uint16_t* keys, float* score, int score_stride,
+                       int rows, int64_t pos, float wscale, void* stream);
 /// The same scores for other head counts (any head_dim handled as 128-value rows here; kept for fixtures).
 void idx_score_f16(const float* q, const float* w, const uint16_t* keys, float* score, int score_stride, int dim,
                    int n_head, int64_t pos, int rows, float wscale, void* stream);

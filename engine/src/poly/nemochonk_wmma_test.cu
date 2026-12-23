@@ -243,6 +243,85 @@ void bench(bool q8, std::mt19937& rng) {
     cudaFree(dout);
 }
 
+
+// NemoChonk's RDNA4 indexer scorer against the scalar 4-head path: same scores up to the WMMA hi+lo split.
+void run_idx_case(const char* name, int rows, long long pos, float qscale, std::mt19937& rng) {
+    const int ctx = (int) (pos + rows);
+    std::uniform_real_distribution<float> uq(-qscale, qscale), uw(0.0f, 1.5f), uk(-1.5f, 1.5f);
+    std::vector<float> q((size_t) rows * 4 * 128), w((size_t) rows * 4);
+    for (float& x : q) x = uq(rng);
+    for (float& x : w) x = uw(rng);
+    std::vector<uint16_t> keys((size_t) ctx * 128);
+    for (auto& x : keys) x = __half_as_ushort(__float2half(uk(rng)));
+    const int stride = ctx + 37;
+    const size_t out_n = (size_t) rows * (size_t) stride;
+    std::vector<float> a(out_n), b(out_n);
+    float *dq = upload(q), *dw = upload(w), *da = upload(a), *db = upload(b);
+    uint16_t* dk = upload(keys);
+    const float wscale = 1.0f / std::sqrt(128.0f * 4.0f);
+    strata::poly::nemochonk::idx_score4(dq, dw, dk, da, stride, rows, pos, wscale, nullptr);
+    strata::poly::nemochonk::idx_score4_wmma12(dq, dw, dk, db, stride, rows, pos, wscale, nullptr);
+    ck(cudaDeviceSynchronize(), "sync indexer");
+    a = download(da, out_n);
+    b = download(db, out_n);
+    float worst = 0.0f, biggest = 0.0f;
+    size_t bad = 0;
+    for (int t = 0; t < rows; ++t) {
+        const int end = (int) (pos + t + 1);
+        for (int j = 0; j < end; ++j) {
+            const size_t k = (size_t) t * (size_t) stride + (size_t) j;
+            const float e = std::fabs(a[k] - b[k]);
+            if (e > worst) worst = e;
+            biggest = std::max(biggest, std::fabs(a[k]));
+            if (!std::isfinite(b[k]) || e > 2e-3f * std::max(1.0f, std::fabs(a[k]))) ++bad;
+        }
+    }
+    const bool ok = bad == 0 && std::isfinite(worst);
+    std::printf("%s idx %-12s rows=%d pos=%lld qscale=%.0f max_err=%.3e largest=%.2f\n", ok ? "ok  " : "FAIL", name,
+                rows, pos, qscale, worst, biggest);
+    ++checks;
+    if (!ok) throw std::runtime_error(std::string("indexer parity failed: ") + name);
+    cudaFree(dq); cudaFree(dw); cudaFree(da); cudaFree(db); cudaFree(dk);
+}
+
+void bench_idx(long long pos, std::mt19937& rng) {
+    const int rows = 2048;
+    const int ctx = (int) (pos + rows);
+    std::uniform_real_distribution<float> uq(-2.0f, 2.0f), uw(0.0f, 1.5f), uk(-1.5f, 1.5f);
+    std::vector<float> q((size_t) rows * 4 * 128), w((size_t) rows * 4);
+    for (float& x : q) x = uq(rng);
+    for (float& x : w) x = uw(rng);
+    std::vector<uint16_t> keys((size_t) ctx * 128);
+    for (auto& x : keys) x = __half_as_ushort(__float2half(uk(rng)));
+    float *dq = upload(q), *dw = upload(w), *out = nullptr;
+    uint16_t* dk = upload(keys);
+    ck(cudaMalloc(&out, (size_t) rows * (size_t) ctx * sizeof(float)), "malloc out");
+    const float wscale = 1.0f / std::sqrt(128.0f * 4.0f);
+    cudaEvent_t e0, e1;
+    ck(cudaEventCreate(&e0), "event");
+    ck(cudaEventCreate(&e1), "event");
+    auto time_it = [&](bool wmma) {
+        if (!wmma) strata::poly::nemochonk::idx_score4(dq, dw, dk, out, ctx, rows, pos, wscale, nullptr);
+        else strata::poly::nemochonk::idx_score4_wmma12(dq, dw, dk, out, ctx, rows, pos, wscale, nullptr);
+        ck(cudaEventRecord(e0), "record");
+        for (int i = 0; i < 3; ++i) {
+            if (!wmma) strata::poly::nemochonk::idx_score4(dq, dw, dk, out, ctx, rows, pos, wscale, nullptr);
+            else strata::poly::nemochonk::idx_score4_wmma12(dq, dw, dk, out, ctx, rows, pos, wscale, nullptr);
+        }
+        ck(cudaEventRecord(e1), "record");
+        ck(cudaEventSynchronize(e1), "sync");
+        float ms = 0.0f;
+        ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+        return ms / 3.0f;
+    };
+    const float t_old = time_it(false);
+    const float t_new = time_it(true);
+    std::printf("bench idx rows=%d pos=%lld: scalar %.2f ms, wmma %.2f ms, x%.2f\n", rows, pos, t_old, t_new,
+                t_old / t_new);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaFree(dq); cudaFree(dw); cudaFree(out); cudaFree(dk);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -265,6 +344,9 @@ int main(int argc, char** argv) {
         if (bench_mode) {
             bench(false, rng);
             bench(true, rng);
+            bench_idx(2048, rng);
+            bench_idx(18000, rng);
+            bench_idx(65536, rng);
             ck(cudaDeviceSynchronize(), "final sync");
             return 0;
         }
@@ -277,6 +359,10 @@ int main(int argc, char** argv) {
             {"mixed-q8", true, 72, 700, 8, 130},
         };
         for (const Case& c : cases) run_case(c, rng);
+        run_idx_case("small", 64, 700, 1.0f, rng);
+        run_idx_case("partial", 71, 200, 1.0f, rng);
+        run_idx_case("large", 128, 5000, 10.0f, rng);
+        run_idx_case("tiny", 33, 0, 0.01f, rng);
         ck(cudaDeviceSynchronize(), "final sync");
         std::printf("poly_nemochonk_wmma_test: PASS checks=%d\n", checks);
     } catch (const std::exception& e) {

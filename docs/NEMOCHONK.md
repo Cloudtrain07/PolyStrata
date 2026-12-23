@@ -56,6 +56,13 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   matrix cores: one block handles one query row with all 16 query heads in a 16x16 WMMA tile, so K/V is read once a
   chunk for all heads instead of once per head. Both fp16 and Q8_0 caches go through it; the default remains the
   scalar warp path with head-major blocks.
+- `STRATA_NEMO_IDX_WMMA=1` (opt-in, RDNA4 only) runs the prompt lightning indexer's 4-head, 128-value scoring on
+  gfx12 WMMA: one block handles 16 query rows and 4 warps x 4 iterations x 16 = 256 keys. Queries are split into
+  FP16 hi+lo pairs in shared memory (about 22 mantissa bits against the scalar FP32 path) and keys stay the fp16
+  cache. The scalar path remains the default. `STRATA_NEMO_SCORE_ROWS` sets the rows scored per launch (default 64;
+  the score buffer takes `rows * max_context * 4` bytes, 64 MiB at 262,144 context) and `STRATA_NEMO_ROUTE_CHUNK`
+  sets the prompt grouped-expert route chunk (default 512; 2,048 measured about 2% faster at 15K, with about 10
+  fewer VRAM experts).
 - Routed experts live in the shared expert cache. Experts resident in VRAM run through `native_mmvq` /
   `native_mmvq_slots`; uncached experts run on the CPU with Strata's quant kernels (`cpu_experts`) for each layer's
   tensor type. On AVX-512 CPUs, `cpu_mxfp4_avx512.cpp` adds two-weight-row MXFP4 kernels with prepared Q8_0 activations
@@ -80,9 +87,14 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   engine selects the cold (outside-VRAM) experts with the highest profile use counts, locks their mapped pages in RAM
   with `mlock` up to the budget, drops the mapped pages of dense and VRAM-resident weights, and prefetches the
   remaining cold experts and `token_embd.weight` into the page cache. While it is on, the engine's background cold
-  mapper, page-cache read-ahead and expert swaps are disabled. `auto` leaves 8 GiB of host RAM free above the baseline
-  in use and caps the cache at the cold experts' bytes; a number is capped the same way. On Linux only (the lock is
-  `mlock`); it needs a memlock limit that allows the chosen size (the server container's `ulimit memlock=-1` does).
+  mapper and page-cache read-ahead are disabled; expert swaps stay off unless `STRATA_NEMO_HOST_CACHE_SWAPS=1`.
+  `auto` leaves 8 GiB of host RAM free above the baseline in use and caps the cache at the cold experts' bytes; a
+  number is capped the same way. On Linux only (the lock is `mlock`); it needs a memlock limit that allows the
+  chosen size (the server container's `ulimit memlock=-1` does). `STRATA_NEMO_HOST_CACHE_SWAPS=1` (opt-in) keeps the
+  source pages of the VRAM-resident experts locked too and leaves expert swaps on, so hot cold experts still move
+  into VRAM as an answer is written while their replacements remain fast CPU experts in locked RAM. It needs about
+  the VRAM experts' bytes more host RAM (7.1 GiB for 2,283 experts at load on the 16 GB card below); with all
+  14,336 experts' pages locked, the process held about 44.6 GiB of RAM.
   Measured on the RX 9070 XT 16 GB, Ryzen 9 9950X3D and 60 GiB RAM with the 53.4 GB `MXFP4_MOE` file: `auto` locked
   33.0 GiB (10,586 experts) and prefetched 6.8 GiB (1,913 experts plus the token table) in 11.5 s. A 10,704-token
   document prompt read in 11.06 s (**967.4 tokens/s** prefill) and a 11,952-token one in 11.08 s (**1,079.1 tokens/s**),
@@ -161,7 +173,14 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   mixed rows with fp16 and Q8_0 caches, masked and past-causal selection entries and a top_k that leaves a partial
   32-cell chunk. On the RX 9070 XT the largest output difference to the scalar path was 5.4e-7. A synthetic
   1,024-row, 2,048-key sparse call took 8.63 ms on the scalar path against 1.26 ms on WMMA (fp16) and 11.10 against
-  1.60 ms (Q8_0), about 6.9x.
+  1.60 ms (Q8_0), about 6.9x. The same test now also checks `STRATA_NEMO_IDX_WMMA` against the scalar indexer on
+  rows 64, 71, 128 and 33 with query scales 0.01..10: the largest difference was 1.3e-5 on scores of magnitude 23.7.
+  A synthetic 2,048-row prompt indexer call took 27.75 ms scalar against 2.96 ms WMMA at 18K context (9.4x), and
+  96.43 against 8.77 ms at 65K context (11.0x).
+- `poly_idx_select_test` checks `idx_select` against a host reference for `kpool=1` and `kpool=4`, ties, the cut and
+  tail rows. On the RX 9070 XT it took 0.104 ms for one row at 45K keys, 0.168 ms at 100K keys and 0.083 ms for 64
+  rows at 18K keys; the selection is a three-pass radix cut and a bitonic sort of the chosen pools (was an
+  O(n_top^2) rank loop).
 - End-to-end prompt A/B on the RX 9070 XT 16 GB, Ryzen 9 9950X3D and 60 GiB RAM with the 53.4 GB `MXFP4_MOE`
   file in the container's production configuration (`--kv q8_0`, MTP `--window 1`, `--prompt-batch 2048`,
   `STRATA_NEMO_ROUTE_GPU=1`, host expert cache `auto`, exclusive card), two unique-prefix prompts per size, median
@@ -184,6 +203,21 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   fp16 one for its first 24 tokens before drifting, which is the expected loss of a quantized cache. q8 runs are
   deterministic, and the split-K and plain attention kernels agree bit for bit. With MTP drafting the answer is not
   bit-identical to no-draft under q8 (it is under fp16), as described above.
+- Final configuration on the RX 9070 XT 16 GB / Ryzen 9 9950X3D / 60 GiB RAM with the 53.4 GB `MXFP4_MOE` file
+  (`--kv q8_0`, `--prompt-batch 2048`, `--threads 16`, `--pin-workers auto`, host expert cache `auto` with
+  `STRATA_NEMO_HOST_CACHE_SWAPS=1`, `STRATA_NEMO_ROUTE_GPU=1`, `STRATA_NEMO_ATTN_WMMA=1`,
+  `STRATA_NEMO_IDX_WMMA=1`, `STRATA_NEMO_SCORE_ROWS=64`, `STRATA_NEMO_ROUTE_CHUNK=2048`, single request):
+  - 15,315-token prompt read in 9.11 s (**1,679.6 tokens/s**); a second 18,375-token request reused 14,336 tokens
+    and read 4,039 in 2.61 s (**1,547.5 tokens/s**). Earlier runs of the same prompt varied about 1,670-1,880 tokens/s
+    with host load.
+  - 61,415-token prompt read in 31.68 s (**1,938.7 tokens/s**); a 69,735-token continuation reused 59,392 tokens and
+    read 10,343 in 6.69 s (**1,547.2 tokens/s**).
+  - Decode of 200 tokens from a 38-token prompt: **62.3 tokens/s** on the first request after load, **71.4-71.7
+    tokens/s** on the next two as expert swaps filled VRAM (the routed-expert VRAM share rose toward 100%); the
+    same measurement before the indexer, selection and swap changes was **51-52 tokens/s**. A 45,915-token-context
+    request decoded 60 tokens at **51.7 tokens/s** (including the swap warm-up; median 52.7 tokens/s over the run).
+  - The host expert cache locked 37.5 GiB (12,053 cold experts) and 7.1 GiB (2,283 VRAM experts' source pages) in
+    RAM; load took 15.7 s (most of it reading and locking the model).
 - Not yet run: Windows, macOS, multi-GPU, CUDA builds/runs, contexts beyond 256K, and an end-to-end NemoChonk prompt
   with `STRATA_NEMO_ATTN_WMMA=1` on an fp16 K/V cache (the synthetic test covers fp16; the end-to-end A/B above is
   q8_0).
