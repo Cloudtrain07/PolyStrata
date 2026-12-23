@@ -5438,6 +5438,21 @@ AMD_CARDS = ("the RX 7900 XT / XTX (gfx1100), RX 7800 XT / 7700 XT (gfx1101), RX
              "gfx1151: experimental, docs/STRIX_HALO.md), and the Instinct MI50 / MI60 / Radeon VII (gfx906: "
              "source build on a system ROCm 6.x, setup does not drive it, docs/AMD_HIP.md)")
 
+# Issue #908: on Linux with newer kernels (e.g. 7.0) and TheRock's gfx120X-all wheels (7.10), Navi 48
+# (RX 9070 / 9070 XT / R9700, KFD gfx_target_version 120001 -> gfx1201) can report gcnArchName=gfx1200
+# at runtime. Both targets share gfx120X-all and rdna4, so Linux builds for gfx1201 compile both.
+HIP_LINUX_BUILD_ARCH_EXPANSIONS = {"gfx1201": ("gfx1200", "gfx1201")}
+
+
+def hip_build_archs(archs) -> list[str]:
+    """Linux HIP build target list: sorted, deduplicated base gfx names with gfx1201 expanded to include gfx1200."""
+    out: set[str] = set()
+    for a in ([archs] if isinstance(archs, str) else (archs or ())):
+        base = str(a or "").strip().lower().split(":", 1)[0]
+        if base:
+            out.update(HIP_LINUX_BUILD_ARCH_EXPANSIONS.get(base, (base,)))
+    return sorted(out)
+
 
 def rocm_index(arch):
     return os.environ.get("STRATA_ROCM_INDEX") or ROCM_INDEXES[arch]
@@ -6618,7 +6633,7 @@ def build_engine_hip(gpu, llama, vision="none", portable=False) -> Path:
     stamp = eng / "BUILD.json"
     meta = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
     src, vsrc = source_hash(ENGINE_SOURCES), source_hash(VISION_SOURCES)
-    archs = sorted(set(gpu.get("archs") or [gpu["arch"]]))
+    archs = hip_build_archs(gpu.get("archs") or [gpu["arch"]])
     has_archs = set(archs) <= set(arch_names(meta.get("archs")))
     floor = cpu_floor(cpu_info()[1])                     # "" on an AVX2 CPU: the normal engine
     if portable and floor:                               # CMake refuses both: the portable build wins (it says why)
@@ -7526,7 +7541,8 @@ def update_installed_engine(url_base, toolkit=None, rebuild=False) -> None:
             return
         # one compiled here (--build): compiled again when its source changed, as on Linux below
     if meta.get("backend") == "hip":                   # AMD: compiled here, again when its source changed
-        if rebuild or meta.get("src") != source_hash(ENGINE_SOURCES) or stale_binary(eng / EXE):
+        need_arch = not WIN and not set(hip_build_archs(arch_names(meta.get("archs")))) <= set(arch_names(meta.get("archs")))
+        if rebuild or need_arch or meta.get("src") != source_hash(ENGINE_SOURCES) or stale_binary(eng / EXE):
             try:
                 usable =[x for x in amd_gpus() if amd_problem(x) is None]
                 g = next((x for x in usable if x["arch"] in arch_names(meta.get("archs"))), usable[0] if usable else None)
@@ -11241,7 +11257,7 @@ def poly_hip_readers(eng: Path, vision: str, gpu: dict, llama):
     stamp = eng / "BUILD.json"
     meta = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
     vsrc = source_hash(VISION_SOURCES)
-    archs = sorted(set(gpu.get("archs") or [gpu["arch"]]))
+    archs = hip_build_archs(gpu.get("archs") or [gpu["arch"]])
     have = (eng / VEXE).exists() and meta.get("vision_src") == vsrc and (vision != "gpu" or (eng / HVEXE).exists())
     if not have:
         build_vision_hip(eng, stamp, meta, llama, vsrc, archs, vision)
@@ -11260,7 +11276,7 @@ def build_engine_poly_hip(gpu, llama, portable=False, force_build=False) -> Path
     stamp = eng / "BUILD.json"
     meta = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
     src = source_hash(ENGINE_SOURCES)
-    archs = sorted(set(gpu.get("archs") or [gpu["arch"]]))
+    archs = hip_build_archs(gpu.get("archs") or [gpu["arch"]])
     release = meta.get("source") == "release-hip"
     portable_same = release or bool(meta.get("portable")) == bool(portable)
     engine_ok = meta.get("backend") == "hip" and (eng / POLY_EXE).exists() and meta.get("src") == src and \
@@ -11393,7 +11409,10 @@ def update_poly_engine(cfg: dict, yes=False, cfg_path: Path | None = None, rebui
                 hip_archs = sorted({str(g["arch"]).lower() for g in picked if g.get("arch")})
             if not hip_archs:
                 hip_archs = [str(x).lower() for x in (meta.get("archs") or []) if x]
-            hip_gpu = {"arch": hip_archs[0] if hip_archs else "", "archs": hip_archs}
+            primary_arch = hip_archs[0] if hip_archs else ""
+            if not WIN:
+                hip_archs = hip_build_archs(hip_archs)
+            hip_gpu = {"arch": primary_arch, "archs": hip_archs}
             built_archs = {str(x).lower() for x in (meta.get("archs") or []) if x}
             fits = bool(hip_archs) and set(hip_archs) <= built_archs
             changed = renamed
