@@ -3515,40 +3515,22 @@ struct DFlash2Drafter::Impl {
             if (v != nullptr && *v) return std::strcmp(v, "1") == 0 ? 1 : 0;
             return -1;
         }();
-        const bool df2_mma = df2_mma_env >= 0
-                                 ? (df2_mma_env != 0)
-                                 : (metal_detail::hw_topo().is_apple10 && metal_detail::metal_autotune_enabled());
         const char* kname = fmt == WeightQuant::kBF16 ? "df2_gemm_bf16"
                             : (fmt == WeightQuant::kQ4_0 ? "df2_gemm_q4" : "df2_gemm_q8");
         uint32_t rows_per_tg = 4u;
         uint32_t threads = 128u;
-        if (fmt == WeightQuant::kQ8_0 && gpu::metal::optimize() && (n_in & 31) == 0) {
-            if (df2_mma && ncols >= 4 && ncols <= 8 && (n_in & 255) == 0 && total_rows >= 8192) {
-                bool all_mult8 = true;
-                for (int i = 0; i < n_mats; ++i) {
-                    if ((mats[i]->n_out & 7) != 0) {
-                        all_mult8 = false;
-                        break;
-                    }
-                }
-                if (all_mult8) {
-                    kname = "df2_gemm_q8_mma64";
-                    rows_per_tg = 64u;
+        if (fmt == WeightQuant::kQ8_0) {
+            bool all_mult8 = true;
+            for (int i = 0; i < n_mats; ++i) {
+                if ((mats[i]->n_out & 7) != 0) {
+                    all_mult8 = false;
+                    break;
                 }
             }
-            if (rows_per_tg == 4u) {
-                if (total_rows <= 512 && n_in >= 1024) {
-                    kname = "df2_gemm_q8_k4";
-                    rows_per_tg = 1u;
-                    threads = 128u;
-                } else {
-                    // 2 warps = 2 rows/TG (1024 TGs for 2048 rows) with 128-bit coalesced uint4 loads,
-                    // avoiding df2_gemm_q8_mma32's 165 GB/s strided 32B/row cache-line bottleneck on Apple10.
-                    kname = "df2_gemm_q8_2";
-                    rows_per_tg = 2u;
-                    threads = 64u;
-                }
-            }
+            const auto& topo = metal_detail::hw_topo();
+            kname = metal_detail::df2_gemm_q8_kernel_name(
+                topo, topo.host_ram_bytes, df2_mma_env, metal_detail::metal_autotune_enabled(),
+                gpu::metal::optimize(), ncols, n_in, total_rows, all_mult8, &rows_per_tg, &threads);
         } else if (fmt == WeightQuant::kQ4_0 && df2_q4_fast && gpu::metal::optimize() && (n_in & 31) == 0) {
             if (ncols >= 4 && ncols <= 8 && n_in >= 256 && (n_in & 255) == 0) {
                 bool all_mult8 = true;
@@ -9073,6 +9055,9 @@ void df2_baseline_gemm_q8(const void* const* w_q, const void* const* w_d, const 
     } else if (std::strcmp(kname, "df2_gemm_q8_mma64") == 0) {
         grid = {grid_div(total_rows, 64u), 1u, 1u};
         threads = 128u;
+    } else if (std::strcmp(kname, "df2_gemm_q8_mma32") == 0) {
+        grid = {grid_div(total_rows, 32u), 1u, 1u};
+        threads = 128u;
     } else if (std::strcmp(kname, "df2_gemm_q8_2") == 0) {
         grid = {grid_div(total_rows, 2u), 1u, 1u};
         threads = 64u;
@@ -9081,6 +9066,32 @@ void df2_baseline_gemm_q8(const void* const* w_q, const void* const* w_d, const 
         threads = 128u;
     }
     run_df2(kname, a, stream, grid, threads, {a.p, 11u, true, nullptr, modes, sizes});
+}
+
+const char* df2_gemm_q8_kernel_name(const MetalHwTopo& topo, uint64_t ram_bytes, int env, bool autotune,
+                                    bool optimize, int ncols, int n_in, int total_rows, bool all_mult8,
+                                    uint32_t* rows_per_tg_out, uint32_t* threads_out) noexcept {
+    auto emit = [&](const char* name, uint32_t rows_per_tg, uint32_t threads) noexcept {
+        if (rows_per_tg_out) *rows_per_tg_out = rows_per_tg;
+        if (threads_out) *threads_out = threads;
+        return name;
+    };
+    if (!optimize || (n_in & 31) != 0) return emit("df2_gemm_q8", 4u, 128u);
+    const bool a9_m4_tier = !topo.is_apple10 && topo.gpu_gen >= 16 && topo.gpu_cores >= 8 &&
+                            topo.gpu_cores <= 16 && ram_bytes > 0 && ram_bytes <= (uint64_t(24) << 30);
+    const bool df2_mma = (env >= 0) ? (env != 0) : (autotune && (topo.is_apple10 || a9_m4_tier));
+    if (df2_mma && ncols >= 4 && ncols <= 8 && n_in >= 256 && (n_in & 255) == 0 && all_mult8) {
+        if (topo.is_apple10) {
+            // Apple10 keeps mma64 >= 8192 only, avoiding mma32's 32B/row strided cache-line bottleneck.
+            if (total_rows >= 8192) return emit("df2_gemm_q8_mma64", 64u, 128u);
+        } else {
+            // Apple9 M4: mma64 (80.68 GB/s) >= 4096, mma32 (67.17 GB/s) for 512..4095 vs scalar _2 (21.88 GB/s).
+            if (total_rows >= 4096) return emit("df2_gemm_q8_mma64", 64u, 128u);
+            if (total_rows >= 512) return emit("df2_gemm_q8_mma32", 32u, 128u);
+        }
+    }
+    if (total_rows <= 512 && n_in >= 1024) return emit("df2_gemm_q8_k4", 1u, 128u);
+    return emit("df2_gemm_q8_2", 2u, 64u);
 }
 
 }  // namespace metal_detail
