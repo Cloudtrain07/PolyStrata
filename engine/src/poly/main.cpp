@@ -1470,8 +1470,8 @@ struct Session {
                 break;
             }
         }
-        finish_read(/*allow_refill=*/std::strcmp(r.finish, "cancel") != 0 && !stop.load());
-        if (fused_last_done && std::strcmp(r.finish, "cancel") != 0 && !stop.load()) {
+        finish_read(/*allow_refill=*/std::strcmp(r.finish, "cancel") != 0 && !stop.load() && g_sig_quit == 0);
+        if (fused_last_done && std::strcmp(r.finish, "cancel") != 0 && !stop.load() && g_sig_quit == 0) {
             kept.after_prompt(n, engine.logits(), (size_t) engine.n_vocab());
         }
         kept.prompt_was(r.deferred_first_token ? (n - 1) : n);

@@ -3481,9 +3481,13 @@ void Qwen4::assign_scratch() {
     idx_kraw_ = at(layout.b[9]);
     qsa_sel_ids_ = (int32_t*) at(layout.b[10]);
     qsa_sel_count_ = (int32_t*) at(layout.b[11]);
-    if (qsa_sel_ids_ && sel_sz > 0) ck(cudaMemset(qsa_sel_ids_, 0, sel_sz * sizeof(int32_t)), "zero qsa_sel_ids");
+    auto zero_dev = [&](void* p, size_t bytes, const char* what) {
+        if (st_) ck(cudaMemsetAsync(p, 0, bytes, cs(st_)), what);
+        else ck(cudaMemset(p, 0, bytes), what);
+    };
+    if (qsa_sel_ids_ && sel_sz > 0) zero_dev(qsa_sel_ids_, sel_sz * sizeof(int32_t), "zero qsa_sel_ids");
     if (qsa_sel_count_ && qsa_sel_cap_ > 0 && !basinkv_on())
-        ck(cudaMemset(qsa_sel_count_, 0, n * sizeof(int32_t)), "zero qsa_sel_count");
+        zero_dev(qsa_sel_count_, n * sizeof(int32_t), "zero qsa_sel_count");
     if (hostkv_planned() && qsa_sel_cap_ > 0 && hk_ids_ == nullptr) {   // assign_scratch() runs more than once: allocate once
         const size_t miss_cap = (size_t) kHkRows * (size_t) (qsa_sel_cap_ / 4 + 2);
         const size_t blocks = (size_t) (opt_.max_context + 3) / 4 + 8;
@@ -3491,11 +3495,11 @@ void Qwen4::assign_scratch() {
         hk_scratch_.miss_blk = (int32_t*) dmalloc(miss_cap * sizeof(int32_t), "host-KV miss list");
         hk_scratch_.miss_slot = (int32_t*) dmalloc(miss_cap * sizeof(int32_t), "host-KV miss slots");
         hk_scratch_.counters = (int32_t*) dmalloc(16 * sizeof(int32_t), "host-KV counters");
-        ck(cudaMemset(hk_scratch_.counters, 0, 16 * sizeof(int32_t)), "host-KV counters");
+        zero_dev(hk_scratch_.counters, 16 * sizeof(int32_t), "host-KV counters");
         hk_scratch_.miss_cap = (int) miss_cap;
         hk_ids_ = (int32_t*) dmalloc((size_t) kHkRows * (size_t) qsa_sel_cap_ * sizeof(int32_t), "host-KV translated ids");
         hk_at_off_ = (long long*) dmalloc((size_t) kHkRows * sizeof(long long), "host-KV piece positions");
-        ck(cudaMemset(hk_scratch_.mark, 0, blocks * sizeof(int32_t)), "host-KV mark");
+        zero_dev(hk_scratch_.mark, blocks * sizeof(int32_t), "host-KV mark");
         hk_init_state();
         std::fprintf(stderr, "strata-poly: Qwen4 host-KV block cache: %d blocks + %d bypass a layer, %d rows resident\n",
                      hk_cache(), opt_.kv_block_bypass,

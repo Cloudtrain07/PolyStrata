@@ -14127,15 +14127,7 @@ class Service:
         combined = combined_embeddings_path(self.vision.dir, total_bytes)
         try:
             if any(isinstance(p, VisionShmEntry) for p, _ in encoded):
-                try:
-                    write_mixed_temporary(combined, [p for p, _ in encoded])
-                except OSError as e:
-                    if hasattr(self.vision, "invalidate_shm"):
-                        self.vision.invalidate_shm(
-                            [p for p, _ in encoded if isinstance(p, VisionShmEntry)],
-                            err_text=str(e),
-                        )
-                    raise
+                write_mixed_temporary(combined, [p for p, _ in encoded])
             else:
                 write_temporary(combined, [p for p, _ in encoded])
         except BaseException as e:

@@ -19104,6 +19104,137 @@ void cached_logits_exact_resume_cases() {
     }
 }
 
+#if STRATA_POLY_HAVE_DISK_STORE
+void multi_resident_disk_store_flush_and_teardown_test() {
+    auto run_conv = [](MultiSeqFakeEngine& e, Conversations<MultiSeqFakeEngine>& kept, std::vector<int32_t>& ids) {
+        const int64_t n = (int64_t) ids.size();
+        const int64_t from = kept.resume(ids);
+        check(from == 0, "multi-res .bcs: fresh conversation resumes at 0");
+        check(e.bound() == kept.cur_gpu_seq(), "multi-res .bcs: engine bound matches cur_gpu_seq");
+        for (int64_t i = from; i < n;) {
+            const bool last = (i == n - 1);
+            const int64_t room = std::min<int64_t>(n - 1 - i, 256);
+            const int64_t m = last ? 1 : kept.until_checkpoint(i, room);
+            kept.before(i, last);
+            e.eval(ids.data() + i, m);
+            kept.read(ids.data() + i, m);
+            i += m;
+        }
+        kept.prompt_was(n);
+        for (int r = 0; r < 4; ++r) {
+            const int32_t tok = 700000 + (int32_t) (e.pos() & 0xFFFF) + r;
+            e.eval(&tok, 1);
+            kept.read(&tok, 1);
+            ids.push_back(tok);
+        }
+        check(e.holds(ids), "multi-res .bcs: bit-exact engine state after run");
+    };
+
+    // (a) Explicit flush_to_disk() with cur().gpu_seq == 1 and distinct conversation on gpu_seq == 0:
+    //     both must persist to .bcs under their own token keys with zero cross-conversation corruption.
+    {
+        const std::string dir = disk_test_dir("multi_resident_flush");
+        std::vector<int32_t> conv_a = text(8101, 1200);
+        std::vector<int32_t> conv_b = text(8202, 1300);
+        {
+            MultiSeqFakeEngine eng(4);
+            CacheOptions o = options(64, 4);
+            o.gpu_resident_max = 4;
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+            Conversations<MultiSeqFakeEngine> kept(eng, o);
+            check(kept.multi_gpu_enabled(), "multi-res .bcs (a): multi_gpu_enabled");
+            run_conv(eng, kept, conv_a);
+            const int seq_a = kept.cur_gpu_seq();
+            run_conv(eng, kept, conv_b);
+            const int seq_b = kept.cur_gpu_seq();
+            check(seq_a == 0 && seq_b == 1 && eng.bound() == 1,
+                  "multi-res .bcs (a): conv A on seq 0, cur conv B on seq 1");
+            const auto fr = kept.flush_to_disk(5000, /*skip_current=*/false, /*drain_disk_tier=*/true);
+            check(fr.flushed == 2 && fr.skipped == 0 && !fr.timed_out,
+                  "multi-res .bcs (a): flush_to_disk persisted both GPU-resident slots");
+            check(eng.bound() == 1, "multi-res .bcs (a): active seq restored to 1 after flush");
+            kept.mark_shutdown_flushed();
+        }
+        {
+            MultiSeqFakeEngine eng(4);
+            CacheOptions o = options(64, 4);
+            o.gpu_resident_max = 4;
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+            Conversations<MultiSeqFakeEngine> reopened(eng, o);
+            check(reopened.disk_stats().files == 2, "multi-res .bcs (a): 2 distinct .bcs files on disk");
+            std::vector<int32_t> qa = conv_a + text(8303, 5);
+            const int64_t ra = reopened.resume(qa);
+            check(ra == (int64_t) conv_a.size() && eng.holds(conv_a),
+                  "multi-res .bcs (a): conv A restored bit-exact from .bcs without corruption");
+            std::vector<int32_t> qb = conv_b + text(8404, 5);
+            const int64_t rb = reopened.resume(qb);
+            check(rb == (int64_t) conv_b.size() && eng.holds(conv_b),
+                  "multi-res .bcs (a): conv B restored bit-exact from .bcs without corruption");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+
+    // (b) Clean ~Conversations() teardown without prior flush_to_disk() when cur().gpu_seq == 1 and
+    //     conv A sits on gpu_seq == 0: destructor must persist both GPU-resident slots cleanly.
+    {
+        const std::string dir = disk_test_dir("multi_resident_teardown");
+        std::vector<int32_t> conv_a = text(8505, 1200);
+        std::vector<int32_t> conv_b = text(8606, 1300);
+        {
+            MultiSeqFakeEngine eng(4);
+            CacheOptions o = options(64, 4);
+            o.gpu_resident_max = 4;
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+            {
+                Conversations<MultiSeqFakeEngine> kept(eng, o);
+                run_conv(eng, kept, conv_a);
+                const int seq_a = kept.cur_gpu_seq();
+                run_conv(eng, kept, conv_b);
+                const int seq_b = kept.cur_gpu_seq();
+                check(seq_a == 0 && seq_b == 1 && eng.bound() == 1,
+                      "multi-res .bcs (b): conv A on seq 0, cur conv B on seq 1 before teardown");
+            }
+            check(eng.bound() == 1, "multi-res .bcs (b): teardown restored bound seq to 1");
+        }
+        {
+            MultiSeqFakeEngine eng(4);
+            CacheOptions o = options(64, 4);
+            o.gpu_resident_max = 4;
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+            Conversations<MultiSeqFakeEngine> reopened(eng, o);
+            check(reopened.disk_stats().files == 2, "multi-res .bcs (b): teardown wrote both .bcs files");
+            std::vector<int32_t> qa = conv_a + text(8707, 5);
+            const int64_t ra = reopened.resume(qa);
+            check(ra == (int64_t) conv_a.size() && eng.holds(conv_a),
+                  "multi-res .bcs (b): conv A restored bit-exact after teardown");
+            std::vector<int32_t> qb = conv_b + text(8808, 5);
+            const int64_t rb = reopened.resume(qb);
+            check(rb == (int64_t) conv_b.size() && eng.holds(conv_b),
+                  "multi-res .bcs (b): conv B restored bit-exact after teardown");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+}
+#endif
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -19184,6 +19315,9 @@ int main() {
     pin_auto_prefix_cow2_test();
     multi_resident_gpu_seq_pool_tests();
     multi_resident_kv_cow_seam_tests();
+#if STRATA_POLY_HAVE_DISK_STORE
+    multi_resident_disk_store_flush_and_teardown_test();
+#endif
     cached_logits_exact_resume_cases();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
