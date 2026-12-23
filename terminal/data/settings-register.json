@@ -24830,6 +24830,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_FLASH512_MMA",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/attention.cpp",
+     "line": 351,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b1b369e25f",
+   "first_date": "2026-12-17",
+   "since": null,
+   "last_commit": "b1b369e25f",
+   "last_date": "2026-12-17",
+   "status": "default",
+   "owner": "poly/metal",
+   "note": "simdgroup_matrix D=512 flash attention MMA path in the Metal poly attention (Gemma 4's global layers, issue #711; pure Metal 3, flash_mma.metal); on by default, STRATA_METAL_FLASH512_MMA=0 rolls back to poly_attention for D=512 with the same tokens (engine/metal/src/poly/attention.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_FLASH_NO_MPP",
    "backends": [
     "metal"
