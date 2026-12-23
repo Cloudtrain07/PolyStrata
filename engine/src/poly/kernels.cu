@@ -2463,6 +2463,14 @@ __device__ __forceinline__ void attn_softmax_body(float* score, int n_keys, long
     for (int j = threadIdx.x; j < own; j += blockDim.x) o[size_t(j) * VALUE_QUERIES] = 0.0f;
     for (int j = threadIdx.x; j < n; j += blockDim.x) o[size_t(own + j) * VALUE_QUERIES] = row[j] * inv;
     for (int j = own + n + threadIdx.x; j < span; j += blockDim.x) o[size_t(j) * VALUE_QUERIES] = 0.0f;
+    // Zero trailing query-block padding lanes so attn_value_t_body's float4 loads never read uninitialized memory.
+    if (query + 1 == tokens * per) {
+        const int lane_in_blk = query % VALUE_QUERIES;
+        for (int pad = lane_in_blk + 1; pad < VALUE_QUERIES; ++pad) {
+            float* op = o + (pad - lane_in_blk);
+            for (int j = threadIdx.x; j < span; j += blockDim.x) op[size_t(j) * VALUE_QUERIES] = 0.0f;
+        }
+    }
 }
 
 __global__ void attn_softmax_kernel(float* score, int n_keys, long long pos, int first, int tokens, int window,

@@ -1031,6 +1031,7 @@ void test_qsa_external_scores_async_multilayer() {
         float *d_qsa = nullptr, *d_out = nullptr;
         check_cuda(cudaMalloc(&d_qsa, h_qsa.size() * sizeof(float)), "t9a1 dqsa");
         check_cuda(cudaMalloc(&d_out, static_cast<size_t>(Hk) * out_stride * sizeof(float)), "t9a1 dout");
+        check_cuda(cudaMemset(d_out, 0, static_cast<size_t>(Hk) * out_stride * sizeof(float)), "t9a1 zero dout");
         check_cuda(cudaMemcpy(d_qsa, h_qsa.data(), h_qsa.size() * sizeof(float), cudaMemcpyHostToDevice), "t9a1 h2d");
         basinkv_qsa_reduce_blocks(d_qsa, n_qsa, d_out, n_out, out_stride, 4, Hk, st);
         check_cuda(cudaStreamSynchronize(st), "t9a1 sync");
@@ -1061,6 +1062,7 @@ void test_qsa_external_scores_async_multilayer() {
         float *d_qsa = nullptr, *d_out = nullptr;
         check_cuda(cudaMalloc(&d_qsa, h_qsa.size() * sizeof(float)), "t9a2 dqsa");
         check_cuda(cudaMalloc(&d_out, static_cast<size_t>(Hk) * out_stride * sizeof(float)), "t9a2 dout");
+        check_cuda(cudaMemset(d_out, 0, static_cast<size_t>(Hk) * out_stride * sizeof(float)), "t9a2 zero dout");
         check_cuda(cudaMemcpy(d_qsa, h_qsa.data(), h_qsa.size() * sizeof(float), cudaMemcpyHostToDevice), "t9a2 h2d");
         basinkv_qsa_reduce_blocks(d_qsa, n_qsa, d_out, n_out, out_stride, 1, Hk, st);
         check_cuda(cudaStreamSynchronize(st), "t9a2 sync");
@@ -1153,6 +1155,7 @@ void test_qsa_external_scores_async_multilayer() {
             float* d_shared_scores = nullptr;
             check_cuda(cudaMalloc(&d_qsa_all, h_qsa_all.size() * sizeof(float)), "t9b dqsa_all");
             check_cuda(cudaMalloc(&d_shared_scores, static_cast<size_t>(Hk) * M * sizeof(float)), "t9b dshared");
+            check_cuda(cudaMemset(d_shared_scores, 0, static_cast<size_t>(Hk) * M * sizeof(float)), "t9b zero dshared");
             check_cuda(cudaMemcpy(d_qsa_all, h_qsa_all.data(), h_qsa_all.size() * sizeof(float),
                                   cudaMemcpyHostToDevice), "t9b qsa h2d");
 

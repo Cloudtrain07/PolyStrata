@@ -6657,13 +6657,20 @@ void BasinKvPool::submit_select_from_scores(int32_t layer, const float* scores_d
     if (elig_end <= elig_start) return;
 
     // Ensure bg_stream reads from a layer-private score plane so subsequent layers on `ms` can never race with it.
+    const int32_t M = impl_->cfg.max_blocks();
     const size_t score_bytes =
-        static_cast<size_t>(impl_->cfg.n_head_kv) * static_cast<size_t>(impl_->cfg.max_blocks()) * sizeof(float);
+        static_cast<size_t>(impl_->cfg.n_head_kv) * static_cast<size_t>(M) * sizeof(float);
     if (!st.ext_scores) {
         bck(cudaMalloc(&st.ext_scores, score_bytes), "ext_scores");
+        bck(cudaMemsetAsync(st.ext_scores, 0, score_bytes, ms), "zero ext_scores");
     }
     if (scores_dev != st.ext_scores) {
-        bck(cudaMemcpyAsync(st.ext_scores, scores_dev, score_bytes, cudaMemcpyDeviceToDevice, ms), "copy ext_scores");
+        const size_t pitch = static_cast<size_t>(M) * sizeof(float);
+        const size_t width = static_cast<size_t>(elig_end) * sizeof(float);
+        bck(cudaMemcpy2DAsync(st.ext_scores, pitch, scores_dev, pitch, width,
+                              static_cast<size_t>(impl_->cfg.n_head_kv),
+                              cudaMemcpyDeviceToDevice, ms),
+            "copy ext_scores");
     }
 
     // The score plane is now ready in st.ext_scores on `ms`: order the background select behind it.
