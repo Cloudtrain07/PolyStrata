@@ -6331,6 +6331,7 @@ def engine_from_feed(eng: Path, updating: bool = False, backend: str | None = No
     check that reads the fetched package back (`ec.resolve`), which would otherwise run that detection again and refuse the package
     it had just fetched.  Empty keeps the old behaviour (the update detects on its own).  A family the person set by hand in the
     environment (STRATA_ENGINE_BACKEND) still wins."""
+    _require_no_pending_rollback(eng)
     acquisition.require("the ready-made engine")
     from strata_control import engine_component as ec
     store = home() / "engine-feed"
@@ -6357,18 +6358,20 @@ def engine_from_feed(eng: Path, updating: bool = False, backend: str | None = No
         return None
     eng.mkdir(exist_ok=True)
     tmp = eng / "_unpack"
-    shutil.rmtree(tmp, ignore_errors=True)
-    shutil.copytree(component.root, tmp)
+    _rmtree_retry(tmp, ignore_errors=True)
     try:
-        meta = json.loads((tmp / "BUILD.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        meta = {}
-    if meta.get("source") != "prebuilt":                # the setup's own books: a ready-made engine, not one compiled here
-        meta["source"] = "prebuilt"
-        (tmp / "BUILD.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
-    (eng / "BUILD.json").replace(eng / "BUILD.json.prev") if (eng / "BUILD.json").exists() else None
-    install_unpacked(tmp, eng)
-    shutil.rmtree(tmp, ignore_errors=True)
+        shutil.copytree(component.root, tmp)
+        try:
+            meta = json.loads((tmp / "BUILD.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            meta = {}
+        if meta.get("source") != "prebuilt":                # the setup's own books: a ready-made engine, not one compiled here
+            meta["source"] = "prebuilt"
+            (tmp / "BUILD.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+        (eng / "BUILD.json").replace(eng / "BUILD.json.prev") if (eng / "BUILD.json").exists() else None
+        install_unpacked(tmp, eng)
+    finally:
+        _rmtree_retry(tmp, ignore_errors=True)
     if not (eng / EXE).exists():
         fail("the engine package from the update feed has no " + EXE)
     if not WIN:
@@ -6382,8 +6385,9 @@ def engine_from_feed(eng: Path, updating: bool = False, backend: str | None = No
 def get_prebuilt_hip(url_base, gpu, updating=False) -> Path | None:
     """The ready-made Windows HIP engine (WIN_HIP_ASSET) in engine/, kept between runs; None when it cannot be had
     (not published for this version, no internet) or has no code for the card."""
-    acquisition.require("the ready-made AMD engine")
     eng = ROOT / "engine"
+    _require_no_pending_rollback(eng)
+    acquisition.require("the ready-made AMD engine")
     info = eng / "BUILD.json"
     if info.exists() and (eng / EXE).exists():
         try:
@@ -6423,35 +6427,36 @@ def get_prebuilt_hip(url_base, gpu, updating=False) -> Path | None:
         engine_refused(WIN_HIP_ASSET, e, updating)
         return None
     tmp = eng / "_unpack"
-    shutil.rmtree(tmp, ignore_errors=True)
-    with zipfile.ZipFile(z) as f:
-        f.extractall(tmp)
+    _rmtree_retry(tmp, ignore_errors=True)
     try:
-        meta = json.loads((tmp / "BUILD.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        meta = {}
-    ver = tuple(int(x) for x in str(meta.get("version", "0")).split(".")[:4] if x.isdigit())
-    why = None
-    if meta.get("backend") != "hip" or not (tmp / EXE).exists():
-        why = "it is not a HIP engine"
-    elif ver < WIN_HIP_MIN_ENGINE:
-        why = f"it is version {meta.get('version')}; this setup needs {'.'.join(map(str, WIN_HIP_MIN_ENGINE))}"
-    elif gpu["arch"] not in arch_names(meta.get("archs")):
-        why = (f"it is built for {', '.join(arch_names(meta.get('archs')))}; your GPU is {gpu['arch']}.  A card it has no code "
-               "for runs from a self-build of the engine: see docs/AMD_HIP.md (--build)")   # #881
-        if is_strix_halo(gpu):                         # never a zip without gfx1151 code: say so, and what to do
-            why = (f"it is built for {', '.join(arch_names(meta.get('archs'))) or 'other GPUs'} and has no gfx1151 code: your "
-                   f"{gpu['name']} (Strix Halo) needs a ready-made engine from PolyStrata 0.1.40 or newer, whose zip is "
-                   "built for gfx1151 too.  Until then: the Linux guide docs/STRIX_HALO.md, or compile the engine "
-                   "here with terminal\\tools\\hip\\build_windows.bat (its default list has gfx1151) and start setup with "
-                   "--prebuilt <its dist folder>")
-    if why:
-        warn(f"the ready-made AMD engine at {base} cannot be used: {why}")
-        shutil.rmtree(tmp, ignore_errors=True)
-        drop_archive(z)
-        return None
-    install_unpacked(tmp, eng)
-    shutil.rmtree(tmp, ignore_errors=True)
+        with zipfile.ZipFile(z) as f:
+            f.extractall(tmp)
+        try:
+            meta = json.loads((tmp / "BUILD.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            meta = {}
+        ver = tuple(int(x) for x in str(meta.get("version", "0")).split(".")[:4] if x.isdigit())
+        why = None
+        if meta.get("backend") != "hip" or not (tmp / EXE).exists():
+            why = "it is not a HIP engine"
+        elif ver < WIN_HIP_MIN_ENGINE:
+            why = f"it is version {meta.get('version')}; this setup needs {'.'.join(map(str, WIN_HIP_MIN_ENGINE))}"
+        elif gpu["arch"] not in arch_names(meta.get("archs")):
+            why = (f"it is built for {', '.join(arch_names(meta.get('archs')))}; your GPU is {gpu['arch']}.  A card it has no code "
+                   "for runs from a self-build of the engine: see docs/AMD_HIP.md (--build)")   # #881
+            if is_strix_halo(gpu):                         # never a zip without gfx1151 code: say so, and what to do
+                why = (f"it is built for {', '.join(arch_names(meta.get('archs'))) or 'other GPUs'} and has no gfx1151 code: your "
+                       f"{gpu['name']} (Strix Halo) needs a ready-made engine from PolyStrata 0.1.40 or newer, whose zip is "
+                       "built for gfx1151 too.  Until then: the Linux guide docs/STRIX_HALO.md, or compile the engine "
+                       "here with terminal\\tools\\hip\\build_windows.bat (its default list has gfx1151) and start setup with "
+                       "--prebuilt <its dist folder>")
+        if why:
+            warn(f"the ready-made AMD engine at {base} cannot be used: {why}")
+            drop_archive(z)
+            return None
+        install_unpacked(tmp, eng)
+    finally:
+        _rmtree_retry(tmp, ignore_errors=True)
     drop_archive(z)
     hip_runtime_beside_exe(eng)                        # #468 #461
     ok(f"ready-made AMD engine {meta.get('version', '')} for {', '.join(arch_names(meta.get('archs')))} "
@@ -7149,19 +7154,38 @@ def engine_digest(asset: str, base: str) -> tuple[int, str] | None:
     where = release_of(base)
     if where is None:                  # a local folder or a plain mirror: nothing published to check against
         return None
+    return _engine_asset_digests(_github_engine_release(where)).get(asset)
+
+
+def _github_engine_release(where: tuple[str, str | None]) -> dict:
     releases, tag = where
     url = f"{releases}/tags/v{tag}" if tag else f"{releases}/latest"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "strata-setup",
                                                    "Accept": "application/vnd.github+json"})
         with _urlopen(req, timeout=60) as r:
-            rel = json.loads(r.read().decode("utf-8"))
+            release = json.loads(r.read().decode("utf-8"))
     except Exception:
-        return None                     # offline, rate-limited, or the release is not there
-    for a in rel.get("assets") or []:
-        if a.get("name") == asset and a.get("digest") and str(a.get("digest")).startswith("sha256:"):
-            return int(a.get("size") or 0), str(a["digest"]).split(":", 1)[1]
-    return None
+        return {}                       # offline, rate-limited, or the release is not there
+    return release if isinstance(release, dict) else {}
+
+
+def _engine_asset_digests(release: dict) -> dict[str, tuple[int, str]]:
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        return {}
+    digests = {}
+    seen = set()
+    for asset in assets:
+        if not isinstance(asset, dict) or not isinstance(asset.get("name"), str):
+            continue
+        name, size, digest = asset["name"], asset.get("size"), asset.get("digest")
+        if name in seen:
+            digests.pop(name, None)     # ambiguous asset rows are not usable
+        elif type(size) is int and size > 0 and isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+            digests[name] = (size, digest[7:].lower())
+        seen.add(name)
+    return digests
 
 
 def drop_download(z: Path) -> None:
@@ -7282,69 +7306,376 @@ def engine_version_of(folder: Path) -> str:
         return "?"
 
 
+_WIN_RETRY_DELAYS = (0.1, 0.2, 0.4, 0.6, 0.8)        # 6 attempts (~2.1 s max) for transient Windows WinError 5
+
+
+def _win_retry_access_denied(action, *, delays=_WIN_RETRY_DELAYS):
+    """Retry a filesystem operation briefly on Windows WinError 5 (Access is denied) during directory replacement or
+    cleanup.  Runs once with no delay off Windows or for any other error."""
+    for delay in delays:
+        try:
+            return action()
+        except PermissionError as exc:
+            if not (WIN and getattr(exc, "winerror", None) == 5):
+                raise
+            time.sleep(delay)
+    return action()
+
+
+def _rmtree_retry(path: Path, *, ignore_errors: bool = False) -> None:
+    """Remove a directory tree, retrying briefly on Windows WinError 5."""
+    if not path.exists():
+        return
+    try:
+        _win_retry_access_denied(lambda: shutil.rmtree(path))
+    except OSError:
+        if not ignore_errors:
+            raise
+
+
+def _replace_retry(src: Path, dst: Path) -> None:
+    """Move `src` to `dst` without nesting into an existing directory, retrying briefly on Windows WinError 5."""
+    _win_retry_access_denied(lambda: src.replace(dst))
+
+
+class IncompleteRollbackError(OSError):
+    """An engine swap failed and rollback could not restore every file."""
+
+
+class PendingRollbackError(OSError):
+    """An engine update was refused because an interrupted rollback is still pending in .swap."""
+
+
+def _pending_rollback_swap(eng: Path) -> Path | None:
+    swap = eng / ".swap"
+    if not (swap.exists() or swap.is_symlink()):
+        return None
+    if (not swap.is_symlink() and swap.is_dir() and not _swap_payload(swap)
+            and not (swap / _ROLLBACK_STATE).exists()
+            and not (swap / _ROLLBACK_STATE_TMP).exists()):
+        _clear_rollback_swap(swap)
+        return None
+    return swap
+
+
+def _pending_rollback_message(eng: Path, swap: Path) -> str:
+    target = "engine" if eng.name == ENGINE12_DIR else eng.name
+    cuda = " --cuda 12" if eng.name == ENGINE12_DIR else ""
+    return f"an interrupted rollback is still pending in {swap}; run setup.py --rollback-engine {target}{cuda} before updating"
+
+
+def _require_no_pending_rollback(eng: Path) -> None:
+    swap = _pending_rollback_swap(eng)
+    if swap is not None:
+        raise PendingRollbackError(_pending_rollback_message(eng, swap))
+
+
+def _check_pending_rollback_dirs(have: list | None = None) -> None:
+    checked: set[Path] = set()
+    for folder in (engine_dir(13), engine_dir(12), ROOT / ENGINE_POLY_DIR, ROOT / OLD_ENGINE_POLY_DIR):
+        if folder not in checked:
+            checked.add(folder)
+            _require_no_pending_rollback(folder)
+    for cfg_path in have or ():
+        try:
+            exe = json.loads(cfg_path.read_text(encoding="utf-8-sig")).get("exe")
+        except (OSError, ValueError):
+            exe = None
+        if exe and not engine_component.is_reference(exe):
+            folder = Path(exe).parent
+            if folder not in checked:
+                checked.add(folder)
+                _require_no_pending_rollback(folder)
+
+
 def install_unpacked(tmp: Path, eng: Path) -> None:
     """#670: the unpacked engine (tmp) replaces the installed one in `eng`, which is kept, one generation, in
     eng/.previous (about 210 MiB): a new engine that turns out bad has a way back (`setup.py --rollback-engine`).  The
     swap is all or nothing: a failure part-way puts the old files back instead of leaving a mix of old and new."""
+    import tempfile
+
+    _require_no_pending_rollback(eng)
     prev = eng / PREVIOUS_ENGINE
     new = list(tmp.iterdir())
     old = [eng / p.name for p in new if p.name != PREVIOUS_ENGINE and (eng / p.name).exists()]
     if (eng / KQ_LIB).exists() and all(p.name != KQ_LIB for p in new):   # a zip without strata_kq: an older one of
         old.append(eng / KQ_LIB)                       # another build would only be refused (kept in .previous too)
-    shutil.rmtree(prev, ignore_errors=True)
+    stash_parent: Path | None = None
+    stashed: Path | None = None
+    created_prev = False
     moved, placed = [], []
     try:
+        if prev.exists():
+            stash_parent = Path(tempfile.mkdtemp(prefix=".previous-bak-", dir=eng))
+            stashed = stash_parent / PREVIOUS_ENGINE
+            _win_retry_access_denied(lambda: prev.rename(stashed))
         if old:
             prev.mkdir()
+            created_prev = True
         for dst in old:
-            shutil.move(str(dst), str(prev / dst.name))
+            _replace_retry(dst, prev / dst.name)
             moved.append(dst)
         for p in new:
-            p.replace(eng / p.name)
+            _replace_retry(p, eng / p.name)
             placed.append(eng / p.name)
-    except OSError:
-        for dst in placed:                             # back to the old engine, whole
-            shutil.rmtree(dst) if dst.is_dir() else dst.unlink(missing_ok=True)
-        for dst in moved:
-            shutil.move(str(prev / dst.name), str(dst))
-        shutil.rmtree(prev, ignore_errors=True)
+    except OSError as exc:
+        rollback_errors: list[str] = []
+        failed_names: set[str] = set()
+        for dst in placed:                             # remove newly placed entries before restoring old ones
+            try:
+                if dst.is_dir():
+                    _rmtree_retry(dst, ignore_errors=False)
+                elif dst.exists():
+                    _win_retry_access_denied(lambda dst=dst: dst.unlink())
+            except OSError as err:
+                failed_names.add(dst.name)
+                rollback_errors.append(f"could not remove {dst.name}: {err}")
+            if dst.exists() and dst.name not in failed_names:
+                failed_names.add(dst.name)
+                rollback_errors.append(f"{dst.name} still exists after removal")
+        for dst in reversed(moved):
+            src = prev / dst.name
+            if not src.exists():
+                continue
+            if dst.exists():                           # never move into an existing path (prevents directory nesting)
+                rollback_errors.append(f"kept {src} because {dst.name} could not be cleared")
+                continue
+            try:
+                _replace_retry(src, dst)
+            except OSError as err:
+                rollback_errors.append(f"could not restore {dst.name}: {err}")
+        if created_prev and prev.exists():
+            if not rollback_errors and not any(prev.iterdir()):
+                try:
+                    _rmtree_retry(prev, ignore_errors=False)
+                except OSError as err:
+                    rollback_errors.append(f"could not remove {prev.name}: {err}")
+            elif any(prev.iterdir()) and not rollback_errors:
+                rollback_errors.append(f"un-restored files remain in {prev}")
+        if not rollback_errors and stashed is not None and stashed.exists():
+            if prev.exists():
+                rollback_errors.append(f"could not restore {prev.name}: destination still exists")
+            else:
+                try:
+                    _replace_retry(stashed, prev)
+                except OSError as err:
+                    rollback_errors.append(f"could not restore previous backup: {err}")
+        if not rollback_errors and stash_parent is not None:
+            _rmtree_retry(stash_parent, ignore_errors=True)
+        if rollback_errors:
+            raise IncompleteRollbackError(
+                f"{exc}; rollback incomplete ({'; '.join(rollback_errors)}); check {prev}"
+            ) from exc
         raise
+    if stash_parent is not None:
+        _rmtree_retry(stash_parent, ignore_errors=True)
     # #1403 debt: get_prebuilt moved the old BUILD.json aside (BUILD.json.prev) instead of deleting it; it goes with the
     # engine it describes, so engine_version_of(.previous) says the version instead of "?"
     kept = eng / "BUILD.json.prev"
     if kept.exists():
         try:
             if moved and not (prev / "BUILD.json").exists():
-                shutil.move(str(kept), str(prev / "BUILD.json"))
+                _replace_retry(kept, prev / "BUILD.json")
             else:
                 kept.unlink()
         except OSError:
             pass
     if moved:
         ok(f"the engine it replaced ({engine_version_of(prev)}) is kept in {prev}; "
-           "setup.py --rollback-engine puts it back")
+           f"setup.py --rollback-engine {'engine' if eng.name == ENGINE12_DIR else eng.name}"
+           f"{' --cuda 12' if eng.name == ENGINE12_DIR else ''} puts it back")
 
 
-def rollback_engine(toolkit=13) -> int:
-    """#670: `setup.py --rollback-engine`: the engine kept in engine/.previous becomes the installed one again, and the
-    one it replaces is kept in its place (run it again to go forward)."""
-    eng = engine_dir(toolkit)
+_ROLLBACK_STATE = ".rollback-state.json"
+_ROLLBACK_STATE_TMP = f"{_ROLLBACK_STATE}.tmp"
+_ROLLBACK_META = frozenset({_ROLLBACK_STATE, _ROLLBACK_STATE_TMP})
+
+
+def _has_dir_entries(folder: Path) -> bool:
+    return folder.is_dir() and any(folder.iterdir())
+
+
+def _swap_payload(swap: Path) -> list[Path]:
+    return [p for p in swap.iterdir() if p.name not in _ROLLBACK_META] if swap.is_dir() else []
+
+
+def _safe_rollback_name(name: object) -> bool:
+    return (isinstance(name, str) and bool(name)
+            and name not in (".", "..", PREVIOUS_ENGINE, ".swap", _ROLLBACK_STATE, _ROLLBACK_STATE_TMP)
+            and "/" not in name and "\\" not in name and "\0" not in name and Path(name).name == name)
+
+
+def _write_rollback_state(swap: Path, phase: str, cur_names: list[str], prev_names: list[str]) -> None:
+    tmp = swap / _ROLLBACK_STATE_TMP
+    body = json.dumps({"phase": phase, "cur": cur_names, "prev": prev_names}) + "\n"
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write(body)
+        fh.flush()
+    _replace_retry(tmp, swap / _ROLLBACK_STATE)
+
+
+def _read_rollback_state(swap: Path) -> tuple[str, list[str], list[str]] | None:
+    path = swap / _ROLLBACK_STATE
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    phase, cur_names, prev_names = data.get("phase"), data.get("cur"), data.get("prev")
+    if phase not in ("phase1", "phase2") or not isinstance(cur_names, list) or not isinstance(prev_names, list):
+        return None
+    if not (all(_safe_rollback_name(n) for n in cur_names) and all(_safe_rollback_name(n) for n in prev_names)):
+        return None
+    return phase, cur_names, prev_names
+
+
+def _clear_rollback_swap(swap: Path) -> None:
+    if not swap.exists() or _swap_payload(swap):
+        return
+    for meta in _ROLLBACK_META:
+        p = swap / meta
+        if p.exists():
+            _win_retry_access_denied(lambda p=p: p.unlink(missing_ok=True))
+    if not any(swap.iterdir()):
+        _rmtree_retry(swap, ignore_errors=True)
+
+
+def _recover_interrupted_rollback(eng: Path, prev: Path, swap: Path) -> str:
+    """Recover a `.swap` directory left by an interrupted `rollback_engine` call using `_ROLLBACK_STATE`.
+    Returns 'none' (empty/stale dir cleared), 'completed_phase2' (Phase 2 finished cleanly),
+    'recovered_to_before' (Phase 1 undone back to pre-rollback state), or 'failed' (`.swap` preserved intact)."""
+    payload = _swap_payload(swap)
+    if not payload and not (swap / _ROLLBACK_STATE).exists():
+        _clear_rollback_swap(swap)
+        return "none"
+    state = _read_rollback_state(swap)
+    if state is None:
+        warn(f"previous rollback left files in {swap} without a valid state journal; "
+             f"inspect {eng} and {swap} before retrying")
+        return "failed"
+    phase, cur_names, prev_names = state
+    cur_set = set(cur_names)
+    unexpected = sorted(p.name for p in payload if p.name not in cur_set)
+    if unexpected:
+        warn(f"previous rollback left unexpected files in {swap} ({', '.join(unexpected)}); "
+             f"inspect {eng} and {swap} before retrying")
+        return "failed"
+    try:
+        if phase == "phase2":
+            collisions = sorted(p.name for p in payload if (prev / p.name).exists())
+            if collisions:
+                warn(f"previous rollback could not finish saving {', '.join(collisions)} into {prev} (already exists); "
+                     f"inspect {eng} and {swap} before retrying")
+                return "failed"
+            prev.mkdir(exist_ok=True)
+            for item in payload:
+                _replace_retry(item, prev / item.name)
+            _clear_rollback_swap(swap)
+            return "completed_phase2"
+        # phase == "phase1": undo any Phase 1b placements back into .previous, then restore .swap entries back to eng
+        swap_names = {p.name for p in payload}
+        for name in prev_names:
+            if (eng / name).exists() and not (prev / name).exists() and (name in swap_names or name not in cur_set):
+                prev.mkdir(exist_ok=True)
+                _replace_retry(eng / name, prev / name)
+        for item in payload:
+            if (eng / item.name).exists():
+                warn(f"previous rollback left conflicting entry {item.name} in both {eng} and {swap}; "
+                     f"inspect {eng} and {swap} before retrying")
+                return "failed"
+            _replace_retry(item, eng / item.name)
+        if _swap_payload(swap):
+            warn(f"could not finish recovering interrupted rollback in {swap}; files remain in {swap}")
+            return "failed"
+        _clear_rollback_swap(swap)
+        return "recovered_to_before"
+    except OSError as err:
+        warn(f"could not finish recovering interrupted rollback in {swap} ({err}); files remain in {swap}")
+        return "failed"
+
+
+def rollback_engine(toolkit=13, *, target: str | None = None) -> int:
+    """Exchange an installed engine with its saved generation."""
+    engines = {"engine": engine_dir(toolkit)}
+    if int(toolkit) != 12 or target is not None:
+        engines.update({name: ROOT / name for name in (ENGINE_POLY_DIR, OLD_ENGINE_POLY_DIR)})
+    if target is None:
+        available = [name for name, folder in engines.items()
+                     if _has_dir_entries(folder / PREVIOUS_ENGINE)
+                     or bool(_swap_payload(folder / ".swap"))
+                     or (folder / ".swap" / _ROLLBACK_STATE).is_file()]
+        if len(available) > 1:
+            warn(f"more than one earlier engine is kept. Run --rollback-engine with one of: {', '.join(available)}")
+            return 1
+        if not available:
+            warn(f"no earlier engine is kept in {', '.join(str(folder / PREVIOUS_ENGINE) for folder in engines.values())}")
+            return 1
+        target = available[0]
+    eng = engines[target]
     prev = eng / PREVIOUS_ENGINE
-    if not prev.is_dir() or not any(prev.iterdir()):
+    swap = eng / ".swap"
+    if swap.exists():
+        state = _recover_interrupted_rollback(eng, prev, swap)
+        if state == "failed":
+            return 1
+        if state == "completed_phase2":
+            ok(f"completed interrupted rollback: engine {engine_version_of(eng)} is installed (previous engine kept in {prev})")
+            return 0
+    if not _has_dir_entries(prev):
         warn(f"no earlier engine is kept in {prev} (one is kept when an update replaces the engine)")
         return 1
-    swap = eng / ".swap"
-    shutil.rmtree(swap, ignore_errors=True)
-    swap.mkdir()
     was = engine_version_of(eng)
-    for p in list(prev.iterdir()):                     # what the earlier engine has: the current copy goes aside
-        cur = eng / p.name
-        if cur.exists():
-            shutil.move(str(cur), str(swap / p.name))
-        shutil.move(str(p), str(cur))
-    for p in list(swap.iterdir()):
-        shutil.move(str(p), str(prev / p.name))
-    shutil.rmtree(swap, ignore_errors=True)
+    prev_entries = list(prev.iterdir())
+    cur_entries = [eng / p.name for p in prev_entries if (eng / p.name).exists()]
+    prev_names = [p.name for p in prev_entries]
+    cur_names = [p.name for p in cur_entries]
+    moved_cur: list[Path] = []
+    moved_prev: list[Path] = []
+    try:
+        swap.mkdir(exist_ok=True)
+        _write_rollback_state(swap, "phase1", cur_names, prev_names)
+        for cur in cur_entries:                        # Phase 1a: move active entries aside into .swap
+            _replace_retry(cur, swap / cur.name)
+            moved_cur.append(cur)
+        for p in prev_entries:                         # Phase 1b: move saved generation into active folder
+            _replace_retry(p, eng / p.name)
+            moved_prev.append(eng / p.name)
+        _write_rollback_state(swap, "phase2", cur_names, prev_names)
+    except OSError as err:
+        undo_errors: list[str] = []
+        for dst in reversed(moved_prev):
+            if dst.exists() and not (prev / dst.name).exists():
+                try:
+                    _replace_retry(dst, prev / dst.name)
+                except OSError as undo_err:
+                    undo_errors.append(f"{dst.name}: {undo_err}")
+        for dst in reversed(moved_cur):
+            src = swap / dst.name
+            if src.exists() and not dst.exists():
+                try:
+                    _replace_retry(src, dst)
+                except OSError as undo_err:
+                    undo_errors.append(f"{dst.name}: {undo_err}")
+        if not undo_errors and not _swap_payload(swap):
+            _clear_rollback_swap(swap)
+            warn(f"rollback failed ({err}); kept the installed engine")
+        else:
+            warn(f"rollback failed ({err}) and recovery left files in {swap}; run --rollback-engine again to recover")
+        return 1
+    try:
+        for p in _swap_payload(swap):                  # Phase 2: move displaced generation from .swap into .previous
+            dst = prev / p.name
+            if dst.exists():
+                raise FileExistsError(f"{dst} already exists while finishing rollback")
+            _replace_retry(p, dst)
+    except OSError as err:
+        warn(f"rollback restored {engine_version_of(eng)}, but saving the replaced engine into {prev} was interrupted "
+             f"({err}); run --rollback-engine again to finish (remaining files are kept in {swap})")
+        return 1
+    _clear_rollback_swap(swap)
     ok(f"engine {engine_version_of(eng)} is installed again (it replaced {was}, which is kept in {prev})")
     return 0
 
@@ -7366,8 +7697,9 @@ def get_prebuilt(url_base, gpu, vision, updating=False, toolkit=13) -> Path | No
     """The ready-made engine in engine/ (kept between runs), or None when there is none for this PC.
     updating: called to replace an installed engine, which starts instead when this fails (no compile).
     toolkit 12: the experimental CUDA 12 engine (CUDA12_ASSET) in engine-cuda12/."""
-    acquisition.require("the ready-made engine")
     eng = engine_dir(toolkit)
+    _require_no_pending_rollback(eng)
+    acquisition.require("the ready-made engine")
     asset = CUDA12_ASSET if int(toolkit) == 12 else PREBUILT_ASSET
     info = eng / "BUILD.json"
     if info.exists() and (eng / EXE).exists() and json.loads(info.read_text(encoding="utf-8")).get("backend") != "hip":
@@ -7426,36 +7758,36 @@ def get_prebuilt(url_base, gpu, vision, updating=False, toolkit=13) -> Path | No
         engine_refused(asset, e, updating)
         return None
     tmp = eng / "_unpack"
-    shutil.rmtree(tmp, ignore_errors=True)
+    _rmtree_retry(tmp, ignore_errors=True)
     try:
-        with zipfile.ZipFile(z) as f:
-            f.extractall(tmp)
-    except zipfile.BadZipFile:                         # not a zip, or a damaged one: a kept .done mark would make
-        drop_archive(z)                                # every later run fail on it instead of downloading it again
-        raise
-    meta = json.loads((tmp / "BUILD.json").read_text(encoding="utf-8"))
-    if tuple(int(x) for x in str(meta.get("version", "0")).split(".")[:4] if x.isdigit()) < MIN_ENGINE:
-        need = ".".join(map(str, MIN_ENGINE))
-        if updating:                                   # these files are newer than the published release (#58)
-            warn(f"engine {need} is not published yet (the release may still be uploading): run this again "
-                 f"in a few minutes to update it")
-        else:
-            warn(f"the ready-made engine at {base} is version {meta.get('version')}; this setup needs "
-                 f"{need}: compiling instead")
-        shutil.rmtree(tmp, ignore_errors=True)
-        drop_archive(z)
-        return None
-    archs = arch_numbers(meta.get("archs"))
-    miss = [int(x) for x in gpu.get("archs", [gpu["arch"]])
-            if int(x) not in archs and not (meta.get("ptx") and int(x) > max(archs))]
-    if miss:
-        warn(f"the ready-made engine is built for {', '.join(str(a) for a in archs)}; your GPU is "
-             f"{', '.join(str(x) for x in miss)}" + ("" if updating else ": compiling instead"))
-        shutil.rmtree(tmp, ignore_errors=True)
-        drop_archive(z)
-        return None
-    install_unpacked(tmp, eng)
-    shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            with zipfile.ZipFile(z) as f:
+                f.extractall(tmp)
+        except zipfile.BadZipFile:                         # not a zip, or a damaged one: a kept .done mark would make
+            drop_archive(z)                                # every later run fail on it instead of downloading it again
+            raise
+        meta = json.loads((tmp / "BUILD.json").read_text(encoding="utf-8"))
+        if tuple(int(x) for x in str(meta.get("version", "0")).split(".")[:4] if x.isdigit()) < MIN_ENGINE:
+            need = ".".join(map(str, MIN_ENGINE))
+            if updating:                                   # these files are newer than the published release (#58)
+                warn(f"engine {need} is not published yet (the release may still be uploading): run this again "
+                     f"in a few minutes to update it")
+            else:
+                warn(f"the ready-made engine at {base} is version {meta.get('version')}; this setup needs "
+                     f"{need}: compiling instead")
+            drop_archive(z)
+            return None
+        archs = arch_numbers(meta.get("archs"))
+        miss = [int(x) for x in gpu.get("archs", [gpu["arch"]])
+                if int(x) not in archs and not (meta.get("ptx") and int(x) > max(archs))]
+        if miss:
+            warn(f"the ready-made engine is built for {', '.join(str(a) for a in archs)}; your GPU is "
+                 f"{', '.join(str(x) for x in miss)}" + ("" if updating else ": compiling instead"))
+            drop_archive(z)
+            return None
+        install_unpacked(tmp, eng)
+    finally:
+        _rmtree_retry(tmp, ignore_errors=True)
     drop_archive(z)
     if not (eng / EXE).exists():
         fail("the ready-made engine archive has no " + EXE)
@@ -7528,10 +7860,11 @@ def update_installed_engine(url_base, toolkit=None, rebuild=False) -> None:
     whose source has not changed); without it a ready-made engine is only replaced when it is older than MIN_ENGINE."""
     if toolkit is None:
         update_installed_engine(url_base, 13, rebuild)
-        if (engine_dir(12) / "BUILD.json").exists():
+        if (engine_dir(12) / "BUILD.json").exists() or _pending_rollback_swap(engine_dir(12)) is not None:
             update_installed_engine(url_base, 12, rebuild)
         return
     eng = engine_dir(toolkit)
+    _require_no_pending_rollback(eng)
     info = eng / "BUILD.json"
     kept = eng / "BUILD.json.prev"
     if not info.exists() and kept.exists() and (eng / EXE).exists():
@@ -7556,6 +7889,8 @@ def update_installed_engine(url_base, toolkit=None, rebuild=False) -> None:
                         f"{'.'.join(map(str, WIN_HIP_MIN_ENGINE))} or newer) ...")
                     if get_prebuilt_hip(url_base, g, updating=True) is None:
                         raise RuntimeError("not published yet")
+                except PendingRollbackError:
+                    raise
                 except (Exception, SystemExit) as e:
                     warn(f"could not update the AMD engine{'' if isinstance(e, SystemExit) else f' ({e})'}: "
                          "starting the installed one")
@@ -7616,6 +7951,8 @@ def update_installed_engine(url_base, toolkit=None, rebuild=False) -> None:
                 gpu = {**gpu, "archs": [x for x in arch_numbers(meta.get("archs")) if x < CUDA13_MIN_ARCH]
                        or [int(gpu["arch"])]}
             new = get_prebuilt(url_base, gpu, "gpu", updating=True, toolkit=toolkit)
+        except PendingRollbackError:
+            raise
         except Exception as e:                         # a failed download must not stop the model from starting
             warn(f"updating the engine failed ({e})")
     if new is None:
@@ -9819,22 +10156,27 @@ def update_install(have: list, a) -> int:
         say("  No model is installed in this PolyStrata folder yet: run START-HERE.bat (Linux: ./setup.sh) to set it up -")
         say("  it finds an earlier install's model files next to it and reuses them.")
         return 0
-    pip_install(runtime_packages(),
-                "numpy, jinja2, regex, pyyaml, tqdm, requests, pillow, psutil, textual (the screens)")
-    update_installed_engine(a.prebuilt, rebuild=bool(a.build))      # --update --build compiles it (#5214); it used to skip the engine step
-    mtp_done: set = set()
-    poly_missed: set = set()
-    for cfg_path in have:
-        cfg = upgrade_config(cfg_path, json.loads(cfg_path.read_text(encoding="utf-8-sig")))
-        if poly_config(cfg):
-            update_poly_engine(cfg, cfg_path=cfg_path, rebuild=bool(a.build), missed=poly_missed)
-            poly_tail_skip(cfg, cfg_path)
-            poly_kv_whole(cfg, cfg_path)
-        if not own_path_config(cfg):
-            refresh_shared_draft_vocab(cfg, mtp_done)
-        if cfg.get("backend") == "hip" and WIN:
-            hip_runtime_beside_exe(Path(cfg["exe"]).parent)   # #468 #461
-        ok(f"{cfg.get('model_name', cfg_path.stem)}: up to date")
+    try:
+        _check_pending_rollback_dirs(have)
+        pip_install(runtime_packages(),
+                    "numpy, jinja2, regex, pyyaml, tqdm, requests, pillow, psutil, textual (the screens)")
+        update_installed_engine(a.prebuilt, rebuild=bool(a.build))      # --update --build compiles it (#5214); it used to skip the engine step
+        mtp_done: set = set()
+        poly_missed: set = set()
+        for cfg_path in have:
+            cfg = upgrade_config(cfg_path, json.loads(cfg_path.read_text(encoding="utf-8-sig")))
+            if poly_config(cfg):
+                update_poly_engine(cfg, cfg_path=cfg_path, rebuild=bool(a.build), missed=poly_missed)
+                poly_tail_skip(cfg, cfg_path)
+                poly_kv_whole(cfg, cfg_path)
+            if not own_path_config(cfg):
+                refresh_shared_draft_vocab(cfg, mtp_done)
+            if cfg.get("backend") == "hip" and WIN:
+                hip_runtime_beside_exe(Path(cfg["exe"]).parent)   # #468 #461
+            ok(f"{cfg.get('model_name', cfg_path.stem)}: up to date")
+    except PendingRollbackError as e:
+        warn(str(e))
+        return 1
     ver = config_engine_version(json.loads(have[0].read_text(encoding="utf-8-sig")))
     say()
     start = "START-HERE.bat" if WIN else "./setup.sh"
@@ -10999,6 +11341,7 @@ def get_poly_prebuilt(gpu) -> bool:
     Linux the tarball's programs do not start on.  An engine already there for this source and GPU is kept,
     ready-made or compiled, unless it was compiled with CUDA 12."""
     eng = ROOT / ENGINE_POLY_DIR
+    _require_no_pending_rollback(eng)
     stamp = eng / "BUILD.json"
     meta = json.loads(stamp.read_text()) if stamp.exists() else {}
     src, vsrc = source_hash(ENGINE_SOURCES), source_hash(VISION_SOURCES)
@@ -11033,32 +11376,32 @@ def get_poly_prebuilt(gpu) -> bool:
         warn(f"the ready-made strata-poly is not installed ({e})")
         return False
     tmp = eng / "_unpack"
-    shutil.rmtree(tmp, ignore_errors=True)
+    _rmtree_retry(tmp, ignore_errors=True)
     try:
-        if WIN:
-            with zipfile.ZipFile(z) as f:
-                f.extractall(tmp)
-        else:                                          # the Linux tarball keeps the programs' execute bits
-            import tarfile
-            with tarfile.open(z) as f:
-                f.extractall(tmp, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
+        try:
+            if WIN:
+                with zipfile.ZipFile(z) as f:
+                    f.extractall(tmp)
+            else:                                          # the Linux tarball keeps the programs' execute bits
+                import tarfile
+                with tarfile.open(z) as f:
+                    f.extractall(tmp, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
+        finally:
+            drop_archive(z)
+        new = json.loads((tmp / "BUILD.json").read_text(encoding="utf-8"))
+        archs = {int(x) for x in new.get("archs", [])}
+        if (new.get("src"), new.get("vision_src")) != (src, vsrc) or not cards <= archs:
+            warn(f"the ready-made strata-poly is built for {', '.join(f'sm_{x}' for x in sorted(archs))}, not for "
+                 f"{', '.join(f'sm_{x}' for x in sorted(cards - archs)) or 'this source'}")
+            return False
+        pip_cuda_libs(13)                                  # before the engine there is replaced, should pip fail
+        why = "" if WIN else poly_will_not_start(tmp)
+        if why:
+            warn(f"the ready-made strata-poly does not start on this Linux ({why}): it is compiled here instead")
+            return False
+        install_unpacked(tmp, eng)
     finally:
-        drop_archive(z)
-    new = json.loads((tmp / "BUILD.json").read_text(encoding="utf-8"))
-    archs = {int(x) for x in new.get("archs", [])}
-    if (new.get("src"), new.get("vision_src")) != (src, vsrc) or not cards <= archs:
-        warn(f"the ready-made strata-poly is built for {', '.join(f'sm_{x}' for x in sorted(archs))}, not for "
-             f"{', '.join(f'sm_{x}' for x in sorted(cards - archs)) or 'this source'}")
-        shutil.rmtree(tmp, ignore_errors=True)
-        return False
-    pip_cuda_libs(13)                                  # before the engine there is replaced, should pip fail
-    why = "" if WIN else poly_will_not_start(tmp)
-    if why:
-        warn(f"the ready-made strata-poly does not start on this Linux ({why}): it is compiled here instead")
-        shutil.rmtree(tmp, ignore_errors=True)
-        return False
-    install_unpacked(tmp, eng)
-    shutil.rmtree(tmp, ignore_errors=True)
+        _rmtree_retry(tmp, ignore_errors=True)
     ok(f"ready-made strata-poly for {', '.join(f'sm_{x}' for x in sorted(archs))} (CUDA {new.get('cuda', '?')})")
     return True
 
@@ -11114,24 +11457,105 @@ def _safe_extract_poly_archive(z: Path, tmp: Path) -> None:
                 f.extractall(tmp)
 
 
+def _poly_hip_matches(folder: Path, src: str, cards: set[str]) -> tuple[dict, set[str], bool]:
+    try:
+        meta = json.loads((folder / "BUILD.json").read_text(encoding="utf-8"))
+        archs = {str(x).lower() for x in meta.get("archs", [])}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}, set(), False
+    return meta, archs, (meta.get("backend") == "hip" and meta.get("src") == src
+                         and (folder / POLY_EXE).exists() and cards <= archs)
+
+
+def _poly_hip_release_assets(base: str) -> dict[str, tuple[int, str]] | None:
+    from strata_control import poly_hip_delta, transfer
+
+    where = release_of(base)
+    if where is not None:
+        return _engine_asset_digests(_github_engine_release(where))
+    url = urllib.parse.urlparse(base)
+    if not (is_local(base) or (url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"})):
+        return None                     # arbitrary remote mirrors use the existing full-archive path
+    try:
+        location = transfer.resolve_ref(base, poly_hip_delta.RELEASE_INDEX)
+        release = json.loads(transfer.read_small(location))
+    except (ValueError, OSError, transfer.TransferError):
+        return {}
+    return _engine_asset_digests(release) if isinstance(release, dict) else {}
+
+
+def _install_poly_hip_release(eng: Path, base: str, full: str, src: str, family: str, cards: set[str],
+                              previous_src: str | None, assets: dict[str, tuple[int, str]]) -> bool:
+    import tempfile
+
+    from strata_control import poly_hip_delta, transfer
+
+    _require_no_pending_rollback(eng)
+    full_digest = assets.get(full)
+    if full_digest is None:
+        warn(f"no verified Windows HIP release asset for {full}; keeping the installed engine")
+        return False
+    delta = poly_hip_delta.asset_name(full, previous_src) if previous_src else ""
+    delta_digest = assets.get(delta)
+    choices = [(full, full_digest)]
+    if delta_digest and delta_digest[0] < full_digest[0]:
+        choices.insert(0, (delta, delta_digest))
+    acquisition.require("AMD HIP strata-poly engine")
+    eng.mkdir(exist_ok=True)
+    for asset, (size, sha) in choices:
+        with tempfile.TemporaryDirectory(prefix=".hip-release-", dir=eng, ignore_cleanup_errors=True) as path:
+            work = Path(path)
+            staging = work / "staged"
+            try:
+                try:
+                    location = transfer.resolve_ref(base, asset)
+                    z = transfer.download(location, work / asset, size=size, sha256=sha, what=asset, say=say)
+                    if asset == delta:
+                        poly_hip_delta.stage(z, eng, staging)
+                    else:
+                        _safe_extract_poly_archive(z, staging)
+                    meta, _, matches = _poly_hip_matches(staging, src, cards)
+                    if not matches or (meta.get("source"), meta.get("platform"), meta.get("family")) != (
+                            "release-hip", "windows-x64", family):
+                        raise ValueError("the archive is for a different source or GPU family")
+                except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, RuntimeError) as error:
+                    action = "downloading the full engine" if asset == delta else "keeping the installed engine"
+                    reason = "the download does not match the release checksum" if isinstance(error, transfer.ChecksumMismatch) else str(error)
+                    warn(f"{asset} could not be used ({reason}); {action}")
+                    continue
+                try:
+                    install_unpacked(staging, eng)
+                except PendingRollbackError:
+                    raise
+                except IncompleteRollbackError as error:
+                    warn(f"the engine could not be replaced and rollback was incomplete ({error})")
+                    return False
+                except OSError as error:
+                    warn(f"the engine could not be replaced ({error}); keeping the installed engine")
+                    return False
+                if asset == full:
+                    hip_runtime_beside_exe(eng)
+                ok(f"verified {'incremental' if asset == delta else 'full'} AMD HIP engine installed")
+                return True
+            finally:
+                _rmtree_retry(work, ignore_errors=True)
+    return False
+
+
 def get_poly_prebuilt_hip(gpu) -> bool:
     """The ready-made AMD HIP strata-poly of this checkout's source in engine-poly/, split by GPU family
     (POLY_HIP_FAMILIES).  False when the selected cards span multiple families or an unsupported arch, when no release
     asset exists for this family and source, on an unsupported OS/CPU, or when verification/validation fails.  An
     already-installed HIP engine matching this source and cards is reused."""
     eng = ROOT / ENGINE_POLY_DIR
-    stamp = eng / "BUILD.json"
-    try:
-        meta = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
-    except (OSError, ValueError):
-        meta = {}
+    _require_no_pending_rollback(eng)
     src = source_hash(ENGINE_SOURCES)
     raw = gpu.get("archs") or ([gpu["arch"]] if gpu.get("arch") else [])
     cards = {str(x).lower() for x in raw if x}
     if not cards:
         return False
-    built = {str(x).lower() for x in meta.get("archs", [])}
-    if meta.get("backend") == "hip" and meta.get("src") == src and (eng / POLY_EXE).exists() and cards <= built:
+    meta, built, matches = _poly_hip_matches(eng, src, cards)
+    if matches:
         return True
     fam = poly_hip_family(gpu)
     if fam is None:
@@ -11141,6 +11565,17 @@ def get_poly_prebuilt_hip(gpu) -> bool:
         return False
     base = POLY_PREBUILT_URL if POLY_PREBUILT_URL.endswith(("/", "\\")) else POLY_PREBUILT_URL + "/"
     asset = poly_hip_asset(fam)
+    if (WIN and os.environ.get("STRATA_POLY_HIP_DELTA") == "1"
+            and os.environ.get("STRATA_SKIP_SHA256") != "1"):
+        from strata_control import poly_hip_delta
+
+        prior = meta.get("src")
+        previous_src = prior if (meta.get("source") == "release-hip" and meta.get("family") == fam
+                                 and isinstance(prior, str) and poly_hip_delta.SOURCE_ID.fullmatch(prior)
+                                 and cards <= built and (eng / POLY_EXE).is_file()) else None
+        assets = _poly_hip_release_assets(base)
+        if assets is not None:
+            return _install_poly_hip_release(eng, base, asset, src, fam, cards, previous_src, assets)
     try:
         if is_local(base):
             if not Path(base[7:] if base.lower().startswith("file://") else base, asset).exists():
@@ -11162,27 +11597,23 @@ def get_poly_prebuilt_hip(gpu) -> bool:
         warn(f"the ready-made HIP strata-poly is not installed ({e})")
         return False
     tmp = eng / "_unpack"
-    shutil.rmtree(tmp, ignore_errors=True)
+    _rmtree_retry(tmp, ignore_errors=True)
     try:
-        _safe_extract_poly_archive(z, tmp)
-    except (OSError, zipfile.BadZipFile, RuntimeError) as e:
-        warn(f"the ready-made HIP strata-poly could not be unpacked ({e})")
-        shutil.rmtree(tmp, ignore_errors=True)
-        return False
+        try:
+            _safe_extract_poly_archive(z, tmp)
+        except (OSError, zipfile.BadZipFile, RuntimeError) as e:
+            warn(f"the ready-made HIP strata-poly could not be unpacked ({e})")
+            return False
+        finally:
+            drop_archive(z)
+        new, archs, matches = _poly_hip_matches(tmp, src, cards)
+        if not matches:
+            warn(f"the ready-made HIP strata-poly is built for {', '.join(sorted(archs)) or 'other cards'}, not for "
+                 f"{', '.join(sorted(cards - archs)) or 'this source'}")
+            return False
+        install_unpacked(tmp, eng)
     finally:
-        drop_archive(z)
-    try:
-        new = json.loads((tmp / "BUILD.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        new = {}
-    archs = {str(x).lower() for x in new.get("archs", [])}
-    if new.get("backend") != "hip" or new.get("src") != src or not (tmp / POLY_EXE).exists() or not cards <= archs:
-        warn(f"the ready-made HIP strata-poly is built for {', '.join(sorted(archs)) or 'other cards'}, not for "
-             f"{', '.join(sorted(cards - archs)) or 'this source'}")
-        shutil.rmtree(tmp, ignore_errors=True)
-        return False
-    install_unpacked(tmp, eng)
-    shutil.rmtree(tmp, ignore_errors=True)
+        _rmtree_retry(tmp, ignore_errors=True)
     if WIN:
         hip_runtime_beside_exe(eng)
     ok(f"ready-made AMD HIP strata-poly ({fam}) for {', '.join(sorted(archs))} (ROCm {new.get('rocm', '?')})")
@@ -11406,11 +11837,16 @@ def update_poly_engine(cfg: dict, yes=False, cfg_path: Path | None = None, rebui
     build tools.  A failure must not stop the start: the installed one runs.  An install from before the engine was
     renamed has the old engine in its config: the engine is compiled under its new name and, with cfg_path, the
     config is moved to it."""
-    eng = Path(cfg["exe"]).parent
+    raw_eng = Path(cfg["exe"]).parent
+    eng = raw_eng
     global _IN_POLY_UPDATE
     renamed = eng == ROOT / OLD_ENGINE_POLY_DIR and Path(cfg["exe"]).name == OLD_POLY_EXE
     if renamed:
         eng = ROOT / ENGINE_POLY_DIR
+    if raw_eng == ROOT / OLD_ENGINE_POLY_DIR:
+        _require_no_pending_rollback(raw_eng)
+    if eng == ROOT / ENGINE_POLY_DIR:
+        _require_no_pending_rollback(eng)
     stamp = eng / "BUILD.json"
     if eng != ROOT / ENGINE_POLY_DIR or not (stamp.exists() or renamed):   # an engine of the user's own
         return
@@ -11504,6 +11940,8 @@ def update_poly_engine(cfg: dict, yes=False, cfg_path: Path | None = None, rebui
                 cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
         if renamed:
             ok(f"this install's engine is {POLY_EXE} now (it was {OLD_POLY_EXE}); {OLD_ENGINE_POLY_DIR}/ can be deleted")
+    except PendingRollbackError:
+        raise
     except (Exception, SystemExit) as e:
         warn(f"could not update strata-poly{'' if isinstance(e, SystemExit) else f' ({e})'}: starting the installed one")
 
@@ -14312,8 +14750,8 @@ def main() -> int:
     ap.add_argument("--update", action="store_true",
                     help="update the installed engine, Python packages and model settings as a start would, without "
                          "starting the model; in a git clone it gets the newest code first (git pull)")
-    ap.add_argument("--rollback-engine", action="store_true",
-                    help="put back the engine an update replaced (kept in engine/.previous), and keep the current one there")
+    ap.add_argument("--rollback-engine", nargs="?", const="auto", choices=("auto", "engine", ENGINE_POLY_DIR, OLD_ENGINE_POLY_DIR),
+                    help="put back the engine an update replaced; choose its folder if more than one rollback is available")
     ap.add_argument("--build", action="store_true", help="compile the engine instead of using the ready-made one")
     ap.add_argument("--max-compatibility", action="store_true",
                     help="with --build on Windows: compile the engine for other PCs too (STRATA_PORTABLE: AVX2 "
@@ -14428,7 +14866,15 @@ def main() -> int:
     if a.output == "jsonl":
         jsonl_start()
     move_over_old_layout()                             # a clone's first run after its pull to the 0.2.16 layout (Q7)
+    if a.rollback_engine:
+        return rollback_engine(12 if a.cuda == "12" else 13,
+                               target=None if a.rollback_engine == "auto" else a.rollback_engine)
     if a.update:                                       # Q6: the newest code first (UPDATE.bat / update.sh did the git pull before 0.2.16)
+        try:
+            _check_pending_rollback_dirs()
+        except PendingRollbackError as e:
+            warn(str(e))
+            return 1
         pulled = update_pull(sys.argv[1:])
         if pulled is not None:
             return pulled
@@ -14519,7 +14965,7 @@ def main() -> int:
                                                                                   "Qwen3.8-Flash-Next, GLM 5.3 Flash and smaller MoE models")
         + " on a normal PC (a GPU + system RAM + CPU)")
     have = installed_configs()
-    if a.update or not (a.setup or a.model or a.family or a.check or a.no_start or a.calibrate or a.rollback_engine):
+    if a.update or not (a.setup or a.model or a.family or a.check or a.no_start or a.calibrate):
         from strata_control import retired
         for c in retired_configs():                    # DeepSeek: named, left as it is
             say("  " + retired.left_as_is(retired.title(None, c)))
@@ -14527,15 +14973,12 @@ def main() -> int:
     # (the model paths are in the run config; the data folder is the one settings.json remembers).  Setting up, checking,
     # tuning and updating look for and gather the model files (data_folder).
     plain_start = bool(have) and not (a.setup or a.model or a.family or a.check or a.no_start or a.update
-                                      or a.calibrate or a.rollback_engine or a.data_dir)
+                                      or a.calibrate or a.data_dir)
     models_dir_given = a.models_dir is not None
     data, elsewhere = data_folder_in_place() if plain_start else data_folder_for(a)   # the model files
     roots = [data, *elsewhere]
     if a.models_dir is None:
         a.models_dir = str(data / "models")
-
-    if a.rollback_engine:                              # #670
-        return rollback_engine(12 if a.cuda == "12" else 13)
 
     # ---- 0. already installed: just start it
     if a.update:                                       # #475: START-HERE.bat --update / ./setup.sh --update - never starts the model
@@ -15454,6 +15897,10 @@ if __name__ == "__main__":
             event("error", message=f"setup ended with exit code {code}", exit_code=int(code))
         event("done", exit_code=int(code or 0), run_config=str(_RUN_CONFIGS[-1]) if _RUN_CONFIGS else None)
         sys.exit(code)
+    except PendingRollbackError as e:
+        warn(str(e))
+        event("error", message=str(e), exit_code=1, kind="pending_rollback")
+        sys.exit(1)
     except acquisition.AcquisitionRefused as e:         # a start that would have installed something: said, not done
         say(f"\n  [X]  {e}")
         event("error", message=str(e), exit_code=e.exit_code, kind="refused")
