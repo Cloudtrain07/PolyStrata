@@ -2575,7 +2575,8 @@ public:
 #if STRATA_POLY_HAVE_DISK_STORE
             if (prefault_) prefault_->drain();
             if (disk_ && disk_->enabled()) {
-                spill_slot_to_disk_async(slots_[out], out);
+                spill_slot_to_disk_with_fallback(slots_[out], out, nullptr,
+                                                 /*prefer_sync_under_pressure=*/true);
             } else
 #endif
             if (o_.spill_disk_conv) {
@@ -6633,7 +6634,8 @@ private:
                     const std::vector<int64_t>* req_ptr = req_marks.empty() ? nullptr : &req_marks;
 #if STRATA_POLY_HAVE_DISK_STORE
                     if (disk_ && disk_->enabled()) {
-                        spill_slot_to_disk_async(ev.slot, ev.index, req_ptr);
+                        spill_slot_to_disk_with_fallback(ev.slot, ev.index, req_ptr,
+                                                         /*prefer_sync_under_pressure=*/false);
                     } else
 #endif
                     if (o_.spill_disk_conv) {
@@ -7479,7 +7481,8 @@ private:
             // Persist any parked RAM slots before shutting down so conversations survive clean restart.
             for (size_t i = 0; i < slots_.size(); ++i) {
                 if (i == cur_ || slots_[i].gpu_seq >= 0 || slots_[i].seq.empty()) continue;
-                spill_slot_to_disk_async(slots_[i], i);
+                spill_slot_to_disk_with_fallback(slots_[i], i, nullptr,
+                                                 /*prefer_sync_under_pressure=*/false);
             }
             disk_->flush();
             disk_->close();
@@ -7543,6 +7546,15 @@ private:
         return DiskByteSource::from_buffer(std::move(buf));
     }
 
+    // Copy a zero-copy DiskByteSource into a detached immutable DiskHostBuffer for async queueing.
+    DiskByteSource detach_byte_source(const DiskByteSource& src) {
+        if (src.size > 0 && !src.read) return {};
+        auto buf = acquire_disk_buf((size_t) src.size);
+        if (!buf) return {};
+        if (src.size > 0 && !src.read(0, buf->data(), src.size)) return {};
+        return DiskByteSource::from_buffer(std::move(buf));
+    }
+
     void say_disk(const char* what, int64_t tokens, Clock::time_point t0, size_t with, const char* note) const {
         if (!o_.log) return;
         const Held h = held(with);
@@ -7555,51 +7567,60 @@ private:
                      evictions_, ds.files, (unsigned long long) ds.bytes);
     }
 
-    // Move an already-parked RAM slot to the async disk writer when evicted from RAM or on clean shutdown.
-    bool spill_slot_to_disk_async(const Slot& s, size_t /*slot_idx*/,
-                                  const std::vector<int64_t>* required_marks = nullptr) {
+    // Build a zero-copy DiskConversationSnapshot pointing directly at `s`'s live RAM/Spill buffers
+    // (no DiskHostBuffer allocation or memcpy). Keeps exactly the checkpoints `select_checkpoints()`
+    // retains so `resident_ram_bytes()` is exact and async callers never copy pruned checkpoints.
+    bool build_direct_ram_snapshot(const Slot& s, int64_t end, const std::vector<int64_t>* required_marks,
+                                   bool allow_existing, DiskConversationSnapshot& out, bool& used_existing) const {
+        out = DiskConversationSnapshot{};
+        used_existing = false;
         if (!disk_ || !disk_->enabled() || s.marks.empty()) return false;
-        const int64_t end = s.marks.back().pos;
-        if (end < o_.disk_min_tokens || !rows_cover_from_zero(s, end)) return false;
-        std::vector<int32_t> cut_seq(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end);
-        if (disk_->holds(cut_seq, required_marks)) return true;
+        if (end <= 0 || end > (int64_t) s.seq.size() || !rows_cover_from_zero(s, end)) return false;
+        const size_t rb = e_.row_bytes();
+        const size_t sb = e_.state_bytes();
+        if (rb == 0 || sb == 0) return false;
 
-        DiskConversationSnapshot snap;
-        snap.tokens = std::move(cut_seq);
-        snap.prompt_tokens = std::min(s.prompt, end);
-        snap.row_bytes = e_.row_bytes();
-        snap.state_bytes = e_.state_bytes();
+        out.tokens.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end);
+        out.prompt_tokens = std::min(s.prompt, end);
+        out.row_bytes = rb;
+        out.state_bytes = sb;
 
         // Mark every required recovery checkpoint outside the trailing `kDiskTurnStates` marks as
         // `is_root = true` so `select_checkpoints()` preserves all of them (falling back to `i == 0`
-        // when no required marks fall outside the tail).
+        // when no required marks fall outside the tail). Filter to `is_root || i >= tail_start`,
+        // matching `select_checkpoints()` identically.
         size_t total_valid = 0;
         for (const Checkpoint& m : s.marks) {
             if (m.pos > end) break;
             ++total_valid;
         }
+        if (total_valid == 0) return false;
         const size_t tail_start = total_valid > (size_t) kDiskTurnStates ? total_valid - (size_t) kDiskTurnStates : 0;
         bool has_required_early = false;
         if (required_marks && !required_marks->empty()) {
             for (size_t i = 0; i < tail_start; ++i) {
-                if (std::find(required_marks->begin(), required_marks->end(), s.marks[i].pos) != required_marks->end()) {
+                if (std::find(required_marks->begin(), required_marks->end(), s.marks[i].pos) !=
+                    required_marks->end()) {
                     has_required_early = true;
                     break;
                 }
             }
         }
+        out.checkpoints.reserve(total_valid);
         for (size_t i = 0; i < total_valid; ++i) {
-            DiskCheckpointSnapshot cp;
-            cp.pos = s.marks[i].pos;
-            cp.is_root = has_required_early
-                             ? (i < tail_start &&
-                                std::find(required_marks->begin(), required_marks->end(), s.marks[i].pos) !=
-                                    required_marks->end())
-                             : (i == 0);
-            cp.state = detach_blob(s.marks[i].state);
-            if (!cp.state.read) return false;
-            snap.checkpoints.push_back(std::move(cp));
+            const bool is_root =
+                has_required_early
+                    ? (i < tail_start &&
+                       std::find(required_marks->begin(), required_marks->end(), s.marks[i].pos) !=
+                           required_marks->end())
+                    : (i == 0);
+            if (!is_root && i < tail_start) continue;
+            const uint8_t* p = s.marks[i].state ? s.marks[i].state->data() : nullptr;
+            if (!p || s.marks[i].state->bytes() != sb) return false;
+            out.checkpoints.push_back({s.marks[i].pos, is_root, DiskByteSource::from_raw(p, sb)});
         }
+        if (out.checkpoints.empty() || out.checkpoints.back().pos != end) return false;
+
         // Extract contiguous 4096-cell blocks from row 0 if aligned; any trailing/non-aligned spans go to tail_spans.
         int64_t next_block_row = 0;
         for (const Rows& r : s.rows) {
@@ -7609,31 +7630,139 @@ private:
             if (r.first == next_block_row && r.count == kDiskBlockCells && keep == kDiskBlockCells) {
                 const int64_t b = next_block_row / kDiskBlockCells;
                 const uint64_t pfx =
-                    disk_prefix_key(snap.tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
-                if ((size_t) b < s.disk_blocks.size() && s.disk_blocks[(size_t) b].first == pfx &&
+                    disk_prefix_key(out.tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
+                if (allow_existing && (size_t) b < s.disk_blocks.size() && s.disk_blocks[(size_t) b].first == pfx &&
                     disk_->has_block(s.disk_blocks[(size_t) b].second)) {
-                    snap.blocks.push_back({b, s.disk_blocks[(size_t) b].second, {}});
+                    out.blocks.push_back({b, s.disk_blocks[(size_t) b].second, {}});
+                    used_existing = true;
                 } else {
-                    DiskByteSource bs = detach_blob(r.blob);
-                    if (!bs.read) return false;
-                    snap.blocks.push_back({b, 0, std::move(bs)});
+                    const uint64_t expect_bytes = (uint64_t) kDiskBlockCells * rb;
+                    const uint8_t* p = r.blob ? r.blob->data() : nullptr;
+                    if (!p || r.blob->bytes() != expect_bytes) return false;
+                    out.blocks.push_back({b, 0, DiskByteSource::from_raw(p, expect_bytes)});
                 }
                 next_block_row += kDiskBlockCells;
             } else {
-                DiskByteSource bs = detach_blob(r.blob);
-                if (!bs.read) return false;
-                snap.tail_spans.push_back({r.first, r.count, keep, std::move(bs)});
+                const uint64_t expect_bytes = (uint64_t) r.count * rb;
+                const uint8_t* p = r.blob ? r.blob->data() : nullptr;
+                if (!p || r.blob->bytes() != expect_bytes) return false;
+                out.tail_spans.push_back({r.first, r.count, keep, DiskByteSource::from_raw(p, expect_bytes)});
                 next_block_row = -1;  // stop matching full blocks once a non-block span starts
             }
         }
+        return true;
+    }
+
+    // Move an already-parked RAM slot to the async disk writer when evicted from RAM or on clean shutdown.
+    // Pre-flights disk budget, queue cap, and host RAM admission BEFORE any detach_blob() copy.
+    bool spill_slot_to_disk_async(const Slot& s, size_t /*slot_idx*/,
+                                  const std::vector<int64_t>* required_marks = nullptr) {
+        if (!disk_ || !disk_->enabled() || s.marks.empty()) return false;
+        const int64_t end = s.marks.back().pos;
+        if (end < std::max<int64_t>(o_.disk_min_tokens, 1) || !rows_cover_from_zero(s, end)) return false;
+        std::vector<int32_t> cut_seq(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end);
+        if (disk_->holds(cut_seq, required_marks)) return true;
+
         const uint64_t qcap = disk_queue_cap();
-        if (!disk_->fits(snap.estimated_bytes(), qcap)) return false;
-        const Clock::time_point t0 = Clock::now();
-        if (disk_->put(std::move(snap), qcap)) {
-            say_disk("parked", end, t0, slots_.size(), " (disk, spill)");
-            return true;
+        for (int pass = 0; pass < 2; ++pass) {
+            DiskConversationSnapshot direct;
+            bool used_existing = false;
+            if (!build_direct_ram_snapshot(s, end, required_marks, /*allow_existing=*/pass == 0, direct,
+                                           used_existing)) {
+                return false;
+            }
+            const uint64_t est_bytes = direct.estimated_bytes();
+            const uint64_t ram_bytes = direct.resident_ram_bytes();
+            if (o_.admit && !o_.admit((size_t) std::min<uint64_t>(ram_bytes, SIZE_MAX))) return false;
+            if (o_.available) {
+                if (const auto avail = o_.available(); avail && ram_bytes >= *avail) return false;
+            }
+            if (!disk_->takes(ram_bytes, qcap) || !disk_->fits(est_bytes, ram_bytes, qcap)) return false;
+
+            DiskConversationSnapshot snap;
+            snap.tokens = std::move(direct.tokens);
+            snap.prompt_tokens = direct.prompt_tokens;
+            snap.row_bytes = direct.row_bytes;
+            snap.state_bytes = direct.state_bytes;
+            snap.checkpoints.reserve(direct.checkpoints.size());
+            for (const auto& cp : direct.checkpoints) {
+                DiskByteSource bs = detach_byte_source(cp.state);
+                if (!bs.read) return false;
+                snap.checkpoints.push_back({cp.pos, cp.is_root, std::move(bs)});
+            }
+            snap.blocks.reserve(direct.blocks.size());
+            for (const auto& blk : direct.blocks) {
+                if (blk.existing_key != 0) {
+                    snap.blocks.push_back({blk.block_index, blk.existing_key, {}});
+                } else {
+                    DiskByteSource bs = detach_byte_source(blk.data);
+                    if (!bs.read) return false;
+                    snap.blocks.push_back({blk.block_index, 0, std::move(bs)});
+                }
+            }
+            snap.tail_spans.reserve(direct.tail_spans.size());
+            for (const auto& sp : direct.tail_spans) {
+                DiskByteSource bs = detach_byte_source(sp.data);
+                if (!bs.read) return false;
+                snap.tail_spans.push_back({sp.first, sp.count, sp.keep, std::move(bs)});
+            }
+
+            const Clock::time_point t0 = Clock::now();
+            if (disk_->put(std::move(snap), qcap)) {
+                say_disk("parked", end, t0, slots_.size(), " (disk, spill)");
+                return true;
+            }
+            if (pass == 0 && !used_existing) break;
         }
         return false;
+    }
+
+    // Zero-copy synchronous disk write of an already-parked RAM slot directly from its RAM/Spill buffers.
+    // Gated only by disk budget & free-space floor (`disk_->may_take()`), never by `disk_queue_cap`.
+    bool spill_slot_to_disk_sync(const Slot& s, const std::vector<int64_t>* required_marks = nullptr,
+                                 const char* note = " (disk, spill-sync)") {
+        if (!disk_ || !disk_->enabled() || s.marks.empty()) return false;
+        const int64_t end = s.marks.back().pos;
+        if (end < std::max<int64_t>(o_.disk_min_tokens, 1) || !rows_cover_from_zero(s, end)) return false;
+        std::vector<int32_t> cut_seq(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end);
+        if (disk_->holds(cut_seq, required_marks)) return true;
+
+        const Clock::time_point t0 = Clock::now();
+        for (int pass = 0; pass < 2; ++pass) {
+            DiskConversationSnapshot direct;
+            bool used_existing = false;
+            if (!build_direct_ram_snapshot(s, end, required_marks, /*allow_existing=*/pass == 0, direct,
+                                           used_existing)) {
+                return false;
+            }
+            if (!disk_->may_take(direct.estimated_bytes())) return false;
+            std::string err;
+            if (disk_->write(direct, err)) {
+                say_disk("parked", end, t0, slots_.size(), note);
+                return true;
+            }
+            if (pass == 0 && !used_existing) break;
+        }
+        return false;
+    }
+
+    // Persist an already-parked RAM slot to `.bcs` disk store: uses the non-blocking async queue when
+    // RAM headroom and `disk_queue_cap` allow, and falls back to zero-copy synchronous streaming when
+    // the conversation exceeds `disk_queue_cap`, the queue is full, or host RAM is under pressure.
+    bool spill_slot_to_disk_with_fallback(const Slot& s, size_t slot_idx,
+                                          const std::vector<int64_t>* required_marks = nullptr,
+                                          bool prefer_sync_under_pressure = false,
+                                          const char* sync_note = nullptr) {
+        if (!disk_ || !disk_->enabled() || s.marks.empty()) return false;
+        const int64_t end = s.marks.back().pos;
+        if (end < std::max<int64_t>(o_.disk_min_tokens, 1) || !rows_cover_from_zero(s, end)) return false;
+        std::vector<int32_t> cut_seq(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end);
+        if (disk_->holds(cut_seq, required_marks)) return true;
+
+        if (!prefer_sync_under_pressure && spill_slot_to_disk_async(s, slot_idx, required_marks)) return true;
+        const char* note =
+            sync_note ? sync_note : (prefer_sync_under_pressure ? " (disk, evict-sync)" : " (disk, spill-sync)");
+        return spill_slot_to_disk_sync(s, required_marks, note);
     }
 
     // Park cur() when disk tier is enabled:
@@ -7983,76 +8112,8 @@ private:
         if (!disk_ || !disk_->enabled() || s.marks.empty()) return false;
         const int64_t end = s.marks.back().pos;
         if (end < std::max<int64_t>(o_.disk_min_tokens, 1) || !rows_cover_from_zero(s, end)) return false;
-        std::vector<int32_t> cut_seq(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end);
-        if (disk_->holds(cut_seq)) return true;
-
-        const size_t rb = e_.row_bytes(), sb = e_.state_bytes();
-        if (rb == 0 || sb == 0) return false;
-
-        // Check host RAM admission BEFORE copying parked RAM blobs into async queue buffers.
-        const uint64_t async_ram_need = (uint64_t) end * rb + (uint64_t) std::min<size_t>(s.marks.size(), (size_t) (1 + kDiskTurnStates)) * sb;
-        bool async_ram_ok = true;
-        if (o_.admit && !o_.admit((size_t) std::min<uint64_t>(async_ram_need, SIZE_MAX))) async_ram_ok = false;
-        if (async_ram_ok && o_.available) {
-            if (const auto avail = o_.available(); avail && async_ram_need >= *avail) async_ram_ok = false;
-        }
-        if (async_ram_ok && spill_slot_to_disk_async(s, slot_idx)) return true;
-
-        DiskConversationSnapshot direct;
-        direct.tokens = std::move(cut_seq);
-        direct.prompt_tokens = std::min(s.prompt, end);
-        direct.row_bytes = rb;
-        direct.state_bytes = sb;
-        std::vector<size_t> keep_idx;
-        for (size_t i = 0; i < s.marks.size(); ++i) {
-            if (s.marks[i].pos <= end) keep_idx.push_back(i);
-        }
-        const size_t max_cps = (size_t) (1 + kDiskTurnStates);
-        if (keep_idx.size() > max_cps) {
-            std::vector<size_t> pruned;
-            pruned.push_back(keep_idx.front());
-            const size_t start = keep_idx.size() - (size_t) kDiskTurnStates;
-            for (size_t k = std::max<size_t>(start, 1); k < keep_idx.size(); ++k) pruned.push_back(keep_idx[k]);
-            keep_idx = std::move(pruned);
-        }
-        for (size_t i = 0; i < keep_idx.size(); ++i) {
-            const Checkpoint& m = s.marks[keep_idx[i]];
-            const uint8_t* p = m.state ? m.state->data() : nullptr;
-            if (!p) return false;
-            direct.checkpoints.push_back({m.pos, i == 0, DiskByteSource::from_raw(p, sb)});
-        }
-        int64_t next_block_row = 0;
-        for (const Rows& r : s.rows) {
-            if (r.first >= end) break;
-            const int64_t keep = std::min(r.keep, end - r.first);
-            if (keep <= 0) continue;
-            const uint8_t* p = r.blob ? r.blob->data() : nullptr;
-            if (!p) return false;
-            if (r.first == next_block_row && r.count == kDiskBlockCells && keep == kDiskBlockCells) {
-                const int64_t b = next_block_row / kDiskBlockCells;
-                const uint64_t pfx =
-                    disk_prefix_key(direct.tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), disk_->identity());
-                if ((size_t) b < s.disk_blocks.size() && s.disk_blocks[(size_t) b].first == pfx &&
-                    disk_->has_block(s.disk_blocks[(size_t) b].second)) {
-                    direct.blocks.push_back({b, s.disk_blocks[(size_t) b].second, {}});
-                } else {
-                    direct.blocks.push_back({b, 0, DiskByteSource::from_raw(p, (uint64_t) kDiskBlockCells * rb)});
-                }
-                next_block_row += kDiskBlockCells;
-            } else {
-                direct.tail_spans.push_back(
-                    {r.first, r.count, keep, DiskByteSource::from_raw(p, (uint64_t) r.count * rb)});
-                next_block_row = -1;
-            }
-        }
-        if (!disk_->may_take(direct.estimated_bytes())) return false;
-        const Clock::time_point t0 = Clock::now();
-        std::string err;
-        if (disk_->write(direct, err)) {
-            say_disk("parked", end, t0, slots_.size(), " (disk, flush)");
-            return true;
-        }
-        return false;
+        return spill_slot_to_disk_with_fallback(s, slot_idx, nullptr, /*prefer_sync_under_pressure=*/false,
+                                                " (disk, flush)");
     }
 
     bool flush_parked_to_disk_store_locked(size_t idx) {

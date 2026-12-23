@@ -673,6 +673,121 @@ void test_prefault_pool() {
     check(cached.expired(), "destructor joins worker and releases cached buffers");
 }
 
+// 10. fits(disk_bytes, ram_bytes, queue_cap) and put() with existing_key block reuse
+void test_fits_and_put_existing_block_reuse_vs_queue_cap() {
+    const std::string dir = make_temp_dir("reuse_qcap");
+    constexpr size_t kRow = 256;     // 4096 * 256 = 1 MiB per full block
+    constexpr size_t kState = 4096;
+    DiskStoreOptions opts;
+    opts.dir = dir;
+    opts.identity = 0x5566778899AABBCCull;
+    opts.budget_bytes = 32ull << 20;
+    opts.space_floor_bytes = 0;
+
+    DiskConversationStore st;
+    std::string err;
+    check(st.open(opts, err), "open reuse_qcap store");
+
+    // Turn 1: 3 full 4096-cell blocks (3 MiB on disk).
+    const auto t1 = make_tokens(81, 3 * (size_t) kDiskBlockCells);
+    check(st.put(build_snapshot(t1, {4096, 12288}, kRow, kState), 16ull << 20), "put 3-block turn 1");
+    st.flush();
+
+    // Recover content keys of blocks 0..2 via load_streamed.
+    const auto q1 = concat(t1, make_tokens(82, 8));
+    const DiskMatch m1 = st.best(q1.data(), q1.size());
+    check(m1.tokens == 12288, "match 3-block turn 1");
+    DiskRestoreResult res1;
+    check(st.load_streamed(
+              m1, res1, [](int64_t, int64_t, int64_t, int64_t, const uint8_t*) { return true; }, err),
+          "load turn 1 metadata for existing_key reuse");
+    check(res1.blocks.size() == 3, "recovered all 3 block content keys");
+
+    // Turn 2: 4 full blocks (> 4 MiB est_bytes on disk), reusing blocks 0..2 via existing_key
+    // so only block 3 (~1 MiB) is resident in RAM!
+    const auto t2 = concat(t1, make_tokens(83, (size_t) kDiskBlockCells));
+    auto make_reused_turn2 = [&]() {
+        DiskConversationSnapshot snap = build_snapshot(t2, {4096, 12288, 16384}, kRow, kState);
+        for (size_t b = 0; b < 3; ++b) {
+            snap.blocks[b].existing_key = res1.blocks[b].content_key;
+            snap.blocks[b].data = {};
+        }
+        return snap;
+    };
+
+    auto snap2 = make_reused_turn2();
+    const uint64_t est_bytes = snap2.estimated_bytes();
+    const uint64_t ram_bytes = snap2.resident_ram_bytes();
+    const uint64_t qcap = 2ull << 20;  // 2 MiB: ram_bytes (~1.08 MiB) <= qcap < est_bytes (> 4 MiB) <= budget (32 MiB)
+    check(ram_bytes <= qcap && est_bytes > qcap && est_bytes <= opts.budget_bytes,
+          "reuse snapshot has ram_bytes <= queue_cap < est_bytes <= budget_bytes");
+
+    check(st.fits(est_bytes, ram_bytes, qcap),
+          "fits(disk_bytes, ram_bytes, queue_cap) accepts reused snapshot when ram_bytes <= queue_cap");
+    check(!st.fits(est_bytes, qcap),
+          "2-arg fits(bytes, queue_cap) still checks bytes against queue_cap");
+    check(!st.fits(est_bytes, qcap + 1, qcap),
+          "fits(disk_bytes, ram_bytes, queue_cap) rejects when ram_bytes > queue_cap");
+    check(!st.fits(opts.budget_bytes + 1, ram_bytes, qcap),
+          "fits(disk_bytes, ram_bytes, queue_cap) rejects when disk_bytes > budget_bytes");
+    check(st.may_take(est_bytes) && !st.may_take(opts.budget_bytes + 1),
+          "may_take() checks disk budget & space without queue_cap gating");
+
+    // put() MUST accept snap2 even though est_bytes > qcap, because ram_bytes <= qcap!
+    check(st.put(std::move(snap2), qcap),
+          "put() accepts reused snapshot with est_bytes > queue_cap when ram_bytes <= queue_cap");
+    st.flush();
+
+    const auto q2 = concat(t2, make_tokens(84, 8));
+    const DiskMatch m2 = st.best(q2.data(), q2.size());
+    check(m2.tokens == 16384, "reused turn 2 indexed at 16384 tokens");
+    DiskRestoreResult res2;
+    std::vector<uint8_t> rows2((size_t) 16384 * kRow, 0);
+    check(st.load_streamed(
+              m2, res2,
+              [&](int64_t from, int64_t /*count*/, int64_t first, int64_t n, const uint8_t* data) {
+                  std::memcpy(rows2.data() + (size_t) first * kRow, data + (size_t) (first - from) * kRow,
+                              (size_t) n * kRow);
+                  return true;
+              },
+              err),
+          "load_streamed restores reused turn 2");
+    check(verify_restored_rows(t2, 16384, kRow, rows2), "reused turn 2 KV rows restored bit-exact");
+
+    // put() MUST still reject when ram_bytes > queue_cap!
+    const auto t3 = concat(t2, make_tokens(85, 2 * (size_t) kDiskBlockCells));
+    auto snap3 = build_snapshot(t3, {4096, 16384, 24576}, kRow, kState);
+    for (size_t b = 0; b < 3; ++b) {
+        snap3.blocks[b].existing_key = res1.blocks[b].content_key;
+        snap3.blocks[b].data = {};
+    }
+    check(snap3.resident_ram_bytes() > qcap, "turn 3 has > 2 MiB uncached RAM bytes");
+    check(!st.put(std::move(snap3), qcap), "put() rejects reused snapshot when ram_bytes > queue_cap");
+    st.close();
+    remove_dir(dir);
+
+    // put() MUST also reject when est_bytes > budget_bytes even if existing_key reuse brings ram_bytes <= queue_cap!
+    const std::string dir2 = make_temp_dir("reuse_budget");
+    DiskStoreOptions opts2 = opts;
+    opts2.dir = dir2;
+    opts2.budget_bytes = 3584ull << 10;  // 3.5 MiB: holds 3-block turn 1, rejects 4-block turn 2!
+    DiskConversationStore st2;
+    check(st2.open(opts2, err), "open reuse_budget store");
+    check(st2.put(build_snapshot(t1, {4096, 12288}, kRow, kState), 16ull << 20), "put 3-block turn 1 within 3.5 MiB");
+    st2.flush();
+    auto snap2_over = make_reused_turn2();
+    check(snap2_over.resident_ram_bytes() <= qcap && snap2_over.estimated_bytes() > opts2.budget_bytes,
+          "turn 2 fits queue_cap in RAM but exceeds 3.5 MiB disk budget");
+    check(!st2.fits(snap2_over.estimated_bytes(), snap2_over.resident_ram_bytes(), qcap),
+          "fits() rejects reused snapshot exceeding disk budget");
+    check(!st2.put(std::move(snap2_over), qcap),
+          "put() rejects reused snapshot exceeding disk budget without evicting turn 1");
+    check(st2.holds(t1) && st2.stats().evicted == 0,
+          "budget refusal preserved turn 1 with zero evictions");
+    st2.close();
+    remove_dir(dir2);
+}
+
 }  // namespace
 
 int main() {
@@ -683,6 +798,7 @@ int main() {
     test_fits_before_evict_and_space_floor();
     test_async_backpressure_and_zero_stall();
     test_prefault_pool();
+    test_fits_and_put_existing_block_reuse_vs_queue_cap();
     std::printf("conversation_disk_store_test: %d checks passed\n", g_checks);
     return 0;
 }

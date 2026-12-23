@@ -289,7 +289,8 @@ public:
     bool write(const DiskConversationSnapshot& snap, std::string& error, const std::function<void()>& progress = {});
 
     /// Pre-flight checks: never copy off GPU if disk cannot accept the conversation.
-    bool fits(uint64_t bytes, uint64_t queue_cap) const;
+    bool fits(uint64_t bytes, uint64_t queue_cap) const { return fits(bytes, bytes, queue_cap); }
+    bool fits(uint64_t disk_bytes, uint64_t ram_bytes, uint64_t queue_cap) const;
     bool takes(uint64_t bytes, uint64_t queue_cap) const;
     bool may_take(uint64_t bytes) const;
 

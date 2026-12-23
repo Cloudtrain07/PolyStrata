@@ -1000,6 +1000,247 @@ void disk_env_vars_and_prefault() {
     std::filesystem::remove_all(std::filesystem::path(dir), ec);
 }
 
+// Conversations larger than `disk_queue_mib` MUST persist bit-for-bit via zero-copy sync fallback on:
+//   (a) Tier-4 LRU eviction (`commit_staged_evictions`),
+//   (b) host-RAM reclamation (`evict_to_ram_budget`) without spiking RAM,
+//   (c) clean shutdown (`~Conversations()` / `shutdown_disk_tier()`), and
+//   (d) pre-flight rejection BEFORE `detach_blob()` so zero prefault/async RAM copy is wasted.
+void disk_spill_exceeds_queue_cap_sync_fallback() {
+    struct LargeRowFake : Fake {
+        LargeRowFake() { state = 64 << 10; }
+        size_t row_bytes() const { return 512; }   // 4096 cells = 2 MiB block (> 1 MiB queue_cap)
+        void save_state(uint8_t* dst) const {
+            std::memset(dst, 0, state);
+            Fake::save_state(dst);
+        }
+        void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+            ++save_rows_calls;
+            for (int64_t i = 0; i < n; ++i) {
+                uint8_t* p = dst + (size_t) i * 512;
+                std::memset(p, 0, 512);
+                std::memcpy(p, &a[(size_t) (first + i)], 8);
+                std::memcpy(p + 8, &b[(size_t) (first + i)], 8);
+            }
+        }
+        void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+            (void) count;
+            ++load_rows_calls;
+            for (int64_t i = 0; i < n; ++i) {
+                const uint8_t* p = src + (size_t) (first - from + i) * 512;
+                std::memcpy(&a[(size_t) (first + i)], p, 8);
+                std::memcpy(&b[(size_t) (first + i)], p + 8, 8);
+            }
+        }
+    };
+
+    auto wait_prefault_ready = [](const strata::poly::PrefaultPool* pool) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (pool && pool->cached_count() == 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+
+    // (a) Tier-4 LRU eviction (`commit_staged_evictions`) with conv (~2.3 MiB) > disk_queue_mib (1 MiB)
+    //     persists bit-for-bit via zero-copy sync fallback with ZERO prefault/detach_blob hits!
+    {
+        const std::string dir = disk_test_dir("qcap_tier4");
+        CacheOptions o = options(/*park_mib=*/16, /*slots=*/1);
+        o.checkpoints = 4;
+        o.every = 0;
+        o.park_min = 500;
+        o.disk_dir = dir;
+        o.disk_mib = 32;
+        o.disk_queue_mib = 1;   // 1 MiB queue cap < 2.3 MiB conversation!
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.prefault_mib = 4;     // target_buf_bytes = 4096 * 512 = 2 MiB
+        o.read_disk_env = false;
+
+        {
+            ChatT<LargeRowFake> chat(o);
+            check(chat.kept.disk_enabled(), "qcap-tier4: disk tier enabled");
+            wait_prefault_ready(chat.kept.prefault_pool());
+            check(chat.kept.prefault_pool() && chat.kept.prefault_pool()->cached_count() >= 1,
+                  "qcap-tier4: prefault pool warmed with 2 MiB target buffer");
+
+            const std::vector<int32_t> conv_a = text(1701, 4500);   // 4499 parked rows * 512 B = ~2.25 MiB > 1 MiB
+            const std::vector<int32_t> conv_b = text(1702, 4500);
+            std::vector<int32_t> ra = conv_a;
+            chat.ask(ra, 0);
+            chat.kept.leave();
+            check(chat.kept.parked() == 1 && chat.kept.disk_stats().written == 0,
+                  "qcap-tier4: conv_a parked in RAM");
+
+            // Parking conv_b into the single slot triggers Tier-4 LRU eviction of conv_a!
+            std::vector<int32_t> rb = conv_b;
+            chat.ask(rb, 0);
+            chat.kept.leave();
+            check(chat.kept.disk_stats().written == 1 && chat.kept.disk_stats().files == 1,
+                  "qcap-tier4: >queue_cap conv_a persisted synchronously on Tier-4 LRU eviction");
+            check(chat.kept.prefault_pool()->hits() == 0,
+                  "qcap-tier4: pre-flight rejected async before detach_blob() (0 prefault hits)");
+
+            // Poison engine buffers and verify conv_a restores bit-for-bit from .bcs!
+            std::fill(chat.e.a.begin(), chat.e.a.end(), 0xDEADull);
+            std::fill(chat.e.b.begin(), chat.e.b.end(), 0xBEEFull);
+            std::vector<int32_t> a_next = conv_a + text(1703, 16);
+            check(chat.ask(a_next, 0) == 4499,
+                  "qcap-tier4: >queue_cap conv_a restored bit-for-bit from .bcs");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+
+    // (b) `evict_to_ram_budget()` with conv (~2.3 MiB) > disk_queue_mib (1 MiB) persists bit-for-bit
+    //     directly via zero-copy sync write without spiking RAM!
+    {
+        const std::string dir = disk_test_dir("qcap_evict_ram");
+        uint64_t avail = 200ull << 20;
+        CacheOptions o = options(/*park_mib=*/16, /*slots=*/2);
+        o.checkpoints = 4;
+        o.every = 0;
+        o.park_min = 500;
+        o.disk_dir = dir;
+        o.disk_mib = 32;
+        o.disk_queue_mib = 1;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.prefault_mib = 4;
+        o.read_disk_env = false;
+
+        ChatT<LargeRowFake>* chat_ptr = nullptr;
+        size_t prev_parked = 0;
+        o.available = [&]() -> std::optional<uint64_t> {
+            const size_t now_p = chat_ptr ? chat_ptr->kept.parked() : prev_parked;
+            if (now_p < prev_parked) {
+                avail += (prev_parked - now_p) * (50ull << 20);
+                prev_parked = now_p;
+            }
+            return avail;
+        };
+
+        {
+            ChatT<LargeRowFake> chat(o);
+            chat_ptr = &chat;
+            wait_prefault_ready(chat.kept.prefault_pool());
+
+            const std::vector<int32_t> conv_a = text(1711, 4500);
+            const std::vector<int32_t> conv_b = text(1712, 4500);
+            std::vector<int32_t> ra = conv_a;
+            chat.ask(ra, 0);
+            chat.kept.leave();
+            std::vector<int32_t> rb = conv_b;
+            chat.ask(rb, 0);
+            chat.kept.leave();
+            check(chat.kept.parked() == 2 && chat.kept.disk_stats().written == 0,
+                  "qcap-evict: conv_a and conv_b parked in RAM");
+
+            prev_parked = chat.kept.parked();
+            avail = 100ull << 20;
+            const size_t ev = chat.kept.evict_to_ram_budget(140ull << 20);
+            check(ev == 1 && chat.kept.disk_stats().written == 1 && chat.kept.disk_stats().files == 1,
+                  "qcap-evict: evict_to_ram_budget persisted >queue_cap conv_a synchronously");
+            check(chat.kept.prefault_pool()->hits() == 0,
+                  "qcap-evict: zero prefault/detach_blob RAM spike during evict_to_ram_budget");
+
+            avail = 200ull << 20;
+            std::fill(chat.e.a.begin(), chat.e.a.end(), 0xDEADull);
+            std::fill(chat.e.b.begin(), chat.e.b.end(), 0xBEEFull);
+            std::vector<int32_t> a_next = conv_a + text(1713, 16);
+            check(chat.ask(a_next, 0) == 4499,
+                  "qcap-evict: evict_to_ram_budget conv_a restored bit-for-bit from .bcs");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+
+    // (c) Clean shutdown (`~Conversations()` / `shutdown_disk_tier()`) with parked conv > disk_queue_mib (0 MiB)
+    //     persists to disk and restores bit-for-bit in a freshly constructed `Conversations`!
+    {
+        const std::string dir = disk_test_dir("qcap_shutdown");
+        const std::vector<int32_t> conv_a = text(1721, 4500);
+        const std::vector<int32_t> short_b = text(1722, 600);   // < disk_min_tokens, forces conv_a into parked RAM slot
+
+        {
+            CacheOptions o = options(/*park_mib=*/16, /*slots=*/2);
+            o.checkpoints = 4;
+            o.every = 0;
+            o.park_min = 500;
+            o.disk_dir = dir;
+            o.disk_mib = 32;
+            o.disk_queue_mib = 0;   // 0 MiB async queue cap -> MUST use zero-copy sync fallback on shutdown!
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+
+            ChatT<LargeRowFake> chat(o);
+            std::vector<int32_t> ra = conv_a;
+            chat.ask(ra, 0);
+            std::vector<int32_t> rb = short_b;
+            chat.ask(rb, 0);   // parks conv_a in RAM slot while short_b stays in cur_
+            check(chat.kept.parked() == 1 && chat.kept.disk_stats().written == 0,
+                  "qcap-shutdown: conv_a parked in RAM before clean shutdown");
+        }
+        {
+            CacheOptions o = options(/*park_mib=*/0, /*slots=*/0);
+            o.disk_dir = dir;
+            o.disk_mib = 32;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+
+            ChatT<LargeRowFake> reopened(o);
+            check(reopened.kept.disk_stats().files == 1,
+                  "qcap-shutdown: clean shutdown persisted >queue_cap parked conv_a");
+            std::fill(reopened.e.a.begin(), reopened.e.a.end(), 0xDEADull);
+            std::fill(reopened.e.b.begin(), reopened.e.b.end(), 0xBEEFull);
+            std::vector<int32_t> a_next = conv_a + text(1723, 16);
+            check(reopened.ask(a_next, 0) == 4499,
+                  "qcap-shutdown: reopened Conversations restored conv_a bit-for-bit from .bcs");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+
+    // (d) Zero wasted copy when BOTH queue_cap AND disk_mib budget refuse the conversation:
+    //     neither async detach_blob() (0 prefault hits) nor disk write occurs!
+    {
+        const std::string dir = disk_test_dir("qcap_budget_reject");
+        CacheOptions o = options(/*park_mib=*/16, /*slots=*/1);
+        o.checkpoints = 4;
+        o.every = 0;
+        o.park_min = 500;
+        o.disk_dir = dir;
+        o.disk_mib = 1;         // 1 MiB disk budget < 2.3 MiB conversation!
+        o.disk_queue_mib = 1;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.prefault_mib = 4;     // target_buf_bytes = 4096 * 512 = 2 MiB
+        o.read_disk_env = false;
+
+        {
+            ChatT<LargeRowFake> chat(o);
+            wait_prefault_ready(chat.kept.prefault_pool());
+            check(chat.kept.prefault_pool() && chat.kept.prefault_pool()->cached_count() >= 1,
+                  "qcap-reject: prefault pool warmed");
+
+            std::vector<int32_t> ra = text(1731, 4500);
+            chat.ask(ra, 0);
+            chat.kept.leave();
+            std::vector<int32_t> rb = text(1732, 4500);
+            chat.ask(rb, 0);
+            chat.kept.leave();   // Evicts ra -> exceeds both queue_cap and disk_mib!
+            chat.kept.flush_disk();
+            check(chat.kept.disk_stats().written == 0 && chat.kept.disk_stats().files == 0,
+                  "qcap-reject: over-budget conversation not written to disk");
+            check(chat.kept.prefault_pool()->hits() == 0,
+                  "qcap-reject: zero wasted detach_blob()/prefault allocation on rejection");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+}
+
 }  // namespace
 #endif
 
@@ -18947,6 +19188,7 @@ int main() {
     disk_restore_failure_rereads_from_start();
     disk_ram_eviction_and_reopen();
     disk_env_vars_and_prefault();
+    disk_spill_exceeds_queue_cap_sync_fallback();
     flush_to_disk_store_and_bound_batch_slot_cases();
     flush_to_disk_store_review_regressions();
 #endif

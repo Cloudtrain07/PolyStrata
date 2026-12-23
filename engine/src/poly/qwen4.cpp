@@ -960,17 +960,25 @@ void Qwen4::load_geometry() {
                                       (uint32_t) ple_row_bytes_)) {
                     ple_reader_->set_keepalive(100.0, 60.0);   // the Flash Next serve's own defaults
                     ple_direct_ = true;
-                    std::fprintf(stderr, "strata-poly: qwen4: PLE table read through the direct row reader\n");
-                    (void) drop_ple_mmap_pages(table_bytes, payload);
                     const char* ahead = std::getenv("STRATA_QWEN4_PLE_AHEAD");
+                    // Windows (#508): off when experts stream from disk (an RX 5700 XT with a QLC NVMe saw 15% more
+                    // SSD reads); auto-on when all_cached() (zero expert SSD reads, so PLE overlaps GPU compute).
+                    if (ahead && ahead[0] == '0') ple_ahead_mode_ = -1;
+                    else if (ahead && ahead[0] == '1') ple_ahead_mode_ = 1;
+                    else ple_ahead_mode_ = 0;
+                    const char* ahead_desc =
+                        ple_ahead_mode_ < 0 ? "off"
+                        : ple_ahead_mode_ > 0 ? "on"
 #ifdef _WIN32
-                    // Windows: off unless asked (#508: an RX 5700 XT with a QLC NVMe read a 6,000-token prompt no faster
-                    // with it, and its chunks made 15% more SSD reads)
-                    ple_ahead_ = ahead && ahead[0] == '1';
+                        : "auto (when all experts cached)";
 #else
-                    ple_ahead_ = !(ahead && ahead[0] == '0');
+                        : "on";
 #endif
-                    if (ple_ahead_)
+                    std::fprintf(stderr,
+                                 "strata-poly: qwen4: PLE table read through the direct row reader (read-ahead: %s)\n",
+                                 ahead_desc);
+                    (void) drop_ple_mmap_pages(table_bytes, payload);
+                    if (ple_ahead_mode_ >= 0)
                         ple_ahead_raw_.resize((size_t) kPleAhead * (size_t) ple_n_heads_ * ple_row_bytes_);
                 } else {
                     std::fprintf(stderr, "strata-poly: qwen4: the direct PLE table reader would not open (%s); "
@@ -4977,10 +4985,15 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
             if (!ple_pr_.empty() || ple_pr_next_ < ple_pr_pos0_ + (int64_t) ple_pr_tok_.size()) {   // a prompt's (read_begins())
                 ple_prompt_drain(pos_ + n);
                 const int64_t pr_end = ple_pr_pos0_ + (int64_t) ple_pr_tok_.size();
-                if (pos_ >= ple_pr_pos0_ && pos_ < pr_end) ple_prompt_issue(pos_ + n + kPleAheadToks);
+                if (!ple_ahead_active()) {
+                    ple_pr_next_ = pr_end;   // stop issuing new chunks if policy deactivated mid-read; drain in-flight
+                } else if (pos_ >= ple_pr_pos0_ && pos_ < pr_end) {
+                    ple_prompt_issue(pos_ + n + kPleAheadToks);
+                }
                 if (ple_pr_.empty() && ple_pr_next_ >= pr_end) {   // the read's rows are all in
                     ple_pr_tok_.clear();
                     ple_pr_asked_.clear();
+                    ple_pr_pos0_ = ple_pr_next_ = 0;
                     ple_pr_seq_ = -1;
                 }
             }
@@ -5078,7 +5091,7 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
 }
 
 void Qwen4::ple_read_ahead(int32_t token, int64_t pos) {
-    if (!ple_direct_ || !ple_ahead_ || rows_of_ || ple_ahead_raw_.empty()) return;
+    if (!ple_direct_ || !ple_ahead_active() || rows_of_ || ple_ahead_raw_.empty()) return;
     const int64_t at = pos - pos_;
     if (at < 0 || at >= kPleAhead) return;   // (the window's first kPleAhead tokens only)
     const int i = (int) at;
@@ -5407,7 +5420,7 @@ void Qwen4::read_begins(const int32_t* tokens, int n) {
         }
         return;
     }
-    if (!ple_direct_ || !ple_ahead_ || !has_ple_ || !runs(ple_layer_) || n < 2) return;
+    if (!ple_direct_ || !ple_ahead_active() || !has_ple_ || !runs(ple_layer_) || n < 2) return;
     ple_ahead_reset();
     ple_pr_seq_ = bound_;
     ple_pr_tok_.resize((size_t) n);

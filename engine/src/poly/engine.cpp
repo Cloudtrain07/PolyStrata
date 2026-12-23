@@ -32209,6 +32209,23 @@ void Engine::layer_pack(int il, const Pack& p, float* rows) {
     tok_ = last.tok;
 }
 
+// Interpolates sub-slice progress `done / of` across [slice_at, slice_at + slice_m) of `total_toks`.
+// Keeps the reported denominator <= 1,000,000 when scaling by `of` so multi-card share_to(n_layer_ * total)
+// never overflows int32.
+static bool report_slice_progress(const std::function<bool(int, int)>& turn, int slice_at, int slice_m,
+                                  int total_toks, int done, int of) {
+    const int64_t total64 = std::max<int64_t>(1, total_toks);
+    const int64_t of64 = std::max<int64_t>(1, of);
+    const int64_t done64 = std::clamp<int64_t>(done, 0, of64);
+    if (total64 * of64 <= 1000000ll) {
+        const int total = (int) (total64 * of64);
+        const int cur_done = (int) ((int64_t) slice_at * of64 + (int64_t) slice_m * done64);
+        return turn(cur_done, total);
+    }
+    const int cur_done = (int) ((int64_t) slice_at + ((int64_t) slice_m * done64) / of64);
+    return turn(cur_done, (int) total64);
+}
+
 // A prompt's tokens in the calls eval() would get, max_rows() at a time.  With experts outside the cache, each
 // call copies every layer's through the staging buffer, which is most of what reading a prompt takes.  So the
 // calls go through a layer one after the other before any goes on to the next, and the second one finds the
@@ -32514,11 +32531,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     ~EvalAbortGuard() { slot = prev; }
                 } eval_abort_guard{eval_abort_, prev_abort};
                 if (turn) {
-                    const int call_idx = c;
-                    chunk_turn = [turn, call_idx, n_calls](int done, int of) {
-                        const int total = std::max(1, n_calls * std::max(1, of));
-                        const int cur_done = call_idx * std::max(1, of) + done;
-                        return (*turn)(cur_done, total);
+                    const int call_at = call.at;
+                    const int call_m = call.m;
+                    const int total_toks = std::max(1, n);
+                    chunk_turn = [turn, call_at, call_m, total_toks](int done, int of) {
+                        return report_slice_progress(*turn, call_at, call_m, total_toks, done, of);
                     };
                     eval_abort_ = &chunk_turn;
                 }
@@ -32581,7 +32598,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 behind.wait();
                 save_raw_state(marks[call.mark].state);
             }
-            if (turn && c + 1 < n_calls && !(*turn)(c + 1, n_calls)) {
+            if (turn && c + 1 < n_calls && !(*turn)(call.at + call.m, std::max(1, n))) {
                 behind.wait();
                 settle.now();
                 return false;
@@ -33399,7 +33416,7 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
     reset_call_state();
     int visits = 0;
     for (int il = lo_; il < hi_; il = next_layer(il)) ++visits;
-    const int groups = (n_calls + g - 1) / g, steps = groups * visits;
+    const int groups = (n_calls + g - 1) / g;
     const std::vector<uint8_t*> staged = stage_marks(marks, n_marks);   // pinned buffers of the marks' states
     shared_ahead_ = n >= opt_.stage_ahead;
     const auto restore = [&] {
@@ -33414,6 +33431,8 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
     try {
         for (int k = 0; k < groups; ++k) {
             const int c0 = k * g, c1 = std::min(n_calls, c0 + g);
+            const int group_at = calls_[(size_t) c0].at;
+            const int group_m = calls_[(size_t) (c1 - 1)].at + calls_[(size_t) (c1 - 1)].m - group_at;
             const auto rows_of = [&](int c) { return base ? base + (size_t) (c - c0) * per : r0; };
             for (int c = c0; c < c1; ++c) {
                 const Call& call = calls_[(size_t) c];
@@ -33425,8 +33444,8 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
             }
             int il = lo_;
             for (int v = 0; v < visits; ++v, il = next_layer(il)) {
-                const int step = k * visits + v;
-                if (turn && step > 0 && !(*turn)(step, steps)) {
+                if (turn && (k > 0 || v > 0) &&
+                    !report_slice_progress(*turn, group_at, group_m, n, v, visits)) {
                     if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
                     sync_st("read");
                     restore();
