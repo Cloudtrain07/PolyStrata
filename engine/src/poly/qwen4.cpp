@@ -79,7 +79,7 @@
 #include <unistd.h>
 #endif
 #include "ple_warmer_os.hpp"
-#include "strata/core/kv_restore_clear.hpp"
+#include "kv_restore_clear.hpp"
 
 namespace strata::poly {
 

@@ -1,6 +1,6 @@
 // What a conversation restore must zero in a Qwen4 K/V cache, and where it may write
 // (strata/core/kv_restore_clear.hpp).  The GPU side of the same clear runs in poly_regression_test.cpp.
-#include "strata/core/kv_restore_clear.hpp"
+#include "kv_restore_clear.hpp"
 
 #include <cstdio>
 #include <cstring>

@@ -56,7 +56,7 @@
 #include "strata/poly/vmm_rollback.hpp"
 #include "poly_stack_limit_decl.hpp"
 #include "strata/core/conversation_memory.hpp"
-#include "strata/core/kv_restore_clear.hpp"
+#include "kv_restore_clear.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "metal_fast_load.hpp"
 #include "qwen4_ple_mtp.hpp"
