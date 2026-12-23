@@ -24010,7 +24010,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Metal DFlash2 Q8_0 simdgroup MMA GEMM kernels (default ON on Apple10 when STRATA_METAL_AUTOTUNE is enabled, off otherwise; =0 disables, =1 forces).",
+   "note": "Metal DFlash2 Q8_0 simdgroup MMA GEMM kernels (default ON on Apple10 [mma64 for total_rows>=8192] and verified Apple9 M4 [gpu_gen>=16, 8..16 GPU cores, <=24 GiB RAM: mma32 for 512..4095, mma64 for >=4096] when STRATA_METAL_AUTOTUNE is enabled, off otherwise; =0 disables, =1 forces).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -26464,7 +26464,7 @@
    "last_date": "",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Enable specialized multi-row fast_r*, mma256, and 1r4 Metal decode kernels for IQ4_XS. Default ON strictly on Apple10 with > 24 GiB unified memory (measured +20.9% 4-way 16K, +17.5% 64K Decode, +2.8% 4K Decode on 64 GB M5 Pro); default OFF (opt-in via =1) on Apple9 and <= 24 GiB Macs to avoid PSO/cache overhead on 16 GB M4; set =0 to roll back to poly_mulr2_iq4_xs_1.",
+   "note": "Enable specialized multi-row fast_r*, mma256, and 1r4 Metal decode kernels for IQ4_XS. Default ON on Apple10 with > 24 GiB unified memory (measured +20.9% 4-way 16K, +17.5% 64K Decode, +2.8% 4K Decode on 64 GB M5 Pro) and on verified Apple9 M4 (gpu_gen>=16, 8..16 GPU cores, <= 24 GiB RAM) when STRATA_METAL_AUTOTUNE is enabled (measured 87.74 GB/s vs 23.8-39.1 GB/s, 0 extra VRAM on 16 GB M4); default OFF (opt-in via =1) on unmeasured Apple9/older and Apple10 <= 24 GiB Macs; set =0 to roll back to poly_mulr2_iq4_xs_1.",
    "retire_after": "",
    "retired_in": ""
   },
