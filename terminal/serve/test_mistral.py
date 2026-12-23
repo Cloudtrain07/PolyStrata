@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -13,8 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
-from serve.frontend import (ChatTemplate, MistralOutputParser, effort_kwargs, forced_call, mistral_forced_call,
-                            parser_for_template, use_family)
+from serve.frontend import (ChatTemplate, MistralOutputParser, anthropic_to_messages, effort_kwargs, forced_call,
+                            mistral_forced_call, parser_for_template, use_family)
 from strata_tokenizer import Tokenizer
 
 TEMPLATE = ROOT / "serve" / "mistral_nemochonk.jinja"
@@ -48,6 +49,36 @@ class Template(unittest.TestCase):
                           bos_token="<s>", eos_token="</s>")
         self.assertIn("[THINK]need weather[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}</s>", p)
         self.assertIn("[TOOL_RESULTS]sunny[/TOOL_RESULTS]", p)
+
+    def test_late_loaded_tools_render_as_available_tools_inline(self):
+        use_family("mistral")
+        t = ChatTemplate(TEMPLATE)
+        mcp = "mcp__plugin_ctx__ctx_search"
+        search = {"name": "ToolSearch", "description": "Load deferred tools.",
+                  "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}}
+        loaded = {"name": mcp, "description": "Search the index.", "defer_loading": True,
+                  "input_schema": {"type": "object", "properties": {"queries": {"type": "array", "items": {"type": "string"}}}}}
+        ref = [{"role": "user", "content": "find it"},
+               {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "ToolSearch",
+                                                  "input": {"query": "select:" + mcp}}]},
+               {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+                                             "content": [{"type": "tool_reference", "tool_name": mcp}]}]}]
+        msgs, tools, _ = anthropic_to_messages({"tools": [search, loaded], "messages": ref})
+        prompt = t.render(msgs, tools=[{"type": "function", "function": t} for t in tools])
+        self.assertEqual(prompt.count(f'"name": "{mcp}"'), 1)
+        self.assertNotIn("<tools>", prompt)
+        self.assertLess(prompt.index(f'"name": "{mcp}"'), prompt.index("[TOOL_RESULTS]"))
+        self.assertIn("Loaded tool: " + mcp + ".", prompt)
+        # tool_addition in a system message: inline [AVAILABLE_TOOLS], no duplicate <tools> text
+        add = {"role": "system", "content": [{"type": "tool_addition", "tool": {"type": "tool_definition", "definition": {
+            "name": "mcp__docs__batch", "description": "Batch edits.", "input_schema": {"type": "object"}}}}]}
+        msgs, tools, _ = anthropic_to_messages({"tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+                                                "messages": [{"role": "user", "content": "hi"}, add, {"role": "user", "content": "go"}]})
+        prompt = t.render(msgs, tools=[{"type": "function", "function": t} for t in tools])
+        self.assertEqual(prompt.count('"name": "mcp__docs__batch"'), 1)
+        self.assertNotIn("<tools>", prompt)
+        self.assertIn("[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"mcp__docs__batch\"",
+                      prompt)
 
     def test_effort_words_and_forced_call(self):
         self.assertEqual(effort_kwargs("medium"), {"reasoning_effort": "high"})
@@ -85,6 +116,50 @@ class Parser(unittest.TestCase):
         evs = self.feed_all(self.parser(), '[TOOL_CALLS]other[ARGS]{"x": 1}')
         self.assertFalse([e for e in evs if e.kind == "tool_call"])
         self.assertIn('[TOOL_CALLS]other[ARGS]{"x": 1}', "".join(e.text for e in evs if e.kind == "content"))
+
+    def test_a_missing_close_bracket_before_the_objects_closer_is_repaired(self):
+        bad = ('{"op": "init", "list": [{"phase": "Investigate", "items": ["Inspect", "Write a failing test", '
+               '"Run focused and full verification"}]}')
+        good = ('{"op": "init", "list": [{"phase": "Investigate", "items": ["Inspect", "Write a failing test", '
+                '"Run focused and full verification"]}]}')
+        text = ('[TOOL_CALLS]get_weather[ARGS]' + bad +
+                '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}[TOOL_CALLS]get_weather[ARGS]{"city": "Rome"}')
+        for chunked in (False, True):
+            p = self.parser()
+            evs = []
+            if chunked:
+                for ch in text:
+                    evs += p.feed(ch)
+                evs += p.finish("stop")
+            else:
+                evs = p.feed(text) + p.finish("stop")
+            calls = [e.call for e in evs if e.kind == "tool_call"]
+            self.assertEqual([(c.name, c.arguments) for c in calls],
+                             [("get_weather", json.loads(good)), ("get_weather", {"city": "Paris"}),
+                              ("get_weather", {"city": "Rome"})])
+
+    def test_brackets_inside_strings_are_not_repaired(self):
+        raw = '{"code": "x = [1, 2}", "b": "]}"}'
+        evs = self.feed_all(self.parser(), "[TOOL_CALLS]get_weather[ARGS]" + raw)
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual([(c.name, c.arguments) for c in calls], [("get_weather", json.loads(raw))])
+
+    def test_a_call_still_open_at_the_next_call_is_text_and_the_next_call_runs(self):
+        bad = '{"list": [{"items": ["a"], {"phase": "b"}]}'
+        text = "[TOOL_CALLS]get_weather[ARGS]" + bad + '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+        evs = self.feed_all(self.parser(), text)
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual([(c.name, c.arguments) for c in calls], [("get_weather", {"city": "Paris"})])
+        content = "".join(e.text for e in evs if e.kind == "content")
+        self.assertIn("[TOOL_CALLS]get_weather[ARGS]" + bad, content)
+
+    def test_the_next_call_inside_unclosed_arguments_ends_the_broken_call(self):
+        text = '[TOOL_CALLS]get_weather[ARGS]{"city": [1, 2[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+        evs = self.feed_all(self.parser(), text)
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual([(c.name, c.arguments) for c in calls], [("get_weather", {"city": "Paris"})])
+        content = "".join(e.text for e in evs if e.kind == "content")
+        self.assertIn('[TOOL_CALLS]get_weather[ARGS]{"city": [1, 2', content)
 
     def test_parser_selected_from_template(self):
         self.assertIs(parser_for_template(TEMPLATE.read_text(encoding="utf-8")), MistralOutputParser)

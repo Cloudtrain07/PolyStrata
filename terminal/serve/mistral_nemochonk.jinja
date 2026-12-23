@@ -30,7 +30,7 @@
 {%- endmacro -%}
 
 {{- bos_token -}}
-{%- set ns = namespace(first_user=true, calls=[], results=[], text=false) -%}
+{%- set ns = namespace(first_user=true, calls=[], results=[], text=false, added=[]) -%}
 {%- for message in messages -%}
     {%- set first = loop.first or messages[loop.index0 - 1].role != message.role -%}
     {%- set last = loop.last or messages[loop.index].role != message.role -%}
@@ -38,6 +38,11 @@
         {%- set ns.text = false -%}
     {%- endif -%}
     {%- if message.role == 'system' -%}
+        {%- if message.added_tools -%}
+            {{- '[AVAILABLE_TOOLS][' -}}
+            {%- for t in message.added_tools -%}{{ t | tojson }}{%- if not loop.last %}{{ ', ' }}{% endif -%}{%- endfor -%}
+            {{- '][/AVAILABLE_TOOLS]' -}}
+        {%- endif -%}
         {{- '[SYSTEM_PROMPT]' + content(message, ns) + '[/SYSTEM_PROMPT]' -}}
     {%- elif message.role == 'user' -%}
         {%- if ns.first_user -%}
@@ -62,6 +67,11 @@
             {%- endif -%}
             {{- '[MODEL_SETTINGS]' + (settings | tojson) + '[/MODEL_SETTINGS]' -}}
         {%- endif -%}
+        {%- if message.added_tools -%}
+            {{- '[AVAILABLE_TOOLS][' -}}
+            {%- for t in message.added_tools -%}{{ t | tojson }}{%- if not loop.last %}{{ ', ' }}{% endif -%}{%- endfor -%}
+            {{- '][/AVAILABLE_TOOLS]' -}}
+        {%- endif -%}
         {%- if first %}{{ '[INST]' }}{% endif -%}
         {{- content(message, ns) -}}
         {%- if last %}{{ '[/INST]' }}{% endif -%}
@@ -83,7 +93,16 @@
         {%- endif -%}
     {%- elif message.role == 'tool' -%}
         {%- set ns.results = ns.results + [message] -%}
+        {%- if message.added_tools -%}
+            {%- set ns.added = ns.added + message.added_tools -%}
+        {%- endif -%}
         {%- if last -%}
+            {%- if ns.added -%}
+                {{- '[AVAILABLE_TOOLS][' -}}
+                {%- for t in ns.added -%}{{ t | tojson }}{%- if not loop.last %}{{ ', ' }}{% endif -%}{%- endfor -%}
+                {{- '][/AVAILABLE_TOOLS]' -}}
+                {%- set ns.added = [] -%}
+            {%- endif -%}
             {%- set ids = ns.calls | map(attribute='id') | list -%}
             {%- for id in ids if id -%}
                 {%- for result in ns.results if result.tool_call_id == id -%}
