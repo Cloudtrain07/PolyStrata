@@ -177,6 +177,26 @@ template<class T>
 struct HasKvCowBoundLenApi<T, std::void_t<
     decltype(std::declval<const T&>().kv_cow_bound_len())
 >> : std::true_type {};
+
+/// Engines exposing non-destructive Metal 2-segment KV CoW prefix capture that preserves live suffix KV and pos_.
+/// Separate from HasKvCowPrefixApi so existing mocks stay compatible.
+template<class T, class = void>
+struct HasKvCowKeepLiveApi : std::false_type {};
+
+template<class T>
+struct HasKvCowKeepLiveApi<T, std::void_t<
+    decltype(std::declval<T&>().capture_kv_cow_prefix_keep_live(int64_t{}))
+>> : std::true_type {};
+
+/// Engines reporting the exact byte footprint that capture_kv_cow_prefix_keep_live() will move into a PfxSlab.
+/// Separate from HasKvCowKeepLiveApi so existing mocks stay compatible.
+template<class T, class = void>
+struct HasKvCowCaptureBytesApi : std::false_type {};
+
+template<class T>
+struct HasKvCowCaptureBytesApi<T, std::void_t<
+    decltype(std::declval<const T&>().kv_cow_capture_bytes())
+>> : std::true_type {};
 }  // namespace detail
 
 enum class Restored {
@@ -559,9 +579,10 @@ public:
                     }
                 }
                 const uint64_t cid = auto_prefixes_[best_auto].cow_id;
+                const uint64_t kv_cid = auto_prefixes_[best_auto].slot.kv_cow_id;
                 const int64_t got = from_pinned(auto_prefixes_[best_auto].slot, best_auto_far, " (shared prefix)", cid);
                 if (got < 0) return abort_ephemeral();
-                if (got > 0 || cid == 0) {
+                if (got > 0 || (cid == 0 && kv_cid == 0)) {
                     auto_prefixes_[best_auto].stamp = clock_;
                     return resumed(got);
                 }
@@ -1928,6 +1949,11 @@ public:
             const Restored r = pin_auto_prefix_cow(s, at, lazy_idx, captured_new, existing_disk_path);
             if (r != Restored::other) return r;
         }
+        // Metal 2-segment KV CoW: non-destructive prefix slab split preserving live suffix KV and pos_.
+        if (cow2_supported()) {
+            const Restored r = pin_auto_prefix_cow2(s, at, lazy_idx, captured_new, existing_disk_path);
+            if (r != Restored::other) return r;
+        }
         const size_t row = e_.row_bytes();
         const int64_t saved_from = saved(s);
         const size_t tail_bytes = saved_from < at ? (size_t) (at - saved_from) * row : 0;
@@ -2073,6 +2099,7 @@ public:
     bool drop_auto_prefix_at(const std::vector<int32_t>& tokens, int64_t at) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         drain_pending_cow_releases_locked();
+        drain_pending_kv_cow_releases_locked();
         if (at < 1 || (int64_t) tokens.size() < at) return false;
         bool removed = false;
         for (auto it = auto_prefixes_.begin(); it != auto_prefixes_.end();) {
@@ -2084,6 +2111,7 @@ public:
                     std::filesystem::remove(std::filesystem::path(u8), ec);
                 }
                 cow_release(it->cow_id);
+                release_slot_kv_cow(it->slot);
                 it = auto_prefixes_.erase(it);
                 removed = true;
             } else {
@@ -2959,6 +2987,29 @@ private:
         if constexpr (detail::HasKvCowBoundLenApi<E>::value) return e_.kv_cow_bound_len();
         return 0;
     }
+    bool cow2_keep_live_supported() const noexcept {
+        return detail::HasKvCowKeepLiveApi<E>::value && cow2_supported();
+    }
+    bool cow2_has_capture_bytes() const noexcept {
+        return detail::HasKvCowCaptureBytesApi<E>::value;
+    }
+    size_t cow2_capture_bytes() const noexcept {
+        if constexpr (detail::HasKvCowCaptureBytesApi<E>::value) return e_.kv_cow_capture_bytes();
+        return 0;
+    }
+    uint64_t cow2_capture_keep_live(int64_t at) {
+        if constexpr (detail::HasKvCowKeepLiveApi<E>::value) return e_.capture_kv_cow_prefix_keep_live(at);
+        (void) at;
+        return 0;
+    }
+    struct KvCowSlotGuard {
+        Conversations& self;
+        Slot& slot;
+        bool armed = true;
+        ~KvCowSlotGuard() {
+            if (armed) self.release_slot_kv_cow(slot);
+        }
+    };
     void defer_slot_kv_cow_release(Slot& s) noexcept {
         if (s.kv_cow_id != 0) {
             pending_kv_cow_releases_.push_back(s.kv_cow_id);
@@ -3056,6 +3107,100 @@ private:
         if (o_.log) {
             std::fprintf(o_.log,
                          "strata-poly: shared prefix cache: captured %lld tokens (CoW, %zu MiB); slots=%zu bytes=%zu MiB\n",
+                         (long long) at, entry_bytes >> 20, auto_prefixes_.size(), auto_prefix_bytes_locked() >> 20);
+        }
+        return Restored::ok;
+    }
+
+    /// pin_auto_prefix() with a non-destructive Metal 2-segment KV CoW snapshot (STRATA_METAL_KV_COW=1).
+    /// Restored::other: no snapshot was taken (the host copy goes on).
+    Restored pin_auto_prefix_cow2(Slot& s, int64_t at, size_t lazy_idx, bool* captured_new,
+                                  std::string* existing_disk_path) {
+        const int64_t blk = cow2_idx_block();
+        if (blk <= 0 || (at % blk) != 0 || at <= cow2_min_len()) return Restored::other;
+        const bool already_bound = (s.kv_cow_id != 0);
+        if (!already_bound && !s.rows.empty()) return Restored::other;
+        if (!already_bound && cow2_bound_id() != 0) return Restored::other;
+        if (already_bound && (at != s.kv_cow_len || !cow2_has(s.kv_cow_id))) return Restored::other;
+        if (!already_bound && !cow2_keep_live_supported()) return Restored::other;
+
+        const auto marks = prefix_marks(s, at);
+        if (marks.empty()) return Restored::other;
+        std::vector<const Blob*> cur_blobs;
+        for (const Checkpoint* m : marks)
+            if (m && m->state) cur_blobs.push_back(m->state.get());
+        std::sort(cur_blobs.begin(), cur_blobs.end());
+        cur_blobs.erase(std::unique(cur_blobs.begin(), cur_blobs.end()), cur_blobs.end());
+
+        size_t* keep_ptr = lazy_idx < auto_prefixes_.size() ? &lazy_idx : nullptr;
+        const size_t budget = (size_t) o_.auto_prefix_mib << 20;
+        const auto& auto_admit = o_.auto_prefix_admit ? o_.auto_prefix_admit : o_.admit;
+
+        uint64_t id = 0;
+        if (already_bound) {
+            id = s.kv_cow_id;
+        } else {
+            if (cow2_has_capture_bytes()) {
+                const size_t est_cow = cow2_capture_bytes();
+                if (est_cow > budget || (auto_admit && !auto_admit(est_cow)) ||
+                    !fit_auto_pins(cur_blobs, est_cow, keep_ptr)) {
+                    // Do not split live buffers when the prospective slab cannot fit; let host-RAM pin_auto_prefix try `[0, at)`.
+                    return Restored::other;
+                }
+            } else if (!fit_auto_pins(cur_blobs, 0, keep_ptr)) {
+                return Restored::memory;
+            }
+            id = cow2_capture_keep_live(at);
+            if (id == 0) return Restored::other;
+            // `s` now owns ref #1 of the live slab bound to seq 0 (no host-RAM rows copied).
+            s.kv_cow_id = id;
+            s.kv_cow_len = at;
+        }
+
+        const size_t cow = is_pinned_kv_cow(id) ? 0 : cow2_bytes(id);
+        if (cow > budget || (auto_admit && !auto_admit(cow)) || !fit_auto_pins(cur_blobs, 0, keep_ptr, id)) {
+            // `s` keeps ref #1 cleanly so live Turn 1 and subsequent branch_kv_cow(at) reuse the slab.
+            return Restored::memory;
+        }
+        if (!cow2_retain(id)) {
+            // `s` keeps ref #1 cleanly; no leak or dangling handle.
+            return Restored::memory;
+        }
+
+        Slot in;
+        KvCowSlotGuard in_cow_guard{*this, in};
+        in.kv_cow_id = id;
+        in.kv_cow_len = at;
+        in.seq.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) at);
+        in.prompt = at;
+        for (const Checkpoint* m : marks) in.marks.push_back(*m);
+        const size_t entry_bytes = slot_bytes(in);
+        if (keep_ptr) {
+            PinnedEntry& entry = auto_prefixes_[lazy_idx];
+            cow_release(entry.cow_id);
+            entry.cow_id = 0;
+            move_slot_into(entry.slot, std::move(in));
+            in_cow_guard.armed = false;
+            entry.disk_lazy = false;
+            entry.stamp = ++clock_;
+            if (existing_disk_path) *existing_disk_path = entry.disk_path;
+            if (captured_new) *captured_new = entry.disk_path.empty();
+        } else {
+            PinnedEntry entry;
+            entry.resident = false;
+            entry.stamp = ++clock_;
+            entry.disk_lazy = false;
+            auto_prefixes_.reserve(auto_prefixes_.size() + 1);
+            move_slot_into(entry.slot, std::move(in));
+            in_cow_guard.armed = false;
+            KvCowSlotGuard entry_cow_guard{*this, entry.slot};
+            auto_prefixes_.push_back(std::move(entry));
+            entry_cow_guard.armed = false;
+            if (captured_new) *captured_new = true;
+        }
+        if (o_.log) {
+            std::fprintf(o_.log,
+                         "strata-poly: shared prefix cache: captured %lld tokens (kv_cow, %zu MiB); slots=%zu bytes=%zu MiB\n",
                          (long long) at, entry_bytes >> 20, auto_prefixes_.size(), auto_prefix_bytes_locked() >> 20);
         }
         return Restored::ok;
@@ -3845,6 +3990,21 @@ private:
         }
         int64_t have = 0;
         const bool p_cow = p.kv_cow_id != 0 && p.kv_cow_len > 0 && cow2_has(p.kv_cow_id);
+        const int64_t need_from = p_cow ? std::min(p.kv_cow_len, at) : 0;
+        const bool missing_kv_prefix =
+            p.kv_cow_id != 0 && at > need_from &&
+            (p.rows.empty() || p.rows[0].first > need_from) &&
+            (p_cow || e_.row_bytes() > 0);
+        if (missing_kv_prefix) {
+            if (!cur().seq.empty()) {
+                if (park(slots_.size(), nullptr, true)) cur_ = take(cur_);
+                else if (ephemeral_refused_) return -1;
+            }
+            clear_slot(slots_[cur_]);
+            cur_fresh_ = true;
+            e_.reset();
+            return 0;
+        }
         if (p_cow && cur().kv_cow_id == p.kv_cow_id)
             have = std::min({p.kv_cow_len, cur().kv_cow_len, at});
         if (p.rows.empty() || p.rows[0].first == have) {
@@ -3859,14 +4019,7 @@ private:
             else if (ephemeral_refused_) return -1;
         }
         Slot c;
-        struct KvCowSlotGuard {
-            Conversations& self;
-            Slot& slot;
-            bool armed = true;
-            ~KvCowSlotGuard() {
-                if (armed) self.release_slot_kv_cow(slot);
-            }
-        } c_cow_guard{*this, c};
+        KvCowSlotGuard c_cow_guard{*this, c};
         c.seq.assign(p.seq.begin(), p.seq.begin() + (std::ptrdiff_t) at);
         c.prompt = at;
         for (const Checkpoint& m : p.marks)
