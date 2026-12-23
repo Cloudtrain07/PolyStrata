@@ -9863,7 +9863,17 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
     if isinstance(exe, str) and exe and not engine_component.is_reference(exe):
         folder = Path(exe).resolve().parent
         if folder.is_dir():
-            dirs = list(dict.fromkeys([*engine_component.package_lib_dirs(folder), *dirs]))
+            seen: set[str] = set()
+            merged: list[str] = []
+            for d in (*engine_component.package_lib_dirs(folder), *dirs):
+                try:
+                    key = os.path.normcase(str(Path(d).resolve()))
+                except OSError:
+                    key = os.path.normcase(d)
+                if key not in seen:
+                    seen.add(key)
+                    merged.append(d)
+            dirs = merged
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))

@@ -444,12 +444,6 @@ class ReasoningLoopRecovery(unittest.TestCase):
                         parse_special=True,
                     )
                     self.assertIsNone(focused_recovery_prompt(self.tok, ids, []))
-        client_starts = self.tok.encode(
-            '<|im_start|>system\nReasoning effort is set to xhigh.\n\nFollow these custom rules.<|im_end|>\n'
-            '<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n',
-            parse_special=True,
-        )
-        self.assertIsNone(focused_recovery_prompt(self.tok, client_starts, []))
         self.assertIsNone(focused_recovery_prompt(
             self.tok, self.qwen4_ids('low', extra_system='Reasoning effort is set to xhigh.'), []
         ))

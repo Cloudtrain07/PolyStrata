@@ -16,7 +16,7 @@ from serve import server
 class EnginePackageLibDirsEnv(unittest.TestCase):
     def test_package_lib_dirs_are_added_from_the_exe_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             rocm_bin = root / "rocm" / "bin"
             rocm_bin.mkdir(parents=True)
             exe = root / "strata-poly.exe"
@@ -29,19 +29,21 @@ class EnginePackageLibDirsEnv(unittest.TestCase):
 
     def test_explicit_lib_dirs_stay_after_the_package_and_are_not_duplicated(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            raw_root = Path(tmp)
+            root = raw_root.resolve()
             rocm_bin = root / "rocm" / "bin"
             rocm_bin.mkdir(parents=True)
             other = root / "extra"
             other.mkdir()
-            exe = root / "strata-poly.exe"
+            exe = raw_root / "strata-poly.exe"
             exe.write_bytes(b"")
             (root / "BUILD.json").write_text(json.dumps({"lib_dirs": ["rocm/bin"]}), encoding="utf-8")
-            env = server.child_env({"exe": str(exe), "backend": "hip", "lib_dirs": [str(rocm_bin), str(other)]})
+            # Pass the unresolved (potentially Windows 8.3 short) path in lib_dirs to verify resolved dedup.
+            env = server.child_env({"exe": str(exe), "backend": "hip", "lib_dirs": [str(raw_root / "rocm" / "bin"), str(other)]})
             var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
             parts = env.get(var, "").split(os.pathsep)
             self.assertEqual(parts[:3], [str(root), str(rocm_bin), str(other)])
-            self.assertEqual(parts.count(str(rocm_bin)), 1)
+            self.assertEqual(sum(1 for p in parts if p and os.path.normcase(str(Path(p).resolve())) == os.path.normcase(str(rocm_bin))), 1)
 
     def test_missing_exe_folder_is_left_unchanged(self):
         with mock.patch.dict(os.environ, {}, clear=False):
