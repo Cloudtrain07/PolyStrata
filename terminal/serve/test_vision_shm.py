@@ -324,6 +324,49 @@ class TestVisionLifecycleAndPrepare(unittest.TestCase):
             self.assertTrue(e1.closed)
             self.assertEqual(len(v.cache), 0)
 
+    def test_encode_full_dev_shm_falls_back_to_a_file(self):
+        """A reader that finds /dev/shm full says ERR (vision_shm.hpp: posix_fallocate) instead of dying of SIGBUS: the
+        picture is encoded through a file, shared memory stays off, and the next picture goes straight to the file."""
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+        class _Proc:
+            def __init__(self, replies):
+                self.stdin, self.replies, self.sent = self, list(replies), []
+
+            def write(self, s):
+                self.sent.append(s.split()[0])
+
+            def flush(self):
+                pass
+
+        for full_at in ("INSHM", "ENCS"):
+            with self.subTest(full_at=full_at), tempfile.TemporaryDirectory() as td:
+                v = Vision.__new__(Vision)
+                v.lock = threading.Lock()
+                v.cache = OrderedDict()
+                v.dir = Path(td)
+                v.max_size = None
+                v.max_tokens = 0
+                v.supports_shm = True
+                v._in_shm = None if full_at == "INSHM" else mock.MagicMock(capacity=1 << 20, name="/sv_in_x")
+                full = "ERR /dev/shm has no room for 9 MiB (No space left on device)"
+                v.proc = _Proc([full, "OK 4 2 2 1", "OK 6 3 2 1"])
+                v._ensure_dir = lambda: False
+                v.alive = lambda: True
+                v._readline = lambda timeout, what: v.proc.replies.pop(0)
+                with mock.patch("serve.server.shm_enabled", return_value=True), \
+                     mock.patch("serve.server.shm_available", return_value=True), \
+                     contextlib.redirect_stdout(io.StringIO()) as log:
+                    out, tokens = v.encode(png)
+                    out2, tokens2 = v.encode(png + b"x")
+                self.assertIsInstance(out, Path)
+                self.assertEqual(out.suffix, ".sve")
+                self.assertEqual((tokens, tokens2), (4, 6))
+                self.assertFalse(v.supports_shm)
+                self.assertEqual(v.proc.sent, [full_at, "ENC", "ENC"])
+                self.assertIn("--shm-size", log.getvalue())
+                self.assertEqual(log.getvalue().count("/dev/shm has no room"), 1)
+
     def test_service_prepare_zero_copy_vs_fallback(self):
         v = Vision.__new__(Vision)
         v.supports_shm = True
