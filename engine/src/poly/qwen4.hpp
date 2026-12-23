@@ -209,7 +209,10 @@ protected:
     bool card_route_supported() const override { return true; }
     bool router_rows_to_host(int n) const override {
 #if defined(STRATA_GPU_METAL)
-        (void) n;
+        if ((q4_metal_parallel_waves_enabled() || q4_metal_fused_epilogue_enabled()) &&
+            step_parallel_wave_active(n) && !bell_ && all_cached() && !opt_.dump && opt_.profile.empty()) {
+            return false;
+        }
         if (q4_metal_fused_epilogue_enabled()) return !(whole_rec_ && !bell_ && all_cached());
         return !(whole_rec_ && (bells_on_ || ((full_graph_enabled() || mtp_chain_rec_) && !bell_)));
 #else
@@ -254,6 +257,7 @@ protected:
     int widest() const override;
     int streams() const override { return hc_; }
     void reset_call() override;
+    void reset_step_wave_state() override;
     void begin_step(const int32_t* tokens, int n) override;
 #if defined(STRATA_GPU_METAL)
     bool pick_guess(Likeliest* out) override;   // --draft-vocab-file: the curated rows' result mapped back to its token
@@ -318,9 +322,9 @@ protected:
     bool moe_sum_later(int n) const override {
 #if defined(STRATA_GPU_METAL)
         return q4_metal_fused_epilogue_enabled() && opt_.metal_optimize && all_layers_moe_combine_ok_ &&
-               whole_rec_ && !mtp_chain_rec_ && !bell_ && all_cached() && !opt_.dump && !basinkv_on() &&
-               snap_bits_ == 0 && !gelu_ && !(situ_beta_ > 0.f) && sh_fo_ != nullptr && sg_ != nullptr &&
-               n >= 1 && n <= 31;
+               (whole_rec_ || step_parallel_wave_active(n)) && !mtp_chain_rec_ && !bell_ && all_cached() &&
+               !opt_.dump && !basinkv_on() && snap_bits_ == 0 && !gelu_ && !(situ_beta_ > 0.f) &&
+               sh_fo_ != nullptr && sg_ != nullptr && n >= 1 && n <= 31;
 #else
         return whole_rec_ && !mtp_chain_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8;
 #endif
@@ -613,6 +617,7 @@ private:
                     bool use_cached_part_ss = false);
     bool can_sh_gu_swiglu_q8(const Layer& L, int il, int n) const;
     bool can_sh_lin_pair_wave(const Layer& L, int il, int n) const;
+    bool step_parallel_wave_active(int n) const;
     bool can_moe_parallel_wave(const Layer& L, int il, int n) const;
     bool can_moe_a10(const Layer& L, int il, int n) const;
     bool a10_ffn_skips_xq(const Layer& L, int il, int n) const;
