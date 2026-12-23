@@ -922,6 +922,596 @@ def popen(what: str, args: list, role: str = "engine", **kw):
 
 # How long close() gives the engine at each step of ending it (seconds). Module values so that a test can shorten them.
 ENGINE_QUIT_WAIT_S, ENGINE_TERM_WAIT_S, ENGINE_KILL_WAIT_S = 20, 5, 20
+# A graceful QUIT first spills the parked conversations from host RAM (at most --conversation-cache-mib MiB of parked
+# rows) and flushes the in-flight async disk writes (at most --conversation-cache-disk-queue-mib MiB) to the
+# conversation disk tier, and only then exits (Conversations::shutdown_disk_tier -> disk flush).  So past
+# ENGINE_QUIT_WAIT_S close() keeps waiting only while a spill is visibly underway and draining (*.tmp spill files in
+# the disk directory appeared during the window and keep changing), at most (conv-cache-mib + disk-queue-mib) /
+# ENGINE_SPILL_MIN_MIB_S seconds in all, and gives up after ENGINE_SPILL_STALL_S without a change.  That total is the
+# configured amount, an estimate and not a strict byte count of what the engine serializes: shared pinned / auto
+# prefix blobs a parked slot references are not in the parked MiB but may still be written out.  A slow disk used to
+# run past the flat 20 s and the engine was killed mid-spill: one *.tmp stayed behind (the engine ignores *.tmp for an
+# hour) and the conversation could not be restored.  Network/shared directories are never probed or cleaned (another
+# host's live engine cannot be told apart by pid): the engine's own stale-temp rule applies there.  Local spill temps
+# are only removed under the directory's exclusive advisory lock and ownership claim (see _acquire_dir_lock).
+ENGINE_SPILL_MIN_MIB_S = 16
+ENGINE_SPILL_STALL_S = 45          # whole-file flush can pause writes for a while on a slow or busy disk: do not cut that short
+ENGINE_QUIT_POLL_S = 0.5
+
+
+def _host_avail_mib() -> int:
+    """Host RAM available for a new engine, MiB: the bound on a --conversation-cache-mib auto parked layer (the
+    engine sizes auto as 40% of free RAM minus its keep-free floor at load).  0 when it cannot be read."""
+    try:
+        import psutil
+        return int(psutil.virtual_memory().available // 2**20)
+    except Exception:
+        pass
+    try:                                             # no psutil: ask the OS directly rather than dropping the RAM bound to 0
+        if os.name == "nt":
+            import ctypes
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            st = _MEMORYSTATUSEX(dwLength=ctypes.sizeof(_MEMORYSTATUSEX))
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return int(st.ullAvailPhys // 2**20)
+        else:
+            return int(os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2**20)
+    except Exception:
+        pass
+    return 0
+
+
+def engine_spill_budget(args: list[str], env: dict | None = None, cwd: str | None = None) -> tuple[int, str | None]:
+    """(spill MiB bound, conversation disk directory) from an engine command line / env: the spill bound is
+    --conversation-cache-mib (parked RAM a graceful QUIT has to write out; "auto" -> host available RAM) plus
+    --conversation-cache-disk-queue-mib (async disk writes already in flight, engine default 4096); with no RAM
+    parked layer only the queue bound remains.  (0, None) when there is no disk directory.  A relative directory is
+    resolved against the engine's cwd, which is where the engine resolves it."""
+    def opt(flag: str, env_name: str) -> str | None:
+        if flag in args:
+            i = args.index(flag)
+            if i + 1 < len(args):
+                return args[i + 1]
+        e = os.environ if env is None else env        # an explicit env replaces the parent's (as Popen(env=...) does)
+        v = e.get(env_name)
+        return str(v) if v not in (None, "") else None
+    raw = opt("--conversation-cache-mib", "STRATA_POLY_CONV_CACHE_MIB")
+    if raw is not None and str(raw).strip().lower() == "auto":
+        mib = _host_avail_mib()
+    elif raw:
+        try:
+            mib = int(raw)
+        except ValueError:
+            mib = 0
+    else:
+        mib = 0
+    disk_dir = opt("--conversation-cache-disk-dir", "STRATA_POLY_CONV_DISK_DIR")
+    if disk_dir and cwd and not os.path.isabs(disk_dir):
+        disk_dir = os.path.join(cwd, disk_dir)        # lexical only: the OS (and realpath below) resolves links and ".." as the engine does
+    if not disk_dir:
+        return 0, None
+    qraw = opt("--conversation-cache-disk-queue-mib", "STRATA_POLY_CONV_DISK_QUEUE_MIB")
+    try:
+        queue_mib = 4096 if qraw is None else max(0, int(qraw))      # engine default 4096
+    except ValueError:
+        queue_mib = 4096
+    if mib <= 0:                                      # RAM parked layer off: only async disk writes already in flight can be flushing
+        return queue_mib, disk_dir
+    return mib + queue_mib, disk_dir
+
+
+# Engine spill temp name grammar (conversation_disk_store.cpp): make_temp_path() = final + ".<pid>.<seq>.tmp" where
+# final = hex16(identity) + "-" + (hex16(key) | ("b"|"s") + hex16(key)) + ".bcs".
+_SPILL_TMP_RE = re.compile(r"[0-9a-f]{16}-(?:[0-9a-f]{16}|[bs][0-9a-f]{16})\.bcs\.[1-9][0-9]{0,9}\.[1-9][0-9]{0,19}\.tmp\Z")
+
+
+def spill_write_pid(name: str) -> int | None:
+    """The writer pid embedded in an engine spill temp name (see _SPILL_TMP_RE); None when the name is not one of the
+    engine's spill temp files, so other people's *.tmp in that directory are never touched."""
+    if not _SPILL_TMP_RE.match(name):
+        return None
+    return int(name[:-4].rsplit(".", 2)[1])
+
+
+def _pid_alive(pid: int) -> bool:
+    """True when a process with this pid exists on this machine (never signals it: os.kill(pid, 0) terminates the
+    process on Windows).  True when liveness cannot be determined, so the caller keeps the file."""
+    try:
+        import psutil
+        return psutil.pid_exists(pid)
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            h = k32.OpenProcess(0x1000, False, int(pid))     # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return ctypes.get_last_error() != 87         # ERROR_INVALID_PARAMETER: no such pid; else (e.g. access denied) alive
+            try:
+                code = ctypes.c_ulong(0)
+                if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return True
+                return code.value == 259                     # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError, ValueError):
+        return True
+
+
+_REMOTE_FSTYPES = ("nfs", "nfs4", "cifs", "smb3", "smbfs", "fuse.sshfs", "sshfs", "9p", "ceph", "glusterfs",
+                   "fuse.glusterfs", "afs", "webdav", "davfs", "fuse.rclone")
+_LOCAL_FSTYPES = ("ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "reiserfs", "jfs", "bcachefs", "ntfs",
+                  "ntfs3", "fuseblk", "vfat", "msdos", "exfat", "overlay", "tmpfs", "ramfs", "apfs", "hfs")
+
+
+def _fstype_maybe_remote(fstype: str) -> bool:
+    """A filesystem type not known to be local (including an unknown or unreadable one) counts as shared."""
+    if not fstype:
+        return True
+    first = fstype.split(".")[0]
+    if fstype in _REMOTE_FSTYPES or first in _REMOTE_FSTYPES:
+        return True
+    if first == "fuse" or first == "macfuse":
+        return fstype not in _LOCAL_FSTYPES                 # FUSE is user-implemented: only the known ones count as local
+    return not (fstype in _LOCAL_FSTYPES or first in _LOCAL_FSTYPES)
+
+
+def _dir_maybe_remote(disk_dir: str) -> bool:
+    """True when the conversation disk directory may be written by engines this process cannot see by pid (UNC path,
+    mapped network drive, network filesystem): leftover spill temps there may belong to another host's live engine."""
+    try:
+        p = os.path.realpath(disk_dir)                    # follow symlinks/junctions: a local link into a share is remote
+    except Exception:
+        return True                                       # cannot tell: treat as shared
+    if os.name == "nt":
+        if p.startswith("\\"):
+            return True                                   # UNC path
+        try:
+            import ctypes
+            GetDriveTypeW = ctypes.WinDLL("kernel32", use_last_error=True).GetDriveTypeW
+            GetDriveTypeW.argtypes, GetDriveTypeW.restype = [ctypes.c_wchar_p], ctypes.c_uint
+            return GetDriveTypeW(os.path.splitdrive(p)[0] + "\\") in (0, 1, 4)   # UNKNOWN, NO_ROOT_DIR, REMOTE (UNC / mapped)
+        except Exception:
+            return True
+    try:
+        try:
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+        except FileNotFoundError:                          # macOS / BSD: mount(8) prints "<src> on <mnt> (<fstype>, <opts...>)"
+            out = subprocess.run(["mount"], capture_output=True, text=True, timeout=3).stdout
+            best, fstype, local = "", "", False
+            for line in out.splitlines():
+                i, j = line.find(" on "), line.rfind(" (")
+                if i < 0 or j < i + 4:
+                    continue
+                mnt = line[i + 4:j].strip()
+                fields = [x.strip() for x in line[j + 2:].rstrip(")").split(",")]
+                if not fields:
+                    continue
+                if (p == mnt or p.startswith(mnt.rstrip("/") + "/")) and len(mnt) >= len(best):
+                    best, fstype, local = mnt, fields[0], "local" in fields[1:]
+            if fstype in _REMOTE_FSTYPES:
+                return True
+            return not (fstype and local)                 # only a mount(8) entry with the "local" option is trusted; unknown is shared
+        best, fstype = "", ""
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 10 or "-" not in parts:
+                continue
+            mnt = parts[4].replace("\\040", " ")
+            if (p == mnt or p.startswith(mnt.rstrip("/") + "/")) and len(mnt) >= len(best):
+                best, fstype = mnt, parts[parts.index("-") + 1]
+        return _fstype_maybe_remote(fstype)
+    except Exception:
+        return True
+
+
+_ENGINE_LOCK_NAME = ".strata-engine.lock"             # in the conv disk dir; the engine ignores names that are not *.bcs/*.tmp
+_ENGINE_CLAIM_NAME = ".strata-engine-claim.json"      # in the conv disk dir; the engine ignores names that are not *.bcs/*.tmp
+
+
+def _claim_path(disk_dir: str) -> str:
+    return os.path.join(disk_dir, _ENGINE_CLAIM_NAME)
+
+
+def _acquire_dir_lock(disk_dir: str, create: bool = False) -> int | None:
+    """Exclusive non-blocking advisory lock on the conversation disk directory, returned as an open fd; None when
+    another live server / engine holds it, or when it cannot be taken (or created, when create=True).  The lock is
+    on the lock file's inode, not on a pid or hostname, so it also separates servers and engines that share a local
+    directory from different pid namespaces / containers.  On POSIX the fd is handed to the engine (Popen
+    pass_fds), so the kernel keeps the lock held while either the server or an orphaned engine is still running;
+    on Windows the lock is released with this process and a live engine is recognized by its pid (and its open
+    spill temp files cannot be unlinked anyway)."""
+    try:
+        if create:
+            os.makedirs(disk_dir, exist_ok=True)      # the engine creates the directory at open; claim/lock need it first
+        fd = os.open(os.path.join(disk_dir, _ENGINE_LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError:
+        return None
+    try:
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"0")                        # Windows _locking needs a real byte range
+        os.lseek(fd, 0, os.SEEK_SET)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (OSError, ImportError):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+    return fd
+
+
+def _release_dir_lock(fd: int | None) -> None:
+    """Drop this process's fd for the directory lock.  On POSIX the fd may be shared with the engine (pass_fds) on
+    one open file description: closing our copy only ends the lock once the engine has closed its inherited copy too
+    (never call flock(LOCK_UN) here or explicit unlock would release it for a still-running engine)."""
+    if fd is None:
+        return
+    if os.name == "nt":
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except (OSError, ImportError):
+            pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+_CONV_DIR_LOCKS: dict[str, list] = {}                 # normcase realpath -> [lock fd, refcount]; engines of this one server
+_CONV_DIR_LOCKS_LOCK = threading.Lock()               # (replicas / split) that share a directory share one lock fd
+
+
+def _conv_dir_key(disk_dir: str | None) -> str | None:
+    if not disk_dir:
+        return None
+    try:
+        return os.path.normcase(os.path.realpath(disk_dir))
+    except Exception:
+        return os.path.normcase(disk_dir)
+
+
+def _acquire_shared_dir_lock(disk_dir: str, create: bool = False) -> int | None:
+    """Directory lock shared by all engines of this server process that use the same directory (replicas / split
+    variants pass one cfg conversation_cache_disk_dir to each engine): the first engine of the process takes the
+    exclusive lock, later ones reuse its fd (refcount).  Another server / process (and an orphaned POSIX engine
+    holding the inherited fd) still conflicts and makes this return None."""
+    key = _conv_dir_key(disk_dir)
+    with _CONV_DIR_LOCKS_LOCK:
+        ent = _CONV_DIR_LOCKS.get(key)
+        if ent is not None:
+            ent[1] += 1
+            return ent[0]
+        fd = _acquire_dir_lock(disk_dir, create=create)
+        if fd is None:
+            return None
+        _CONV_DIR_LOCKS[key] = [fd, 1]
+        return fd
+
+
+def _release_shared_dir_lock(disk_dir: str | None, fd: int | None) -> None:
+    """Drop one engine's reference to the directory lock; the fd is closed with the last reference of this process.
+    An fd that is not in the registry (a direct _acquire_dir_lock in a unit test) is released directly.  A stale
+    disk_dir (a retried start whose path was re-resolved) still finds the entry by fd."""
+    if fd is None:
+        return
+    key = _conv_dir_key(disk_dir)
+    with _CONV_DIR_LOCKS_LOCK:
+        ent = _CONV_DIR_LOCKS.get(key) if key is not None else None
+        owner = key
+        if ent is None or ent[0] != fd:
+            owner = next((k for k, v in _CONV_DIR_LOCKS.items() if v[0] == fd), None)
+            ent = _CONV_DIR_LOCKS.get(owner) if owner is not None else None
+        if ent is not None:
+            ent[1] -= 1
+            if ent[1] > 0:
+                return
+            del _CONV_DIR_LOCKS[owner]
+        _release_dir_lock(fd)
+
+
+def _pid_start_time(pid: int) -> float | None:
+    """Process create time when psutil can tell (used to notice a recycled pid), else None."""
+    try:
+        import psutil
+        return float(psutil.Process(int(pid)).create_time())
+    except Exception:
+        return None
+
+
+def _write_claim_entries(disk_dir: str, host: str, entries: list[dict]) -> bool:
+    data = json.dumps({"host": host, "at": time.time(), "engines": entries})
+    for create in (False, True):
+        try:
+            if create:
+                os.makedirs(disk_dir, exist_ok=True)
+            tmp = f"{_claim_path(disk_dir)}.{os.getpid()}.{threading.get_ident()}.tmp"   # per-thread: replicas start in parallel
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(data)
+            os.replace(tmp, _claim_path(disk_dir))
+            return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+    return False
+
+
+def _write_engine_claim(disk_dir: str, pid: int, server: int | None = None) -> bool:
+    """Add this engine (host, pid, create time, server pid) to the directory's ownership claim, so that a later start
+    can tell dead writers' spill temp files from a live engine's.  Several engines of one server (replicas / split)
+    may share the directory: each adds an entry, and the read-modify-write is serialized across this server's
+    threads.  Only called while this server holds the directory lock.  If the directory does not exist yet (the engine
+    creates it at open), it is created here and the write retried.  Returns True when written."""
+    host = socket.gethostname()
+    with _CONV_DIR_LOCKS_LOCK:                           # replicas start in parallel: no lost claim entries
+        existing = _read_engine_claim(disk_dir)
+        entries = [e for e in existing["engines"] if e["pid"] != int(pid)] if existing is not None and existing["host"] == host else []
+        entries.append({"pid": int(pid), "server": int(os.getpid() if server is None else server), "started": _pid_start_time(pid)})
+        return _write_claim_entries(disk_dir, host, entries)
+
+
+def _read_engine_claim(disk_dir: str) -> dict | None:
+    """{"host", "engines": [{"pid", "server"[, "started"]]} of the engines that own the directory (also accepts the
+    single-engine record {"host", "pid"[, "started"]}), or None when there is no readable claim."""
+    try:
+        with open(_claim_path(disk_dir), encoding="utf-8") as f:
+            d = json.load(f)
+        raw = d.get("engines") if isinstance(d.get("engines"), list) else ([d] if d.get("pid") is not None else [])
+        entries = []
+        for e in raw:
+            try:
+                ent = {"pid": int(e["pid"]), "server": int(e["server"]) if e.get("server") is not None else None}
+                if e.get("started") is not None:
+                    ent["started"] = float(e["started"])
+                entries.append(ent)
+            except Exception:
+                continue
+        if not entries:
+            return None
+        return {"host": str(d.get("host", "")), "engines": entries}
+    except Exception:
+        return None
+
+
+def _claim_is_mine(disk_dir: str, pid: int) -> bool:
+    d = _read_engine_claim(disk_dir)
+    return d is not None and d["host"] == socket.gethostname() and any(e["pid"] == int(pid) for e in d["engines"])
+
+
+def _entry_alive(entry: dict) -> bool:
+    """True when this claimed engine pid is still the same live process.  When the claim carries a create time and
+    the pid is now a different process (pid reused), the owner is gone; without that evidence a live pid counts alive."""
+    try:
+        alive = _pid_alive(entry["pid"])
+    except Exception:
+        return True
+    if not alive:
+        return False
+    started = entry.get("started")
+    if started is None:
+        return True
+    now_start = _pid_start_time(entry["pid"])
+    if now_start is None:
+        return True
+    return abs(now_start - float(started)) < 1.0
+
+
+def _claim_owner_alive(claim: dict) -> bool:
+    return any(_entry_alive(e) for e in claim["engines"])
+
+
+def _live_claim_pid(disk_dir: str) -> int | None:
+    """Pid of a live engine that owns disk_dir on this host and was started by another server process (an orphan),
+    else None.  Live engines started by this very process (replicas / split sharing the dir) are not orphans."""
+    claim = _read_engine_claim(disk_dir)
+    if claim is None or claim["host"] != socket.gethostname():
+        return None
+    for e in claim["engines"]:
+        if e.get("server") == os.getpid():
+            continue
+        if _entry_alive(e):
+            return e["pid"]
+    return None
+
+
+def _pin_conv_disk_paths(args: list[str], env: dict | None, pinned: str | None) -> tuple[list[str], dict | None]:
+    """Engine argv / env with --conversation-cache-disk-dir and STRATA_POLY_CONV_DISK_DIR replaced by the resolved
+    real path pinned at start, so a symlink retargeted after start cannot move the engine's writes out of the
+    directory whose lock this server holds and whose spill files it watches."""
+    if not pinned:
+        return args, env
+    new_args = list(args)
+    for i, a in enumerate(new_args):
+        if a == "--conversation-cache-disk-dir" and i + 1 < len(new_args):
+            new_args[i + 1] = pinned
+        elif a.startswith("--conversation-cache-disk-dir="):
+            new_args[i] = "--conversation-cache-disk-dir=" + pinned
+    new_env = env
+    if env is not None:
+        if "STRATA_POLY_CONV_DISK_DIR" in env:
+            new_env = dict(env)
+            new_env["STRATA_POLY_CONV_DISK_DIR"] = pinned
+    elif os.environ.get("STRATA_POLY_CONV_DISK_DIR") is not None:
+        new_env = dict(os.environ)
+        new_env["STRATA_POLY_CONV_DISK_DIR"] = pinned
+    return new_args, new_env
+
+
+def _remove_engine_claim(disk_dir: str, pid: int | None = None) -> None:
+    """Drop one engine from the claim when it is this host's own (all engines when pid is None); remove the claim
+    file when no engine is left in it."""
+    with _CONV_DIR_LOCKS_LOCK:
+        d = _read_engine_claim(disk_dir)
+        if d is None or d["host"] != socket.gethostname():
+            return
+        entries = [e for e in d["engines"] if pid is not None and e["pid"] != int(pid)]
+        if entries:
+            _write_claim_entries(disk_dir, d["host"], entries)
+            return
+        try:
+            os.unlink(_claim_path(disk_dir))
+        except OSError:
+            pass
+
+
+def remove_own_spill_files(disk_dir: str, pid: int) -> tuple[int, int, int]:
+    """Delete the spill temp files a just-stopped engine left behind.  Called by close() once the engine this server
+    started (this host, this pid, under this server's directory lock) has exited, so no liveness guess is needed.
+    Returns (files, bytes, failures) removed; failures are also reported, and the caller keeps the ownership claim
+    then so that the next start can retry under the lock."""
+    removed = freed = failed = 0
+    last_err: str | None = None
+    errors: list[str] = []
+    for name, size in spill_files(disk_dir, pid, errors=errors):
+        try:
+            os.unlink(os.path.join(disk_dir, name))
+        except OSError as exc:
+            failed, last_err = failed + 1, str(exc)
+            continue
+        removed += 1
+        freed += size
+    failed += len(errors)                                 # a scan / stat failure leaves a spill temp unaccounted for: keep the claim
+    if errors and last_err is None:
+        last_err = errors[0]
+    if removed:
+        print(f"[strata] WARNING: removed {removed} partial conversation-cache spill file(s) ({freed / 2**20:.1f} MiB) that the "
+              f"engine (pid {pid}) had not finished writing in {disk_dir}; those conversations were not saved and will be "
+              f"computed again if sent.", flush=True)
+    if failed:
+        print(f"[strata] WARNING: could not remove {failed} partial conversation-cache spill file(s) the engine (pid {pid}) "
+              f"left in {disk_dir} ({last_err}); the ownership claim is kept so the next start can try again.",
+              flush=True)
+    return removed, freed, failed
+
+
+def spill_files(disk_dir: str | None, pid: int | None = None, errors: list[str] | None = None) -> tuple[tuple[str, int], ...]:
+    """(name, size) of the partial spill temp files in a conversation disk directory; () when there is none.
+    Only engine spill temp names count (spill_write_pid); with pid, only the temp files written by that process.
+    When errors is given, a failed scan or stat is appended to it instead of being taken for an empty result."""
+    out: list[tuple[str, int]] = []
+    if not disk_dir:
+        return ()
+    try:
+        with os.scandir(disk_dir) as it:
+            for e in it:
+                wpid = spill_write_pid(e.name)
+                if wpid is None or (pid is not None and wpid != pid):
+                    continue
+                try:
+                    if e.is_file():
+                        # os.stat(path), not DirEntry.stat(): on Windows a directory entry's size stays stale while
+                        # the writer still has the file open, so a growing spill would look frozen.
+                        out.append((e.name, os.stat(e.path).st_size))
+                except OSError as exc:
+                    if errors is not None:
+                        errors.append(f"{e.name}: {exc}")
+    except OSError as exc:
+        if errors is not None:
+            errors.append(str(exc))
+    out.sort()
+    return tuple(out)
+
+
+def clear_stale_spill_files(disk_dir: str | None, remote: bool | None = None, lock_held: bool = False) -> tuple[int, int]:
+    """Before an engine starts: delete the spill temp files a killed engine left in its local conversation disk
+    directory, so they neither sit there for the engine's own one-hour stale rule nor hide that their conversation was
+    not saved (printed as a WARNING).  A network/shared directory is never accessed at all (remote is checked before
+    any isdir/scandir: it could block, and another host's live engine cannot be ruled out there).  The directory's
+    exclusive lock is taken here unless the caller already holds it (lock_held=True); while it is held no other
+    server of this design and no engine it started can be writing there, even from another pid namespace.  Files
+    are removed only when the ownership claim (_ENGINE_CLAIM_NAME, written under that lock by the server that started
+    the engine) names this host with a writer pid that is gone, and only the spill temps whose embedded pid is that
+    claim's pid: a claim from another host, a live pid, a missing claim, or a directory held by another server /
+    engine (old build without the lock) all leave the files to the engine's own rule.  Returns (files, bytes) removed."""
+    removed = freed = failed = 0
+    last_err: OSError | None = None
+    if not disk_dir:
+        return 0, 0
+    if remote is None:
+        remote = _dir_maybe_remote(disk_dir)
+    if remote:
+        return 0, 0
+    if not os.path.isdir(disk_dir):
+        return 0, 0
+    fd = None
+    if not lock_held:
+        fd = _acquire_dir_lock(disk_dir)
+        if fd is None:                                   # a live server / engine owns the directory: leave its files alone
+            return 0, 0
+    try:
+        scan_errors: list[str] = []
+        left = spill_files(disk_dir, errors=scan_errors)
+        if scan_errors:
+            print(f"[strata] WARNING: could not scan {disk_dir} for leftover conversation-cache spill files ({scan_errors[0]}); "
+                  f"nothing was removed, the engine's own 1 h cleanup applies.", flush=True)
+            return 0, 0
+        if not left:
+            return 0, 0
+        claim = _read_engine_claim(disk_dir)
+        if claim is None:
+            print(f"[strata] WARNING: left {len(left)} conversation-cache spill temp file(s) in {disk_dir} untouched: no engine "
+                  f"ownership claim there (unknown writer); the engine removes them after 1 h and those conversations will be "
+                  f"computed again if sent.", flush=True)
+            return 0, 0
+        if claim["host"] != socket.gethostname():
+            print(f"[strata] WARNING: left {len(left)} conversation-cache spill temp file(s) in {disk_dir} untouched: the last engine "
+                  f"there ran on host {claim['host']!r}, so its writer may still be live; the engine removes them after 1 h.", flush=True)
+            return 0, 0
+        if _claim_owner_alive(claim):
+            pids = ", ".join(str(e["pid"]) for e in claim["engines"])
+            print(f"[strata] WARNING: left {len(left)} conversation-cache spill temp file(s) in {disk_dir} untouched: engine pid "
+                  f"{pids} that owns the directory is still running; the engine removes them after 1 h.", flush=True)
+            return 0, 0
+        # the owning engine(s) on this host are gone (and the lock rules out another writer here): their spill temps are abandoned
+        claim_pids = {e["pid"] for e in claim["engines"]}
+        try:
+            with os.scandir(disk_dir) as it:
+                entries = list(it)
+        except OSError as exc:
+            print(f"[strata] WARNING: could not scan {disk_dir} for leftover conversation-cache spill files: {exc}", flush=True)
+            return 0, 0
+        for e in entries:
+            if spill_write_pid(e.name) not in claim_pids:
+                continue                                 # not an engine spill temp, or another writer's: not ours to remove
+            try:
+                if not e.is_file():
+                    continue
+                size = os.stat(e.path).st_size
+                os.unlink(e.path)
+            except OSError as exc:
+                failed, last_err = failed + 1, exc
+                continue
+            removed += 1
+            freed += size
+        if failed:
+            print(f"[strata] WARNING: could not remove {failed} leftover conversation-cache spill file(s) in {disk_dir} "
+                  f"({last_err}); the engine skips them until its own 1 h cleanup, so those conversations will be computed again.",
+                  flush=True)
+        return removed, freed
+    finally:
+        _release_dir_lock(fd)
 
 
 def end_leftover_engines(exe: str) -> None:
@@ -2295,6 +2885,12 @@ class StrataEngine:
         self.split_engine = os.path.basename(str(exe)).startswith("strata-split")
         self.hy4_engine = hy4_kind.is_hy4_exe(exe)     # the Hy4-Flash engine (serve/hy4_kind.py): one request at a time, no logprobs, no logit bias
         self.session_save_reclaim = '--session-save-reclaim' in args
+        self.conv_cache_mib, self.conv_disk_dir = engine_spill_budget(args, env, cwd)   # what a graceful QUIT may have to spill (close())
+        try:
+            self.conv_disk_dir_real = os.path.realpath(self.conv_disk_dir) if self.conv_disk_dir else None   # pinned once: a symlink retargeted later cannot move our lock / cleanup to another directory
+        except Exception:
+            self.conv_disk_dir_real = None
+        self.conv_disk_remote = bool(self.conv_disk_dir) and _dir_maybe_remote(self.conv_disk_dir)   # never probe a shared dir in close()
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack", "--model")}
         self.model_path = paths.get("--native") or paths.get("--model") or paths.get("--pack", "pack/full")
         self.log_path = log
@@ -2367,19 +2963,70 @@ class StrataEngine:
             pin["preexec_fn"] = lambda: (say_nice() if say_nice else None, os.nice(nice))[0]
             print(f"[strata] engine priority: nice +{nice} (this PC has built-in Radeon graphics that usually draw the desktop; "
                   "STRATA_ENGINE_NICE=0 turns it off)", flush=True)
+        disk_dir = self.conv_disk_dir_real or self.conv_disk_dir
+        _release_shared_dir_lock(disk_dir, self.__dict__.pop("_conv_disk_lock_fd", None))   # a retried start re-enters here after the last attempt ended
         end_leftover_engines(exe)                        # one an earlier run lost still holds the GPU and the memory
-        oomd_pacer.make_room(args)                       # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
-        spawned_at = time.monotonic()
+        lock_fd = None
         try:
-            self.proc = popen("the PolyStrata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+            if disk_dir and self.conv_disk_dir_real and not self.conv_disk_remote:
+                lock_fd = _acquire_shared_dir_lock(disk_dir, create=True)
+                if lock_fd is None:
+                    # refusing keeps the lock protocol airtight: every engine that can write this directory runs under it,
+                    # so a lock holder may treat files of its dead pid there as abandoned (another pid namespace's engine
+                    # with the same pid can never be writing beside it)
+                    why = (f"conversation disk directory {disk_dir} is locked by another live server or engine, or "
+                           f"cannot be locked (not writable / locking unsupported on this filesystem); refusing to start the "
+                           f"engine so two engines never write the same conversation disk directory")
+                    print(f"[strata] ERROR: {why}", flush=True)
+                    raise EngineDied(why)
+                live_pid = _live_claim_pid(disk_dir)     # Windows: an orphaned old engine holds no lock, so its pid is the only guard
+                if live_pid is not None:
+                    why = (f"the engine pid {live_pid} that owns conversation disk directory {disk_dir} is still running; "
+                           f"refusing to start a second engine on the same directory")
+                    print(f"[strata] ERROR: {why}", flush=True)
+                    raise EngineDied(why)
+                removed, freed = clear_stale_spill_files(disk_dir, remote=False, lock_held=True)
+                if removed:
+                    print(f"[strata] WARNING: removed {removed} partial conversation-cache spill file(s) ({freed / 2**20:.1f} MiB) left in "
+                          f"{disk_dir} by an engine killed mid-spill; the conversation(s) they were saving were not "
+                          f"persisted and will be computed again if sent.", flush=True)
+            self._conv_disk_lock_fd = lock_fd
+            oomd_pacer.make_room(args)                   # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
+            spawned_at = time.monotonic()
+            spawn_kw = dict(pin)
+            if lock_fd is not None and os.name != "nt":
+                spawn_kw["pass_fds"] = (lock_fd,)        # the engine holds the directory lock too, so it outlives a server that dies first
+            engine_args, engine_env = _pin_conv_disk_paths(args, env, self.conv_disk_dir_real)
+            self.proc = popen("the PolyStrata engine", [exe, "--serve", *engine_args], cwd=cwd, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", errors="replace",
-                              bufsize=1, env=env, **pin)    # (#5044: a byte that is not UTF-8 killed the reader thread)
-        except OSError:                                  # nothing started: the narrator stops, the log handle goes back
+                              bufsize=1, env=engine_env, **spawn_kw)    # (#5044: a byte that is not UTF-8 killed the reader thread)
+        except BaseException:                            # nothing started (or cleanup failed first): narrator stops, log and lock fd go back
             loading.set()
             if log:
                 self.log.close()
+            self._conv_disk_lock_fd = None
+            _release_shared_dir_lock(disk_dir, lock_fd)  # POSIX: an engine child that did start keeps the shared lock held
             raise
         proc = self.proc                                 # THIS start's process: a close() from another thread may set self.proc to None meanwhile (#4792)
+        if lock_fd is not None and not _write_engine_claim(disk_dir, proc.pid):
+            why = (f"could not write the engine ownership claim in conversation disk directory {disk_dir}; refusing to run "
+                   f"an engine that a later start could not tell apart from a live one")
+            print(f"[strata] ERROR: {why}", flush=True)
+            try:
+                proc.terminate()
+                proc.wait(timeout=ENGINE_TERM_WAIT_S)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=ENGINE_KILL_WAIT_S)
+                except Exception:
+                    pass
+            loading.set()
+            if log:
+                self.log.close()
+            self._conv_disk_lock_fd = None
+            _release_shared_dir_lock(disk_dir, lock_fd)
+            raise EngineDied(why)
         oomd_pacer.start(proc, loading, args=args)                # Linux desktop: keeps systemd-oomd from ending the load (serve/oomd_pacer.py); not on other systems
         # the READY read has a timeout (#1317): the lines come from a thread, up to READY, so the rest of the stream
         # stays for _pump (one reader at a time)
@@ -2478,6 +3125,7 @@ class StrataEngine:
             lines = [x for x in tail.split("\n")[2:] if x.strip()]
             if tail and lines and all(x.strip().startswith("[strata]") for x in lines):
                 tail += "\n  (those are the launcher's own lines: the engine itself wrote nothing)"
+            _release_shared_dir_lock(self.conv_disk_dir_real or self.conv_disk_dir, self.__dict__.pop("_conv_disk_lock_fd", None))   # this start failed; no engine is running any more
             raise EngineDied(why + (f" (see {log})" if log else "") + note +
                              start_failure_hint(log, log_start) + tail)
         self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
@@ -7113,10 +7761,71 @@ class StrataEngine:
                 continue
             raise out_of_step(line)
 
+    def _wait_quit(self):
+        """Wait for the engine to exit after STOP + QUIT: ENGINE_QUIT_WAIT_S as before.  If by the end of that
+        window a shutdown conversation spill is underway (a *.tmp spill file appeared in the conversation disk
+        directory during it), keep waiting while those files keep changing, up to conv-cache-mib /
+        ENGINE_SPILL_MIN_MIB_S in all, and give up after ENGINE_SPILL_STALL_S without a change.  Raises
+        subprocess.TimeoutExpired when the wait is over."""
+        proc = self.proc                              # bound once: a concurrent close() in another thread may null self.proc (#4792)
+        if proc is None:
+            return
+        disk_dir = getattr(self, "conv_disk_dir_real", None) or getattr(self, "conv_disk_dir", None)   # pinned at start: the dir whose lock we hold
+        if getattr(self, "_conv_disk_lock_fd", None) is not None and disk_dir and not getattr(self, "conv_disk_remote", False):
+            eng_pid = getattr(proc, "pid", None)
+            if eng_pid is not None and not _claim_is_mine(disk_dir, eng_pid):
+                _write_engine_claim(disk_dir, eng_pid)   # the directory may have appeared only when the engine opened it
+        mib = getattr(self, "conv_cache_mib", 0)
+        if mib <= 0 or not disk_dir or getattr(self, "conv_disk_remote", False) or not os.path.isdir(disk_dir):
+            proc.wait(timeout=ENGINE_QUIT_WAIT_S)         # no local spill to watch: the plain window, no filesystem probes
+            return
+        eng_pid = getattr(proc, "pid", None)          # only our engine's spill temp files count as progress
+        t0 = time.monotonic()
+        base = t0 + ENGINE_QUIT_WAIT_S
+        saw_tmp = False
+        while True:                                  # the plain window, watching for spill temp files
+            now = time.monotonic()
+            if now >= base:
+                break
+            try:
+                proc.wait(timeout=min(ENGINE_QUIT_POLL_S, base - now))
+                return
+            except subprocess.TimeoutExpired:
+                pass
+            saw_tmp = saw_tmp or bool(spill_files(disk_dir, eng_pid))
+        if not saw_tmp:                              # no spill was on disk: keep the old flat window
+            print(f"[strata] WARNING: the engine did not exit within {ENGINE_QUIT_WAIT_S:g} s of QUIT and no "
+                  f"conversation-cache spill file was seen in {disk_dir} during that time; terminating it.", flush=True)
+            raise subprocess.TimeoutExpired(getattr(proc, "args", ""), ENGINE_QUIT_WAIT_S)
+        budget = mib / ENGINE_SPILL_MIN_MIB_S
+        hard = t0 + budget
+        state, moved = spill_files(disk_dir, eng_pid), time.monotonic()
+        while True:
+            now = time.monotonic()
+            cur = spill_files(disk_dir, eng_pid)
+            if cur != state:
+                state, moved = cur, now
+            reason = None
+            if now >= hard:
+                reason = f"spill budget {budget:g} s for the {mib} MiB parked + in-flight disk-cache bound is used up"
+            elif now - moved >= ENGINE_SPILL_STALL_S:
+                reason = f"no *.tmp spill file in {disk_dir} changed for {now - moved:.0f} s"
+            if reason:
+                left = sum(size for _, size in state) / 2**20
+                print(f"[strata] WARNING: the engine was still running {now - t0:.0f} s after QUIT ({reason}); "
+                      f"terminating it.  Partial conversation-cache spill file(s) on disk: {len(state)} ({left:.1f} MiB) - "
+                      f"those conversations were not saved and will be computed again if sent.", flush=True)
+                raise subprocess.TimeoutExpired(getattr(proc, "args", ""), now - t0)
+            try:
+                proc.wait(timeout=min(ENGINE_QUIT_POLL_S, hard - now, moved + ENGINE_SPILL_STALL_S - now))
+                return
+            except subprocess.TimeoutExpired:
+                pass
+
     def close(self):
         """End the engine process: STOP + QUIT first (the engine frees its memory itself - unpinning tens of GB can take
-        a while; ENGINE_QUIT_WAIT_S), then terminate (ENGINE_TERM_WAIT_S), then kill (ENGINE_KILL_WAIT_S).  Raises
-        EngineStuck when it still runs after all three."""
+        a while; ENGINE_QUIT_WAIT_S, and _wait_quit extends that while a conversation spill keeps draining), then terminate
+        (ENGINE_TERM_WAIT_S), then kill (ENGINE_KILL_WAIT_S).  Raises EngineStuck when it still runs after all three."""
         if self.proc is None:
             return
         try:
@@ -7141,7 +7850,7 @@ class StrataEngine:
                         self.proc.stdin.write("STOP\nQUIT\n")
                         self.proc.stdin.flush()
                         self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
-                        self.proc.wait(timeout=ENGINE_QUIT_WAIT_S)
+                        self._wait_quit()
                     except (OSError, ValueError, subprocess.TimeoutExpired):
                         self.proc.terminate()
                         self.proc.wait(timeout=ENGINE_TERM_WAIT_S)
@@ -7154,8 +7863,9 @@ class StrataEngine:
         except OSError:
             pass
         finally:
-            if self.proc.poll() is not None:
-                self._last_exit_code = self.proc.returncode
+            proc = self.proc
+            if proc is not None and proc.poll() is not None:
+                self._last_exit_code = proc.returncode
                 if self.pump is not None and self.pump.ident is not None:   # a restart can stop before starting it
                     self.pump.join(timeout=2)
                 try:
@@ -7172,6 +7882,20 @@ class StrataEngine:
                 self.progress_ms, self.reused = 0, 0
                 if hasattr(self, "_clear_recent_seqs"):
                     self._clear_recent_seqs(reset_cvec=True)
+                disk_dir = getattr(self, "conv_disk_dir_real", None) or getattr(self, "conv_disk_dir", None)   # the pinned dir we hold the lock on
+                if disk_dir and not getattr(self, "conv_disk_remote", False):
+                    try:                                 # the engine we started has exited: its half-written spill temps are dead
+                        if getattr(self, "_conv_disk_lock_fd", None) is not None:
+                            _, _, failed = remove_own_spill_files(disk_dir, proc.pid)
+                            if not failed:
+                                _remove_engine_claim(disk_dir, proc.pid)
+                            # failures keep the claim: the next start retries the cleanup under the directory lock
+                    except Exception:
+                        pass
+                # drop this engine's reference to the directory lock (other engines of this server may still share it)
+                fd = self.__dict__.pop("_conv_disk_lock_fd", None)
+                self._conv_disk_lock_fd = None
+                _release_shared_dir_lock(disk_dir, fd)
 
 
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
