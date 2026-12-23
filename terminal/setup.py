@@ -155,6 +155,7 @@ HF_REVISIONS = {
     "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF": "e7d39139c8de44ba535ae9b10c56bfa34870f160",  # 2026-12-11 (GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
     "RadixArk/Qwen4-35B-A3B-Dflash2": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
     "nxtlvltech/DBlaze-FT-Qwen4-35B-A3B": "e51eddfdceab82247fa024e14487ce8f47d159cf",                  # 2026-12-12 (the weights' first upload)
+    "lmstudio-community/Qwen3-Next-80B-A3B-Instruct-GGUF": "2dd69eccf76af19553d07170e3b5eea4951e3de6",  # 2026-12-18 (the two Q6_K shards the qwen3next port runs on, and the Q4_K_M file and three Q8_0 shards pinned the same day from this revision's LFS pointers)
 }
 
 
@@ -875,6 +876,58 @@ FAMILIES = {
                             (49890588800, "65a113df6d4469f16db6882b6919e153c464c3c78c833f5e1b41a33803cdbd52"),
                             "DeepSeek-V4-Flash-0731-UD-IQ2_XXS-00003-of-00003.gguf":
                             (40964890464, "a69102ddfaf4a84426e11fdb66716654f4260dc3a1de3ade9fd50e006b8691d3")}},
+    # Qwen3-Next 80B-A3B-Instruct (llama.cpp's qwen3next) on strata-poly: 48 layers of 2,048 - 36 of them the gated
+    # delta net, 12 full attention with 16 query heads and 2 key-value heads of 256 - every layer routing 10 of 512
+    # experts of 512 plus a shared expert of the same width, and no draft block.  The routed experts are 96.8% of the
+    # file (63.4 GB of its 65.5 GB, from the two shards' tensor table), so they stay in the file and the card holds
+    # what it has room for; "arena_gb" is those bytes.  The numbers beside them come from runs of this file on an
+    # RTX 4080 SUPER 16 GB with 64 GB of RAM by the first port of this architecture (December 2026):
+    # "vram_beside_gb" with the expert cache capped to nothing, the same at a 4K and a 32K context, and "row_bytes"
+    # from 2K against 30K tokens (the runs spread 29,000 to 35,000); capping the RAM-resident experts was tried
+    # there and taken out again, 27 tokens/s at a 16 GiB cap against 105 uncapped, the medians of five runs each
+    # with the two settings taken in turn.  This port's acceptance run measured end-to-end speeds (docs/BACKENDS.md)
+    # rather than these sizing numbers; nothing was checked on another PC.  "ran_on_gb" is 16: this port ran this file on a 16 GB RTX 4080 SUPER through its whole
+    # acceptance battery and an end-to-end setup-and-serve run (2026-12-18, qwen3next-notas/run-19ba08fc4/).
+    # The Q4_K_M and Q8_0 sizes joined the same day.  Their "arena_gb" started as arithmetic from the Q6_K file's
+    # measured 96.8% of routed experts (Q4_K weighs 4.5 bits a weight, Q8_0 8.5); Q4_K_M's 46.8 became a measurement
+    # the same day - strata_inspect on the file downloaded to this PC: 4.84 bits a weight, 77% Q4_K and 23% Q6_K
+    # (the promoted down-projections), which is why the arithmetic 42.3 sat low.  Q8_0's stays arithmetic until some
+    # PC with the RAM for it downloads it.  Q4_K_M's "vram_beside_gb" is the Q6_K's until its runs say otherwise.
+    # Q8_0 has run on no machine: its numbers are setup's estimate from the published file sizes, and it says so in
+    # its about.
+    "qwen3next": {"title": "Qwen3-Next 80B-A3B", "by": "Qwen; quantized by lmstudio-community",
+                  "about": "Linux, one NVIDIA card (run on 16 GB), ~51 to 84 GB of RAM beside it; a 48 to 85 GB download, no images",
+                  "engine": "poly", "tag": "qwen3next-80b", "name": "qwen3-next-80b-a3b",
+                  "hf": hf("lmstudio-community/Qwen3-Next-80B-A3B-Instruct-GGUF"),
+                  "file": "Qwen3-Next-80B-A3B-Instruct-{q}-0000{i}-of-00002.gguf", "shards": 2,
+                  "experimental": True, "vision": False, "row_bytes": 32000, "ran_on_gb": 16,
+                  "models": {"Q6_K": {"about": "the whole model at 6 bits, in the two files of a split GGUF",
+                                      "download_gb": 65.53, "ram_gb": 71, "arena_gb": 63.4, "vram_beside_gb": 3.0},
+                             "Q4_K_M": {"about": "4-bit experts, higher bits where they write, in one file; the size "
+                                                 "setup takes when the 6-bit file's RAM does not fit",
+                                        "file": "Qwen3-Next-80B-A3B-Instruct-{q}.gguf", "shards": 1,
+                                        "download_gb": 48.49, "ram_gb": 51, "arena_gb": 46.8, "vram_beside_gb": 3.0},
+                             "Q8_0": {"about": "8-bit throughout, in the three files of a split GGUF: has run on no "
+                                               "machine, wants about 76 to 84 GB of RAM by setup's estimate",
+                                      "file": "Qwen3-Next-80B-A3B-Instruct-{q}-0000{i}-of-00003.gguf", "shards": 3,
+                                      "download_gb": 84.81, "ram_gb": 84, "arena_gb": 79.8, "vram_beside_gb": 3.0}},
+                  "sha256": {"Qwen3-Next-80B-A3B-Instruct-Q6_K-00001-of-00002.gguf":
+                             (39816541344, "f9ce334d7a393c9e1be4070cb34b6b3c4d2ea425fcb53fad197437e3242e0cd2"),
+                             "Qwen3-Next-80B-A3B-Instruct-Q6_K-00002-of-00002.gguf":
+                             (25711922144, "468cdc7af83eddf39864ef8687c9296a6394390cac49bcd2493da8d64c9dbdec"),
+                             # The Q4_K_M file and the three Q8_0 shards (2026-12-18): sizes and SHA-256 are the Hub's
+                             # LFS pointers at the pinned revision (GET api/models/<repo>/tree/<rev>) - the same
+                             # endpoint whose Q6_K pointers equal the sha256 sums of the two files this PC runs
+                             # (qwen3next-notas/run-19ba08fc4/fase1).  The download checks the Q4_K_M pin against the
+                             # bytes it receives; Q8_0's pins stay the Hub's, its file having run nowhere.
+                             "Qwen3-Next-80B-A3B-Instruct-Q4_K_M.gguf":
+                             (48487028672, "eeece92fb61a7810d58a76bf211cb38331b74945e277921cd3fa7b8b575a4472"),
+                             "Qwen3-Next-80B-A3B-Instruct-Q8_0-00001-of-00003.gguf":
+                             (39835336672, "8d508316934e4a0ba28859855dd6f1ff71a6e8a540ab011fdbea7214b961ad99"),
+                             "Qwen3-Next-80B-A3B-Instruct-Q8_0-00002-of-00003.gguf":
+                             (39746147936, "bafb3095727567453f24d664ff7fe7b85399a196fde9848769e2c307bc524c6b"),
+                             "Qwen3-Next-80B-A3B-Instruct-Q8_0-00003-of-00003.gguf":
+                             (5230570144, "b1dfa6dd9de0b878f34eaad7160885e6792047c717d580993e8bf24f16892d03")}},
     # The models strata-poly also runs, each from one GGUF (docs/BACKENDS.md): "engine": "poly" gives them
     # poly_setup's steps.  "models": the family's own sizes, as MODELS has them for the others: Unsloth calls a
     # quantization the same for every model, so two families' sizes share a name.  A size's "arena_gb" (its routed
@@ -4736,7 +4789,7 @@ def sha256_matches(s: Path, size: int, sha: str) -> bool:
 # code by; the families not listed are qwen35moe
 POLY_GGUF_ARCHS = {"glm": ("glm5-next", "glm5next"), "deepseek": ("deepseek4",), "lfm25": ("lfm2moe",),
                    "gemma4": ("gemma4",), "flint": ("flint",), "kolibri": ("kolibri1",), "clover": ("clover_moe",),
-                   "inkling": ("inkling2_loop", "inkling2")}
+                   "inkling": ("inkling2_loop", "inkling2"), "qwen3next": ("qwen3next",)}
 
 
 def gguf_arch(s: Path) -> str:
@@ -11992,7 +12045,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         warn(f"{title} on AMD cards on Windows: EXPERIMENTAL.  Setup compiles the HIP engine here (AMD's ROCm "
              "wheels), which has run Tiel Coder on an RX 9070 XT and Qwen3.6, Ornith, Tiel Coder and Gemma 4 on an "
              "RX 5700 XT, and nothing else yet; the log says where it stops if it does")
-    elif hip and family in ("glm", "deepseek", "flint", "kolibri", "clover"):   # the engine runs on AMD, these not yet
+    elif hip and family in ("glm", "deepseek", "flint", "kolibri", "clover", "qwen3next"):   # the engine runs on AMD, these not yet
         warn(f"{title} on the AMD card has not been tried: the engine runs there, this model was not")
     if cuda_tk == 12:
         warn(f"{title}'s engine with CUDA 12 is compiled here (the ready-made one is CUDA 13)" +
@@ -12458,6 +12511,11 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
             done.pop("mtp", None)
         if family == "inkling" and "reasoning_effort" not in done:
             done["reasoning_effort"] = inkling_default_effort(model)
+        if family == "qwen3next" and "reasoning_effort" not in done:
+            # this Instruct model's template has no thinking switch, and the server's JSON tool-format reader
+            # starts a thinking request in the reasoning state: named no effort, the whole answer reaches the
+            # app as "reasoning_content" with "content" empty (measured 2026-12-19, run-19ba08fc4)
+            done["reasoning_effort"] = "none"
         parallel = int(done.get("parallel") or 1)
         if family == "inkling" and "--draft-model" in done.get("args", []) and (
                 parallel >= 2 or done.get("layer_split") or "--layer-split" in done.get("args", [])

@@ -43,6 +43,7 @@
 #include "mmq_hip_wmma.hpp"
 #endif
 #include "qwen35.hpp"
+#include "qwen3next.hpp"
 #include "runtime.hpp"
 #include "strata/kernels/cvec.hpp"
 
@@ -7991,6 +7992,12 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         if (name == "kolibri1") return std::make_unique<Kolibri1>();
         if (inkling) return std::make_unique<Inkling2>();
         if (qwen4) return std::make_unique<Qwen4>();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        // Qwen3-Next 80B-A3B: Qwen35's layers from a file with the delta net's beta/alpha fused into one
+        // projection (qwen3next.hpp).  Its value head to key head map needs the mapped launches (gdn_head_map.hpp),
+        // which only CUDA and HIP build, so the other backends fall through to the refusal below, by name.
+        if (name == "qwen3next") return std::make_unique<Qwen3Next>();
+#endif
 #if !defined(STRATA_GPU_METAL)
         if (name == "laguna") return std::make_unique<Laguna>();
 #endif
