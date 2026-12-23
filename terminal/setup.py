@@ -154,6 +154,7 @@ HF_REVISIONS = {
     "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF": "5ad37d0645bfce69cab202c1077fad1243e25bed",            # 2026-12-08 (2026-12-07 MTP update; GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
     "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF": "e7d39139c8de44ba535ae9b10c56bfa34870f160",  # 2026-12-11 (GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
     "RadixArk/Qwen4-35B-A3B-Dflash2": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
+    "nxtlvltech/DBlaze-FT-Qwen4-35B-A3B": "e51eddfdceab82247fa024e14487ce8f47d159cf",                  # 2026-12-12 (the weights' first upload)
 }
 
 
@@ -1402,6 +1403,10 @@ HY4_FAMILIES = {
 # Not in FAMILIES or OWN_PATH_FAMILIES (whose exact membership and menu order are pinned by existing tests): QWEN4_FAMILIES.
 QWEN4_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 QWEN4_DFLASH2_REPO = "RadixArk/Qwen4-35B-A3B-Dflash2"
+# Opt-in (--drafter dflash2 --dflash2-drafter dblaze-ft): nxtlvltech's retrain of RadixArk's drafter on agent and
+# tool-calling answers, Apache-2.0. The same DFlash2 format and config.json keys (plus "quantization_config": null);
+# trained on block-input taps, which is what strata-poly feeds a Qwen4 DFlash2 drafter by default.
+QWEN4_DBLAZE_REPO = "nxtlvltech/DBlaze-FT-Qwen4-35B-A3B"
 QWEN4_FILES = {
     "Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf":
         (12954108000, "790e2aa968be66f52fd0a0c0d34d41f7f4c1695e63bdb6e72212027076a2b155"),
@@ -1441,6 +1446,21 @@ QWEN4_DFLASH2_FILES = {
         (790326352, "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d"),
     "config.json":
         (2072, "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"),
+}
+QWEN4_DBLAZE_FILES = {
+    "model.safetensors":
+        (790326352, "cc242be6e4a6933f2c87b6855414304241b413d746ca3d5de9bd111ae1429d2c"),
+    "config.json":
+        (2109, "1a901f78a885734542585aeef95c977b36ea49f3a839a050f7ca061fcd4c6cb5"),
+    "LICENSE":
+        (10280, "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff"),
+    "NOTICE":
+        (4488, "a4db4f9e8bb7b73288710e11ecb736b152c99107e07b28d5eccc3311b9911b7d"),
+}
+# --dflash2-drafter: name -> (repository, files, folder under <data>/drafters). radixark is the default.
+QWEN4_DFLASH2_DRAFTERS = {
+    "radixark": (QWEN4_DFLASH2_REPO, QWEN4_DFLASH2_FILES, "qwen4-dflash2"),
+    "dblaze-ft": (QWEN4_DBLAZE_REPO, QWEN4_DBLAZE_FILES, "qwen4-dblaze-ft"),
 }
 # ISTA-DASLab's GSQ-RCO builds: one shard-1 file per size (each declares split.count = 2 and carries the MTP block,
 # blk.40), the Q8_0 n-gram table every size uses as its shard 2, and its own 902,822,048-byte projector.  The table
@@ -1646,6 +1666,7 @@ REPO_PINS = {
     QWEN4_GSQ_REPO: QWEN4_GSQ_FILES,
     QWEN4_SWIFT_REPO: QWEN4_SWIFT_GSQ_FILES,
     QWEN4_DFLASH2_REPO: QWEN4_DFLASH2_FILES,
+    QWEN4_DBLAZE_REPO: QWEN4_DBLAZE_FILES,
 }
 # the files of a repository at a commit other than HF_REVISIONS' (UNSLOTH_V31_REVISION): (repository, commit) -> name -> (bytes, sha256); file_pin looks here first
 REV_PINS = {(UNSLOTH_REPO, UNSLOTH_V31_REVISION): {**UNSLOTH_V31_SHARDS, **UNSLOTH_Q4_V31_SHARDS}}
@@ -13396,8 +13417,16 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
     drafter = getattr(a, "drafter", None)
     draft_choice = poly_draft_on(a, [cfg_path, earlier])
     mtp_sidecar = None
+    df2_pick = getattr(a, "dflash2_drafter", None) or "radixark"
+    if df2_pick != "radixark" and drafter != "dflash2":
+        warn(f"--dflash2-drafter {df2_pick} is used with --drafter dflash2 only: ignored")
+    df2_repo, df2_files, df2_folder = QWEN4_DFLASH2_DRAFTERS[df2_pick]
+    if df2_pick == "radixark":                         # the family's own pins, as before
+        df2_hf, df2_files = fam["dflash2_hf"], fam["dflash2_files"]
+    else:
+        df2_hf = hf(df2_repo)
     if drafter == "dflash2" and draft_choice:
-        ok("drafter: DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2)")
+        ok(f"drafter: DFlash2 ({df2_repo})")
     elif not draft_choice:
         ok("drafting: off (--no-draft; kept in the run config until --mtp on)")
     else:
@@ -13521,12 +13550,12 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
 
     dflash2_dir = None
     if drafter == "dflash2" and draft_choice:
-        dflash2_dir = data / "drafters" / "qwen4-dflash2"
+        dflash2_dir = data / "drafters" / df2_folder
         dflash2_dir.mkdir(parents=True, exist_ok=True)
-        for fname, (fsize, fsha) in fam["dflash2_files"].items():
+        for fname, (fsize, fsha) in df2_files.items():
             dst = dflash2_dir / fname
             if not (dst.exists() and done(dst)):
-                download(fam["dflash2_hf"] + fname, dst, f"DFlash2 drafter ({fname})")
+                download(df2_hf + fname, dst, f"DFlash2 drafter ({fname})")
             verify_sha256(dst, fsize, fsha)
         ok(f"DFlash2 drafter: {dflash2_dir}")
 
@@ -14343,6 +14372,11 @@ def main() -> int:
                     help="which drafter this model will use. dflash2: the MTP draft layer's ~5 GB are not downloaded (the DFlash2 drafter is fetched by `strata drafting fetch`); "
                          "the arguments keep the --mtp folder so a later switch to the MTP works. mtp (the default): the draft layer is fetched as before. Nothing is written about it "
                          "in the run config: the choice is its \"drafting\" key")
+    ap.add_argument("--dflash2-drafter", choices=sorted(QWEN4_DFLASH2_DRAFTERS),
+                    help="Qwen4-35B-A3B with --drafter dflash2: which DFlash2 drafter to fetch. radixark (the default): "
+                         "RadixArk/Qwen4-35B-A3B-Dflash2. dblaze-ft: nxtlvltech/DBlaze-FT-Qwen4-35B-A3B, a retrain of it "
+                         "on agent and tool-calling answers (same format, 790 MB, Apache-2.0); answers stay the model's "
+                         "own. Like --drafter, give it on every setup run that should keep it")
     ap.add_argument("--parallel", type=int, metavar="N",
                     help="up to N requests decode together (batch slots, opt-in; default: one at a time, the others "
                          "wait). Each slot takes VRAM from the expert cache; setup says what it recommends")
