@@ -64407,6 +64407,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_Q4_DEC_TILE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/qwen4_qsa.cpp",
+     "line": 800,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:553"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: =1 the QSA attention of up to 16 decode rows on fp16 XMX products, a row a work-group (other bits; guesses = no guesses)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_Q4_DEFER_GR",
    "backends": [
     "cuda-hip"
@@ -64606,6 +64636,36 @@
    "status": "rollback",
    "owner": "sycl/poly",
    "note": "strata-poly on SYCL, Qwen4: =0 a prompt's indexer scores a block and token a sub-group (the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_Q4_IDX_XMX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/poly/qwen4_qsa.cpp",
+     "line": 942,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:552"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/poly",
+   "note": "strata-poly on SYCL, Qwen4: =1 a prompt's indexer scores on fp16 XMX products of hi/lo halves (other bits)",
    "retire_after": "",
    "retired_in": ""
   },
