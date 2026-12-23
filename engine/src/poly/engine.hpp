@@ -1388,6 +1388,17 @@ protected:
     virtual void on_co_read_done() {}
     virtual void on_co_read_abort() {}
     virtual void on_end_read() {}
+    /// Lifecycle hooks for model-owned drafter side-caches keyed by the saved card state buffer & position.
+    virtual void on_state_saved(const uint8_t* state, size_t bytes, int64_t pos) {
+        (void) state;
+        (void) bytes;
+        (void) pos;
+    }
+    virtual void on_state_loaded(const uint8_t* state, size_t bytes, int64_t pos) {
+        (void) state;
+        (void) bytes;
+        (void) pos;
+    }
 #if defined(STRATA_GPU_METAL)
     virtual size_t metal_end_read_scratch_bytes() const noexcept { return 0; }
     virtual void release_metal_end_read_scratch() {}
