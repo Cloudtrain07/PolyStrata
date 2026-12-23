@@ -308,6 +308,12 @@ The start log says which figures it read:
 strata-poly: --vram-physical: the card's free VRAM is read from NVML: ... of 8188 MiB free now (CUDA's figure, capped by the Windows budget: ... MiB)
 ```
 
+### Disabling the learned WDDM cliff cap
+
+On Windows CUDA, `--disable-wddm-cliff-cap` opts out of learning and reusing the persistent WDDM VRAM cliff cap. The default is unchanged. This does not turn off the live DXGI current-budget/current-usage checks, CUDA free-memory checks, piecewise allocation checks, or rollback when the live budget collapses. Use it only when you have a reason to bypass the learned historical limit; it does not make it safe to allocate beyond the live WDDM budget.
+
+The learned cliff cap can be especially disruptive in harness-driven workloads. A harness may submit a request using the context length configured in the harness, while PolyStrata dynamically lowers the context limit available to the run because of the learned cap. The harness and PolyStrata then disagree about the effective context limit: the harness may continue sending a request sized for its configured limit instead of compacting the conversation when the lower PolyStrata limit is reached. The request can consequently fail with a technical context-limit error rather than triggering the harness's normal compaction flow. Disabling the learned cap avoids this particular source of a dynamically reduced limit; the live WDDM/CUDA memory checks and allocation rollback remain active.
+
 ## Memory modes
 
 ### KV cache

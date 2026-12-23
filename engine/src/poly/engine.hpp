@@ -153,6 +153,7 @@ struct Options {
                                   ///< --vram-pool-physical / STRATA_VRAM_POOL_PHYSICAL=1): size the expert cache, the
                                   ///< pool and the runtime guard from the card's physical free VRAM (NVML on Windows
                                   ///< NVIDIA) and ignore the Windows OS DXGI budget; for GPUs that drive no display
+    bool disable_wddm_cliff_cap = false; ///< opt-in: do not learn or apply the persistent WDDM cliff cap
     std::string profile;          ///< expert use counts; orders the expert cache, and save_profile() adds to it
     bool gpu_experts = true;
     bool dump = false;            ///< print a checksum of every stage, for comparing against llama.cpp
