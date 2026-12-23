@@ -310,7 +310,9 @@ bool q4_gr_fast_active() noexcept {
     const int sm = q4_device_sm_count();
     return sm > 0 && sm < 64;
 #else
-    return false;
+    // On AMD RDNA HIP GPUs, inline-quant fence-free GR eliminates 160 __threadfence()+atomics
+    // and 80 q4_gr_quant_lo_pdl launches per token (opt-out via STRATA_POLY_GR_FAST=0).
+    return true;
 #endif
 }
 
