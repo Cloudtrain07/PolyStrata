@@ -19,7 +19,7 @@ A setting can come from four places. They interact, and this page says how.
 | **Engine options** | `"args": ["--kv", "q8_0", "--max-context", "262144"]` | The engine (`strata-poly`). The server passes them through. |
 | **Environment** | `"env": {"STRATA_KVA": "1"}` or a real environment variable | The engine and the server ([SETTINGS.md](SETTINGS.md)) |
 
-This page covers `strata-poly`, PolyStrata's own engine (the one that runs Qwen4, Qwen3.6, Gemma, LFM and others). The Strata
+This page covers `strata-poly`, PolyStrata's own engine (the one that runs Qwen4, Qwen3.6, Gemma, LFM and others). The PolyStrata
 project's engine (`strata`, for Qwen3.8-Flash-Next) has a different list of options and is not covered here.
 
 **Numbers in `args`:** write plain digits (`"262144"`, never `"262,144"`). The engine reads them with C `atoi` and stops at the

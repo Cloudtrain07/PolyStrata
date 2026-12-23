@@ -109,7 +109,7 @@ and `--draft-model`. The server treats each difference as a hand edit. See [`arg
 | `exe` | text | required | The engine program. A relative path starts at `cwd`. `"component:strata-engine"` means the engine package for this PC (the server fills in the path and the library folders). The file name decides the engine family: `strata-poly` (or `strata-glm`) is PolyStrata's engine; anything else is treated as the Strata project's. |
 | `args` | list of text | required | The engine's command-line options, one entry per option and one per value (`"--max-context", "262144"`). A missing comma between entries is the usual mistake. See [below](#args-args_written-user_args). |
 | `cwd` | text | `.` | The engine's working directory. Relative `exe`, `slot_save_path`, `images` and `vision` paths start here. |
-| `env` | object | none | Environment variables for the engine, for example `{"STRATA_KVA": "1"}`. Values are turned into text. They are applied after the server's own choice of visible cards, so `env` can override that choice. The Strata offline policy (`--offline`) is applied after `env` and cannot be undone by it. The settings are listed in [SETTINGS.md](SETTINGS.md). |
+| `env` | object | none | Environment variables for the engine, for example `{"STRATA_KVA": "1"}`. Values are turned into text. They are applied after the server's own choice of visible cards, so `env` can override that choice. The PolyStrata offline policy (`--offline`) is applied after `env` and cannot be undone by it. The settings are listed in [SETTINGS.md](SETTINGS.md). |
 | `lib_dirs` | list of text | none | Folders put first on the library search path (`PATH` on Windows, `LD_LIBRARY_PATH` elsewhere) for the engine: the GPU runtime libraries setup installed. A folder that does not exist is skipped. |
 | `log` | text | none | The engine's log file. The picture reader and the image program write their output there too. |
 | `arch` | text | none (`qwen4exp` is assumed for naming) | The model family, for the **server's** own choices. It is not the engine's architecture; see [Which values `arch` takes](#which-values-arch-takes). |
@@ -331,7 +331,7 @@ code checks. "Not checked" means the code accepts any value and the engine or th
 | `min_free_vram_mib` | MiB | a whole number | off |
 | `queue_timeout` | seconds | 0.1 to 600; needs `max_queue` | off |
 | `max_queue` | requests | whole number 0 to 4096 | off |
-| `parallel` | requests | whole number; `strata-poly` uses at most 16 and the Strata engine 8 on one card; `--parallel` on the command line: 1 to 1024 | 1 |
+| `parallel` | requests | whole number; `strata-poly` uses at most 16 and the PolyStrata engine 8 on one card; `--parallel` on the command line: 1 to 1024 | 1 |
 | `max_active_decode` | slots | `auto`, `0` or `off`, or 1 to 1024 | off |
 | `decode_quantum` | tokens | 0, or 8 to 4096 (from the server's help text) | 64 |
 | `repeat_stop_tokens` | tokens | whole number, 0 or more (0 = off) | 256 |
