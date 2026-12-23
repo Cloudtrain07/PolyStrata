@@ -10,6 +10,7 @@
 //   4. Routed MoE Down -> F16/F32 (Q5_K / Q6_K / Q4_K / Q8_0, 128 rows x 128 tokens, 1 launch) + F16 moe_sum.
 // Opt-out via STRATA_POLY_HIP_F16_WMMA=0.
 #include "mmq_hip_wmma.hpp"
+#include "strata/poly/kernels.hpp"
 
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
 
@@ -3327,19 +3328,20 @@ __device__ __forceinline__ int q8_sdot4(int a, int b, int c) {
 #endif
 }
 
-__device__ __forceinline__ float q8_dpp_xor(float v, int offset) {
+__device__ __forceinline__ int q8_dpp_xor_i(int bits, int offset) {
 #if F16W_DEV_GFX11
-    int bits = __float_as_int(v);
-    int res;
-    if (offset == 1) res = __builtin_amdgcn_mov_dpp(bits, 0xB1, 0xF, 0xF, false);
-    else if (offset == 2) res = __builtin_amdgcn_mov_dpp(bits, 0x4E, 0xF, 0xF, false);
-    else if (offset == 4) res = __builtin_amdgcn_update_dpp(bits, bits, 0x164, 0xF, 0xF, false);
-    else if (offset == 8) res = __builtin_amdgcn_update_dpp(bits, bits, 0x168, 0xF, 0xF, false);
-    else res = __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xFEDCBA98u, false, false);
-    return __int_as_float(res);
+    if (offset == 1) return __builtin_amdgcn_mov_dpp(bits, 0xB1, 0xF, 0xF, false);
+    if (offset == 2) return __builtin_amdgcn_mov_dpp(bits, 0x4E, 0xF, 0xF, false);
+    if (offset == 4) return __builtin_amdgcn_update_dpp(bits, bits, 0x164, 0xF, 0xF, false);
+    if (offset == 8) return __builtin_amdgcn_update_dpp(bits, bits, 0x168, 0xF, 0xF, false);
+    return __builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xFEDCBA98u, false, false);
 #else
-    return __shfl_xor_sync(0xffffffffu, v, offset);
+    return __shfl_xor_sync(0xffffffffu, bits, offset);
 #endif
+}
+
+__device__ __forceinline__ float q8_dpp_xor(float v, int offset) {
+    return __int_as_float(q8_dpp_xor_i(__float_as_int(v), offset));
 }
 
 __device__ __forceinline__ int q8_dot32(uint4 c0, uint4 c1, const int* xqs) {
@@ -3811,6 +3813,360 @@ void hip_q6k_head_gemv_k2048_kernel(const uint8_t* __restrict__ weights, const Q
     __builtin_amdgcn_s_setprio(0);
 #endif
 }
+struct alignas(16) HipQ6kBlkStat {
+    float m;
+    float l;
+    int32_t id;
+    int32_t pad;
+};
+
+template <int GROUPS>
+__launch_bounds__(64 * GROUPS) __global__
+void hip_q6k_head_wmma_likeliest_kernel(const uint8_t* __restrict__ weights, const Q81Block* __restrict__ input,
+                                        HipQ6kBlkStat* __restrict__ stats, int k, int rows, int input_stride,
+                                        int tokens) {
+#if F16W_DEV_GFX11
+    constexpr int kHeadWmmaStride = 36;
+    using Int4 = __attribute__((ext_vector_type(4))) int;
+    using Int8 = __attribute__((ext_vector_type(8))) int;
+    __shared__ int lds_w[kHeadWmmaRows * kHeadWmmaStride];
+    __shared__ float lds_s[kHeadWmmaRows * 8];
+
+    const int t = static_cast<int>(threadIdx.x);
+    const int wave = (t >> 5) & 1;
+    const int group = t >> 6;
+    const bool loader = t < 64;
+    const int lane = t & 31;
+    const int sub = lane & 15;
+    const int half = lane >> 4;
+    const int row_base = static_cast<int>(blockIdx.x) * kHeadWmmaRows;
+    const int halves = 2 * (k >> 8);
+    const int lrow = t >> 1;
+    const int part = t & 1;
+    const uint8_t* wrow = weights + static_cast<size_t>(min(row_base + lrow, rows - 1)) *
+                                        static_cast<size_t>(k >> 8) * kQ6KHeadBlockBytes;
+
+    const int crow = wave * 16 + sub;
+    const Q81Block* xrow = input + static_cast<size_t>(min(group * 16 + sub, tokens - 1)) * input_stride;
+    float acc[8] = {};
+
+    struct HalfRegs {
+        uint2 ql[4], qh[4], sc8;
+        __half dh;
+    };
+    auto load_half = [&](HalfRegs& r, int step) {
+        const uint8_t* blk = wrow + static_cast<size_t>(step >> 1) * kQ6KHeadBlockBytes;
+        const int h = step & 1;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            r.ql[j] = q6k_head_load8(blk + h * 64 + part * 32 + 8 * j);
+            r.qh[j] = q6k_head_load8(blk + 128 + h * 32 + 8 * j);
+        }
+        r.sc8 = q6k_head_load8(blk + 192 + h * 8);
+        __builtin_memcpy(&r.dh, blk + 208, sizeof(r.dh));
+    };
+    auto run_half = [&](HalfRegs& r, int step) {
+        if (loader) {
+            int* dst = lds_w + lrow * kHeadWmmaStride;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t lw = (j & 1) ? r.ql[j >> 1].y : r.ql[j >> 1].x;
+                const uint32_t hw = (j & 1) ? r.qh[j >> 1].y : r.qh[j >> 1].x;
+                const uint32_t lo = lw & 0x0F0F0F0Fu;
+                const uint32_t hi = (lw >> 4) & 0x0F0F0F0Fu;
+                const uint32_t hb_lo = ((hw >> (2 * part)) & 0x03030303u) << 4;
+                const uint32_t hb_hi = ((hw >> (2 * part + 4)) & 0x03030303u) << 4;
+                dst[part * 8 + j] = q6k_sub32(lo | hb_lo);
+                dst[(part + 2) * 8 + j] = q6k_sub32(hi | hb_hi);
+            }
+            const float d = __half2float(r.dh);
+            const uint32_t s4 = part ? r.sc8.y : r.sc8.x;
+#pragma unroll
+            for (int g = 0; g < 4; ++g)
+                lds_s[lrow * 8 + part * 4 + g] = d * static_cast<float>(static_cast<int8_t>(s4 >> (8 * g)));
+        }
+        __syncthreads();
+        if (loader && step + 2 < halves) load_half(r, step + 2);
+        const int kb0 = step * 4;
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const int* wsrc = lds_w + crow * kHeadWmmaStride + 4 * g;
+            const Int4 w = {wsrc[0], wsrc[1], wsrc[2], wsrc[3]};
+            const float ds = lds_s[crow * 8 + g];
+            const int q0 = (g & 1) * 4;
+            const Q81Block* x = xrow + kb0 + (g >> 1);
+            const int* xqs = reinterpret_cast<const int*>(x->qs);
+            const Int4 a = {xqs[q0], xqs[q0 + 1], xqs[q0 + 2], xqs[q0 + 3]};
+            const float d8_own = __low2float(x->ds);
+            const Int8 dots = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, w, Int8{}, false);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (group * 16 + 2 * i >= tokens) break;
+                const float d8 = __shfl_sync(0xffffffffu, d8_own, 2 * i + half, 32);
+                acc[i] = fmaf(static_cast<float>(dots[i]), d8 * ds, acc[i]);
+            }
+        }
+        __syncthreads();
+    };
+
+#if F16W_DEV_GFX11
+    __builtin_amdgcn_s_setprio(3);
+#endif
+    HalfRegs even, odd;
+    if (loader) {
+        load_half(even, 0);
+        if (halves > 1) load_half(odd, 1);
+    }
+    for (int step = 0; step < halves; step += 2) {
+        run_half(even, step);
+        if (step + 1 < halves) run_half(odd, step + 1);
+    }
+#if F16W_DEV_GFX11
+    __builtin_amdgcn_s_setprio(0);
+#endif
+
+    // Reuse lds_w (4608 B >= GROUPS * 2 * 32 * 4 B) to reduce 32 output rows per token in-register.
+    auto* s_red = reinterpret_cast<float (*)[2][32]>(lds_w);
+    const int row = row_base + crow;
+    const int max_i = (GROUPS == 1) ? ((tokens + 1) >> 1) : 8;
+    const int n_blocks = static_cast<int>(gridDim.x);
+    for (int i = 0; i < max_i; ++i) {
+        s_red[group][half][crow] = (row < rows) ? acc[i] : -INFINITY;
+        __syncthreads();
+        const int tok = group * 16 + 2 * i + wave;
+        if (tok < tokens) {
+            const int r = row_base + lane;
+            const float v = s_red[group][wave][lane];
+            float m = v;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, q8_dpp_xor(m, o));
+            int at = (r < rows && v == m) ? r : rows;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) at = min(at, q8_dpp_xor_i(at, o));
+            float l = (r < rows && v - m > -20.0f) ? expf(v - m) : 0.0f;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) l += q8_dpp_xor(l, o);
+            if (lane == 0) {
+                stats[static_cast<size_t>(tok) * static_cast<size_t>(n_blocks) + blockIdx.x] = {m, l, at, 0};
+            }
+        }
+        if (i + 1 < max_i) __syncthreads();
+    }
+#else
+    (void) weights; (void) input; (void) stats; (void) k; (void) rows; (void) input_stride; (void) tokens;
+    __builtin_trap();
+#endif
+}
+
+template <int INPUTS>
+__launch_bounds__(128) __global__
+void hip_q6k_head_gemv_k2048_likeliest_kernel(const uint8_t* __restrict__ weights, const Q81Block* __restrict__ input,
+                                              HipQ6kBlkStat* __restrict__ stats, int rows) {
+    constexpr int kRowsPerWave = 4;
+    constexpr int kBlocks = 8;
+    constexpr int kInputStride = 64;
+    __shared__ float s_v[INPUTS][16];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int blk_row0 = static_cast<int>(blockIdx.x) * 16;
+    const int row_base = blk_row0 + wave * kRowsPerWave;
+
+    const int step = lane >> 1;
+    const int h = step & 1;
+    const int upper = lane & 1;
+
+    int xi[INPUTS][4][4];
+    float d8[INPUTS][4];
+#pragma unroll
+    for (int t = 0; t < INPUTS; ++t) {
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int g = 4 * upper + s;
+            const Q81Block* x = input + static_cast<size_t>(t) * kInputStride + step * 4 + (g >> 1);
+            const int* xqs = reinterpret_cast<const int*>(x->qs);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) xi[t][s][i] = xqs[(g & 1) * 4 + i];
+            d8[t][s] = __low2float(x->ds);
+        }
+    }
+
+#if F16W_DEV_GFX11
+    __builtin_amdgcn_s_setprio(3);
+#endif
+    for (int rr = 0; rr < kRowsPerWave; ++rr) {
+        const int row = row_base + rr;
+        if (row >= rows) {
+            if (lane == 0) {
+#pragma unroll
+                for (int t = 0; t < INPUTS; ++t) s_v[t][wave * kRowsPerWave + rr] = -INFINITY;
+            }
+            continue;
+        }
+        const uint8_t* blk = weights + (static_cast<size_t>(row) * kBlocks + static_cast<size_t>(step >> 1)) *
+                                           kQ6KHeadBlockBytes;
+        uint2 ql0[4], ql1[4], qh[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            ql0[j] = q6k_head_load8(blk + h * 64 + 8 * j);
+            ql1[j] = q6k_head_load8(blk + h * 64 + 32 + 8 * j);
+            qh[j] = q6k_head_load8(blk + 128 + h * 32 + 8 * j);
+        }
+        const uint2 sc8 = q6k_head_load8(blk + 192 + h * 8);
+        __half dh;
+        __builtin_memcpy(&dh, blk + 208, sizeof(dh));
+        const float d = __half2float(dh);
+        const uint32_t s4 = upper ? sc8.y : sc8.x;
+
+        float acc[INPUTS];
+#pragma unroll
+        for (int t = 0; t < INPUTS; ++t) acc[t] = 0.0f;
+
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int g = 4 * upper + s;
+            const int q = g >> 1;
+            const int lh = g & 1;
+            int w[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint2 lv = (q & 1) ? ql1[lh * 2 + (i >> 1)] : ql0[lh * 2 + (i >> 1)];
+                const uint32_t lw = (i & 1) ? lv.y : lv.x;
+                const uint2 hv = qh[lh * 2 + (i >> 1)];
+                const uint32_t hw = (i & 1) ? hv.y : hv.x;
+                const uint32_t nib = upper ? ((lw >> 4) & 0x0F0F0F0Fu) : (lw & 0x0F0F0F0Fu);
+                const uint32_t hb = ((hw >> (2 * q)) & 0x03030303u) << 4;
+                w[i] = q6k_sub32(nib | hb);
+            }
+            const float ds = d * static_cast<float>(static_cast<int8_t>(s4 >> (8 * s)));
+#pragma unroll
+            for (int t = 0; t < INPUTS; ++t) {
+                int sum = q8_sdot4(w[0], xi[t][s][0], 0);
+                sum = q8_sdot4(w[1], xi[t][s][1], sum);
+                sum = q8_sdot4(w[2], xi[t][s][2], sum);
+                sum = q8_sdot4(w[3], xi[t][s][3], sum);
+                acc[t] = fmaf(static_cast<float>(sum), d8[t][s] * ds, acc[t]);
+            }
+        }
+
+#pragma unroll
+        for (int t = 0; t < INPUTS; ++t) {
+            float v = acc[t];
+            v += q8_dpp_xor(v, 1);
+            v += q8_dpp_xor(v, 2);
+            v += q8_dpp_xor(v, 4);
+            v += q8_dpp_xor(v, 8);
+            v += q8_dpp_xor(v, 16);
+            if (lane == 0) s_v[t][wave * kRowsPerWave + rr] = v;
+        }
+    }
+#if F16W_DEV_GFX11
+    __builtin_amdgcn_s_setprio(0);
+#endif
+    __syncthreads();
+    if (wave < INPUTS) {
+        const int r = blk_row0 + lane;
+        const bool ok = (lane < 16 && r < rows);
+        const float v = ok ? s_v[wave][lane] : -INFINITY;
+        float m = v;
+        m = fmaxf(m, q8_dpp_xor(m, 1));
+        m = fmaxf(m, q8_dpp_xor(m, 2));
+        m = fmaxf(m, q8_dpp_xor(m, 4));
+        m = fmaxf(m, q8_dpp_xor(m, 8));
+        int at = (ok && v == m) ? r : rows;
+        at = min(at, q8_dpp_xor_i(at, 1));
+        at = min(at, q8_dpp_xor_i(at, 2));
+        at = min(at, q8_dpp_xor_i(at, 4));
+        at = min(at, q8_dpp_xor_i(at, 8));
+        float l = (ok && v - m > -20.0f) ? expf(v - m) : 0.0f;
+        l += q8_dpp_xor(l, 1);
+        l += q8_dpp_xor(l, 2);
+        l += q8_dpp_xor(l, 4);
+        l += q8_dpp_xor(l, 8);
+        if (lane == 0) {
+            stats[static_cast<size_t>(wave) * static_cast<size_t>(gridDim.x) + blockIdx.x] = {m, l, at, 0};
+        }
+    }
+}
+
+__launch_bounds__(256) __global__
+void hip_q6k_head_likeliest_merge_kernel(const HipQ6kBlkStat* __restrict__ stats, int n_blocks, int n_out,
+                                         Likeliest* __restrict__ out) {
+    __shared__ float s_m[8];
+    __shared__ int32_t s_id[8];
+    __shared__ float s_l[8];
+
+    const int tok = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const HipQ6kBlkStat* row_stats = stats + static_cast<size_t>(tok) * static_cast<size_t>(n_blocks);
+
+    float m = -INFINITY;
+    int32_t id = n_out;
+    for (int b = tid; b < n_blocks; b += 256) {
+        const HipQ6kBlkStat st = row_stats[b];
+        if (st.m > m || (st.m == m && st.id < id)) {
+            m = st.m;
+            id = st.id;
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float om = q8_dpp_xor(m, o);
+        const int32_t oid = q8_dpp_xor_i(id, o);
+        if (om > m || (om == m && oid < id)) {
+            m = om;
+            id = oid;
+        }
+    }
+    if (lane == 0) {
+        s_m[wave] = m;
+        s_id[wave] = id;
+    }
+    __syncthreads();
+    if (wave == 0) {
+        float bm = (lane < 8) ? s_m[lane] : -INFINITY;
+        int32_t bid = (lane < 8) ? s_id[lane] : n_out;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) {
+            const float om = q8_dpp_xor(bm, o);
+            const int32_t oid = q8_dpp_xor_i(bid, o);
+            if (om > bm || (om == bm && oid < bid)) {
+                bm = om;
+                bid = oid;
+            }
+        }
+        if (lane == 0) {
+            s_m[0] = bm;
+            s_id[0] = bid;
+        }
+    }
+    __syncthreads();
+    const float gm = s_m[0];
+    const int32_t gid = s_id[0];
+
+    float l = 0.0f;
+    for (int b = tid; b < n_blocks; b += 256) {
+        const HipQ6kBlkStat st = row_stats[b];
+        const float dm = st.m - gm;
+        if (dm > -20.0f && st.l > 0.0f) l = fmaf(st.l, expf(dm), l);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) l += q8_dpp_xor(l, o);
+    if (lane == 0) s_l[wave] = l;
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) total += s_l[w];
+        Likeliest res{};
+        res.token = (gid < n_out) ? gid : 0;
+        res.prob = (total > 0.0f && isfinite(gm)) ? (1.0f / total) : 0.0f;
+        out[tok] = res;
+    }
+}
 #endif
 
 }  // namespace
@@ -3877,6 +4233,54 @@ bool hip_q6k_head_mul(const void* W_q6k, const void* x_q8_1, float* Y,
                       int n_in, int n_out, int rows, void* stream) {
     if (rows <= 2 && n_in == 2048) return hip_q6k_head_gemv(W_q6k, x_q8_1, Y, n_in, n_out, rows, stream);
     return hip_q6k_head_wmma(W_q6k, x_q8_1, Y, n_in, n_out, rows, stream);
+}
+
+bool hip_q6k_head_likeliest(const void* W_q6k, const void* x_q8_1, int n_in, int n_out, int rows,
+                            void* scratch, size_t scratch_bytes, Likeliest* out, void* stream) {
+#if F16W_GFX11
+    if (!hip_q6k_head_enabled() || !W_q6k || !x_q8_1 || !scratch || !out) return false;
+    if (n_in < 256 || (n_in & 255) != 0 || n_out <= 0 || rows < 1 || rows > 64) return false;
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    auto* stats = static_cast<HipQ6kBlkStat*>(scratch);
+    unsigned grid = 0;
+    if (rows <= 2 && n_in == 2048) {
+        grid = static_cast<unsigned>((n_out + 15) >> 4);
+        if (scratch_bytes < static_cast<size_t>(rows) * static_cast<size_t>(grid) * sizeof(HipQ6kBlkStat))
+            return false;
+        if (rows == 1) {
+            hip_q6k_head_gemv_k2048_likeliest_kernel<1><<<grid, 128, 0, s>>>(
+                static_cast<const uint8_t*>(W_q6k), static_cast<const Q81Block*>(x_q8_1), stats, n_out);
+        } else {
+            hip_q6k_head_gemv_k2048_likeliest_kernel<2><<<grid, 128, 0, s>>>(
+                static_cast<const uint8_t*>(W_q6k), static_cast<const Q81Block*>(x_q8_1), stats, n_out);
+        }
+    } else {
+        grid = static_cast<unsigned>((n_out + kHeadWmmaRows - 1) / kHeadWmmaRows);
+        if (scratch_bytes < static_cast<size_t>(rows) * static_cast<size_t>(grid) * sizeof(HipQ6kBlkStat))
+            return false;
+        const int input_stride = n_in >> 5;
+        if (rows <= 16) {
+            hip_q6k_head_wmma_likeliest_kernel<1><<<grid, 64, 0, s>>>(
+                static_cast<const uint8_t*>(W_q6k), static_cast<const Q81Block*>(x_q8_1), stats, n_in, n_out,
+                input_stride, rows);
+        } else if (rows <= 32) {
+            hip_q6k_head_wmma_likeliest_kernel<2><<<grid, 128, 0, s>>>(
+                static_cast<const uint8_t*>(W_q6k), static_cast<const Q81Block*>(x_q8_1), stats, n_in, n_out,
+                input_stride, rows);
+        } else {
+            hip_q6k_head_wmma_likeliest_kernel<4><<<grid, 256, 0, s>>>(
+                static_cast<const uint8_t*>(W_q6k), static_cast<const Q81Block*>(x_q8_1), stats, n_in, n_out,
+                input_stride, rows);
+        }
+    }
+    hip_q6k_head_likeliest_merge_kernel<<<static_cast<unsigned>(rows), 256, 0, s>>>(
+        stats, static_cast<int>(grid), n_out, out);
+    return cudaGetLastError() == cudaSuccess;
+#else
+    (void) W_q6k; (void) x_q8_1; (void) n_in; (void) n_out; (void) rows;
+    (void) scratch; (void) scratch_bytes; (void) out; (void) stream;
+    return false;
+#endif
 }
 
 }  // namespace strata::poly
