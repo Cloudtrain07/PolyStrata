@@ -56293,7 +56293,7 @@
    "last_date": "2026-12-07",
    "status": "rollback",
    "owner": "poly",
-   "note": "Qwen4 (qwen4exp) with the opt-in Direct PLE reader (--ple-direct): rows are asked for before they are needed and land in the reader's row cache, where prepare_ple() then finds them. In decode, draft_step() asks for each verify-window token's rows while the MTP block drafts the guesses after it (ple_read_ahead()); in a prompt read, read_begins() asks for the prompt's rows in chunks of 1,024 tokens, up to 4,096 ahead of the call being read, while the first layers run. The same rows and sums. On with --ple-direct on Linux/macOS (opt-in on Windows); =0 reads each step's rows when it starts, as before (engine/src/poly/qwen4.cpp)",
+   "note": "Qwen4 (qwen4exp) with the opt-in Direct PLE reader (--ple-direct): rows are asked for before they are needed and land in the reader's row cache, where prepare_ple() then finds them. In decode, draft_step() asks for each verify-window token's rows while the MTP block drafts the guesses after it (ple_read_ahead()); in a prompt read, read_begins() asks for the prompt's rows in chunks of 1,024 tokens, up to 4,096 ahead of the call being read, while the first layers run. The same rows and sums. On with --ple-direct on Linux/macOS and automatically on Windows when all experts are cached in VRAM; =0 forces off and =1 forces on even with partial expert caching (engine/src/poly/qwen4.cpp)",
    "retire_after": "",
    "retired_in": ""
   },

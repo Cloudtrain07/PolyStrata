@@ -53,6 +53,14 @@ public:
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     bool sees() const override { return true; }
     bool card_cache_bias() const override { return true; }
+    /// Policy for --ple-direct async read-ahead (mode: -1=off, 0=auto, +1=on).
+    /// On Windows (#508), auto enables read-ahead only when 100% of experts are VRAM-cached
+    /// so PLE reads never contend with partial-cache expert streaming.
+    static constexpr bool ple_ahead_for(int mode, bool all_experts_cached, bool is_windows) noexcept {
+        if (mode < 0) return false;
+        if (mode > 0) return true;
+        return !is_windows || all_experts_cached;
+    }
 #if defined(STRATA_GPU_METAL)
     bool batch_df2_active() const override;
     void draft_batch_slots(const int* seqs, const int32_t* anchors, int n, int max_drafts,
@@ -675,6 +683,14 @@ private:
     bool collect_ple_window(PleWindowJob& win, std::string& err);
     void maybe_issue_next_ple_window();
     void ple_global_reset(bool emit_stats);
+    bool ple_ahead_active() const {
+#ifdef _WIN32
+        constexpr bool kIsWin = true;
+#else
+        constexpr bool kIsWin = false;
+#endif
+        return ple_ahead_for(ple_ahead_mode_, all_cached(), kIsWin);
+    }
     void ple(Block& B, int n);
     void gdn(Block& B, CacheSlot& S, int n);
     void attn(Block& B, CacheSlot& S, int il, int64_t pos, int n);
@@ -806,7 +822,7 @@ private:
     int32_t ple_ahead_tok_[kPleAhead] = {};                      ///< the window's tokens read ahead, from pos_
     int ple_ahead_n_ = 0;                                        ///< tickets out
     int ple_ahead_next_ = 0;                                     ///< the window's next token to read ahead
-    bool ple_ahead_ = true;                                      ///< STRATA_QWEN4_PLE_AHEAD=0: off
+    int ple_ahead_mode_ = 0;                                     ///< STRATA_QWEN4_PLE_AHEAD: -1=off, 0=auto, +1=on
     struct PleChunk {
         int64_t p0 = 0;                           ///< its first position
         strata::ngram::PleReader::Ticket tk;

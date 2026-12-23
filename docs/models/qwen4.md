@@ -88,8 +88,9 @@ then come from the SSD while it is read: on a Windows PC with a PCIe 3.0 SSD pro
 than with the map (PR #440's report), so it is not the default. Without `--ple-direct`, Apple Silicon keeps the map
 (small gathers write straight into unified memory with no copy at all).
 
-With `--ple-direct` the reader also reads ahead on Linux and macOS (`STRATA_QWEN4_PLE_AHEAD=0` turns it off; on Windows it is
-off by default and `STRATA_QWEN4_PLE_AHEAD=1` turns it on): a verify window's rows are asked for while its guesses are
+With `--ple-direct` the reader also reads ahead on Linux and macOS, and automatically on Windows when all routed experts are
+cached in VRAM (`STRATA_QWEN4_PLE_AHEAD=0` forces it off; `STRATA_QWEN4_PLE_AHEAD=1` forces it on even with partial expert
+caching): a verify window's rows are asked for while its guesses are
 drafted, and a prompt's rows in chunks of 1,024 tokens up to 4,096 tokens ahead of the call being read. On an RTX 4060
 Laptop 8 GB with an RS1D0TSSD710 SSD and UD-IQ4_XS, `--kv q8_0`, decode went from 82.88 ± 2.86 to 86.05 ± 1.00
 tokens/s (6 interleaved runs, 500 tokens) and a 6,000-token prompt from 1,088.7 to 1,138.7 tokens/s (frozen experts),
