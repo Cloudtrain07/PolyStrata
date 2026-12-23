@@ -3500,6 +3500,53 @@ int main() {
                     }
                     expect(ok, (P + "8d-5 reset() + release_kv() + slot reuse matches baseline with sibling seq live").c_str());
                 }
+
+                // 8d-6: load_state(pos < ring) on seq 1 under --batch --kv-block-cache must clear seq 1's own
+                // ring slice [bound_*ring + pos, (bound_+1)*ring) without corrupting seq 0's live KV ring.
+                {
+                    bool ok = false;
+                    double d0 = -1.0;
+                    try {
+                        std::vector<int32_t> s0_prompt(160), s1_prefix(32), s1_tail(96);
+                        for (size_t i = 0; i < s0_prompt.size(); ++i) s0_prompt[i] = (int32_t) ((i * 5 + 3) % 64);
+                        for (size_t i = 0; i < s1_prefix.size(); ++i) s1_prefix[i] = (int32_t) ((i * 11 + 1) % 64);
+                        for (size_t i = 0; i < s1_tail.size(); ++i) s1_tail[i] = (int32_t) ((i * 13 + 7) % 64);
+                        const auto run_seq0_after_seq1_restore = [&](bool do_restore) {
+                            auto eng = Engine::open(make_bhk_opts(/*hostkv=*/true));
+                            eng->bind(0);
+                            feed_chunks(*eng, s0_prompt);
+                            eng->bind(1);
+                            feed_chunks(*eng, s1_prefix);
+                            std::vector<uint8_t> snap1(eng->state_bytes());
+                            if (do_restore) {
+                                eng->save_state(snap1.data());
+                                feed_chunks(*eng, s1_tail);
+                                eng->load_state(snap1.data(), (int64_t) s1_prefix.size());
+                            }
+                            eng->bind(0);
+                            std::vector<float> logits;
+                            for (int r = 0; r < 4; ++r) {
+                                const int32_t tok = (int32_t) ((r * 17 + 9) % 64);
+                                eng->eval(&tok, 1, true);
+                                if (r == 3) {
+                                    logits.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                                }
+                            }
+                            return logits;
+                        };
+                        const std::vector<float> ref = run_seq0_after_seq1_restore(false);
+                        const std::vector<float> got = run_seq0_after_seq1_restore(true);
+                        d0 = max_logit_diff(got, ref);
+                        ok = !got.empty() && std::isfinite(got[0]) && d0 == 0.0;
+                        if (!ok) {
+                            std::fprintf(stderr, "  8d-6 %sseq1 restore corrupted seq0 live ring: max |dlogit|=%g\n",
+                                         P.c_str(), d0);
+                        }
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "  8d-6 %sseq1 restore isolation failed: %s\n", P.c_str(), e.what());
+                    }
+                    expect(ok, (P + "8d-6 seq 1 load_state(pos < ring) preserves seq 0 live KV ring bit-for-bit").c_str());
+                }
             }
         }
 #endif
