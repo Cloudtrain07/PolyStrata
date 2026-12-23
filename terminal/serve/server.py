@@ -973,9 +973,9 @@ def engine_spill_budget(args: list[str], env: dict | None = None, cwd: str | Non
     parked layer only the queue bound remains.  (0, None) when there is no disk directory.  A relative directory is
     resolved against the engine's cwd, which is where the engine resolves it."""
     def opt(flag: str, env_name: str) -> str | None:
-        if flag in args:
-            i = args.index(flag)
-            if i + 1 < len(args):
+        # Match engine CLI override semantics: the last occurrence of `flag` with a value wins.
+        for i in range(len(args) - 2, -1, -1):
+            if args[i] == flag:
                 return args[i + 1]
         e = os.environ if env is None else env        # an explicit env replaces the parent's (as Popen(env=...) does)
         v = e.get(env_name)

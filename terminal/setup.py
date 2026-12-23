@@ -3518,7 +3518,8 @@ def vcvars_has_windows_sdk(vcvars, toolset=None) -> bool:
     try:
         # Pass a raw command string so CreateProcess bypasses Python's list2cmdline() (which turns "..." into \"...\"),
         # and use /d /s /c so cmd.exe skips AutoRun and strips only the outermost quotes around paths with spaces/parens.
-        done = subprocess.run(f'cmd /d /s /c "{cmd}"', capture_output=True, timeout=60)
+        done = subprocess.run(f'cmd /d /s /c "{cmd}"', capture_output=True, timeout=60,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         ok_sdk = done.returncode == 0
     except (OSError, subprocess.SubprocessError):
         ok_sdk = False

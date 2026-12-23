@@ -170,6 +170,12 @@ class EngineSpillBudget(unittest.TestCase):
             self.assertEqual(S.engine_spill_budget(args + ["--conversation-cache-disk-queue-mib", "0"], {}), (0, "/d"))
             self.assertEqual(S.engine_spill_budget(["--conversation-cache-mib", "12288"], {}), (0, None))
 
+    def test_repeated_flag_uses_last_occurrence(self):
+        args = ["--conversation-cache-mib", "4096", "--conversation-cache-mib", "1024",
+                "--conversation-cache-disk-queue-mib", "2048", "--conversation-cache-disk-queue-mib", "512",
+                "--conversation-cache-disk-dir", "/first", "--conversation-cache-disk-dir", "/second"]
+        self.assertEqual(S.engine_spill_budget(args, {}), (1024 + 512, "/second"))
+
 
 class SpillFiles(unittest.TestCase):
     def setUp(self):
