@@ -33534,6 +33534,8 @@ void Engine::lend_give() {
     if (!lent_maps_.empty()) {
         finish_async_loan_return(true);
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's lent buffers");
+        if (rs_) ck(cudaStreamSynchronize(cs(rs_)), "a read's lent buffers");
+        if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "a read's lent buffers");
         sync_st("a read's lent buffers");
         for (Mapped* m : lent_maps_) vmm_unmap(*m, 0);
         lent_maps_.clear();
@@ -33562,6 +33564,8 @@ void Engine::carry_give() {
     if (!carry_lent_ && carry_cut_ == 0) return;
     if (carry_lent_) {
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
+        if (rs_) ck(cudaStreamSynchronize(cs(rs_)), "a read's rows");
+        if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "a read's rows");
         sync_st("a read's rows");
         vmm_unmap(carry_map_, 0);
         carry_lent_ = false;
