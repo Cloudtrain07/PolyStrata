@@ -23,7 +23,7 @@ namespace strata::poly {
 void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
                       int n_embd, int hc, int rows, float eps, void* stream
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-                      , void* i8m_xq = nullptr, void* xn_f16 = nullptr
+                      , void* i8m_xq = nullptr, void* xn_f16 = nullptr, int gr_xn_stride = 0
 #endif
 );
 
@@ -64,9 +64,56 @@ void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_
                             const float* w_norm, float* xn, void* xq,
                             int n_embd, int hc, int rows, float eps, void* stream
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-                            , void* i8m_xq = nullptr, void* xn_f16 = nullptr
+                            , void* i8m_xq = nullptr, void* xn_f16 = nullptr, int gr_xn_stride = 0
 #endif
 );
+
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+/// Fused SwiGLU with symmetric clamp writing FP16 directly (eliminates FP32 h_ + f32_to_f16 round-trip on HIP prefill).
+void q4_swiglu_clamp_f16(const float* gate, const float* up, void* out_f16, int n, float limit, void* stream);
+
+/// Fused attention output sigmoid gating writing FP16 directly (eliminates in-place att_ + f32_to_f16 round-trip).
+void q4_mul_sigmoid_f16(const float* att, const float* qg, void* out_f16,
+                        int head_dim, int n_head, int rows, void* stream);
+
+/// HIP prefill Target 4: Deferred attention residual combine + per-stream RMSNorm -> FP16 gr_xn (with padded stride).
+/// Reads FP32 or BF16 residual (`res_in`), adds `block_out * 2*sigmoid(prev_inject/hc)` in registers WITHOUT writing the
+/// residual back to HBM, and writes ONLY FP16 `xn_f16` with token row stride `gr_xn_stride` (halves; 0 -> hc * n_embd).
+void q4_hip_hc_combine_f16_defer(const void* res_in, bool res_in_bf16, int r16_stride,
+                                 const float* block_out, const float* prev_inject,
+                                 const float* w_norm, void* xn_f16, int gr_xn_stride,
+                                 int n_embd, int hc, int rows, float eps, void* stream);
+
+/// HIP prefill Target 4: Fused MoE FP16 weighted combine + gated shared expert + optional deferred prior (attention)
+/// residual update + MoE residual update -> FP32 or BF16 residual (`res_out`) + optional next-layer RMSNorm -> FP16 `xn_f16`.
+/// When `w_norm != nullptr && xn_f16 != nullptr`, writes next-layer FP16 `xn_f16` with row stride `gr_xn_stride`.
+void q4_hip_hc_combine_moe_f16(const void* res_in, bool res_in_bf16, int r16_in_stride,
+                               void* res_out, bool res_out_bf16, int r16_out_stride,
+                               const float* prior_out, const float* prior_inject,
+                               const void* dx_f16, const float* weights,
+                               const float* sh_out, const float* sh_gate,
+                               const float* moe_inject,
+                               const float* w_norm, void* xn_f16, int gr_xn_stride,
+                               int n_embd, int n_used, int hc, int rows, float eps, void* stream);
+
+/// Expands BF16 residual (`src16`, token stride `r16_stride` halves) back into contiguous FP32 `dst32` [rows, hc, n_embd].
+void q4_hip_expand_res16(const uint16_t* src16, float* dst32,
+                         int n_embd, int hc, int rows, int r16_stride, void* stream);
+#endif
+
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+/// Cross-TU bridge (defined in qwen4.cpp, called from Engine::moe_rows in engine.cpp) for deferred HIP F16 MoE combine
+/// and 5C-3 Shared Expert side-stream overlap.
+/// Returns true iff Qwen4 has an active deferred shared-expert gate for `n` rows and accepts deferral of `dx_` + `d_w`.
+bool q4_hip_try_defer_moe_f16(const void* engine_key, int n, const float* d_w);
+/// Flushes any deferred shared-expert sigmoid gate onto `fo` before falling back to unfused moe_sum / hip_moe_sum_f16.
+void q4_hip_flush_deferred_sh_gate(const void* engine_key, float* fo, int n_embd, int n, void* stream);
+/// Returns and clears any deferred shared-expert sigmoid gate pointer (`sg_`) for `n` rows without launching mul_sigmoid.
+const float* q4_hip_take_deferred_sh_gate(const void* engine_key, int n);
+/// Claims Qwen4's pre-computed fused `sh_gate_inp` (`sg_`) for 5C-3 Shared Expert side-stream overlap on `side_st_`.
+/// Sets `*out_sh_gate = sg_` and arms Target 4 RES16 deferral if eligible; returns false if ineligible or opt-out.
+bool q4_hip_claim_async_shexp(const void* engine_key, int n, const float** out_sh_gate);
+#endif
 
 /// Splits merged down+inject projection output [rows, hc_lr + hc] into:
 ///   lo[t, k]     = silu(in[t, k] / hc),   k in [0, hc_lr)
