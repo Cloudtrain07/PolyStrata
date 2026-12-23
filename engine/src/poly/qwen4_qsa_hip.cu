@@ -5,6 +5,7 @@
 // Adapted from Strata's proven gfx1151/gfx12 WMMA QSA kernels (qsa_select.cu & qsa_prompt_attn.cu) into
 // engine/src/poly/ with 0-byte diff to upstream Strata core. Opt-out via STRATA_QSA_HIP_WMMA=0.
 #include "qwen4_kernels.hpp"
+#include "npu_xdna_linear.hpp"
 
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
 
@@ -1022,6 +1023,7 @@ q4_attend_packed4_wmma_kernel(const float* __restrict__ q,
                               const uint32_t* __restrict__ sel_mask, int mask_words,
                               int idx_block, int blk_shift,
                               int64_t pos_base, const float* __restrict__ qg_gate,
+                              const uint16_t* __restrict__ qg_npu_tiled, int qg_npu_row_off,
                               float* __restrict__ out, __half* __restrict__ out_f16, int out_f16_stride,
                               int n_kv, int rows, float scale_log2) {
 #if QSA_HIP_GFX11
@@ -1734,7 +1736,9 @@ q4_attend_packed4_wmma_kernel(const float* __restrict__ q,
                     const int hl = kvh * kAttnG + (r & 7);
                     float val = o_acc[rb][dt][i] * inv_s[i];
                     if constexpr (FUSE_GATE) {
-                        const float g = qg_gate[((size_t) ql * n_head + hl) * (2 * kAttnHD) + kAttnHD + d];
+                        const float g = (qg_npu_tiled != nullptr)
+                            ? npu_xdna_load_bf16_1(qg_npu_tiled, qg_npu_row_off + ql, hl * kAttnHD + d)
+                            : qg_gate[((size_t) ql * n_head + hl) * (2 * kAttnHD) + kAttnHD + d];
                         val *= 1.0f / (1.0f + __expf(-g));
                     }
                     if (out_f16 != nullptr) {
@@ -1750,7 +1754,8 @@ q4_attend_packed4_wmma_kernel(const float* __restrict__ q,
 #else
     (void) q; (void) keys; (void) vals; (void) kq8; (void) vq8; (void) sel_ids; (void) sel_cap;
     (void) sel_count; (void) sel_mask; (void) mask_words; (void) idx_block; (void) blk_shift;
-    (void) pos_base; (void) qg_gate; (void) out; (void) out_f16; (void) out_f16_stride;
+    (void) pos_base; (void) qg_gate; (void) qg_npu_tiled; (void) qg_npu_row_off;
+    (void) out; (void) out_f16; (void) out_f16_stride;
     (void) n_kv; (void) rows; (void) scale_log2;
     __builtin_trap();
 #endif
@@ -1771,7 +1776,8 @@ bool q4_qsa_attend_packed_hip(const float* q, const uint16_t* keys, const uint16
                               float* out, int dim, int n_head, int n_kv, int rows, float scale, int idx_block,
                               const float* qg_gate, void* stream,
                               const uint32_t* sel_mask, int mask_words, int64_t pos,
-                              void* out_f16, int out_f16_stride) {
+                              void* out_f16, int out_f16_stride,
+                              const uint16_t* qg_npu_tiled, int qg_npu_row_off) {
     if (!q4_qsa_hip_wmma_enabled() || !qsa_hip_packed_on() || qsa_hip_wmma_arch() != 1) return false;
     if (rows < 4 || ((rows + 3) >> 2) > 65535 || dim != kAttnHD || n_kv <= 0 || n_head != n_kv * kAttnG) return false;
     if (idx_block < 4 || idx_block > 32 || (idx_block & (idx_block - 1)) != 0) return false;
@@ -1805,13 +1811,14 @@ bool q4_qsa_attend_packed_hip(const float* q, const uint16_t* keys, const uint16
 
     const float scale_log2 = scale * 1.4426950408889634f;
     const dim3 grid((unsigned) n_kv, (unsigned) ((rows + 3) >> 2));
-    const bool fg = (qg_gate != nullptr);
+    const bool fg = (qg_gate != nullptr || qg_npu_tiled != nullptr);
     auto launch = [&]<bool Q8, int M, bool FG>() {
         q4_attend_packed4_wmma_kernel<Q8, M, FG><<<grid, 256, 0, cs(stream)>>>(
             q, Q8 ? nullptr : keys, Q8 ? nullptr : vals, Q8 ? kq8 : Kvq8{}, Q8 ? vq8 : Kvq8{},
             M == 1 ? sel_ids : nullptr, M == 1 ? sel_cap : 0, M == 1 ? sel_count : nullptr,
             M == 2 ? sel_mask : nullptr, M == 2 ? mask_words : 0,
-            idx_block, blk_shift, M == 2 ? pos : 0, FG ? qg_gate : nullptr,
+            idx_block, blk_shift, M == 2 ? pos : 0,
+            FG ? qg_gate : nullptr, FG ? qg_npu_tiled : nullptr, FG ? qg_npu_row_off : 0,
             out, dst_f16, eff_f16_stride, n_kv, rows, scale_log2);
     };
     if (is_q8) {
@@ -1838,7 +1845,8 @@ bool q4_qsa_attend_packed_hip(const float* q, const uint16_t* keys, const uint16
 bool q4_dense_attend_hip(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                          int64_t pos, int rows, float* out, int dim, int n_head, int n_kv, float scale,
                          const float* qg_gate, void* stream,
-                         void* out_f16, int out_f16_stride) {
+                         void* out_f16, int out_f16_stride,
+                         const uint16_t* qg_npu_tiled, int qg_npu_row_off) {
     if (!q4_qsa_hip_wmma_enabled() || !qsa_hip_packed_on() || qsa_hip_wmma_arch() != 1) return false;
     if (pos < 0 || rows < 16 || ((rows + 3) >> 2) > 65535 || dim != kAttnHD || n_kv <= 0 || n_head != n_kv * kAttnG)
         return false;
@@ -1860,21 +1868,21 @@ bool q4_dense_attend_hip(const float* q, const uint16_t* keys, const uint16_t* v
 
     const float scale_log2 = scale * 1.4426950408889634f;
     const dim3 grid((unsigned) n_kv, (unsigned) ((rows + 3) >> 2));
-    const bool fg = (qg_gate != nullptr);
+    const bool fg = (qg_gate != nullptr || qg_npu_tiled != nullptr);
     if (is_q8) {
         if (fg) q4_attend_packed4_wmma_kernel<true, 0, true><<<grid, 256, 0, cs(stream)>>>(
             q, nullptr, nullptr, kq8, vq8, nullptr, 0, nullptr, nullptr, 0, 4, 2,
-            pos, qg_gate, out, dst_f16, eff_f16_stride, n_kv, rows, scale_log2);
+            pos, qg_gate, qg_npu_tiled, qg_npu_row_off, out, dst_f16, eff_f16_stride, n_kv, rows, scale_log2);
         else q4_attend_packed4_wmma_kernel<true, 0, false><<<grid, 256, 0, cs(stream)>>>(
             q, nullptr, nullptr, kq8, vq8, nullptr, 0, nullptr, nullptr, 0, 4, 2,
-            pos, nullptr, out, dst_f16, eff_f16_stride, n_kv, rows, scale_log2);
+            pos, nullptr, nullptr, 0, out, dst_f16, eff_f16_stride, n_kv, rows, scale_log2);
     } else {
         if (fg) q4_attend_packed4_wmma_kernel<false, 0, true><<<grid, 256, 0, cs(stream)>>>(
             q, keys, vals, Kvq8{}, Kvq8{}, nullptr, 0, nullptr, nullptr, 0, 4, 2,
-            pos, qg_gate, out, dst_f16, eff_f16_stride, n_kv, rows, scale_log2);
+            pos, qg_gate, qg_npu_tiled, qg_npu_row_off, out, dst_f16, eff_f16_stride, n_kv, rows, scale_log2);
         else q4_attend_packed4_wmma_kernel<false, 0, false><<<grid, 256, 0, cs(stream)>>>(
             q, keys, vals, Kvq8{}, Kvq8{}, nullptr, 0, nullptr, nullptr, 0, 4, 2,
-            pos, nullptr, out, dst_f16, eff_f16_stride, n_kv, rows, scale_log2);
+            pos, nullptr, nullptr, 0, out, dst_f16, eff_f16_stride, n_kv, rows, scale_log2);
     }
     checked_launch("q4_dense_attend_hip");
     return true;
