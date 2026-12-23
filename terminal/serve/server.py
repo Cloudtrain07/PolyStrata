@@ -9782,6 +9782,14 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
             env["HF_HUB_OFFLINE"] = "1"
             env["TRANSFORMERS_OFFLINE"] = "1"
     dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
+    # A directly launched engine package (for example an unpacked release zip whose config names exe but not
+    # lib_dirs) still keeps its ROCm/CUDA libraries beside the binary; put those folders first on the search
+    # path so the bundled rocm/bin DLLs are found without the user editing PATH (#972).
+    exe = cfg.get("exe")
+    if isinstance(exe, str) and exe and not engine_component.is_reference(exe):
+        folder = Path(exe).resolve().parent
+        if folder.is_dir():
+            dirs = list(dict.fromkeys([*engine_component.package_lib_dirs(folder), *dirs]))
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
