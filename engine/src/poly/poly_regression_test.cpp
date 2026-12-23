@@ -2997,7 +2997,7 @@ int main() {
         //     FP32->FP16 cross-restore) and --batch 2 concurrent step (exercising d_seg_slots_ guard + seqs_f16).
         {
             const fs::path qwen4_idx128_path = tmp.path / "qwen4_idx128.gguf";
-            write_synthetic_qwen4_nvfp4(qwen4_idx128_path, 16, 128);
+            write_synthetic_qwen4_nvfp4(qwen4_idx128_path, 16, /*with_draft=*/false, /*idx_dim=*/128);
             struct CudaIdxF16Guard {
                 explicit CudaIdxF16Guard(int mode) { Qwen4::cuda_idx_pool_fp16_override(mode); }
                 ~CudaIdxF16Guard() { Qwen4::cuda_idx_pool_fp16_override(-1); }
