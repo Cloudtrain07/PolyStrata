@@ -14,6 +14,9 @@
 #if defined(STRATA_POLY_HIP_K128)
 #include "mmq_hip_wmma.hpp"
 #endif
+#if defined(STRATA_POLY_HIP_F16_WMMA) && defined(__linux__)
+#include "npu_xdna_linear.hpp"
+#endif
 #include "q35_scratch_arena.hpp"
 #include "qwen4_compact_idx.hpp"
 #include "gdn_state_bf16.hpp"
@@ -162,6 +165,7 @@ struct Q4HipRes16State {
     bool moe_f16_deferred = false;
     int moe_f16_rows = 0;
     const float* moe_f16_d_w = nullptr;
+    const uint16_t* moe_f16_sh_npu = nullptr;
 
     bool sh_gate_fused_prefill = false;
     bool sh_can_defer_res16 = false;
@@ -224,7 +228,7 @@ void q4_hip_res16_flush_state(Q4HipRes16State& st, float* r_fallback, const floa
                                   prior ? ao : nullptr, prior ? gr_inj_attn : nullptr,
                                   dx, st.moe_f16_d_w, fo, st.sh_sg, gr_inj_ffn,
                                   /*w_norm=*/nullptr, /*xn_f16=*/nullptr, 0,
-                                  n_embd, n_used, hc, n, eps, st_stream);
+                                  n_embd, n_used, hc, n, eps, st_stream, st.moe_f16_sh_npu);
         st.reset();
         return;
     }
@@ -260,7 +264,8 @@ constexpr size_t kQ8WorkRows = 2048;
 }  // namespace
 
 #if defined(STRATA_POLY_HIP_F16_WMMA)
-bool q4_hip_try_defer_moe_f16(const void* engine_key, int n, const float* d_w) {
+bool q4_hip_try_defer_moe_f16(const void* engine_key, int n, const float* d_w,
+                              const uint16_t* sh_out_npu_tiled) {
     if (!d_w || n <= 0) return false;
     std::lock_guard<std::mutex> lk(q4_hip_res16_mutex());
     auto& m = q4_hip_res16_map();
@@ -273,6 +278,7 @@ bool q4_hip_try_defer_moe_f16(const void* engine_key, int n, const float* d_w) {
     st.moe_f16_deferred = true;
     st.moe_f16_rows = n;
     st.moe_f16_d_w = d_w;
+    st.moe_f16_sh_npu = sh_out_npu_tiled;
     return true;
 }
 
@@ -558,6 +564,12 @@ void Qwen4::on_drop_recordings() {
 }
 
 Qwen4::~Qwen4() {
+#if defined(STRATA_POLY_HIP_F16_WMMA) && defined(__linux__)
+    if (XdnaLinearEngine* npu = npu_xdna_find_engine(static_cast<const Engine*>(this))) {
+        npu_xdna_unregister_engine(static_cast<const Engine*>(this));
+        delete npu;
+    }
+#endif
 #if defined(STRATA_POLY_HIP_F16_WMMA)
     q4_hip_res16_erase(static_cast<const Engine*>(this));
 #endif
@@ -1901,6 +1913,37 @@ void Qwen4::repack_q8_planes() {
 
 void Qwen4::prepare_lm_head() {
     repack_q8_planes();
+#if defined(STRATA_POLY_HIP_F16_WMMA) && defined(__linux__)
+    if (hip_npu_enabled() && !npu_xdna_find_engine(static_cast<const Engine*>(this))) {
+        auto* npu = new XdnaLinearEngine();
+        if (npu->init(n_layer_)) {
+            for (int il = 0; il < n_layer_; ++il) {
+                if (!runs(il)) continue;
+                const Block& B = blocks_[(size_t) il];
+                const Layer& L = layers_[(size_t) il];
+                if (B.gdn && B.wqkv_gate.p && B.wqkv_gate.type == 8u && B.wqkv_gate.scale == 1.0f &&
+                    B.wqkv_gate.n_in == 2048 && B.wqkv_gate.n_out == conv_dim_ + d_inner_ &&
+                    conv_dim_ == 8192 && d_inner_ == 4096) {
+                    npu->register_gdn_z(il, B.wqkv_gate.p, conv_dim_, d_inner_, n_embd_, st_);
+                }
+                if (!B.gdn && B.wq.p && B.wq.type == 8u && B.wq.scale == 1.0f &&
+                    B.wq.n_in == 2048 && n_head_ == 16 && head_dim_ == 256 && B.wq.n_out == 8192) {
+                    npu->register_qsa_gate(il, B.wq.p, n_head_, head_dim_, n_embd_, st_);
+                }
+                if (L.moe && L.sh_gate.p && L.sh_up.p && L.sh_down.p &&
+                    L.sh_gate.type == 8u && L.sh_up.type == 8u && L.sh_down.type == 8u &&
+                    L.sh_gate.scale == 1.0f && L.sh_up.scale == 1.0f && L.sh_down.scale == 1.0f &&
+                    n_ff_shexp_ == 512 && n_embd_ == 2048) {
+                    npu->register_shexp(il, L.sh_gate.p, L.sh_up.p, L.sh_down.p, n_ff_shexp_, n_embd_, st_);
+                }
+            }
+            npu->log_summary();
+            npu_xdna_register_engine(static_cast<const Engine*>(this), npu);
+        } else {
+            delete npu;
+        }
+    }
+#endif
 #if !defined(STRATA_GPU_SYCL)
     if (!q4_lm_head_sm120_enabled() || !output_.p || output_.scale != 1.0f) return;
     if (output_.n_in <= 0 || output_.n_out <= 0 || (output_.n_in & 255) != 0) return;
@@ -5648,9 +5691,20 @@ void Qwen4::ple(Block& B, int n) {
                                hc_dim_, ple_conv_k_, ple_dil_, n, st_);
             return;
         }
-        q4_ple_conv_res(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, r_, hc_dim_, ple_conv_k_, ple_dil_,
-                        n, st_, snap_bits_ ? snap_ptr(snap_at_, (size_t) (B.ple_hist - state_)) : nullptr, snap_stride_,
-                        snap_bits_, (int) snap_dtype_, d_snap_ovf_);
+        if (in_pass_mark_row_ > 0 && in_pass_mark_row_ < n && in_pass_mark_dst_) {
+            const int m1 = in_pass_mark_row_;
+            const int m2 = n - m1;
+            q4_ple_conv_res(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, r_, hc_dim_, ple_conv_k_, ple_dil_,
+                            m1, st_, nullptr, 0, 0, (int) snap_dtype_, nullptr);
+            save_ple_state_at(B, pos_ + m1, in_pass_mark_dst_);
+            const size_t off = (size_t) m1 * (size_t) hc_dim_;
+            q4_ple_conv_res(ple_conv_in_ + off, ple_gated_ + off, fp(B.ple_conv1d), B.ple_hist, r_ + off, hc_dim_,
+                            ple_conv_k_, ple_dil_, m2, st_, nullptr, 0, 0, (int) snap_dtype_, nullptr);
+        } else {
+            q4_ple_conv_res(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, r_, hc_dim_, ple_conv_k_, ple_dil_,
+                            n, st_, snap_bits_ ? snap_ptr(snap_at_, (size_t) (B.ple_hist - state_)) : nullptr, snap_stride_,
+                            snap_bits_, (int) snap_dtype_, d_snap_ovf_);
+        }
     }
 }
 
@@ -5668,6 +5722,11 @@ void Qwen4::on_loaded() {
         }
     }
     fdec_xor_warmup(device_);
+#if defined(STRATA_POLY_HIP_F16_WMMA) && defined(__linux__)
+    if (XdnaLinearEngine* npu = npu_xdna_find_engine(static_cast<const Engine*>(this))) {
+        npu->warmup();
+    }
+#endif
 #if defined(STRATA_GPU_METAL)
     q4_qsa_a10_warm_pipelines();
     prewarm_metal_qsa_topk_dp();
@@ -6623,24 +6682,116 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                     hip_xn_f16_stride_ = x_str;
                 }
                 SideJoinGuard gdn_ba_guard{*this, false};
-                side_fork();
-                gdn_ba_guard.active = true;
-                const bool ok_ba = hip_f16_wmma_dense((int) B.beta_alpha.type, B.beta_alpha.p,
-                                                      B.beta_alpha.n_out, B.beta_alpha.n_in,
-                                                      mqx_, n, beta_alpha_, B.beta_alpha.n_out, side_st_, x_str);
-                if (ok_ba && B.beta_alpha.scale != 1.0f) {
-                    axpy(beta_alpha_, B.beta_alpha.scale, beta_alpha_, n * B.beta_alpha.n_out, false, side_st_);
+#if defined(__linux__)
+                const int il_gdn = (int) (&B - blocks_.data());
+                XdnaLinearEngine* const npu_gdn = npu_xdna_find_engine(static_cast<const Engine*>(this));
+                const bool try_npu_z =
+                    npu_gdn != nullptr && npu_gdn->has_gdn_z(il_gdn) &&
+                    n >= XdnaLinearEngine::kMinRows && n <= XdnaLinearEngine::kMPad &&
+                    !rows_of_ && !snap_bits_ && !opt_.dump && q4_gdn_prompt_enabled() &&
+                    s_dim_ == 128 && v_heads_ == 32 && k_heads_ == 16 &&
+                    B.wqkv_gate.scale == 1.0f && B.wqkv_gate.type == 8u &&
+                    B.wo.p && B.wo.n_in == d_inner_ && B.wo.n_out == n_embd_ &&
+                    ((reinterpret_cast<uintptr_t>(mqx_) & 7u) == 0u) &&
+                    ((B.wo.type != kTypeF32 && B.wo.type != kTypeBF16) ||
+                     (reinterpret_cast<uintptr_t>(B.wo.p) & 15u) == 0u) &&
+                    hip_f16_wmma_dense_takes((int) B.wo.type, B.wo.n_out, B.wo.n_in) &&
+                    (size_t) n * (size_t) d_inner_ * sizeof(uint16_t) <= mqx_bytes_ &&
+                    proj_ != nullptr;
+                if (try_npu_z) {
+                    // Launch pack_a (~0.06 ms) on main stream st_ BEFORE QKV so QKV (40 CUs) never starves
+                    // pack_a on side_st_; NPU launches ~0.85 ms earlier and finishes before GPU QKV completes!
+                    const bool npu_sub = npu_gdn->submit_gdn_z(il_gdn, mqx_, n, x_str, st_);
+                    side_fork();
+                    gdn_ba_guard.active = true;
+                    const bool ok_ba = hip_f16_wmma_dense((int) B.beta_alpha.type, B.beta_alpha.p,
+                                                          B.beta_alpha.n_out, B.beta_alpha.n_in,
+                                                          mqx_, n, beta_alpha_, B.beta_alpha.n_out, side_st_, x_str);
+                    if (ok_ba && B.beta_alpha.scale != 1.0f) {
+                        axpy(beta_alpha_, B.beta_alpha.scale, beta_alpha_, n * B.beta_alpha.n_out, false, side_st_);
+                    }
+                    if (npu_sub) {
+                        // GPU computes ONLY QKV (8192 cols) directly into proj_ while XDNA 2 NPU computes Z (4096 cols)!
+                        const bool ok_qkv = hip_f16_wmma_dense((int) B.wqkv_gate.type, B.wqkv_gate.p,
+                                                               conv_dim_, B.wqkv_gate.n_in,
+                                                               mqx_, n, proj_, conv_dim_, st_, x_str);
+                        gdn_ba_guard.join();
+                        if (!ok_ba) lin(B.beta_alpha, xn_, beta_alpha_, n, fb_xq);
+                        const uint16_t* const z_npu = npu_gdn->wait_gdn_z();
+                        if (ok_qkv && z_npu != nullptr) {
+                            const float* a_src = beta_alpha_ + v_heads_;
+                            const float* b_src = beta_alpha_;
+                            const int ab_str = 2 * v_heads_;
+                            const int wo_stride_h =
+                                ((size_t) n * (size_t) (d_inner_ + 64) * sizeof(uint16_t) <= mqx_bytes_)
+                                    ? (d_inner_ + 64)
+                                    : d_inner_;
+                            invalidate_mqx();
+                            bool gdn_ok = false;
+                            if (in_pass_mark_row_ > 0 && in_pass_mark_row_ < n && in_pass_mark_dst_) {
+                                const int m1 = in_pass_mark_row_;
+                                const int m2 = n - m1;
+                                if (q4_gdn_prompt_fused_f16(proj_, conv_dim_, nullptr, 0, a_src, b_src, ab_str,
+                                                            fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                                                            mqx_, wo_stride_h, s_dim_, v_heads_, k_heads_, m1, rms_eps_,
+                                                            true, st_, z_npu, 0)) {
+                                    save_gdn_state_at(S, in_pass_mark_dst_);
+                                    gdn_ok = q4_gdn_prompt_fused_f16(
+                                        proj_ + (size_t) m1 * (size_t) conv_dim_, conv_dim_, nullptr, 0,
+                                        a_src + (size_t) m1 * (size_t) ab_str, b_src + (size_t) m1 * (size_t) ab_str, ab_str,
+                                        fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                                        static_cast<uint16_t*>(mqx_) + (size_t) m1 * (size_t) wo_stride_h, wo_stride_h,
+                                        s_dim_, v_heads_, k_heads_, m2, rms_eps_, true, st_, z_npu, m1);
+                                }
+                            } else {
+                                gdn_ok = q4_gdn_prompt_fused_f16(proj_, conv_dim_, nullptr, 0, a_src, b_src, ab_str,
+                                                                 fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                                                                 mqx_, wo_stride_h, s_dim_, v_heads_, k_heads_, n, rms_eps_,
+                                                                 true, st_, z_npu, 0);
+                            }
+                            if (gdn_ok) {
+                                if (!hip_f16_wmma_dense((int) B.wo.type, B.wo.p, B.wo.n_out, B.wo.n_in,
+                                                        mqx_, n, ao_, B.wo.n_out, st_, wo_stride_h)) {
+                                    throw std::logic_error("gdn: hip_f16_wmma_dense(B.wo) failed after NPU Z path");
+                                }
+                                if (B.wo.scale != 1.0f) axpy(ao_, B.wo.scale, ao_, n * B.wo.n_out, false, st_);
+                                return;
+                            }
+                        }
+                        // Unlikely fallback if NPU or QKV failed: compute full wqkv_gate on GPU.
+                        lin(B.wqkv_gate, xn_, qkv_gate_, n, fb_xq);
+                        gdn_proj_done = true;
+                    } else {
+                        const bool ok_qkv = hip_f16_wmma_dense((int) B.wqkv_gate.type, B.wqkv_gate.p,
+                                                               B.wqkv_gate.n_out, B.wqkv_gate.n_in,
+                                                               mqx_, n, qkv_gate_, B.wqkv_gate.n_out, st_, x_str);
+                        gdn_ba_guard.join();
+                        if (!ok_ba) lin(B.beta_alpha, xn_, beta_alpha_, n, fb_xq);
+                        if (!ok_qkv) lin(B.wqkv_gate, xn_, qkv_gate_, n, fb_xq);
+                        gdn_proj_done = true;
+                    }
+                } else
+#endif
+                {
+                    side_fork();
+                    gdn_ba_guard.active = true;
+                    const bool ok_ba = hip_f16_wmma_dense((int) B.beta_alpha.type, B.beta_alpha.p,
+                                                          B.beta_alpha.n_out, B.beta_alpha.n_in,
+                                                          mqx_, n, beta_alpha_, B.beta_alpha.n_out, side_st_, x_str);
+                    if (ok_ba && B.beta_alpha.scale != 1.0f) {
+                        axpy(beta_alpha_, B.beta_alpha.scale, beta_alpha_, n * B.beta_alpha.n_out, false, side_st_);
+                    }
+                    const bool ok_qkv = hip_f16_wmma_dense((int) B.wqkv_gate.type, B.wqkv_gate.p,
+                                                           B.wqkv_gate.n_out, B.wqkv_gate.n_in,
+                                                           mqx_, n, qkv_gate_, B.wqkv_gate.n_out, st_, x_str);
+                    if (ok_qkv && B.wqkv_gate.scale != 1.0f) {
+                        axpy(qkv_gate_, B.wqkv_gate.scale, qkv_gate_, n * B.wqkv_gate.n_out, false, st_);
+                    }
+                    gdn_ba_guard.join();
+                    if (!ok_ba) lin(B.beta_alpha, xn_, beta_alpha_, n, fb_xq);
+                    if (!ok_qkv) lin(B.wqkv_gate, xn_, qkv_gate_, n, fb_xq);
+                    gdn_proj_done = true;
                 }
-                const bool ok_qkv = hip_f16_wmma_dense((int) B.wqkv_gate.type, B.wqkv_gate.p,
-                                                       B.wqkv_gate.n_out, B.wqkv_gate.n_in,
-                                                       mqx_, n, qkv_gate_, B.wqkv_gate.n_out, st_, x_str);
-                if (ok_qkv && B.wqkv_gate.scale != 1.0f) {
-                    axpy(qkv_gate_, B.wqkv_gate.scale, qkv_gate_, n * B.wqkv_gate.n_out, false, st_);
-                }
-                gdn_ba_guard.join();
-                if (!ok_ba) lin(B.beta_alpha, xn_, beta_alpha_, n, fb_xq);
-                if (!ok_qkv) lin(B.wqkv_gate, xn_, qkv_gate_, n, fb_xq);
-                gdn_proj_done = true;
             }
         }
 #endif
@@ -6685,15 +6836,37 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                     ? (d_inner_ + 64)
                     : d_inner_;
             invalidate_mqx();
-            if (q4_gdn_prompt_fused_f16(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
-                                        fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
-                                        mqx_, wo_stride_h, s_dim_, v_heads_, k_heads_, n, rms_eps_, true, st_)) {
+            bool gdn_ok = false;
+            if (in_pass_mark_row_ > 0 && in_pass_mark_row_ < n && in_pass_mark_dst_) {
+                const int m1 = in_pass_mark_row_;
+                const int m2 = n - m1;
+                if (q4_gdn_prompt_fused_f16(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
+                                            fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                                            mqx_, wo_stride_h, s_dim_, v_heads_, k_heads_, m1, rms_eps_, true, st_)) {
+                    save_gdn_state_at(S, in_pass_mark_dst_);
+                    gdn_ok = q4_gdn_prompt_fused_f16(
+                        qkv_src + (size_t) m1 * (size_t) qkv_str, qkv_str,
+                        z_src + (size_t) m1 * (size_t) z_str, z_str,
+                        a_src + (size_t) m1 * (size_t) ab_str, b_src + (size_t) m1 * (size_t) ab_str, ab_str,
+                        fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                        static_cast<uint16_t*>(mqx_) + (size_t) m1 * (size_t) wo_stride_h, wo_stride_h,
+                        s_dim_, v_heads_, k_heads_, m2, rms_eps_, true, st_);
+                }
+            } else {
+                gdn_ok = q4_gdn_prompt_fused_f16(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
+                                                 fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                                                 mqx_, wo_stride_h, s_dim_, v_heads_, k_heads_, n, rms_eps_, true, st_);
+            }
+            if (gdn_ok) {
                 if (!hip_f16_wmma_dense((int) B.wo.type, B.wo.p, B.wo.n_out, B.wo.n_in,
                                         mqx_, n, ao_, B.wo.n_out, st_, wo_stride_h)) {
                     throw std::logic_error("gdn: hip_f16_wmma_dense(B.wo) failed after q4_gdn_prompt_fused_f16");
                 }
                 if (B.wo.scale != 1.0f) axpy(ao_, B.wo.scale, ao_, n * B.wo.n_out, false, st_);
                 return;
+            }
+            if (in_pass_mark_row_ > 0 && in_pass_mark_row_ < n && in_pass_mark_dst_) {
+                throw std::logic_error("gdn: in-pass mark requires q4_gdn_prompt_fused_f16");
             }
         }
 #endif
@@ -7089,16 +7262,26 @@ void Qwen4::qsa_score_pool(const float* idx_q, const void* pool_base, float* sco
 
 void Qwen4::idx_store_pool(Block& B, CacheSlot& S, int64_t pos, int n) {
     if (B.idx_block <= 0) return;
-    int64_t first;
-    turns(pos, n, &first);
-    const int32_t* baxes = recording_ ? nullptr : block_turns(pos, n, B.idx_block);
-    const long long* at = recording_ ? at_ : nullptr;
-    idx_store_pool_raw(idx_kraw_, fp(B.idx_k_norm), S.idx_raw_ring, idx_pool_ptr(S),
-                       B.idx_block, pos, first, n, at, baxes
+    const auto store_slice = [&](int row_off, int64_t p, int rows) {
+        int64_t first;
+        turns(p, rows, &first);
+        const int32_t* baxes = recording_ ? nullptr : block_turns(p, rows, B.idx_block);
+        const long long* at = recording_ ? at_ : nullptr;
+        idx_store_pool_raw(idx_kraw_ + (size_t) row_off * (size_t) idx_dim_, fp(B.idx_k_norm), S.idx_raw_ring,
+                           idx_pool_ptr(S), B.idx_block, p, first, rows, at, baxes
 #if defined(STRATA_GPU_METAL)
-                       , (int32_t) seq_kv_cow_pfx_blocks(bound_)
+                           , (int32_t) seq_kv_cow_pfx_blocks(bound_)
 #endif
-                       );
+                           );
+    };
+    if (in_pass_mark_row_ > 0 && in_pass_mark_row_ < n && in_pass_mark_dst_) {
+        const int m1 = in_pass_mark_row_;
+        store_slice(0, pos, m1);
+        save_qsa_idx_state_at(B, S, pos + m1, in_pass_mark_dst_);
+        store_slice(m1, pos + m1, n - m1);
+        return;
+    }
+    store_slice(0, pos, n);
 }
 
 void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_done, bool k_rope_done) {
@@ -8939,6 +9122,62 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         float* ys3[3] = {qg_, kraw_, v_};
         qkv_proj_done = lin_mixed(ws3, ys3, 3, n);
     }
+    bool fused_qkv_store_done = false;
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+    static const bool hip_fused_qkv_on = [] {
+        const char* v = std::getenv("STRATA_POLY_HIP_FUSED_QKV");
+        return !(v && v[0] == '0');
+    }();
+    const bool can_fused_qkv_rope =
+        !qkv_proj_done &&
+        hip_fused_qkv_on && mmq_ && n >= kStageRows && !prompt_lent_ && !work_lent_ && !recording_ && !snap_bits_ &&
+        head_dim_ == 256 && n_rot_ == 64 &&
+        (int) B.wq.type == 8 && (int) B.wk.type == 8 && (int) B.wv.type == 8 &&
+        B.wq.p && B.wk.p && B.wv.p &&
+        B.wq.scale == 1.0f && B.wk.scale == 1.0f && B.wv.scale == 1.0f &&
+        B.wq.n_in == n_embd_ && B.wk.n_in == n_embd_ && B.wv.n_in == n_embd_ &&
+        B.wq.n_out == 2 * n_head_ * 256 && B.wk.n_out == n_kv_ * 256 && B.wv.n_out == n_kv_ * 256 &&
+        B.q_norm.p && B.k_norm.p &&
+        !q8 && (opt_.kv_format == KvFmt::kFp16 || opt_.kv_format == KvFmt::kAuto) && kv_ring() == 0 &&
+        !basinkv_on() && !nvfp4_kv() &&
+        !axes && !at && !tree_verify_ && first == pos && S.keys && S.vals &&
+        mqx_ != nullptr && hip_f16_wmma_enabled() && (hip_f16_wmma_mask() & 1);
+#endif
+#if defined(STRATA_POLY_HIP_F16_WMMA) && defined(__linux__)
+    XdnaLinearEngine* npu_qsa_eng = nullptr;
+    bool npu_qsa_gate_submitted = false;
+    const uint16_t* npu_qsa_gate_tiled = nullptr;
+    if (can_fused_qkv_rope) {
+        static const bool qsa_packed_chk = [] {
+            const char* v = std::getenv("STRATA_POLY_HIP_QSA_PACKED");
+            return !v || std::strcmp(v, "0") != 0;
+        }();
+        npu_qsa_eng = npu_xdna_find_engine(static_cast<const Engine*>(this));
+        const bool q_wo_preview = mat_uses_q8_1(B.wo, n) && ((n_head_ * head_dim_) % 32 == 0);
+        const bool idx_ok = (B.idx_block <= 0) ||
+                            (B.idx_block >= 4 && B.idx_block <= 32 && (B.idx_block & (B.idx_block - 1)) == 0);
+        if (npu_qsa_eng != nullptr && npu_qsa_eng->has_qsa_gate(il) &&
+            n >= XdnaLinearEngine::kMinRows && n <= XdnaLinearEngine::kMPad &&
+            !q_wo_preview && !opt_.dump && idx_ok &&
+            q4_qsa_hip_wmma_enabled() && qsa_packed_chk && n_head_ == n_kv_ * 8) {
+            const bool reuse_xn = (hip_xn_f16_rows_ == n && hip_xn_f16_stride_ >= n_embd_);
+            const int x_str = reuse_xn ? hip_xn_f16_stride_ : hip_xn_f16_target_stride(n);
+            if ((size_t) n * (size_t) x_str * sizeof(uint16_t) <= mqx_bytes_) {
+                if (!reuse_xn) {
+                    invalidate_mqx();
+                    hip_f32_to_f16_rows(xn_, mqx_, n, n_embd_, n_embd_, st_, nullptr, x_str);
+                    hip_xn_f16_rows_ = n;
+                    hip_xn_f16_stride_ = x_str;
+                }
+                // Launch pack_a (~0.06 ms) on main stream st_ BEFORE idx_q/k_proj + idx_store_pool + QKV:
+                // gives ~1.71 ms overlap window even for Dense QSA (Chunk 0) and ~2.25 ms for Sparse QSA!
+                if (npu_qsa_eng->submit_qsa_gate(il, mqx_, n, x_str, st_)) {
+                    npu_qsa_gate_submitted = true;
+                }
+            }
+        }
+    }
+#endif
     if (B.idx_block > 0) {
         if (!idx_proj_done) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, xq_);
 #if !defined(STRATA_GPU_SYCL)
@@ -8950,26 +9189,8 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 #endif
         idx_store_pool(B, S, pos, n);
     }
-    bool fused_qkv_store_done = false;
     if (!qkv_proj_done) {
 #if defined(STRATA_POLY_HIP_F16_WMMA)
-        static const bool hip_fused_qkv_on = [] {
-            const char* v = std::getenv("STRATA_POLY_HIP_FUSED_QKV");
-            return !(v && v[0] == '0');
-        }();
-        const bool can_fused_qkv_rope =
-            hip_fused_qkv_on && mmq_ && n >= kStageRows && !prompt_lent_ && !work_lent_ && !recording_ && !snap_bits_ &&
-            head_dim_ == 256 && n_rot_ == 64 &&
-            (int) B.wq.type == 8 && (int) B.wk.type == 8 && (int) B.wv.type == 8 &&
-            B.wq.p && B.wk.p && B.wv.p &&
-            B.wq.scale == 1.0f && B.wk.scale == 1.0f && B.wv.scale == 1.0f &&
-            B.wq.n_in == n_embd_ && B.wk.n_in == n_embd_ && B.wv.n_in == n_embd_ &&
-            B.wq.n_out == 2 * n_head_ * 256 && B.wk.n_out == n_kv_ * 256 && B.wv.n_out == n_kv_ * 256 &&
-            B.q_norm.p && B.k_norm.p &&
-            !q8 && (opt_.kv_format == KvFmt::kFp16 || opt_.kv_format == KvFmt::kAuto) && kv_ring() == 0 &&
-            !basinkv_on() && !nvfp4_kv() &&
-            !axes && !at && !tree_verify_ && first == pos && S.keys && S.vals &&
-            mqx_ != nullptr && hip_f16_wmma_enabled() && (hip_f16_wmma_mask() & 1);
         if (can_fused_qkv_rope) {
             const bool reuse_xn = (hip_xn_f16_rows_ == n && hip_xn_f16_stride_ >= n_embd_);
             const int x_str = reuse_xn ? hip_xn_f16_stride_ : hip_xn_f16_target_stride(n);
@@ -8980,13 +9201,28 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                     hip_xn_f16_rows_ = n;
                     hip_xn_f16_stride_ = x_str;
                 }
+                bool skip_gate_on_gpu = false;
+#if defined(__linux__)
+                skip_gate_on_gpu = npu_qsa_gate_submitted;
+#endif
                 if (hip_f16_wmma_attn_qkv_norm_rope(B.wq.p, B.wk.p, B.wv.p, mqx_, fp(B.q_norm), fp(B.k_norm),
                                                     q_, qg_, S.keys, S.vals, n_head_, n_kv_, n_embd_, n,
-                                                    pos, theta_scale_, rms_eps_, st_, x_str)) {
+                                                    pos, theta_scale_, rms_eps_, st_, x_str, skip_gate_on_gpu)) {
                     qkv_proj_done = true;
                     fused_qkv_store_done = true;
+                } else if (skip_gate_on_gpu) {
+#if defined(__linux__)
+                    (void) npu_qsa_eng->wait_qsa_gate();
+                    npu_qsa_gate_submitted = false;
+#endif
                 }
             }
+#if defined(__linux__)
+            else if (npu_qsa_gate_submitted) {
+                (void) npu_qsa_eng->wait_qsa_gate();
+                npu_qsa_gate_submitted = false;
+            }
+#endif
         }
         if (!qkv_proj_done && mmq_ && n >= kStageRows && !prompt_lent_ && !work_lent_ &&
             B.wq.n_in == B.wk.n_in && B.wq.n_in == B.wv.n_in &&
@@ -9373,7 +9609,21 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             }
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
             if (try_hip_packed) {
-                const float* qg_sub = q_wo ? nullptr : (qg_ + (size_t) off * (2 * hq));
+#if defined(STRATA_POLY_HIP_F16_WMMA) && defined(__linux__)
+                if (npu_qsa_gate_submitted && !npu_qsa_gate_tiled) {
+                    npu_qsa_gate_tiled = npu_qsa_eng->wait_qsa_gate();
+                    npu_qsa_gate_submitted = false;
+                    if (!npu_qsa_gate_tiled) {
+                        lin(B.wq, xn_, qg_, n, xq_);
+                    }
+                }
+                const uint16_t* qg_npu_arg = q_wo ? nullptr : npu_qsa_gate_tiled;
+                const int qg_npu_off = qg_npu_arg ? off : 0;
+#else
+                const uint16_t* qg_npu_arg = nullptr;
+                const int qg_npu_off = 0;
+#endif
+                const float* qg_sub = (q_wo || qg_npu_arg) ? nullptr : (qg_ + (size_t) off * (2 * hq));
                 void* out_f16_dst = nullptr;
                 int out_f16_str = 0;
 #if defined(STRATA_POLY_HIP_F16_WMMA)
@@ -9392,7 +9642,8 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                                              attn_scale_, B.idx_block, qg_sub, st_,
                                              use_sel_mask ? sel_mask_ptr : nullptr,
                                              use_sel_mask ? sel_mask_words : 0,
-                                             pos + off, out_f16_dst, out_f16_str)) {
+                                             pos + off, out_f16_dst, out_f16_str,
+                                             qg_npu_arg, qg_npu_off)) {
 #if defined(STRATA_POLY_HIP_F16_WMMA)
                     if (want_wo_f16) {
                         attn_wo_f16_ready = true;
@@ -9551,6 +9802,18 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         }
     } else if (n >= kStageRows) {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+#if defined(STRATA_POLY_HIP_F16_WMMA) && defined(__linux__)
+        if (npu_qsa_gate_submitted && !npu_qsa_gate_tiled) {
+            npu_qsa_gate_tiled = npu_qsa_eng->wait_qsa_gate();
+            npu_qsa_gate_submitted = false;
+            if (!npu_qsa_gate_tiled) {
+                lin(B.wq, xn_, qg_, n, xq_);
+            }
+        }
+        const uint16_t* dense_qg_npu = q_wo ? nullptr : npu_qsa_gate_tiled;
+#else
+        const uint16_t* dense_qg_npu = nullptr;
+#endif
         void* dense_f16_dst = nullptr;
         int dense_f16_str = 0;
 #if defined(STRATA_POLY_HIP_F16_WMMA)
@@ -9561,7 +9824,8 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         }
 #endif
         if (q4_dense_attend_hip(q_, kc, vc, kq8, vq8, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_,
-                                q_wo ? nullptr : qg_, st_, dense_f16_dst, dense_f16_str)) {
+                                (q_wo || dense_qg_npu) ? nullptr : qg_, st_, dense_f16_dst, dense_f16_str,
+                                dense_qg_npu, 0)) {
             if (!q_wo) attn_gated_done = true;
 #if defined(STRATA_POLY_HIP_F16_WMMA)
             if (dense_f16_dst != nullptr) {
@@ -9590,6 +9854,16 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                0, 0, false, at, at ? room(n) : 0, 0, kq8, vq8, nullptr, score_floats_);
     }
 
+#if defined(STRATA_POLY_HIP_F16_WMMA) && defined(__linux__)
+    if (npu_qsa_gate_submitted) {
+        npu_qsa_gate_tiled = npu_qsa_eng->wait_qsa_gate();
+        npu_qsa_gate_submitted = false;
+    }
+    if (npu_qsa_gate_tiled && !attn_wo_f16_ready && !attn_gated_done) {
+        // Rare fallback: GPU attend declined fused NPU gate after skip_gate_on_gpu omitted qg_ gate columns.
+        lin(B.wq, xn_, qg_, n, xq_);
+    }
+#endif
 #if defined(STRATA_POLY_HIP_F16_WMMA)
     if (attn_wo_f16_ready) {
         if (!hip_f16_wmma_dense((int) B.wo.type, B.wo.p, B.wo.n_out, B.wo.n_in,
@@ -10869,7 +11143,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                     has_prior ? ao_ : nullptr, has_prior ? gr_inj_attn_ : nullptr,
                     dx_, st->moe_f16_d_w, fo_, st->sh_sg ? st->sh_sg : sg_, deferred_inj,
                     fp(B.hc_attn.norm), (void*) gr_xn_, xn_s,
-                    n_embd_, n_used_, hc_, n, rms_eps_, st_);
+                    n_embd_, n_used_, hc_, n, rms_eps_, st_, st->moe_f16_sh_npu);
                 st->res16_live = true;
                 st->res16_rows = n;
                 st->res16_r_ptr = r_;
@@ -10879,6 +11153,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                 st->moe_f16_deferred = false;
                 st->moe_f16_rows = 0;
                 st->moe_f16_d_w = nullptr;
+                st->moe_f16_sh_npu = nullptr;
                 st->sh_gate_deferred = false;
                 st->sh_gate_deferred_rows = 0;
                 clear_hip_xn_f16();
@@ -18042,6 +18317,110 @@ void Qwen4::save_extra_only(uint8_t* dst) {
                                    cudaMemcpyDeviceToHost, cs(st_)),
                    "save extra compact idx tail block");
             }
+        }
+    }
+}
+
+bool Qwen4::supports_in_pass_mark(int call_rows, int mark_row) const noexcept {
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+    static const bool in_pass_on = [] {
+        const char* v = std::getenv("STRATA_POLY_IN_PASS_MARK");
+        return !(v && v[0] == '0');
+    }();
+    if (!in_pass_on) return false;
+    const int rem = call_rows - mark_row;
+    if (loop_on() || recording_ || snap_bits_ || gdn_state_bf16_ || opt_.dump || !images_.empty() ||
+        prompt_lent_ || work_lent_ || !mmq_ || mqx_ == nullptr || !q4_gdn_prompt_enabled() ||
+        !hip_f16_wmma_enabled()) {
+        return false;
+    }
+    if (mark_row < 16 || rem < 1 || rem > 24 || call_rows > rows_ || call_rows < 32) return false;
+    if (has_ple_ && (ple_ngram_ + rem > kPleRing)) return false;
+    if (s_dim_ != 128 || k_heads_ != 16 || (v_heads_ != 32 && v_heads_ != 48)) return false;
+    if (((reinterpret_cast<uintptr_t>(mqx_) & 7u) != 0u) ||
+        (size_t) call_rows * (size_t) d_inner_ * sizeof(uint16_t) > mqx_bytes_) {
+        return false;
+    }
+    for (int il = lo_; il < hi_; ++il) {
+        const Block& B = blocks_[(size_t) il];
+        if (!B.gdn) continue;
+        if (!B.wo.p || B.wo.n_in != d_inner_ || B.wo.n_out != n_embd_ ||
+            ((B.wo.type == kTypeF32 || B.wo.type == kTypeBF16) && (reinterpret_cast<uintptr_t>(B.wo.p) & 15u) != 0u) ||
+            !hip_f16_wmma_dense_takes((int) B.wo.type, B.wo.n_out, B.wo.n_in)) {
+            return false;
+        }
+    }
+    return true;
+#else
+    (void) call_rows;
+    (void) mark_row;
+    return false;
+#endif
+}
+
+void Qwen4::save_ple_state_at(const Block& B, int64_t pos, uint8_t* dst) {
+    if (!B.has_ple || !B.ple_hist) return;
+    const size_t ple_n = size_t(ple_hist_len_) * (size_t) hc_dim_;
+    const size_t ple_off = gdn_state_bf16_ ? ple_logical_off_ : (size_t) (B.ple_hist - state_);
+    ck(cudaMemcpyAsync(dst + ple_off * sizeof(float), B.ple_hist, ple_n * sizeof(float),
+                       cudaMemcpyDeviceToHost, cs(st_)), "save ple_hist");
+    const int n_prev = ple_ngram_ - 1;
+    int32_t prev[8];
+    const auto& rg = ple_ring_[(size_t) bound_];
+    for (int s = 0; s < n_prev; ++s)
+        prev[s] = (pos >= s + 1) ? rg[(size_t) ((pos - (s + 1)) & (kPleRing - 1))] : ple_eos_;
+    std::memcpy(dst + state_n_ * sizeof(float) + ple_extra_off_, prev, (size_t) n_prev * sizeof(int32_t));
+}
+
+void Qwen4::save_gdn_state_at(const CacheSlot& S, uint8_t* dst) {
+    if (!S.past) return;
+    if (gdn_state_bf16_) {
+        const size_t past_n = size_t(3) * conv_dim_;
+        const size_t s_n = size_t(v_heads_) * s_dim_ * s_dim_;
+        ck(cudaMemcpyAsync(dst + S.logical_past_off * sizeof(float), S.past, past_n * sizeof(float),
+                           cudaMemcpyDeviceToHost, cs(st_)), "save gdn past");
+        ck(cudaMemcpyAsync(dst + S.logical_s_off * sizeof(float), S.s, s_n * sizeof(uint16_t),
+                           cudaMemcpyDeviceToHost, cs(st_)), "save gdn state bf16");
+    } else {
+        const size_t n = size_t(3) * conv_dim_ + size_t(v_heads_) * s_dim_ * s_dim_;
+        ck(cudaMemcpyAsync(dst + (size_t) (S.past - state_) * sizeof(float), S.past, n * sizeof(float),
+                           cudaMemcpyDeviceToHost, cs(st_)), "save gdn state");
+    }
+}
+
+void Qwen4::save_qsa_idx_state_at(const Block& B, const CacheSlot& S, int64_t pos, uint8_t* dst) {
+    if (B.gdn || B.idx_block <= 0 || !S.idx_raw_ring) return;
+    uint8_t* edst = dst + state_n_ * sizeof(float) + S.extra_off;
+    const size_t row_b = (size_t) idx_dim_ * sizeof(float);
+    const bool compact = compact_idx_slot(B);
+    const int tail = (int) (pos % B.idx_block);
+    std::memset(edst, 0, (size_t) (compact ? B.idx_block : (B.idx_block - 1)) * row_b);
+    for (int k = 0; k < tail; ++k) {
+        const int64_t pt = pos - tail + k;
+        const int slot = (int) (pt & (kIdxRawRing - 1));
+        ck(cudaMemcpyAsync(edst + (size_t) k * row_b, S.idx_raw_ring + (size_t) slot * idx_dim_, row_b,
+                           cudaMemcpyDeviceToHost, cs(st_)), "save idx raw tail");
+    }
+    if (compact && pos >= B.idx_block) {
+        const int64_t b_last = pos / B.idx_block - 1;
+        const float* b_src = nullptr;
+#if defined(STRATA_GPU_METAL)
+        const int64_t pfx_blks = seq_kv_cow_pfx_blocks(bound_);
+        if (pfx_blks > 0 && S.idx_pool_buf_idx != SIZE_MAX) {
+            const auto ip = kv_cow_buf_view(bound_, S.idx_pool_buf_idx);
+            if (b_last < ip.pfx_blocks) {
+                if (ip.pfx) b_src = static_cast<const float*>(ip.pfx) + (size_t) b_last * idx_dim_;
+            } else if (S.idx_pool) {
+                b_src = S.idx_pool + (size_t) (b_last - ip.pfx_blocks) * idx_dim_;
+            }
+        } else
+#endif
+        if (S.idx_pool) {
+            b_src = S.idx_pool + (size_t) b_last * idx_dim_;
+        }
+        if (b_src) {
+            ck(cudaMemcpyAsync(edst + (size_t) (B.idx_block - 1) * row_b, b_src, row_b,
+                               cudaMemcpyDeviceToHost, cs(st_)), "save compact idx tail block");
         }
     }
 }

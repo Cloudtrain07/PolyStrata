@@ -246,6 +246,10 @@ protected:
     bool window_full_graph_ready() const override {
         return df2_row_off_ == 0 && (!df2_ || !df2_ring_dirty_);
     }
+    bool can_read_with_logits() const noexcept override {
+        return Engine::can_read_with_logits() && (!dmtp_ || dmtp_l39_slot_ < 0);
+    }
+    bool supports_in_pass_mark(int call_rows, int mark_row) const noexcept override;
     bool router_bf16() const override { return true; }
     bool plain_router() const override { return ahead_slots_ > 0; }
     void router_scores(const Layer& L, int n) override;
@@ -615,6 +619,9 @@ private:
     void apply_loop_entry(int pass, int n);
     void apply_loop_mixer(int pass, int mi, const float* m_src, int n);
     void save_slots(int il, int pass, int64_t pos, uint8_t* dst);
+    void save_ple_state_at(const Block& B, int64_t pos, uint8_t* dst);
+    void save_gdn_state_at(const CacheSlot& S, uint8_t* dst);
+    void save_qsa_idx_state_at(const Block& B, const CacheSlot& S, int64_t pos, uint8_t* dst);
 
     GrWeights load_gr(int il, const char* prefix, bool need_inject);
     Dev load_hc_norm(const TensorInfo* t, const std::string& name);

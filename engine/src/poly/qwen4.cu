@@ -5,6 +5,9 @@
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "bell.cuh"
 #include "qwen4_kernels.hpp"
+#if defined(STRATA_POLY_HIP_F16_WMMA) && defined(__linux__)
+#include "npu_xdna_linear.hpp"
+#endif
 #include "draft_head_q4.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "strata/kernels/dp4a.hpp"
@@ -9637,6 +9640,7 @@ q4_hip_hc_combine_moe_f16_kernel(const ResIn* __restrict__ res_in,
                                  const uint2* __restrict__ dx_f16,
                                  const float* __restrict__ weights,
                                  const float* __restrict__ sh_out,
+                                 const uint16_t* __restrict__ sh_out_npu_tiled,
                                  const float* __restrict__ sh_gate,
                                  const float* __restrict__ moe_inject,
                                  const float* __restrict__ w_norm,
@@ -9682,7 +9686,8 @@ q4_hip_hc_combine_moe_f16_kernel(const ResIn* __restrict__ res_in,
         const ResIn* r_src_tok = res_in + (size_t) t * r_in_stride;
         ResOut* r_dst_tok = res_out + (size_t) t * r_out_stride;
         const float4* prior4 = kPrior ? reinterpret_cast<const float4*>(prior_out + (size_t) t * 2048u) : nullptr;
-        const float4* sh4 = reinterpret_cast<const float4*>(sh_out + (size_t) t * 2048u);
+        const float4* sh4 = (sh_out_npu_tiled == nullptr)
+            ? reinterpret_cast<const float4*>(sh_out + (size_t) t * 2048u) : nullptr;
         const uint2* dx_tok = dx_f16 + (size_t) t * (size_t) n_used * 512u;
 
 #pragma unroll
@@ -9700,7 +9705,12 @@ q4_hip_hc_combine_moe_f16_kernel(const ResIn* __restrict__ res_in,
             if constexpr (kPrior) {
                 pr = prior4[i4];
             }
-            const float4 sh = sh4[i4];
+            const float4 sh =
+#if defined(__HIP_DEVICE_COMPILE__) && defined(STRATA_POLY_HIP_F16_WMMA) && defined(__linux__)
+                (sh_out_npu_tiled != nullptr) ? npu_xdna_load_bf16_4(sh_out_npu_tiled, t, e) : sh4[i4];
+#else
+                sh4[i4];
+#endif
 
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             const uint2* dx_col = dx_tok + i4;
@@ -9902,12 +9912,13 @@ void q4_hip_hc_combine_moe_f16(const void* res_in, bool res_in_bf16, int r16_in_
                                const float* sh_out, const float* sh_gate,
                                const float* moe_inject,
                                const float* w_norm, void* xn_f16, int gr_xn_stride,
-                               int n_embd, int n_used, int hc, int rows, float eps, void* stream) {
+                               int n_embd, int n_used, int hc, int rows, float eps, void* stream,
+                               const uint16_t* sh_out_npu_tiled) {
     if (rows <= 0) return;
     const bool norm = (w_norm != nullptr && xn_f16 != nullptr);
     const bool prior = (prior_out != nullptr && prior_inject != nullptr);
     if (n_embd != 2048 || hc != 4 || n_used <= 0 || !res_in || !res_out || !dx_f16 || !weights ||
-        !sh_out || !sh_gate || !moe_inject) {
+        (!sh_out && !sh_out_npu_tiled) || !sh_gate || !moe_inject) {
         throw std::invalid_argument("q4_hip_hc_combine_moe_f16: invalid args");
     }
     if ((res_in_bf16 ? ((reinterpret_cast<uintptr_t>(res_in) & 7u) != 0u)
@@ -9916,7 +9927,7 @@ void q4_hip_hc_combine_moe_f16(const void* res_in, bool res_in_bf16, int r16_in_
                       : ((reinterpret_cast<uintptr_t>(res_out) & 15u) != 0u)) ||
         (prior && ((reinterpret_cast<uintptr_t>(prior_out) & 15u) != 0u)) ||
         ((reinterpret_cast<uintptr_t>(dx_f16) & 7u) != 0u) ||
-        ((reinterpret_cast<uintptr_t>(sh_out) & 15u) != 0u) ||
+        (!sh_out_npu_tiled && ((reinterpret_cast<uintptr_t>(sh_out) & 15u) != 0u)) ||
         (norm && (((reinterpret_cast<uintptr_t>(w_norm) & 15u) != 0u) ||
                   ((reinterpret_cast<uintptr_t>(xn_f16) & 7u) != 0u)))) {
         throw std::invalid_argument("q4_hip_hc_combine_moe_f16: misaligned pointer");
@@ -9937,7 +9948,7 @@ void q4_hip_hc_combine_moe_f16(const void* res_in, bool res_in_bf16, int r16_in_
             static_cast<OutT*>(res_out), r16_out_stride,
             prior_out, prior_inject,
             reinterpret_cast<const uint2*>(dx_f16), weights,
-            sh_out, sh_gate, moe_inject,
+            sh_out, sh_out_npu_tiled, sh_gate, moe_inject,
             w_norm, static_cast<uint16_t*>(xn_f16), gr_xn_stride,
             n_used, rows, eps);
     };

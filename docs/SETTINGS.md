@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (573)
+## Switches you can turn on (577)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -422,6 +422,10 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_HC_FP8` | on / off | NVIDIA and AMD | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |
 | `STRATA_POLY_HC_UP_FUSED` | on / off | NVIDIA | - |
 | `STRATA_POLY_HIP_F16_MASK` | number | AMD | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
+| `STRATA_POLY_HIP_NPU` | on / off | NVIDIA and AMD | - |
+| `STRATA_POLY_HIP_NPU_DIR` | on / off | NVIDIA and AMD | - |
+| `STRATA_POLY_HIP_NPU_MASK` | number | NVIDIA and AMD | - |
+| `STRATA_POLY_HIP_NPU_SYNC` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_HYBRID_DF2` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_INKLING_BELL_MULTI` | on / off | NVIDIA, Mac | [inkling.md](models/inkling.md) |
 | `STRATA_POLY_INSTANT_SAM15` | text | NVIDIA and AMD | - |
@@ -591,7 +595,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (303)
+## Switches that go back to earlier behaviour (305)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -773,6 +777,7 @@ version made it the default.
 | `STRATA_POLY_EXPERT_TILES` | on / off | NVIDIA and AMD | - | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md), [inkling.md](models/inkling.md) |
 | `STRATA_POLY_FDEC_XOR` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_FULL_GRAPH` | on / off | NVIDIA and AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
+| `STRATA_POLY_FUSE_LAST_TOKEN` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_GDN_PROMPT` | on / off | NVIDIA and AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
 | `STRATA_POLY_GDN_RO_VERIFY` | text | NVIDIA and AMD, Mac | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
 | `STRATA_POLY_GPU_RESIDENT_SLOTS` | on / off | NVIDIA and AMD | - | - |
@@ -788,10 +793,11 @@ version made it the default.
 | `STRATA_POLY_HIP_I8_K128` | on / off | AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
 | `STRATA_POLY_HIP_Q6K_HEAD` | on / off | AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
 | `STRATA_POLY_HIP_Q8_GEMV` | on / off | AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
-| `STRATA_POLY_HIP_QSA_PACKED` | on / off | AMD | - | - |
+| `STRATA_POLY_HIP_QSA_PACKED` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_HIP_RES16` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_HIP_SHEXP_OVERLAP` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_HIP_UMA_DROP` | on / off | AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
+| `STRATA_POLY_IN_PASS_MARK` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_MIRROR_LENT` | on / off | NVIDIA | - | [inkling.md](models/inkling.md) |
 | `STRATA_POLY_MOE_FUSED` | on / off | NVIDIA and AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
 | `STRATA_POLY_MTP_CUM` | on / off | NVIDIA and AMD | - | - |

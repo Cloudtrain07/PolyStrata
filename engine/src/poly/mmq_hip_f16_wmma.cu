@@ -856,7 +856,7 @@ void hip_f16_wmma_attn_qkv_norm_rope_q8_kernel(
     __half*        __restrict__ k_cache,   // [..., n_kv * 256] starting at pos=0
     __half*        __restrict__ v_cache,   // [..., n_kv * 256] starting at pos=0
     int n_head, int n_kv, int k_i, int batch, int x_stride_h,
-    int64_t pos, float theta_scale, float rms_eps) {
+    int64_t pos, float theta_scale, float rms_eps, bool skip_gate) {
 
     constexpr int BM = 256;
     constexpr int BN = 128;
@@ -869,7 +869,7 @@ void hip_f16_wmma_attn_qkv_norm_rope_q8_kernel(
     __shared__ __attribute__((aligned(16))) uint8_t lds[kStageBytes > kEpiBytes ? kStageBytes : kEpiBytes];
     auto* s_b = reinterpret_cast<uint4(*)[8]>(lds);
 
-    const int n_q_tiles = 2 * n_head;
+    const int n_q_tiles = skip_gate ? n_head : (2 * n_head);
     const int n_k_tiles = n_kv;
     const int total_tiles = n_q_tiles + 2 * n_k_tiles;
     const unsigned gtok = raster_group_tokens(batch, total_tiles * BM, k_i, 34u);
@@ -893,9 +893,15 @@ void hip_f16_wmma_attn_qkv_norm_rope_q8_kernel(
     int head_idx = 0;
     if (rt < n_q_tiles) {
         w_base    = wq_bytes;
-        local_row = rt * BM + tid;
-        kind      = (rt & 1);
-        head_idx  = rt >> 1;
+        if (skip_gate) {
+            local_row = (rt * 2) * BM + tid;
+            kind      = 0;
+            head_idx  = rt;
+        } else {
+            local_row = rt * BM + tid;
+            kind      = (rt & 1);
+            head_idx  = rt >> 1;
+        }
     } else if (rt < n_q_tiles + n_k_tiles) {
         w_base    = wk_bytes;
         head_idx  = rt - n_q_tiles;
@@ -3224,34 +3230,34 @@ bool hip_f16_wmma_attn_qkv_norm_rope(const void* wq, const void* wk, const void*
                                      float* q_out, float* qg_out, void* k_cache, void* v_cache,
                                      int n_head, int n_kv, int K, int rows,
                                      int64_t pos, float theta_scale, float rms_eps,
-                                     void* stream, int x_stride_h) {
+                                     void* stream, int x_stride_h, bool skip_gate) {
 #if F16W_GFX11
     if (!hip_f16_wmma_enabled() || !(hip_f16_wmma_mask() & 1)) return false;
-    if (!wq || !wk || !wv || !x_f16 || !q_out || !qg_out || !k_cache || !v_cache) return false;
+    if (!wq || !wk || !wv || !x_f16 || !q_out || (!skip_gate && !qg_out) || !k_cache || !v_cache) return false;
     if (n_head <= 0 || n_kv <= 0 || K <= 0 || (K & 63) != 0 || rows <= 0 || pos < 0) return false;
     const int xsh = (x_stride_h > 0) ? x_stride_h : K;
     if (xsh < K || (xsh & 7) != 0) return false;
     if (((reinterpret_cast<uintptr_t>(x_f16) & 15u) != 0u) ||
         ((reinterpret_cast<uintptr_t>(q_out) & 15u) != 0u) ||
-        ((reinterpret_cast<uintptr_t>(qg_out) & 15u) != 0u) ||
+        (!skip_gate && ((reinterpret_cast<uintptr_t>(qg_out) & 15u) != 0u)) ||
         ((reinterpret_cast<uintptr_t>(k_cache) & 15u) != 0u) ||
         ((reinterpret_cast<uintptr_t>(v_cache) & 15u) != 0u)) {
         return false;
     }
     const dim3 grid(static_cast<unsigned>((rows + 127) >> 7),
-                    static_cast<unsigned>(2 * n_head + 2 * n_kv));
+                    static_cast<unsigned>((skip_gate ? n_head : (2 * n_head)) + 2 * n_kv));
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     hip_f16_wmma_attn_qkv_norm_rope_q8_kernel<<<grid, 256, 0, s>>>(
         static_cast<const uint8_t*>(wq), static_cast<const uint8_t*>(wk), static_cast<const uint8_t*>(wv),
         static_cast<const __half*>(x_f16), q_norm, k_norm,
         q_out, qg_out, static_cast<__half*>(k_cache), static_cast<__half*>(v_cache),
-        n_head, n_kv, K, rows, xsh, pos, theta_scale, rms_eps);
+        n_head, n_kv, K, rows, xsh, pos, theta_scale, rms_eps, skip_gate);
     return cudaGetLastError() == cudaSuccess;
 #else
     (void) wq; (void) wk; (void) wv; (void) x_f16; (void) q_norm; (void) k_norm;
     (void) q_out; (void) qg_out; (void) k_cache; (void) v_cache;
     (void) n_head; (void) n_kv; (void) K; (void) rows; (void) pos;
-    (void) theta_scale; (void) rms_eps; (void) stream; (void) x_stride_h;
+    (void) theta_scale; (void) rms_eps; (void) stream; (void) x_stride_h; (void) skip_gate;
     return false;
 #endif
 }

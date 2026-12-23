@@ -88,13 +88,13 @@ void hip_moe_sum_f16(const void* dx_f16, const float* weights, float* out,
                      const float* sh_gate = nullptr);
 
 /// Fused Qwen4 QSA Q/Gate/K/V Q8_0 projection + per-head RMSNorm + Neox RoPE (head_dim=256, n_rot=64) + direct FP16 KV append.
-/// Reads raw Q8_0 wq/wk/wv with zero repacking, writes Q -> q_out, Gate (odd tiles only) -> qg_out, K/V -> k_cache/v_cache at pos.
+/// Reads raw Q8_0 wq/wk/wv with zero repacking, writes Q -> q_out, Gate (odd tiles only unless skip_gate) -> qg_out, K/V -> k_cache/v_cache at pos.
 bool hip_f16_wmma_attn_qkv_norm_rope(const void* wq, const void* wk, const void* wv,
                                      const void* x_f16, const float* q_norm, const float* k_norm,
                                      float* q_out, float* qg_out, void* k_cache, void* v_cache,
                                      int n_head, int n_kv, int K, int rows,
                                      int64_t pos, float theta_scale, float rms_eps,
-                                     void* stream, int x_stride_h = 0);
+                                     void* stream, int x_stride_h = 0, bool skip_gate = false);
 
 /// Native BF16 WMMA GEMM on gfx11 (no FP16 downcast!): Y[rows, ldy] = scale * (X_bf16[rows, K] @ W_bf16[n_out, K]^T).
 /// Replaces hip_wmma_gemm_128x128_bk64<bf16> with compact-LDS 2-blk/WGP tiles (router, idx_q, idx_k, PLE).
