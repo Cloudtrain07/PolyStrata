@@ -42,6 +42,7 @@ struct QsaSegSlot;
 class Qwen4 final : public Engine {
     friend struct DraftHeadTestAccess;
     friend struct PleGlobalPrefetchTestAccess;
+    friend struct Qwen4RoVerifyTestAccess;
     friend struct MultiSeqBindTestAccess;
 public:
     ~Qwen4() override;

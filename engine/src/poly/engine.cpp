@@ -15824,7 +15824,14 @@ void Engine::alloc() {
     }
     const size_t snap_eb = snap_elem_bytes();
     snap_stride_ = snap_dtype_ == SnapDtype::kF32 ? rec_dev_n_ : ((rec_dev_n_ + 15u) & ~size_t(15u));
-    if (ro_verify_supported()) {
+#if defined(STRATA_GPU_METAL)
+    const bool ro_reduces_snaps = ro_verify_supported();
+#else
+    // Non-Metal --batch > 0 defers RO verify post-cache, so keep baseline snap_places_
+    // for partial-VRAM (!all_cached()) fallback paths.
+    const bool ro_reduces_snaps = ro_verify_supported() && opt_.batch == 0;
+#endif
+    if (ro_reduces_snaps) {
         snap_places_ = (rec_dev_n_ > 0 && opt_.window > 1) ? 1 : 0;
     } else {
         snap_places_ = snaps_spread() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
@@ -15936,7 +15943,13 @@ void Engine::alloc() {
         park_bound();
         take_bound(0);
     }
+#if defined(STRATA_GPU_METAL)
     alloc_ro_verify();
+#else
+    // On non-Metal --batch > 0, defer RO verify allocation to post-cache (on_loaded()) so it never steals VRAM
+    // from routed experts on partial-VRAM GPUs (!all_cached()).
+    if (opt_.batch == 0) alloc_ro_verify();
+#endif
     alloc_step_ro_verify();
 
     // A prompt batch runs a layer's routed experts through MMQ when the card has a tile for each of their types
@@ -18364,7 +18377,7 @@ int Engine::card_rows() const {
         return std::max(base, std::min({rows_, 32, (opt_.batch + 1) * (1 + metal_batch_mtp_k_)}) * n_used_);
     }
 #elif !defined(STRATA_GPU_SYCL)
-    if (ro_verify_supported() && block_guess_) {
+    if (ro_verify_supported() && block_guess_ && opt_.batch == 0) {
         base = std::max(base, std::max(opt_.window, 15) * n_used_);
     }
     if (supports_batch_df2() && batch_df2_max_rows() > 0) {
