@@ -2020,7 +2020,7 @@ protected:
     /// Member wrapper over `strata::poly::rms_norm()` that invalidates `hip_xn_f16_rows_` whenever `y == xn_`.
     void rms_norm(const float* x, const float* w, float* y, int n, int rows, float eps, void* stream,
                   int y_stride = 0) {
-        if (y == xn_) hip_xn_f16_rows_ = 0;
+        if (y == xn_) clear_hip_xn_f16();
         strata::poly::rms_norm(x, w, y, n, rows, eps, stream, y_stride);
     }
     /// Replay a recorded graph on `st_` and invalidate host-side `hip_xn_f16_rows_` since replay mutates GPU buffers.
@@ -2062,11 +2062,23 @@ protected:
         (void) clear_prequant;
 #endif
     }
+    /// Target F16 row stride (halves) for cached `xn_` in `mqx_`: pads 2048 -> 2080 (+32 halves = +64 B) on
+    /// gfx1151 to break 4 KiB power-of-2 pitch aliasing while leaving room for piggybacked small inputs (e.g. 512).
+    int hip_xn_f16_target_stride(int n) const noexcept {
+        if (n <= 0 || mqx_ == nullptr) return n_embd_;
+        return (n_embd_ == 2048 && (size_t) n * (size_t) (2080 + 512) * sizeof(uint16_t) <= mqx_bytes_)
+                   ? 2080
+                   : n_embd_;
+    }
+    void clear_hip_xn_f16() noexcept {
+        hip_xn_f16_rows_ = 0;
+        hip_xn_f16_stride_ = 0;
+    }
     /// Invalidate both SameX cached quantized input (`held_xq_`) and piggybacked HIP F16 `xn_` cache
-    /// (`hip_xn_f16_rows_`) before overwriting `mqx_`.
+    /// (`hip_xn_f16_rows_` / `hip_xn_f16_stride_`) before overwriting `mqx_`.
     void invalidate_mqx() noexcept {
         drop_held_x();
-        hip_xn_f16_rows_ = 0;
+        clear_hip_xn_f16();
     }
     /// In a SameX scope: held_xq_ (default mqx_) holds x's n rows of cols as Mmq::quantize() writes them for a product of type.
     void hold_x(const float* x, int64_t cols, int n, int type, const void* xh = nullptr) {
@@ -3398,7 +3410,8 @@ protected:
     int64_t *d_slot_at_ = nullptr, *h_slot_at_ = nullptr;   ///< the cached experts' offsets, VRAM and pinned
     uint32_t *d_f16_tiles_ = nullptr, *h_f16_tiles_ = nullptr;   ///< HIP F16 WMMA MoE tile descriptors (g | (tb << 16))
     int f16_tiles_cap_ = 0;
-    int hip_xn_f16_rows_ = 0;            ///< >0 iff mqx_[0..rows*n_embd_) holds valid F16 copy of xn_
+    int hip_xn_f16_rows_ = 0;            ///< >0 iff mqx_[0..rows*hip_xn_f16_stride_) holds valid F16 copy of xn_
+    int hip_xn_f16_stride_ = 0;          ///< F16 row stride (halves) of cached xn_ in mqx_ (e.g. 2080 or n_embd_)
     std::vector<int32_t> chan_;    ///< a layer's cached experts in the order of their slots
     std::vector<uint8_t> sent_;
     // A call that copies only the experts it routes to leaves some of those outside VRAM to the CPU (moe_rows()).

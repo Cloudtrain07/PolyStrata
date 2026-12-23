@@ -16332,14 +16332,24 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         hip_f16_wmma_dense_takes((int) w1.type, w1.n_out, w1.n_in) &&
         hip_f16_wmma_dense_takes((int) w2.type, w2.n_out, w2.n_in) &&
         (size_t) n * (size_t) w1.n_in * sizeof(uint16_t) <= mqx_bytes_) {
-        const bool reuse = (!recording_ && x == xn_ && hip_xn_f16_rows_ == n && w1.n_in == n_embd_);
+        const bool is_xn = (!recording_ && x == xn_ && w1.n_in == n_embd_);
+        const bool reuse = (is_xn && hip_xn_f16_rows_ == n && hip_xn_f16_stride_ >= n_embd_);
+        int x_str = reuse ? hip_xn_f16_stride_ : (is_xn ? hip_xn_f16_target_stride(n) : w1.n_in);
+        if (!reuse && !is_xn && (w1.n_in & 2047) == 0 && w1.n_in >= 4096 &&
+            (size_t) n * (size_t) (w1.n_in + 32) * sizeof(uint16_t) <= mqx_bytes_) {
+            x_str = w1.n_in + 32;
+        }
+        if ((size_t) n * (size_t) x_str * sizeof(uint16_t) > mqx_bytes_) x_str = w1.n_in;
         if (!reuse) {
             invalidate_mqx();
-            hip_f32_to_f16_rows(x, mqx_, n, w1.n_in, w1.n_in, st_);
-            if (!recording_ && x == xn_ && w1.n_in == n_embd_) hip_xn_f16_rows_ = n;
+            hip_f32_to_f16_rows(x, mqx_, n, w1.n_in, w1.n_in, st_, nullptr, x_str);
+            if (is_xn) {
+                hip_xn_f16_rows_ = n;
+                hip_xn_f16_stride_ = x_str;
+            }
         }
-        if (hip_f16_wmma_dense((int) w1.type, w1.p, w1.n_out, w1.n_in, mqx_, n, y1, w1.n_out, st_) &&
-            hip_f16_wmma_dense((int) w2.type, w2.p, w2.n_out, w2.n_in, mqx_, n, y2, w2.n_out, st_)) {
+        if (hip_f16_wmma_dense((int) w1.type, w1.p, w1.n_out, w1.n_in, mqx_, n, y1, w1.n_out, st_, x_str) &&
+            hip_f16_wmma_dense((int) w2.type, w2.p, w2.n_out, w2.n_in, mqx_, n, y2, w2.n_out, st_, x_str)) {
             if (w1.scale != 1.0f) axpy(y1, w1.scale, y1, n * w1.n_out, false, st_);
             if (w2.scale != 1.0f) axpy(y2, w2.scale, y2, n * w2.n_out, false, st_);
             return;
@@ -16435,7 +16445,7 @@ const void* Engine::norm_proj_in(float* r, const float* add, const float* w, flo
                                  bool& xq_is_half, int n, float eps) {
     xq_is_half = false;
     if (n <= 0) return nullptr;
-    if (xn == xn_) hip_xn_f16_rows_ = 0;
+    if (xn == xn_) clear_hip_xn_f16();
     const float eff_eps = eps < 0.0f ? rms_eps_ : eps;
 #if defined(STRATA_GPU_METAL)
     if (!opt_.dump && !in_step_ && !recording_ && n >= kStageRows && mmq_ != nullptr && mqx_ != nullptr &&
@@ -16648,19 +16658,34 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
                 hip_f16_wmma_dense_takes((int) w.type, w.n_out, w.n_in) &&
                 (size_t) n * (size_t) w.n_in * sizeof(uint16_t) <= mqx_bytes_) {
                 void* x_buf = mqx_;
+                int x_stride_h = w.n_in;
+                const int cur_xn_str = hip_xn_f16_stride_ > 0 ? hip_xn_f16_stride_ : n_embd_;
+                const size_t xn_off_h = (((size_t) n * (size_t) cur_xn_str) + 7u) & ~size_t(7u);
+                const int want_pad = ((w.n_in & 2047) == 0 && w.n_in >= 4096) ? (w.n_in + 32) : w.n_in;
                 if (!recording_ && x == xn_ && hip_xn_f16_rows_ == n && w.n_in == n_embd_) {
                     // Reuse piggybacked xn_ F16 directly!
+                    x_stride_h = cur_xn_str;
                 } else if (!recording_ && hip_xn_f16_rows_ == n &&
-                           (size_t) n * (size_t) (n_embd_ + w.n_in) * sizeof(uint16_t) <= mqx_bytes_) {
+                           (xn_off_h + (size_t) n * (size_t) want_pad) * sizeof(uint16_t) <= mqx_bytes_) {
                     drop_held_x();
-                    x_buf = static_cast<uint16_t*>(mqx_) + (size_t) n * (size_t) n_embd_;
-                    hip_f32_to_f16_rows(x, x_buf, n, w.n_in, w.n_in, st_);
+                    x_buf = static_cast<uint16_t*>(mqx_) + xn_off_h;
+                    x_stride_h = want_pad;
+                    hip_f32_to_f16_rows(x, x_buf, n, w.n_in, w.n_in, st_, nullptr, x_stride_h);
                 } else {
                     invalidate_mqx();
-                    hip_f32_to_f16_rows(x, mqx_, n, w.n_in, w.n_in, st_);
-                    if (!recording_ && x == xn_ && w.n_in == n_embd_) hip_xn_f16_rows_ = n;
+                    if (!recording_ && x == xn_ && w.n_in == n_embd_) {
+                        x_stride_h = hip_xn_f16_target_stride(n);
+                    } else if ((size_t) n * (size_t) want_pad * sizeof(uint16_t) <= mqx_bytes_) {
+                        x_stride_h = want_pad;
+                    }
+                    if ((size_t) n * (size_t) x_stride_h * sizeof(uint16_t) > mqx_bytes_) x_stride_h = w.n_in;
+                    hip_f32_to_f16_rows(x, mqx_, n, w.n_in, w.n_in, st_, nullptr, x_stride_h);
+                    if (!recording_ && x == xn_ && w.n_in == n_embd_) {
+                        hip_xn_f16_rows_ = n;
+                        hip_xn_f16_stride_ = x_stride_h;
+                    }
                 }
-                if (hip_f16_wmma_dense((int) w.type, w.p, w.n_out, w.n_in, x_buf, n, y, per, st_)) return;
+                if (hip_f16_wmma_dense((int) w.type, w.p, w.n_out, w.n_in, x_buf, n, y, per, st_, x_stride_h)) return;
             }
 #endif
             const float* wf = fp(w);
@@ -16706,19 +16731,35 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
             hip_f16_wmma_dense_takes((int) w.type, w.n_out, w.n_in) &&
             (size_t) n * (size_t) w.n_in * sizeof(uint16_t) <= mqx_bytes_) {
             void* x_buf = mqx_;
+            int x_stride_h = w.n_in;
+            const int cur_xn_str = hip_xn_f16_stride_ > 0 ? hip_xn_f16_stride_ : n_embd_;
+            const size_t xn_off_h = (((size_t) n * (size_t) cur_xn_str) + 7u) & ~size_t(7u);
+            // Break 8 KiB+ power-of-2 row pitch aliasing on gfx1151 (e.g. wo K=4096 -> stride 4128).
+            const int want_pad = ((w.n_in & 2047) == 0 && w.n_in >= 4096) ? (w.n_in + 32) : w.n_in;
             if (!recording_ && x == xn_ && hip_xn_f16_rows_ == n && w.n_in == n_embd_) {
                 // Reuse piggybacked xn_ F16 directly!
+                x_stride_h = cur_xn_str;
             } else if (!recording_ && hip_xn_f16_rows_ == n &&
-                       (size_t) n * (size_t) (n_embd_ + w.n_in) * sizeof(uint16_t) <= mqx_bytes_) {
+                       (xn_off_h + (size_t) n * (size_t) want_pad) * sizeof(uint16_t) <= mqx_bytes_) {
                 drop_held_x();
-                x_buf = static_cast<uint16_t*>(mqx_) + (size_t) n * (size_t) n_embd_;
-                hip_f32_to_f16_rows(x, x_buf, n, w.n_in, w.n_in, st_);
+                x_buf = static_cast<uint16_t*>(mqx_) + xn_off_h;
+                x_stride_h = want_pad;
+                hip_f32_to_f16_rows(x, x_buf, n, w.n_in, w.n_in, st_, nullptr, x_stride_h);
             } else {
                 invalidate_mqx();
-                hip_f32_to_f16_rows(x, mqx_, n, w.n_in, w.n_in, st_);
-                if (!recording_ && x == xn_ && w.n_in == n_embd_) hip_xn_f16_rows_ = n;
+                if (!recording_ && x == xn_ && w.n_in == n_embd_) {
+                    x_stride_h = hip_xn_f16_target_stride(n);
+                } else if ((size_t) n * (size_t) want_pad * sizeof(uint16_t) <= mqx_bytes_) {
+                    x_stride_h = want_pad;
+                }
+                if ((size_t) n * (size_t) x_stride_h * sizeof(uint16_t) > mqx_bytes_) x_stride_h = w.n_in;
+                hip_f32_to_f16_rows(x, mqx_, n, w.n_in, w.n_in, st_, nullptr, x_stride_h);
+                if (!recording_ && x == xn_ && w.n_in == n_embd_) {
+                    hip_xn_f16_rows_ = n;
+                    hip_xn_f16_stride_ = x_stride_h;
+                }
             }
-            if (hip_f16_wmma_dense((int) w.type, w.p, w.n_out, w.n_in, x_buf, n, y, w.n_out, st_)) return;
+            if (hip_f16_wmma_dense((int) w.type, w.p, w.n_out, w.n_in, x_buf, n, y, w.n_out, st_, x_stride_h)) return;
         }
 #endif
         // A row too large for the halves its blocks keep their sums in goes in divided by a power of two, and x is
@@ -16804,19 +16845,34 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         hip_f16_wmma_dense_takes((int) w.type, w.n_out, w.n_in) &&
         (size_t) n * (size_t) w.n_in * sizeof(uint16_t) <= mqx_bytes_) {
         void* x_buf = mqx_;
+        int x_stride_h = w.n_in;
+        const int cur_xn_str = hip_xn_f16_stride_ > 0 ? hip_xn_f16_stride_ : n_embd_;
+        const size_t xn_off_h = (((size_t) n * (size_t) cur_xn_str) + 7u) & ~size_t(7u);
+        const int want_pad = ((w.n_in & 2047) == 0 && w.n_in >= 4096) ? (w.n_in + 32) : w.n_in;
         if (!recording_ && x == xn_ && hip_xn_f16_rows_ == n && w.n_in == n_embd_) {
             // Reuse piggybacked xn_ F16 directly!
+            x_stride_h = cur_xn_str;
         } else if (!recording_ && hip_xn_f16_rows_ == n &&
-                   (size_t) n * (size_t) (n_embd_ + w.n_in) * sizeof(uint16_t) <= mqx_bytes_) {
+                   (xn_off_h + (size_t) n * (size_t) want_pad) * sizeof(uint16_t) <= mqx_bytes_) {
             drop_held_x();
-            x_buf = static_cast<uint16_t*>(mqx_) + (size_t) n * (size_t) n_embd_;
-            hip_f32_to_f16_rows(x, x_buf, n, w.n_in, w.n_in, st_);
+            x_buf = static_cast<uint16_t*>(mqx_) + xn_off_h;
+            x_stride_h = want_pad;
+            hip_f32_to_f16_rows(x, x_buf, n, w.n_in, w.n_in, st_, nullptr, x_stride_h);
         } else {
             invalidate_mqx();
-            hip_f32_to_f16_rows(x, mqx_, n, w.n_in, w.n_in, st_);
-            if (!recording_ && x == xn_ && w.n_in == n_embd_) hip_xn_f16_rows_ = n;
+            if (!recording_ && x == xn_ && w.n_in == n_embd_) {
+                x_stride_h = hip_xn_f16_target_stride(n);
+            } else if ((size_t) n * (size_t) want_pad * sizeof(uint16_t) <= mqx_bytes_) {
+                x_stride_h = want_pad;
+            }
+            if ((size_t) n * (size_t) x_stride_h * sizeof(uint16_t) > mqx_bytes_) x_stride_h = w.n_in;
+            hip_f32_to_f16_rows(x, mqx_, n, w.n_in, w.n_in, st_, nullptr, x_stride_h);
+            if (!recording_ && x == xn_ && w.n_in == n_embd_) {
+                hip_xn_f16_rows_ = n;
+                hip_xn_f16_stride_ = x_stride_h;
+            }
         }
-        if (hip_f16_wmma_dense((int) w.type, w.p, w.n_out, w.n_in, x_buf, n, y, w.n_out, st_)) return;
+        if (hip_f16_wmma_dense((int) w.type, w.p, w.n_out, w.n_in, x_buf, n, y, w.n_out, st_, x_stride_h)) return;
     }
 #endif
     if (!xq) {
@@ -22986,14 +23042,17 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 #if defined(STRATA_POLY_HIP_F16_WMMA)
         if (f16_moe) {
             const void* x_f16_src = mq_;
+            int x_f16_stride = n_embd_;
             if (!recording_ && hip_xn_f16_rows_ == n && mqx_) {
                 x_f16_src = mqx_;
+                x_f16_stride = hip_xn_f16_stride_ > 0 ? hip_xn_f16_stride_ : n_embd_;
             } else {
                 hip_f32_to_f16_rows(xn_, mq_, n, n_embd_, n_embd_, st_);
             }
             const float f16_clamp = (std::isfinite(limit) && limit > 0.0f) ? limit : 0.0f;
             if (hip_f16_wmma_moe_pair(gt, slot0, d_slot_at_, L.gu_bytes, (int) ff, n_embd_, x_f16_src,
-                                      d_f16_tiles_, n_f16_tiles, d_bounds, d_tok, hx_, f16_clamp, st_) &&
+                                      d_f16_tiles_, n_f16_tiles, d_bounds, d_tok, hx_, f16_clamp, st_,
+                                      x_f16_stride) &&
                 hip_f16_wmma_moe_down(dt, slot0, d_slot_at_, gu2, n_embd_, (int) ff, hx_,
                                       d_f16_tiles_, n_f16_tiles, d_bounds, d_place, dx_, true, st_)) {
                 ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");
@@ -25390,7 +25449,7 @@ void* Engine::record(F&& work, bool run_if_not) {
 // (direct_: a whole pass answers the doorbell layer by layer then, as run()'s layer by layer path does: the card waits
 // for each layer's answer, and a pass's launches would fill the queue the host hands them to before it answered)
 void Engine::launch_graph(void* g, const char* what) {
-    hip_xn_f16_rows_ = 0;
+    clear_hip_xn_f16();
     ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), what);
 }
 
@@ -25400,12 +25459,14 @@ void Engine::run_direct(F&& work) {
         bool& on;
         bool& direct;
         int& xn_f16_rows;
+        int& xn_f16_stride;
         ~Off() {
             on = direct = false;
             xn_f16_rows = 0;
+            xn_f16_stride = 0;
         }
-    } off{recording_, direct_, hip_xn_f16_rows_};
-    hip_xn_f16_rows_ = 0;
+    } off{recording_, direct_, hip_xn_f16_rows_, hip_xn_f16_stride_};
+    clear_hip_xn_f16();
     recording_ = direct_ = true;
     work();
 }
@@ -29456,6 +29517,7 @@ void Engine::draft_many_chain(const int* seqs, const int32_t* tokens, int n, int
 }
 
 void Engine::shift_rows(ptrdiff_t by) {
+    if (by != 0) clear_hip_xn_f16();
     const ptrdiff_t e = n_embd_;
     r_ += by * streams() * e;
     xn_ += by * e;

@@ -3883,7 +3883,7 @@ bool Qwen4::try_gr_a10(const GrWeights& w, float* r_io, const float* block_out, 
 
 void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n,
                     void** out_xh, bool use_cached_part_ss) {
-    hip_xn_f16_rows_ = 0;
+    clear_hip_xn_f16();
 #if !defined(STRATA_GPU_SYCL)
 #if defined(STRATA_GPU_METAL)
     if (out_xh) *out_xh = nullptr;
@@ -3980,7 +3980,7 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
 void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                                 float* out_mixed, void* out_xq, float* out_inj, int n,
                                 const Q4GrMoeCombine* moe_combine, void** out_xh) {
-    hip_xn_f16_rows_ = 0;
+    clear_hip_xn_f16();
 #if !defined(STRATA_GPU_SYCL)
 #if defined(STRATA_GPU_METAL)
     if (out_xh) *out_xh = nullptr;
@@ -7851,22 +7851,65 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 #endif
         idx_store_pool(B, S, pos, n);
     }
+    bool fused_qkv_store_done = false;
     if (!qkv_proj_done) {
 #if defined(STRATA_POLY_HIP_F16_WMMA)
-        if (mmq_ && n >= kStageRows && !prompt_lent_ && !work_lent_ &&
+        static const bool hip_fused_qkv_on = [] {
+            const char* v = std::getenv("STRATA_POLY_HIP_FUSED_QKV");
+            return !(v && v[0] == '0');
+        }();
+        const bool can_fused_qkv_rope =
+            hip_fused_qkv_on && mmq_ && n >= kStageRows && !prompt_lent_ && !work_lent_ && !recording_ && !snap_bits_ &&
+            head_dim_ == 256 && n_rot_ == 64 &&
+            (int) B.wq.type == 8 && (int) B.wk.type == 8 && (int) B.wv.type == 8 &&
+            B.wq.p && B.wk.p && B.wv.p &&
+            B.wq.scale == 1.0f && B.wk.scale == 1.0f && B.wv.scale == 1.0f &&
+            B.wq.n_in == n_embd_ && B.wk.n_in == n_embd_ && B.wv.n_in == n_embd_ &&
+            B.wq.n_out == 2 * n_head_ * 256 && B.wk.n_out == n_kv_ * 256 && B.wv.n_out == n_kv_ * 256 &&
+            B.q_norm.p && B.k_norm.p &&
+            !q8 && (opt_.kv_format == KvFmt::kFp16 || opt_.kv_format == KvFmt::kAuto) && kv_ring() == 0 &&
+            !basinkv_on() && !nvfp4_kv() &&
+            !axes && !at && !tree_verify_ && first == pos && S.keys && S.vals &&
+            mqx_ != nullptr && hip_f16_wmma_enabled() && (hip_f16_wmma_mask() & 1);
+        if (can_fused_qkv_rope) {
+            const bool reuse_xn = (hip_xn_f16_rows_ == n && hip_xn_f16_stride_ >= n_embd_);
+            const int x_str = reuse_xn ? hip_xn_f16_stride_ : hip_xn_f16_target_stride(n);
+            if ((size_t) n * (size_t) x_str * sizeof(uint16_t) <= mqx_bytes_) {
+                if (!reuse_xn) {
+                    invalidate_mqx();
+                    hip_f32_to_f16_rows(xn_, mqx_, n, n_embd_, n_embd_, st_, nullptr, x_str);
+                    hip_xn_f16_rows_ = n;
+                    hip_xn_f16_stride_ = x_str;
+                }
+                if (hip_f16_wmma_attn_qkv_norm_rope(B.wq.p, B.wk.p, B.wv.p, mqx_, fp(B.q_norm), fp(B.k_norm),
+                                                    q_, qg_, S.keys, S.vals, n_head_, n_kv_, n_embd_, n,
+                                                    pos, theta_scale_, rms_eps_, st_, x_str)) {
+                    qkv_proj_done = true;
+                    fused_qkv_store_done = true;
+                }
+            }
+        }
+        if (!qkv_proj_done && mmq_ && n >= kStageRows && !prompt_lent_ && !work_lent_ &&
             B.wq.n_in == B.wk.n_in && B.wq.n_in == B.wv.n_in &&
             hip_f16_wmma_dense_takes((int) B.wq.type, B.wq.n_out, B.wq.n_in) &&
             hip_f16_wmma_dense_takes((int) B.wk.type, B.wk.n_out, B.wk.n_in) &&
             hip_f16_wmma_dense_takes((int) B.wv.type, B.wv.n_out, B.wv.n_in) &&
             (size_t) n * (size_t) B.wq.n_in * sizeof(uint16_t) <= mqx_bytes_) {
-            if (recording_ || hip_xn_f16_rows_ != n || B.wq.n_in != n_embd_) {
+            const bool is_xn = (!recording_ && B.wq.n_in == n_embd_);
+            const bool reuse_xn = (is_xn && hip_xn_f16_rows_ == n && hip_xn_f16_stride_ >= n_embd_);
+            int x_str = reuse_xn ? hip_xn_f16_stride_ : (is_xn ? hip_xn_f16_target_stride(n) : B.wq.n_in);
+            if ((size_t) n * (size_t) x_str * sizeof(uint16_t) > mqx_bytes_) x_str = B.wq.n_in;
+            if (!reuse_xn) {
                 invalidate_mqx();
-                hip_f32_to_f16_rows(xn_, mqx_, n, B.wq.n_in, B.wq.n_in, st_);
-                if (!recording_ && B.wq.n_in == n_embd_) hip_xn_f16_rows_ = n;
+                hip_f32_to_f16_rows(xn_, mqx_, n, B.wq.n_in, B.wq.n_in, st_, nullptr, x_str);
+                if (is_xn) {
+                    hip_xn_f16_rows_ = n;
+                    hip_xn_f16_stride_ = x_str;
+                }
             }
-            if (hip_f16_wmma_dense((int) B.wq.type, B.wq.p, B.wq.n_out, B.wq.n_in, mqx_, n, qg_, B.wq.n_out, st_) &&
-                hip_f16_wmma_dense((int) B.wk.type, B.wk.p, B.wk.n_out, B.wk.n_in, mqx_, n, kraw_, B.wk.n_out, st_) &&
-                hip_f16_wmma_dense((int) B.wv.type, B.wv.p, B.wv.n_out, B.wv.n_in, mqx_, n, v_, B.wv.n_out, st_)) {
+            if (hip_f16_wmma_dense((int) B.wq.type, B.wq.p, B.wq.n_out, B.wq.n_in, mqx_, n, qg_, B.wq.n_out, st_, x_str) &&
+                hip_f16_wmma_dense((int) B.wk.type, B.wk.p, B.wk.n_out, B.wk.n_in, mqx_, n, kraw_, B.wk.n_out, st_, x_str) &&
+                hip_f16_wmma_dense((int) B.wv.type, B.wv.p, B.wv.n_out, B.wv.n_in, mqx_, n, v_, B.wv.n_out, st_, x_str)) {
                 if (B.wq.scale != 1.0f) axpy(qg_, B.wq.scale, qg_, n * B.wq.n_out, false, st_);
                 if (B.wk.scale != 1.0f) axpy(kraw_, B.wk.scale, kraw_, n * B.wk.n_out, false, st_);
                 if (B.wv.scale != 1.0f) axpy(v_, B.wv.scale, v_, n * B.wv.n_out, false, st_);
@@ -7894,17 +7937,19 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 #endif
         if (!qkv_proj_done) lin(B.wq, xn_, qg_, n, xq_);
     }
+    if (!fused_qkv_store_done) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (tree_verify_ && at) {
-        head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, n, rms_eps_,
-                            st_, sections_, at + 1);
-    } else
+        if (tree_verify_ && at) {
+            head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, n, rms_eps_,
+                                st_, sections_, at + 1);
+        } else
 #endif
-    {
-        head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n,
-                       rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+        {
+            head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n,
+                           rms_eps_, st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+        }
+        attn_store(B, S, pos, n, qkv_proj_done);
     }
-    attn_store(B, S, pos, n, qkv_proj_done);
 #endif
 
     const Kvq8 kq8 = q8 ? Kvq8{S.k_codes, S.k_scales, kv_rs_} : Kvq8{};
@@ -15532,14 +15577,16 @@ bool Qwen4::try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_
                 bool& whole;
                 bool& mtp;
                 int& xn_f16_rows;
+                int& xn_f16_stride;
                 ~RecGuard() {
                     rec = false;
                     whole = false;
                     mtp = false;
                     xn_f16_rows = 0;
+                    xn_f16_stride = 0;
                 }
-            } rg{recording_, whole_rec_, mtp_chain_rec_, hip_xn_f16_rows_};
-            hip_xn_f16_rows_ = 0;
+            } rg{recording_, whole_rec_, mtp_chain_rec_, hip_xn_f16_rows_, hip_xn_f16_stride_};
+            clear_hip_xn_f16();
             recording_ = true;
             whole_rec_ = true;
             mtp_chain_rec_ = true;
@@ -15719,15 +15766,17 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                             bool& mtp;
                             const Row*& ro;
                             int& xn_f16_rows;
+                            int& xn_f16_stride;
                             ~RecGuard() {
                                 rec = false;
                                 whole = false;
                                 mtp = false;
                                 ro = nullptr;
                                 xn_f16_rows = 0;
+                                xn_f16_stride = 0;
                             }
-                        } rg{recording_, whole_rec_, mtp_chain_rec_, rows_of_, hip_xn_f16_rows_};
-                        hip_xn_f16_rows_ = 0;
+                        } rg{recording_, whole_rec_, mtp_chain_rec_, rows_of_, hip_xn_f16_rows_, hip_xn_f16_stride_};
+                        clear_hip_xn_f16();
                         recording_ = true;
                         whole_rec_ = true;
                         mtp_chain_rec_ = true;

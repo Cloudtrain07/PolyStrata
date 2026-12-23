@@ -45695,6 +45695,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_HIP_BF16_WMMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/dense_tc.cu",
+     "line": 325,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "Native gfx11 BF16 WMMA dense GEMM fast path for router/PLE/QSA projections (default ON on HIP; =0 falls back to hip_unsloth/rocBLAS).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_HIP_DENSE_WMMA",
    "backends": [
     "hip"
@@ -45780,6 +45808,34 @@
    "status": "rollback",
    "owner": "hip/poly",
    "note": "AMD RDNA3/3.5/4 Wave32 F16 WMMA Dense/MoE/GR/HC kernels (default ON on HIP; =0 rolls back to MMQ/INT8 paths).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_HIP_FUSED_QKV",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 7858,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "Fused gfx11 Q8_0 F16 WMMA attention Q/K/V projection + Q/K RMSNorm + partial RoPE + FP16 KV append kernel (default ON on HIP; =0 falls back to separate GEMM + norm/RoPE).",
    "retire_after": "",
    "retired_in": ""
   },
