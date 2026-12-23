@@ -46205,6 +46205,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_HIP_GDN_Z_OVERLAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 5933,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "Overlap GDN beta/alpha projection on the auxiliary HIP side stream with QKV+Z projection on the main stream (default ON on HIP; =0 serializes on main stream).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_HIP_GROUPED",
    "backends": [
     "cuda-hip"
@@ -46349,6 +46377,62 @@
    "status": "rollback",
    "owner": "hip/poly",
    "note": "AMD HIP 4-query x 8-head packed FP16 WMMA sparse QSA and dense causal prompt attention (default ON on HIP; =0 rolls back to standard QSA/rocBLAS).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_HIP_RES16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 131,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "Compact BF16 4-stream HC residual with deferred attention combine and fused MoE combine+norm during Qwen4 HIP prefill (default ON on HIP; =0 keeps FP32 residual).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_HIP_SHEXP_OVERLAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 309,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "Overlap Qwen4 Shared Expert gate/up/SwiGLU/down on the auxiliary HIP side stream concurrently with Routed MoE (default ON on HIP; =0 runs serially on main stream).",
    "retire_after": "",
    "retired_in": ""
   },

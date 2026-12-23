@@ -2086,6 +2086,24 @@ protected:
         hip_xn_f16_rows_ = 0;
         hip_xn_f16_stride_ = 0;
     }
+    /// Auxiliary side-stream fork/join helpers (for Shared Expert & GDN beta_alpha overlap on HIP).
+    void side_fork();
+    void side_join();
+    void side_join_nothrow() noexcept;
+    struct SideJoinGuard {
+        Engine& e;
+        bool active = false;
+        void join() {
+            if (!active) return;
+            active = false;
+            e.side_join();
+        }
+        ~SideJoinGuard() noexcept {
+            if (!active) return;
+            active = false;
+            e.side_join_nothrow();
+        }
+    };
     /// Invalidate both SameX cached quantized input (`held_xq_`) and piggybacked HIP F16 `xn_` cache
     /// (`hip_xn_f16_rows_` / `hip_xn_f16_stride_`) before overwriting `mqx_`.
     void invalidate_mqx() noexcept {
@@ -3471,6 +3489,9 @@ protected:
     int n_swap_ = 0, n_trade_ = 0;
     size_t slot_max_ = 0;            ///< the largest expert of the cache
     void* swap_st_ = nullptr;        ///< the stream of their uploads
+    void* side_st_ = nullptr;        ///< non-blocking auxiliary compute stream (Shared Expert / GDN overlap)
+    void* ev_side_fork_ = nullptr;   ///< st_ -> side_st_ dependency event
+    void* ev_side_done_ = nullptr;   ///< side_st_ -> st_ join event
     std::atomic<int64_t> swap_htod_bytes_{0};
     std::atomic<int64_t> swap_htod_count_{0};
     // A fixed, packed host subset. Entries are immutable until the follower has joined.

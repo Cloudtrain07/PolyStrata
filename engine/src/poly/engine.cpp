@@ -1722,6 +1722,7 @@ Engine::~Engine() {
     // #419: if a doorbell ring is still queued on st_ (e.g. after an early error/throw), abort it before
     // synchronizing any streams so teardown never deadlocks or aborts the GPU/rocBLAS context.
     if (bell_pending_) bell_unwind();
+    if (side_st_) cudaStreamSynchronize(cs(side_st_));
     if (swap_st_) cudaStreamSynchronize(cs(swap_st_));
     if (up_) cudaStreamSynchronize(cs(up_));
     if (rs_) cudaStreamSynchronize(cs(rs_));
@@ -1840,7 +1841,7 @@ Engine::~Engine() {
     for (void* p : host_allocs_) cudaFreeHost(p);
     for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_wddm_kick_, ev_slot_free_[0], ev_slot_free_[1],
                     ev_slot_ready_[0], ev_slot_ready_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_,
-                    ev_hr_alt_, ev_saved_, ev_bell_})
+                    ev_hr_alt_, ev_saved_, ev_bell_, ev_side_fork_, ev_side_done_})
         if (e) cudaEventDestroy((cudaEvent_t) e);
     for (void*& e : next_ev_) {
         if (e) cudaEventDestroy((cudaEvent_t) e);
@@ -1874,6 +1875,7 @@ Engine::~Engine() {
             if (e) cudaEventDestroy(e);
     for (void* g : graphs_) cudaGraphExecDestroy((cudaGraphExec_t) g);
     blas_destroy(blas_);
+    if (side_st_) cudaStreamDestroy(cs(side_st_));
     if (swap_st_) cudaStreamDestroy(cs(swap_st_));
     if (up_) cudaStreamDestroy(cs(up_));
     if (rs_) cudaStreamDestroy(cs(rs_));
@@ -3755,7 +3757,7 @@ bool Engine::metal_predict_partial_cache() const {
 void Engine::metal_sync_memory() {
     settle_swaps();
     if (bell_pending_) bell_serve();
-    for (void* s : {st_, up_, rs_, swap_st_})
+    for (void* s : {st_, up_, rs_, swap_st_, side_st_})
         if (s) ck(cudaStreamSynchronize(cs(s)), "moving Metal allocations");
 }
 
@@ -5639,7 +5641,7 @@ void Engine::free_kv_cow_slab(PfxSlab& slab) noexcept {
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-poly: kv_cow invalidate graphs warning: %s\n", e.what());
     }
-    for (void* s : {st_, up_, rs_, swap_st_})
+    for (void* s : {st_, up_, rs_, swap_st_, side_st_})
         if (s) (void) cudaStreamSynchronize(cs(s));
     try {
         sync_kv_stream_for_cow();
@@ -14267,6 +14269,18 @@ void Engine::load(const Options& o) {
     cudaStream_t st = nullptr;
     ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "cudaStreamCreate");
     st_ = st;
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+    {
+        cudaStream_t sst = nullptr;
+        ck(cudaStreamCreateWithFlags(&sst, cudaStreamNonBlocking), "cudaStreamCreate side");
+        side_st_ = sst;
+        cudaEvent_t ef = nullptr, ed = nullptr;
+        ck(cudaEventCreateWithFlags(&ef, cudaEventDisableTiming), "cudaEventCreate side_fork");
+        ck(cudaEventCreateWithFlags(&ed, cudaEventDisableTiming), "cudaEventCreate side_done");
+        ev_side_fork_ = ef;
+        ev_side_done_ = ed;
+    }
+#endif
     for (void*& row : ev_row_) {
         cudaEvent_t ev = nullptr;
         ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
@@ -23370,6 +23384,55 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 #if defined(STRATA_GPU_METAL)
     if (!shared_done) moe_shared(L, il, n);
     moe_same.reset();
+#elif defined(STRATA_POLY_HIP_F16_WMMA)
+    SideJoinGuard sh_guard{*this, false};
+    const float* defer_sh_gate = nullptr;
+    bool sh_launched_async = false;
+    {
+        const bool reuse_xn = (!recording_ && hip_xn_f16_rows_ == n && hip_xn_f16_stride_ >= n_embd_);
+        const int x_str = reuse_xn ? hip_xn_f16_stride_ : hip_xn_f16_target_stride(n);
+        if (!recording_ && side_st_ && ev_side_fork_ && ev_side_done_ &&
+            n >= kStageRows && all_cached() && !opt_.dump && !L.mixed() && !gelu_ && situ_beta_ <= 0.f &&
+            !moe_sum_later(n) && !prompt_lent_ && !work_lent_ &&
+            g_ && u_ && h_ && fo_ && ((reinterpret_cast<uintptr_t>(h_) & 15u) == 0u) &&
+            n_ff_shexp_ > 0 && (n_ff_shexp_ & 3) == 0 &&
+            L.sh_gate.p && L.sh_up.p && L.sh_down.p &&
+            L.sh_gate.scale == 1.0f && L.sh_up.scale == 1.0f && L.sh_down.scale == 1.0f &&
+            L.sh_gate.n_in == n_embd_ && L.sh_up.n_in == n_embd_ &&
+            L.sh_gate.n_out == n_ff_shexp_ && L.sh_up.n_out == n_ff_shexp_ &&
+            L.sh_down.n_in == n_ff_shexp_ && L.sh_down.n_out == n_embd_ &&
+            hip_f16_wmma_moe_pair_takes((int) L.gu_type, n_embd_) &&
+            hip_f16_wmma_moe_down_takes((int) L.d_type, n_ff_exp_) &&
+            hip_f16_wmma_dense_takes((int) L.sh_gate.type, L.sh_gate.n_out, L.sh_gate.n_in) &&
+            hip_f16_wmma_dense_takes((int) L.sh_up.type, L.sh_up.n_out, L.sh_up.n_in) &&
+            hip_f16_wmma_dense_takes((int) L.sh_down.type, L.sh_down.n_out, L.sh_down.n_in) &&
+            mqx_ != nullptr && (size_t) n * (size_t) x_str * sizeof(uint16_t) <= mqx_bytes_ &&
+            q4_hip_claim_async_shexp(this, n, &defer_sh_gate)) {
+            if (!reuse_xn) {
+                invalidate_mqx();
+                hip_f32_to_f16_rows(xn_, mqx_, n, n_embd_, n_embd_, st_, nullptr, x_str);
+                hip_xn_f16_rows_ = n;
+                hip_xn_f16_stride_ = x_str;
+            }
+            const float lim = clamp_shexp_[(size_t) il];
+            const float clamp_v = (std::isfinite(lim) && lim > 0.f) ? lim : 0.f;
+            side_fork();
+            sh_guard.active = true;
+            if (!hip_f16_wmma_dense((int) L.sh_gate.type, L.sh_gate.p, L.sh_gate.n_out, L.sh_gate.n_in,
+                                    mqx_, n, g_, L.sh_gate.n_out, side_st_, x_str) ||
+                !hip_f16_wmma_dense((int) L.sh_up.type, L.sh_up.p, L.sh_up.n_out, L.sh_up.n_in,
+                                    mqx_, n, u_, L.sh_up.n_out, side_st_, x_str)) {
+                throw std::logic_error("moe_rows: async shared expert gate/up launch failed");
+            }
+            hip_swiglu_clamp_f16(g_, u_, h_, (size_t) n * (size_t) n_ff_shexp_, clamp_v, side_st_);
+            if (!hip_f16_wmma_dense((int) L.sh_down.type, L.sh_down.p, L.sh_down.n_out, L.sh_down.n_in,
+                                    h_, n, fo_, L.sh_down.n_out, side_st_)) {
+                throw std::logic_error("moe_rows: async shared expert down launch failed");
+            }
+            sh_launched_async = true;
+        }
+    }
+    if (!sh_launched_async) moe_shared(L, il, n);
 #else
     moe_shared(L, il, n);
 #endif
@@ -24093,6 +24156,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             }
             f16_moe = false;
         }
+        sh_guard.join();
 #endif
         if (rg > 0) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mq_, gt, n_embd_, n_embd_, q_rows, st_);
         if (rg > 0 && L.mixed()) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mqu_, ut, n_embd_, n_embd_, q_rows, st_);
@@ -24670,12 +24734,25 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     }
 #if defined(STRATA_GPU_SYCL)
     if (dxh) moe_sum_half(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
-    else
+    else moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
 #elif defined(STRATA_POLY_HIP_F16_WMMA)
-    if (f16_moe) hip_moe_sum_f16(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
-    else
-#endif
+    sh_guard.join();
+    if (f16_moe && n_cpu == 0 && prefill_pruned == 0 &&
+        q4_hip_try_defer_moe_f16(this, n, d_w)) {
+        // MoE FP16 combine + shared-expert sigmoid gate deferred into Qwen4::layer_tail / next layer's hc_attn.
+    } else if (f16_moe) {
+        const float* fused_sg = q4_hip_take_deferred_sh_gate(this, n);
+        if (!fused_sg) fused_sg = defer_sh_gate;
+        hip_moe_sum_f16(dx_, d_w, fo_, n_embd_, n_used_, n, st_, fused_sg);
+    } else {
+        const float* pending_sg = q4_hip_take_deferred_sh_gate(this, n);
+        if (!pending_sg) pending_sg = defer_sh_gate;
+        if (pending_sg) mul_sigmoid(fo_, pending_sg, n_embd_, n, 1, true, st_);
         moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
+    }
+#else
+    moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
+#endif
     if (n_cpu > 0) moe_add(n);
     if (ahead && holds >= 0) {
         staged_.assign(group_.begin() + round_[(size_t) holds], group_.begin() + round_[(size_t) holds + 1]);
@@ -26490,6 +26567,22 @@ void* Engine::record(F&& work, bool run_if_not) {
 // What a recording of `work` holds, launched one by one: the same launches, reading their positions from at_.
 // (direct_: a whole pass answers the doorbell layer by layer then, as run()'s layer by layer path does: the card waits
 // for each layer's answer, and a pass's launches would fill the queue the host hands them to before it answered)
+void Engine::side_fork() {
+    ck(cudaEventRecord((cudaEvent_t) ev_side_fork_, cs(st_)), "side_fork_rec");
+    ck(cudaStreamWaitEvent(cs(side_st_), (cudaEvent_t) ev_side_fork_, 0), "side_fork_wait");
+}
+
+void Engine::side_join() {
+    ck(cudaEventRecord((cudaEvent_t) ev_side_done_, cs(side_st_)), "side_join_rec");
+    ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_side_done_, 0), "side_join_wait");
+}
+
+void Engine::side_join_nothrow() noexcept {
+    if (!side_st_ || !st_ || !ev_side_done_) return;
+    (void) cudaEventRecord((cudaEvent_t) ev_side_done_, cs(side_st_));
+    (void) cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_side_done_, 0);
+}
+
 void Engine::launch_graph(void* g, const char* what) {
     clear_hip_xn_f16();
     ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), what);
