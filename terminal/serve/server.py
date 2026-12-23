@@ -1091,7 +1091,8 @@ def _dir_maybe_remote(disk_dir: str) -> bool:
             with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
                 lines = f.read().splitlines()
         except FileNotFoundError:                          # macOS / BSD: mount(8) prints "<src> on <mnt> (<fstype>, <opts...>)"
-            out = subprocess.run(["mount"], capture_output=True, text=True, timeout=3).stdout
+            out = subprocess.run(["mount"], capture_output=True, text=True, timeout=3,
+                                 **windows_no_window_kwargs()).stdout
             best, fstype, local = "", "", False
             for line in out.splitlines():
                 i, j = line.find(" on "), line.rfind(" (")
@@ -9861,7 +9862,7 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
     # path so the bundled rocm/bin DLLs are found without the user editing PATH (#972).
     exe = cfg.get("exe")
     if isinstance(exe, str) and exe and not engine_component.is_reference(exe):
-        folder = Path(exe).resolve().parent
+        folder = Path(exe).parent
         if folder.is_dir():
             seen: set[str] = set()
             merged: list[str] = []

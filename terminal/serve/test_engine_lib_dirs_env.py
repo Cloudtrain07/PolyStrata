@@ -16,7 +16,7 @@ from serve import server
 class EnginePackageLibDirsEnv(unittest.TestCase):
     def test_package_lib_dirs_are_added_from_the_exe_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
+            root = Path(tmp)
             rocm_bin = root / "rocm" / "bin"
             rocm_bin.mkdir(parents=True)
             exe = root / "strata-poly.exe"
@@ -31,19 +31,19 @@ class EnginePackageLibDirsEnv(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             raw_root = Path(tmp)
             root = raw_root.resolve()
-            rocm_bin = root / "rocm" / "bin"
+            rocm_bin = raw_root / "rocm" / "bin"
             rocm_bin.mkdir(parents=True)
-            other = root / "extra"
+            other = raw_root / "extra"
             other.mkdir()
             exe = raw_root / "strata-poly.exe"
             exe.write_bytes(b"")
-            (root / "BUILD.json").write_text(json.dumps({"lib_dirs": ["rocm/bin"]}), encoding="utf-8")
-            # Pass the unresolved (potentially Windows 8.3 short) path in lib_dirs to verify resolved dedup.
-            env = server.child_env({"exe": str(exe), "backend": "hip", "lib_dirs": [str(raw_root / "rocm" / "bin"), str(other)]})
+            (raw_root / "BUILD.json").write_text(json.dumps({"lib_dirs": ["rocm/bin"]}), encoding="utf-8")
+            # Pass the resolved path alongside the raw (potentially Windows 8.3 short) exe folder to verify dedup.
+            env = server.child_env({"exe": str(exe), "backend": "hip", "lib_dirs": [str(root / "rocm" / "bin"), str(other)]})
             var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
             parts = env.get(var, "").split(os.pathsep)
-            self.assertEqual(parts[:3], [str(root), str(rocm_bin), str(other)])
-            self.assertEqual(sum(1 for p in parts if p and os.path.normcase(str(Path(p).resolve())) == os.path.normcase(str(rocm_bin))), 1)
+            self.assertEqual(parts[:3], [str(raw_root), str(rocm_bin), str(other)])
+            self.assertEqual(sum(1 for p in parts if p and os.path.normcase(str(Path(p).resolve())) == os.path.normcase(str(rocm_bin.resolve()))), 1)
 
     def test_missing_exe_folder_is_left_unchanged(self):
         with mock.patch.dict(os.environ, {}, clear=False):
