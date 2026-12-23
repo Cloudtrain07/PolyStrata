@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the PolyStrata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 245 folders and 3 loose files, 5098 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 246 folders and 3 loose files, 5108 files in all.
 
 
 ## 2026-09
@@ -271,6 +271,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-14-rtx4060-poly14-qwen4-ud-iq4-xs-standard](2026-12-14-rtx4060-poly14-qwen4-ud-iq4-xs-standard/) | Strata standard benchmark: NVIDIA GeForce RTX 4060 | 8 |
 | [2026-12-15-community-rtx-3060-laptop-qwen4-35b-a3b-iq4-xs](2026-12-15-community-rtx-3060-laptop-qwen4-35b-a3b-iq4-xs/) | Community benchmark on NVIDIA GeForce RTX 3060 <host> GPU | 2 |
 | [2026-12-16-rtx3060-poly15-official](2026-12-16-rtx3060-poly15-official/) | Community benchmark on NVIDIA RTX 3060 12 GB | 14 |
+| [2026-12-19-rtx2060-windows](2026-12-19-rtx2060-windows/) | [Benchmark] Single vs. dual RTX 2060 on Windows with Swift Qwen4 35B A3B | 10 |
 
 ## Loose files
 
