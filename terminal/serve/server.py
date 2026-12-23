@@ -9376,6 +9376,7 @@ class Service:
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
+        self.min_answer_tokens = 0                    # #819 (opt-in): minimum answer headroom in tokens; 0 uses default fit_floor(ctx)
         self.drop_oldest = False                      # #17 (opt-in): a conversation too long loses its oldest turns
         self.truncate_middle = False                  # opt-in: keep a prompt's beginning and ending when it will not fit
         self.preserve_thinking = False                # #25 (opt-in): earlier turns keep their thinking in the prompt
@@ -13297,6 +13298,8 @@ class Service:
                 return ids, thinking_on, 0
         room = ctx - CTX_SLACK - len(ids)
         fit = self.fit_max_tokens or self.drop_oldest
+        raw_min_answer = max(0, int(getattr(self, "min_answer_tokens", 0) or 0))
+        min_answer = min(raw_min_answer, max(1, ctx - CTX_SLACK)) if raw_min_answer > 0 else 0
         if max_new is None or max_new <= 0 or (fit and room < 1):
             if room < 1:
                 # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
@@ -13305,9 +13308,18 @@ class Service:
                 raise ContextOverflow("request exceeds the context window: "
                                       f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
                                       f"({ctx}); requests are never truncated", prompt=len(ids), context=ctx)
+            if min_answer > 0 and room < min_answer and (max_new is None or max_new <= 0):
+                # #819: opt-in --min-answer-tokens headroom when the client omits max_tokens, so IDE clients can
+                # compact before hitting the hard context limit.
+                self.forget_prompt(encoded_ids)
+                raise ContextOverflow("request exceeds the context window: "
+                                      f"the prompt ({len(ids)} tokens) leaves {room} of the {ctx}-token "
+                                      f"context, fewer than the {min_answer} an answer needs; PolyStrata never truncates "
+                                      f"requests. Shorten the conversation, or send max_tokens {room} or less",
+                                      prompt=len(ids), context=ctx, min_room=min_answer)
             max_new = room
         elif max_new > room:
-            floor = fit_floor(ctx)
+            floor = min_answer if min_answer > 0 else fit_floor(ctx)
             if fit and room < floor:
                 # #5924: a clamp to a few hundred tokens left a thinking model no room to answer (or to write a tool
                 # call); agents resent the turn and wrote the same truncated sentence again and again.  The context is
@@ -18669,9 +18681,19 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
     radix_on = effective_radix_prefix(sp_cfg)
     if sp_dir and sp_mib <= 0:
         raise ValueError('"shared_prefix_dir" requires "shared_prefix_mib" > 0')
+    if "min_answer_tokens" in over:
+        min_answer = over["min_answer_tokens"]
+    else:
+        raw_mat = cfg.get("min_answer_tokens")
+        if isinstance(raw_mat, bool):
+            raise ValueError(f'"min_answer_tokens" must be a whole number of tokens, not {raw_mat!r}')
+        min_answer = number("min_answer_tokens", int, "a whole number of tokens")
+    if isinstance(min_answer, bool) or min_answer < 0:
+        raise ValueError(f'"min_answer_tokens" must be 0 or more, not {min_answer!r}')
     return {
         # on unless the command line or the config turns it off (0.2.17: a max_tokens that does not fit is shortened, not a 400)
         "fit_max_tokens": over["fit_max_tokens"] if "fit_max_tokens" in over else cfg.get("fit_max_tokens") is not False,
+        "min_answer_tokens": min_answer,
         "reasoning_close_retry": cfg.get("reasoning_close_retry") is True,   # #1053: opt-in, off by default
         "drop_oldest": cfg.get("drop_oldest") is True,                       # #17: opt-in, off by default
         "truncate_middle": cfg.get("truncate_middle") is True,               # opt-in, off by default
@@ -19050,6 +19072,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--no-fit-max-tokens", action="store_true",
                     help="answer 400 when prompt + max_tokens does not fit the context, like llama.cpp "
                          "(also \"fit_max_tokens\": false in the config). A prompt that alone does not fit is always 400")
+    ap.add_argument("--min-answer-tokens", type=int, default=None, metavar="N",
+                    help="minimum answer headroom in tokens when max_tokens is omitted or shortened by "
+                         "fit_max_tokens; prompts leaving fewer tokens return 400 so IDE clients can compact "
+                         "before hitting the hard context limit (also \"min_answer_tokens\" in the config; "
+                         "default 0 = built-in floor of 1024, or 1/4 of a small context)")
     ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""),
                     help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); also $STRATA_API_KEY. "
                          "Several keys: separate them with commas (key1,key2), as llama.cpp does")
@@ -19247,6 +19274,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if a.pin_cache_mib < 0:
             ap.error("--pin-cache-mib must be 0 or more")
         cfg_overrides["pin_cache_mib"] = a.pin_cache_mib
+    if a.min_answer_tokens is not None and a.min_answer_tokens < 0:
+        ap.error("--min-answer-tokens must be 0 or more")
     if a.conversation_cache_dir is not None:
         if not a.conversation_cache_dir.strip():
             ap.error("--conversation-cache-dir must be a non-empty directory path")
@@ -19372,6 +19401,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                  "min_free_vram_mib": a.min_free_vram_mib, "before_load": a.before_load}
     if a.pin_dir is not None:
         overrides["pin_dir"] = a.pin_dir
+    if a.min_answer_tokens is not None:
+        overrides["min_answer_tokens"] = a.min_answer_tokens
     if a.cache_dir is not None:
         overrides["cache_dir"] = a.cache_dir
     if a.pin_cache_mib is not None:
