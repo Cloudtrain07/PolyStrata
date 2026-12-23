@@ -7918,6 +7918,22 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 #endif
         mat_uses_q8_1(B.wo, n) && ((n_head_ * head_dim_) % 32 == 0);
     bool attn_gated_done = false;
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+    bool attn_wo_f16_ready = false;
+    int attn_wo_stride_h = 0;
+    const int hip_wo_k = n_head_ * head_dim_;
+    const int hip_wo_stride_h =
+        ((hip_wo_k & 2047) == 0 && hip_wo_k >= 4096 &&
+         (size_t) n * (size_t) (hip_wo_k + 32) * sizeof(uint16_t) <= mqx_bytes_)
+            ? (hip_wo_k + 32)
+            : hip_wo_k;
+    const bool can_hip_wo_f16 =
+        !recording_ && !q_wo && n >= kStageRows && mmq_ && !prompt_lent_ && !work_lent_ &&
+        mqx_ != nullptr && ((reinterpret_cast<uintptr_t>(mqx_) & 15u) == 0u) &&
+        B.wo.p && B.wo.n_in == hip_wo_k && B.wo.n_out == n_embd_ &&
+        hip_f16_wmma_dense_takes((int) B.wo.type, B.wo.n_out, B.wo.n_in) &&
+        (size_t) n * (size_t) hip_wo_stride_h * sizeof(uint16_t) <= mqx_bytes_;
+#endif
 
 #if !defined(STRATA_GPU_SYCL)
     if (tree_verify_ && d_tree_ && !use_qsa) {
@@ -8122,11 +8138,39 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                 }
             }
 #else
+            bool use_sel_mask = false;
+            uint32_t* sel_mask_ptr = nullptr;
+            int sel_mask_words = 0;
             {
                 qsa_score_pool(idx_q_ + (size_t) off * iq, idx_pool_ptr(S), score_, max_blocks, max_blocks,
                                B.idx_block, pos + off, m, at_c);
-                q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
-                            top_blocks, B.idx_block, pos + off, m, st_, at_c);
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                static const bool qsa_packed_env = [] {
+                    const char* v = std::getenv("STRATA_POLY_HIP_QSA_PACKED");
+                    return !v || std::strcmp(v, "0") != 0;
+                }();
+                const int total_mask_blocks =
+                    (!at && pos >= 0) ? (int) (((pos + off + m) + B.idx_block - 1) / B.idx_block) : 0;
+                const int mw = (total_mask_blocks + 31) / 32;
+                if (try_hip_packed && !at && !recording_ && kv_ring() == 0 && !nvfp4_kv() &&
+                    n >= kStageRows && m >= 4 && ((m + 3) >> 2) <= 65535 &&
+                    head_dim_ == 256 && n_kv_ > 0 && n_head_ == n_kv_ * 8 &&
+                    q4_qsa_hip_wmma_enabled() && qsa_packed_env &&
+                    qsa_sel_ids_ != nullptr && mw > 0 && mw <= qsa_sel_cap_ &&
+                    ((reinterpret_cast<uintptr_t>(q_ + (size_t) off * hq) & 15u) == 0u) &&
+                    (q8 ? (kq8.codes != nullptr && vq8.codes != nullptr) : (kc != nullptr && vc != nullptr))) {
+                    use_sel_mask = true;
+                    sel_mask_ptr = reinterpret_cast<uint32_t*>(qsa_sel_ids_);
+                    sel_mask_words = mw;
+                    q4_qsa_topk(score_, max_blocks, nullptr, 0, nullptr,
+                                top_blocks, B.idx_block, pos + off, m, st_, nullptr,
+                                sel_mask_ptr, sel_mask_words);
+                } else
+#endif
+                {
+                    q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                                top_blocks, B.idx_block, pos + off, m, st_, at_c);
+                }
             }
 #endif
             if (hk_rec) {
@@ -8136,11 +8180,37 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
             if (try_hip_packed) {
                 const float* qg_sub = q_wo ? nullptr : (qg_ + (size_t) off * (2 * hq));
+                void* out_f16_dst = nullptr;
+                int out_f16_str = 0;
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+                const bool want_wo_f16 = can_hip_wo_f16 && qsa_start == 0 && off == 0 && m == n;
+                if (want_wo_f16) {
+                    invalidate_mqx();
+                    out_f16_dst = mqx_;
+                    out_f16_str = hip_wo_stride_h;
+                }
+#endif
                 if (q4_qsa_attend_packed_hip(q_ + (size_t) off * hq, kc, vc, kq8, vq8,
-                                             qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                                             use_sel_mask ? nullptr : qsa_sel_ids_,
+                                             use_sel_mask ? 0 : qsa_sel_cap_,
+                                             use_sel_mask ? nullptr : qsa_sel_count_,
                                              att_ + (size_t) off * hq, head_dim_, n_head_, n_kv_, m,
-                                             attn_scale_, B.idx_block, qg_sub, st_)) {
+                                             attn_scale_, B.idx_block, qg_sub, st_,
+                                             use_sel_mask ? sel_mask_ptr : nullptr,
+                                             use_sel_mask ? sel_mask_words : 0,
+                                             pos + off, out_f16_dst, out_f16_str)) {
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+                    if (want_wo_f16) {
+                        attn_wo_f16_ready = true;
+                        attn_wo_stride_h = hip_wo_stride_h;
+                    }
+#endif
                     continue;
+                }
+                if (use_sel_mask) {
+                    // Self-heal if packed HIP kernel declined (e.g. gfx12): repopulate sel_ids from intact score_.
+                    q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                                top_blocks, B.idx_block, pos + off, m, st_, at_c);
                 }
                 try_hip_packed = false;
                 if (off > 0 && !q_wo) {
@@ -8271,9 +8341,24 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         }
     } else if (n >= kStageRows) {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+        void* dense_f16_dst = nullptr;
+        int dense_f16_str = 0;
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+        if (can_hip_wo_f16) {
+            invalidate_mqx();
+            dense_f16_dst = mqx_;
+            dense_f16_str = hip_wo_stride_h;
+        }
+#endif
         if (q4_dense_attend_hip(q_, kc, vc, kq8, vq8, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_,
-                                q_wo ? nullptr : qg_, st_)) {
+                                q_wo ? nullptr : qg_, st_, dense_f16_dst, dense_f16_str)) {
             if (!q_wo) attn_gated_done = true;
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+            if (dense_f16_dst != nullptr) {
+                attn_wo_f16_ready = true;
+                attn_wo_stride_h = dense_f16_str;
+            }
+#endif
         } else
 #endif
         {
@@ -8295,6 +8380,15 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                0, 0, false, at, at ? room(n) : 0, 0, kq8, vq8, nullptr, score_floats_);
     }
 
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+    if (attn_wo_f16_ready) {
+        if (!hip_f16_wmma_dense((int) B.wo.type, B.wo.p, B.wo.n_out, B.wo.n_in,
+                                mqx_, n, ao_, B.wo.n_out, st_, attn_wo_stride_h)) {
+            throw std::logic_error("attn: hip_f16_wmma_dense(B.wo) failed after direct FP16 attend");
+        }
+        if (B.wo.scale != 1.0f) axpy(ao_, B.wo.scale, ao_, n * B.wo.n_out, false, st_);
+    } else
+#endif
     if (attn_gated_done) {
         lin(B.wo, att_, ao_, n, q_wo ? q8_ : nullptr);
     } else if (q_wo) {

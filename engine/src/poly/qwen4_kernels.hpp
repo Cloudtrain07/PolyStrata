@@ -340,9 +340,15 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
 /// Exact radix top-k selection of top_blocks complete blocks (ascending block index tie-breaking, emitted in
 /// ascending order) + incomplete tail positions (p+1)%idx_block -> sel_ids [rows, sel_cap] and sel_count [rows].
 /// When (p+1)/idx_block <= top_blocks, emits 0..p directly.
+/// When sel_mask != nullptr && mask_words > 0, also emits a compact per-query block bitmask [rows, mask_words]
+/// (skipping sel_ids global scatter when sel_ids == nullptr).
 void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                  int top_blocks, int idx_block, int64_t pos, int rows, void* stream,
-                 const long long* at = nullptr);
+                 const long long* at = nullptr
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                 , uint32_t* sel_mask = nullptr, int mask_words = 0
+#endif
+);
 
 /// Sparse GQA attention over sel_ids [rows, sel_cap] (sel_count [rows] valid cells per token).
 /// Supports FP16 caches (keys/vals) or Q8_0 caches (kq8/vq8 with codes != nullptr; also used by Q4_0 via Q8 unpack).
@@ -1131,18 +1137,23 @@ bool q4_qsa_attend_hip(const float* q, const uint16_t* keys, const uint16_t* val
                        const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                        float* out, int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
 
-/// 4-query x 8-head packed FP16 WMMA sparse QSA attention (idx_block=32, dim=256, G=8, FP16 or Q8_0 KV)
-/// with optional fused output gate (att *= sigmoid(qg_gate)).
+/// 4-query x 8-head packed FP16 WMMA sparse QSA attention (idx_block=4..32, dim=256, G=8, FP16 or Q8_0 KV)
+/// with optional fused output gate (att *= sigmoid(qg_gate)), compact block bitmask (`sel_mask`), and direct
+/// padded FP16 output (`out_f16`, row stride `out_f16_stride`).
 bool q4_qsa_attend_packed_hip(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                               const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                               float* out, int dim, int n_head, int n_kv, int rows, float scale, int idx_block,
-                              const float* qg_gate, void* stream);
+                              const float* qg_gate, void* stream,
+                              const uint32_t* sel_mask = nullptr, int mask_words = 0, int64_t pos = 0,
+                              void* out_f16 = nullptr, int out_f16_stride = 0);
 
 /// 4-query x 8-head packed FP16 WMMA dense causal prompt attention (dim=256, G=8, FP16 or Q8_0 KV)
-/// with optional fused output gate (att *= sigmoid(qg_gate)); replaces rocBLAS attend_batch on gfx11.
+/// with optional fused output gate (att *= sigmoid(qg_gate)) and direct padded FP16 output (`out_f16`);
+/// replaces rocBLAS attend_batch on gfx11.
 bool q4_dense_attend_hip(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                          int64_t pos, int rows, float* out, int dim, int n_head, int n_kv, float scale,
-                         const float* qg_gate, void* stream);
+                         const float* qg_gate, void* stream,
+                         void* out_f16 = nullptr, int out_f16_stride = 0);
 
 /// True when gfx11/gfx12 WMMA chunk-16 GDN prompt recurrence is active (default ON, opt-out STRATA_POLY_GDN_PROMPT=0).
 bool q4_gdn_prompt_enabled();
