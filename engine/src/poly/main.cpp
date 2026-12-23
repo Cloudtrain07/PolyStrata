@@ -3778,7 +3778,7 @@ int serve(Session& ss) {
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 "
                 "batch_slots=%d slot_cache=%d co_read=%d co_wave=1 sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 think_budget=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
-                "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 engine=" STRATA_VERSION,
+                "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 cold_expert_prefetch=%d engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
                 (total_experts == 0 || cached_experts >= total_experts) ? 1 : 0,
                 (long long) (engine.cached_gib() * 1024.0),
@@ -3788,7 +3788,8 @@ int serve(Session& ss) {
                 ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
                 !ss.shared_prefix_dir.empty() ? 1 : 0, ss.flags.o.radix_prefix ? 1 : 0,
                 engine.prefill_cache_bias(), engine.prefill_cache_bias_max(), engine.prefill_prefetch() ? 1 : 0,
-                ss.grammar_engine ? 1 : 0, ss.grammar_engine ? 1 : 0, engine.stage_fit() ? 1 : 0, engine.moe_agg() ? 1 : 0);
+                ss.grammar_engine ? 1 : 0, ss.grammar_engine ? 1 : 0, engine.stage_fit() ? 1 : 0, engine.moe_agg() ? 1 : 0,
+                engine.cold_expert_prefetch() ? 1 : 0);
     if (extra_conv_info) {
         std::printf(" checkpoint_dtype=%s park_checkpoints=%d conversation_cache_disk_mib=%lld",
                     strata::poly::checkpoint_dtype_name(engine.checkpoint_dtype()), ss.flags.o.park_checkpoints,
@@ -8787,6 +8788,8 @@ void usage() {
                  "  --prefill-cache-bias-max N  max unread prompt tokens for --prefill-cache-bias, 0 (unlimited) or 32..1048576 (default 256)\n"
                  "  --prefill-prefetch     opt-in async page prefetch advisory (macOS F_RDADVISE / POSIX madvise) for\n"
                  "                         the first upcoming cold-expert staging round in prefill (default off)\n"
+                 "  --cold-expert-prefetch opt-in whole-expert mmap prefetch (MADV_WILLNEED / F_RDADVISE) before CPU\n"
+                 "                         expert calls when no cold RAM pool is active (STRATA_POLY_COLD_EXPERT_PREFETCH=1)\n"
                  "  --cache-bias-from-rank K  qwen35moe and qwen4exp: keep the top K expert slots (0..K-1) completely\n"
                  "                         unbiased and apply --cache-bias / --consensus-bias only to tail slots k >= K\n"
                  "                         (recommended: 2; default 0 = legacy flat --cache-bias on all slots)\n"
@@ -9444,6 +9447,7 @@ int main(int argc, char** argv) {
             o.prefill_cache_bias_max = (int) x;
         }
         else if (a == "--prefill-prefetch") o.prefill_prefetch = true;
+        else if (a == "--cold-expert-prefetch") o.cold_expert_prefetch = true;
         else if (a == "--layer-split") o.layer_split = val();
         else if (a == "--expert-gpu") o.expert_gpu = std::atoi(val());
         else if (a == "--expert-gpu-reserve-mib") o.expert_gpu_reserve_mib = std::atoi(val());

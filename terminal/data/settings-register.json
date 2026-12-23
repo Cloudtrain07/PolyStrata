@@ -43561,6 +43561,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_COLD_EXPERT_PREFETCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 13043,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: opt-in whole-expert mmap prefetch (MADV_WILLNEED / F_RDADVISE) before CPU expert calls when no cold RAM pool is active (--cold-expert-prefetch; #717)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_COMPACT_IDX_SAVE",
    "backends": [
     "cuda-hip"

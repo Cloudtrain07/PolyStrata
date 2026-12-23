@@ -14298,6 +14298,14 @@ void Engine::load(const Options& o) {
         else if (std::strcmp(v, "0") == 0) opt_.swap_adaptive = false;
     }
     stage_uncached_env_ = parse_stage_uncached_env(std::getenv("STRATA_POLY_STAGE_UNCACHED"));
+    cold_expert_prefetch_ = opt_.cold_expert_prefetch;
+    if (!cold_expert_prefetch_) {
+        if (const char* raw = std::getenv("STRATA_POLY_COLD_EXPERT_PREFETCH"); raw && *raw) {
+            std::string s(raw);
+            for (char& c : s) c = (char) std::tolower((unsigned char) c);
+            if (s == "1" || s == "true" || s == "yes" || s == "on") cold_expert_prefetch_ = true;
+        }
+    }
 #if defined(STRATA_GPU_METAL)
     metal_detail::metal_autotune_validate_env();
     metal_detail::log_metal_hw_topo();
@@ -19817,6 +19825,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         const bool aside = meanwhile && aside_;
         if (aside) aside_->start(*meanwhile);
         try {
+            if (!pool_) maybe_prefetch_cpu_experts(L, host, n_host);
             cpu_experts(*workers_, host, n_host, m, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_,
                         x, limit, gelu_, cpu, aside ? nullptr : meanwhile, any_late ? late : nullptr, &wait,
                         situ_beta_, situ_lb_);
@@ -20283,6 +20292,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         const bool aside = meanwhile && aside_;
         if (aside) aside_->start(*meanwhile);
         try {
+            if (!pool_) maybe_prefetch_cpu_experts(L, host_imm.data(), n_imm);
             cpu_experts(*workers_, host_imm.data(), n_imm, n, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_,
                         n_ff_exp_, h_x_, limit, gelu_, h_cpu_, aside ? nullptr : meanwhile,
                         any_late ? late.data() : nullptr, &wait, situ_beta_, situ_lb_);
@@ -20352,8 +20362,10 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         if (any_late) pending.wait = make_pool_wait(L, il, pending.jobs.data());
         else pending.wait = nullptr;
         float* const out_buf = h_cpu_def_[next_slot];
-        pending.task = [this, &pending, out_buf, any_late] {
+        const Layer* const def_L = &L;
+        pending.task = [this, &pending, def_L, out_buf, any_late] {
             const Clock::time_point ts = Clock::now();
+            if (!pool_) maybe_prefetch_cpu_experts(*def_L, pending.jobs.data(), (int) pending.jobs.size());
             cpu_experts(*workers_, pending.jobs.data(), (int) pending.jobs.size(), pending.rows, pending.gu_type,
                         pending.u_type, pending.d_type, n_embd_, n_ff_exp_, pending.x_copy.data(), pending.limit,
                         gelu_, out_buf, nullptr, any_late ? pending.late.data() : nullptr,
@@ -21150,6 +21162,7 @@ void Engine::metal_bell_serve_range(int start_slot, int end_slot) {
                         if (!pool_help()) std::this_thread::yield();
                     }
                 };
+                if (!pool_) maybe_prefetch_cpu_experts(L, host, n_ok);
                 cpu_experts(*workers_, host, n_ok, rows, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_,
                             n_ff_exp_, bx, clamp_exp_[(size_t) il], gelu_, out_buf, nullptr,
                             any_late ? late : nullptr, any_late ? &wait : nullptr, situ_beta_, situ_lb_);
@@ -21369,6 +21382,8 @@ void Engine::run_cpu_experts_pool(const Layer& L, int il, CpuExpert* host, int n
             any_late = any_late || late[i];
         }
         if (any_late) wait = make_pool_wait(L, il, host);
+    } else {
+        maybe_prefetch_cpu_experts(L, host, n_host);
     }
     cpu_experts(*workers_, host, n_host, rows, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_, hx,
                 clamp_exp_[(size_t) il], gelu_, out, nullptr, any_late ? late : nullptr, any_late ? &wait : nullptr,
@@ -21844,6 +21859,35 @@ void Engine::wddm_wait_with_kick(std::mutex& m, std::condition_variable& cv, con
     std::unique_lock<std::mutex> lk(m);
     cv.wait(lk, [&] { return done.load(std::memory_order_acquire); });
 #endif
+}
+
+void Engine::maybe_prefetch_cpu_experts(const Layer& L, const CpuExpert* host, int n_host) const {
+    if (!cold_expert_prefetch() || pool_ != nullptr || n_host <= 0 || !host || !L.exp_gate || L.gu_stride == 0 ||
+        n_expert_ <= 0) {
+        return;
+    }
+    int32_t ids[64];
+    int n_ids = 0;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(L.exp_gate);
+    const uintptr_t span = static_cast<uintptr_t>(static_cast<size_t>(n_expert_) * L.gu_stride);
+    for (int i = 0; i < n_host && n_ids < 64; ++i) {
+        if (host[i].tmac_gate != nullptr || !host[i].gate) continue;
+        const uintptr_t g = reinterpret_cast<uintptr_t>(host[i].gate);
+        if (g < base || (g - base) >= span) continue;
+        const size_t byte_off = static_cast<size_t>(g - base);
+        if ((byte_off % L.gu_stride) != 0) continue;
+        const int32_t e = static_cast<int32_t>(byte_off / L.gu_stride);
+        if (e < 0 || e >= n_expert_) continue;
+        bool seen = false;
+        for (int k = 0; k < n_ids; ++k) {
+            if (ids[k] == e) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) ids[n_ids++] = e;
+    }
+    if (n_ids > 0) prefetch_expert_pages(L, ids, n_ids);
 }
 
 #if defined(STRATA_GPU_METAL)
