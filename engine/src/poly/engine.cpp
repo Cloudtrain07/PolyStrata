@@ -41,6 +41,9 @@
 #include "mmq.hpp"
 #if defined(STRATA_POLY_HIP_F16_WMMA)
 #include "mmq_hip_wmma.hpp"
+#if defined(__linux__)
+#include "npu_xdna_linear.hpp"
+#endif
 #endif
 #include "qwen35.hpp"
 #include "runtime.hpp"
@@ -23881,6 +23884,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     SideJoinGuard sh_guard{*this, false};
     const float* defer_sh_gate = nullptr;
     bool sh_launched_async = false;
+#if defined(__linux__)
+    XdnaLinearEngine* sh_npu_eng = nullptr;
+    bool sh_launched_npu = false;
+#endif
     {
         const bool reuse_xn = (!recording_ && hip_xn_f16_rows_ == n && hip_xn_f16_stride_ >= n_embd_);
         const int x_str = reuse_xn ? hip_xn_f16_stride_ : hip_xn_f16_target_stride(n);
@@ -23911,18 +23918,29 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             const float clamp_v = (std::isfinite(lim) && lim > 0.f) ? lim : 0.f;
             side_fork();
             sh_guard.active = true;
-            if (!hip_f16_wmma_dense((int) L.sh_gate.type, L.sh_gate.p, L.sh_gate.n_out, L.sh_gate.n_in,
-                                    mqx_, n, g_, L.sh_gate.n_out, side_st_, x_str) ||
-                !hip_f16_wmma_dense((int) L.sh_up.type, L.sh_up.p, L.sh_up.n_out, L.sh_up.n_in,
-                                    mqx_, n, u_, L.sh_up.n_out, side_st_, x_str)) {
-                throw std::logic_error("moe_rows: async shared expert gate/up launch failed");
+#if defined(__linux__)
+            sh_npu_eng = npu_xdna_find_engine(this);
+            if (sh_npu_eng != nullptr && sh_npu_eng->has_shexp(il) &&
+                n >= XdnaLinearEngine::kMinRows && n <= XdnaLinearEngine::kMPad &&
+                sh_npu_eng->submit_shexp(il, mqx_, n, x_str, clamp_v, side_st_)) {
+                sh_launched_npu = true;
+                sh_launched_async = true;
+            } else
+#endif
+            {
+                if (!hip_f16_wmma_dense((int) L.sh_gate.type, L.sh_gate.p, L.sh_gate.n_out, L.sh_gate.n_in,
+                                        mqx_, n, g_, L.sh_gate.n_out, side_st_, x_str) ||
+                    !hip_f16_wmma_dense((int) L.sh_up.type, L.sh_up.p, L.sh_up.n_out, L.sh_up.n_in,
+                                        mqx_, n, u_, L.sh_up.n_out, side_st_, x_str)) {
+                    throw std::logic_error("moe_rows: async shared expert gate/up launch failed");
+                }
+                hip_swiglu_clamp_f16(g_, u_, h_, (size_t) n * (size_t) n_ff_shexp_, clamp_v, side_st_);
+                if (!hip_f16_wmma_dense((int) L.sh_down.type, L.sh_down.p, L.sh_down.n_out, L.sh_down.n_in,
+                                        h_, n, fo_, L.sh_down.n_out, side_st_)) {
+                    throw std::logic_error("moe_rows: async shared expert down launch failed");
+                }
+                sh_launched_async = true;
             }
-            hip_swiglu_clamp_f16(g_, u_, h_, (size_t) n * (size_t) n_ff_shexp_, clamp_v, side_st_);
-            if (!hip_f16_wmma_dense((int) L.sh_down.type, L.sh_down.p, L.sh_down.n_out, L.sh_down.n_in,
-                                    h_, n, fo_, L.sh_down.n_out, side_st_)) {
-                throw std::logic_error("moe_rows: async shared expert down launch failed");
-            }
-            sh_launched_async = true;
         }
     }
     if (!sh_launched_async) moe_shared(L, il, n);
@@ -25230,14 +25248,34 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     else moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
 #elif defined(STRATA_POLY_HIP_F16_WMMA)
     sh_guard.join();
+    const uint16_t* sh_npu_tiled = nullptr;
+#if defined(__linux__)
+    if (sh_launched_npu) {
+        sh_npu_tiled = sh_npu_eng->wait_shexp();
+        if (!sh_npu_tiled) {
+            // Unlikely NPU runtime failure: compute shared expert on GPU as fallback.
+            moe_shared(L, il, n);
+        }
+    }
+#endif
     if (f16_moe && n_cpu == 0 && prefill_pruned == 0 &&
-        q4_hip_try_defer_moe_f16(this, n, d_w)) {
+        q4_hip_try_defer_moe_f16(this, n, d_w, sh_npu_tiled)) {
         // MoE FP16 combine + shared-expert sigmoid gate deferred into Qwen4::layer_tail / next layer's hc_attn.
     } else if (f16_moe) {
+#if defined(__linux__)
+        if (sh_npu_tiled != nullptr) {
+            hip_npu_unpack_c_bf16_to_f32(sh_npu_tiled, fo_, n, n_embd_, n_embd_, 0, st_);
+        }
+#endif
         const float* fused_sg = q4_hip_take_deferred_sh_gate(this, n);
         if (!fused_sg) fused_sg = defer_sh_gate;
         hip_moe_sum_f16(dx_, d_w, fo_, n_embd_, n_used_, n, st_, fused_sg);
     } else {
+#if defined(__linux__)
+        if (sh_npu_tiled != nullptr) {
+            hip_npu_unpack_c_bf16_to_f32(sh_npu_tiled, fo_, n, n_embd_, n_embd_, 0, st_);
+        }
+#endif
         const float* pending_sg = q4_hip_take_deferred_sh_gate(this, n);
         if (!pending_sg) pending_sg = defer_sh_gate;
         if (pending_sg) mul_sigmoid(fo_, pending_sg, n_embd_, n, 1, true, st_);

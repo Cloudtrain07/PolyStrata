@@ -447,10 +447,35 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_link_libraries(strata_poly_mmq PUBLIC strata_poly_qwen4_opt)
   elseif(STRATA_ENABLE_HIP)
     # AMD RDNA3 / RDNA3.5 / RDNA4 (gfx11 / gfx12) Wave32 WMMA QSA & GDN prompt kernels.
-    add_library(strata_poly_qwen4_opt STATIC src/poly/qwen4_qsa_hip.cu src/poly/qwen4_gdn_hip.cu)
+    set(_strata_hip_qwen4_opt_srcs src/poly/qwen4_qsa_hip.cu src/poly/qwen4_gdn_hip.cu)
+    if(UNIX AND NOT APPLE)
+      list(APPEND _strata_hip_qwen4_opt_srcs src/poly/npu_xdna_linear.cpp src/poly/npu_xdna_bridge.cu)
+      set_source_files_properties(src/poly/npu_xdna_bridge.cu PROPERTIES LANGUAGE HIP)
+    endif()
+    add_library(strata_poly_qwen4_opt STATIC ${_strata_hip_qwen4_opt_srcs})
+    target_compile_definitions(strata_poly_qwen4_opt PRIVATE STRATA_POLY_HIP_F16_WMMA=1)
     target_include_directories(strata_poly_qwen4_opt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                              ${_strata_gpu_include_directories})
     target_link_libraries(strata_poly_qwen4_opt PUBLIC ${_strata_poly_upstream_lib} ${_strata_gpu_runtime_target})
+    if(UNIX AND NOT APPLE)
+      target_link_libraries(strata_poly_qwen4_opt PUBLIC ${CMAKE_DL_LIBS})
+      # Optional runtime-loaded AMD XDNA 2 (XRT) backend shared library (zero link dependency on strata-poly).
+      set(STRATA_XRT_ROOT "" CACHE PATH "Optional XRT prefix containing include/xrt and lib/libxrt_coreutil.so")
+      set(STRATA_UUID_INCLUDE_DIR "" CACHE PATH "Optional directory containing uuid/uuid.h for XRT plugin build")
+      find_path(_strata_xrt_inc NAMES xrt/xrt_device.h HINTS "${STRATA_XRT_ROOT}/include" /opt/xilinx/xrt/include /usr/include)
+      find_library(_strata_xrt_lib NAMES xrt_coreutil HINTS "${STRATA_XRT_ROOT}/lib/x86_64-linux-gnu" "${STRATA_XRT_ROOT}/lib" /opt/xilinx/xrt/lib /usr/lib/x86_64-linux-gnu)
+      find_path(_strata_uuid_inc NAMES uuid/uuid.h HINTS "${STRATA_UUID_INCLUDE_DIR}" /usr/include)
+      if(_strata_xrt_inc AND _strata_xrt_lib AND _strata_uuid_inc)
+        add_library(strata_xdna_npu SHARED src/poly/npu_xdna_plugin.cpp)
+        target_include_directories(strata_xdna_npu PRIVATE "${_strata_xrt_inc}" "${_strata_uuid_inc}")
+        target_link_libraries(strata_xdna_npu PRIVATE "${_strata_xrt_lib}")
+        get_filename_component(_strata_xrt_lib_dir "${_strata_xrt_lib}" DIRECTORY)
+        set_target_properties(strata_xdna_npu PROPERTIES
+          BUILD_RPATH "${_strata_xrt_lib_dir}"
+          INSTALL_RPATH "${_strata_xrt_lib_dir}")
+        message(STATUS "PolyStrata: building optional AMD XDNA 2 NPU plugin (strata_xdna_npu) with XRT at ${_strata_xrt_lib_dir}")
+      endif()
+    endif()
     target_link_libraries(strata_poly_mmq PUBLIC strata_poly_qwen4_opt)
   endif()
 

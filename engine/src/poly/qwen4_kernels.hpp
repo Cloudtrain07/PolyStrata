@@ -94,7 +94,8 @@ void q4_hip_hc_combine_moe_f16(const void* res_in, bool res_in_bf16, int r16_in_
                                const float* sh_out, const float* sh_gate,
                                const float* moe_inject,
                                const float* w_norm, void* xn_f16, int gr_xn_stride,
-                               int n_embd, int n_used, int hc, int rows, float eps, void* stream);
+                               int n_embd, int n_used, int hc, int rows, float eps, void* stream,
+                               const uint16_t* sh_out_npu_tiled = nullptr);
 
 /// Expands BF16 residual (`src16`, token stride `r16_stride` halves) back into contiguous FP32 `dst32` [rows, hc, n_embd].
 void q4_hip_expand_res16(const uint16_t* src16, float* dst32,
@@ -105,7 +106,8 @@ void q4_hip_expand_res16(const uint16_t* src16, float* dst32,
 /// Cross-TU bridge (defined in qwen4.cpp, called from Engine::moe_rows in engine.cpp) for deferred HIP F16 MoE combine
 /// and 5C-3 Shared Expert side-stream overlap.
 /// Returns true iff Qwen4 has an active deferred shared-expert gate for `n` rows and accepts deferral of `dx_` + `d_w`.
-bool q4_hip_try_defer_moe_f16(const void* engine_key, int n, const float* d_w);
+bool q4_hip_try_defer_moe_f16(const void* engine_key, int n, const float* d_w,
+                              const uint16_t* sh_out_npu_tiled = nullptr);
 /// Flushes any deferred shared-expert sigmoid gate onto `fo` before falling back to unfused moe_sum / hip_moe_sum_f16.
 void q4_hip_flush_deferred_sh_gate(const void* engine_key, float* fo, int n_embd, int n, void* stream);
 /// Returns and clears any deferred shared-expert sigmoid gate pointer (`sg_`) for `n` rows without launching mul_sigmoid.
@@ -1269,7 +1271,8 @@ bool q4_qsa_attend_packed_hip(const float* q, const uint16_t* keys, const uint16
                               float* out, int dim, int n_head, int n_kv, int rows, float scale, int idx_block,
                               const float* qg_gate, void* stream,
                               const uint32_t* sel_mask = nullptr, int mask_words = 0, int64_t pos = 0,
-                              void* out_f16 = nullptr, int out_f16_stride = 0);
+                              void* out_f16 = nullptr, int out_f16_stride = 0,
+                              const uint16_t* qg_npu_tiled = nullptr, int qg_npu_row_off = 0);
 
 /// 4-query x 8-head packed FP16 WMMA dense causal prompt attention (dim=256, G=8, FP16 or Q8_0 KV)
 /// with optional fused output gate (att *= sigmoid(qg_gate)) and direct padded FP16 output (`out_f16`);
@@ -1277,7 +1280,8 @@ bool q4_qsa_attend_packed_hip(const float* q, const uint16_t* keys, const uint16
 bool q4_dense_attend_hip(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                          int64_t pos, int rows, float* out, int dim, int n_head, int n_kv, float scale,
                          const float* qg_gate, void* stream,
-                         void* out_f16 = nullptr, int out_f16_stride = 0);
+                         void* out_f16 = nullptr, int out_f16_stride = 0,
+                         const uint16_t* qg_npu_tiled = nullptr, int qg_npu_row_off = 0);
 
 /// True when gfx11/gfx12 WMMA chunk-16 GDN prompt recurrence is active (default ON, opt-out STRATA_POLY_GDN_PROMPT=0).
 bool q4_gdn_prompt_enabled();
@@ -1301,7 +1305,8 @@ bool q4_gdn_prompt_fused_f16(const float* qkv_in, int qkv_stride, const float* z
                              const float* conv_w, float* hist, const float* dt, const float* ssm_a,
                              float* state, const float* o_norm, void* out_f16, int out_stride_h,
                              int s_dim, int v_heads, int k_heads, int rows, float eps,
-                             bool sigmoid_gate, void* stream);
+                             bool sigmoid_gate, void* stream, const uint16_t* z_npu_tiled = nullptr,
+                             int z_npu_row_off = 0);
 #endif
 
 #if !defined(STRATA_GPU_METAL)

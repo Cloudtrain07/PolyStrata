@@ -9,6 +9,7 @@
 // Plugs directly into Qwen4::gdn()'s q4_gdn_prompt_fused() hook (100% API compatible). Opt-out via
 // STRATA_POLY_GDN_PROMPT=0.
 #include "qwen4_kernels.hpp"
+#include "npu_xdna_linear.hpp"
 
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
 
@@ -296,6 +297,7 @@ __global__ void __launch_bounds__(kNW * 32)
 gdn_hip_wmma_fused_scan_kernel(
     const float* __restrict__ qkv_in, int qkv_stride,
     const float* __restrict__ z_in, int z_stride,
+    const uint16_t* __restrict__ z_npu_tiled, int z_npu_row_off,
     const float* __restrict__ alpha_in, const float* __restrict__ beta_in, int ab_stride,
     const float* __restrict__ conv_w, const float* __restrict__ hist,
     const float* __restrict__ dt, const float* __restrict__ ssm_a,
@@ -478,9 +480,17 @@ gdn_hip_wmma_fused_scan_kernel(
         // Step 3: val[16] is now dead. Issue z0/z1 (for t0) FIRST, then unconditional next-chunk cur (t0 + kCK)
         // SECOND, so both overlap with Prep + 26 WMMAs + RMSNorm (~1,560 cycles) and z0/z1 only needs vmcnt(6)!
         const int64_t tz = min<int64_t>(t0 + stl, T - 1);
-        const float* zp = z_in + (size_t) tz * (size_t) z_stride + (size_t) vh * kS;
-        const gw_f4 z0 = *reinterpret_cast<const gw_f4*>(zp + r0l);
-        const gw_f4 z1 = *reinterpret_cast<const gw_f4*>(zp + r1l);
+        gw_f4 z0, z1;
+        if (z_npu_tiled != nullptr) {
+            const float4 fz0 = npu_xdna_load_bf16_4(z_npu_tiled, (int) tz + z_npu_row_off, vh * kS + r0l);
+            const float4 fz1 = npu_xdna_load_bf16_4(z_npu_tiled, (int) tz + z_npu_row_off, vh * kS + r1l);
+            z0 = gw_f4{fz0.x, fz0.y, fz0.z, fz0.w};
+            z1 = gw_f4{fz1.x, fz1.y, fz1.z, fz1.w};
+        } else {
+            const float* zp = z_in + (size_t) tz * (size_t) z_stride + (size_t) vh * kS;
+            z0 = *reinterpret_cast<const gw_f4*>(zp + r0l);
+            z1 = *reinterpret_cast<const gw_f4*>(zp + r1l);
+        }
         gw_load_fused<HV>(cur, qkv_in, qkv_stride, alpha_in, beta_in, ab_stride, t0 + kCK, T, vh, qh);
         gw_lds_barrier();
 
@@ -710,7 +720,8 @@ gdn_hip_wmma_fused_scan_kernel(
         }
     }
 #else
-    (void) qkv_in; (void) qkv_stride; (void) z_in; (void) z_stride; (void) alpha_in; (void) beta_in;
+    (void) qkv_in; (void) qkv_stride; (void) z_in; (void) z_stride; (void) z_npu_tiled; (void) z_npu_row_off;
+    (void) alpha_in; (void) beta_in;
     (void) ab_stride; (void) conv_w; (void) hist; (void) dt; (void) ssm_a; (void) state; (void) gamma;
     (void) out; (void) out_stride; (void) eps; (void) T;
     __builtin_trap();
@@ -736,17 +747,18 @@ gdn_hip_conv_hist_kernel(float* __restrict__ hist, const float* __restrict__ qkv
 
 template <int HV, bool OUT_FP16>
 bool run_gdn_hip(const float* qkv_in, int qkv_stride, const float* z_in, int z_stride,
+                 const uint16_t* z_npu_tiled, int z_npu_row_off,
                  const float* alpha_in, const float* beta_in, int ab_stride,
                  const float* conv_w, float* hist, const float* dt, const float* ssm_a,
                  float* state, const float* o_norm, void* out, int out_stride,
                  int rows, float eps, bool sigmoid_gate, cudaStream_t s) {
     if (sigmoid_gate) {
         gdn_hip_wmma_fused_scan_kernel<HV, true, OUT_FP16><<<(unsigned) HV, kNW * 32, 0, s>>>(
-            qkv_in, qkv_stride, z_in, z_stride, alpha_in, beta_in, ab_stride,
+            qkv_in, qkv_stride, z_in, z_stride, z_npu_tiled, z_npu_row_off, alpha_in, beta_in, ab_stride,
             conv_w, hist, dt, ssm_a, state, o_norm, out, out_stride, eps, rows);
     } else {
         gdn_hip_wmma_fused_scan_kernel<HV, false, OUT_FP16><<<(unsigned) HV, kNW * 32, 0, s>>>(
-            qkv_in, qkv_stride, z_in, z_stride, alpha_in, beta_in, ab_stride,
+            qkv_in, qkv_stride, z_in, z_stride, z_npu_tiled, z_npu_row_off, alpha_in, beta_in, ab_stride,
             conv_w, hist, dt, ssm_a, state, o_norm, out, out_stride, eps, rows);
     }
     gdn_hip_conv_hist_kernel<HV><<<(unsigned) (((2 * kHK + HV) * kS) / 128), 128, 0, s>>>(
@@ -788,11 +800,11 @@ bool q4_gdn_prompt_fused(const float* qkv_in, int qkv_stride, const float* z_in,
     const cudaStream_t s = cs(stream);
     const int out_stride = v_heads * kS;
     if (v_heads == 32) {
-        return run_gdn_hip<32, false>(qkv_in, qkv_stride, z_in, z_stride, alpha_in, beta_in, ab_stride,
+        return run_gdn_hip<32, false>(qkv_in, qkv_stride, z_in, z_stride, nullptr, 0, alpha_in, beta_in, ab_stride,
                                       conv_w, hist, dt, ssm_a, state, o_norm, out, out_stride,
                                       rows, eps, sigmoid_gate, s);
     }
-    return run_gdn_hip<48, false>(qkv_in, qkv_stride, z_in, z_stride, alpha_in, beta_in, ab_stride,
+    return run_gdn_hip<48, false>(qkv_in, qkv_stride, z_in, z_stride, nullptr, 0, alpha_in, beta_in, ab_stride,
                                   conv_w, hist, dt, ssm_a, state, o_norm, out, out_stride,
                                   rows, eps, sigmoid_gate, s);
 }
@@ -804,27 +816,28 @@ bool q4_gdn_prompt_fused_f16(const float* qkv_in, int qkv_stride, const float* z
                              const float* conv_w, float* hist, const float* dt, const float* ssm_a,
                              float* state, const float* o_norm, void* out_f16, int out_stride_h,
                              int s_dim, int v_heads, int k_heads, int rows, float eps,
-                             bool sigmoid_gate, void* stream) {
+                             bool sigmoid_gate, void* stream, const uint16_t* z_npu_tiled,
+                             int z_npu_row_off) {
     if (!q4_gdn_prompt_enabled() || rows < 1) return false;
     if (s_dim != kS || k_heads != kHK || (v_heads != 32 && v_heads != 48)) return false;
-    if (!qkv_in || !z_in || !alpha_in || !beta_in || !conv_w || !hist || !dt || !ssm_a || !state || !o_norm ||
-        !out_f16)
+    if (!qkv_in || (!z_in && !z_npu_tiled) || !alpha_in || !beta_in || !conv_w || !hist || !dt || !ssm_a || !state ||
+        !o_norm || !out_f16)
         return false;
     const int eff_stride = out_stride_h > 0 ? out_stride_h : (v_heads * kS);
     if (eff_stride < v_heads * kS || (eff_stride & 3) != 0) return false;
     if ((reinterpret_cast<uintptr_t>(qkv_in) & 15u) != 0 || (qkv_stride & 3) != 0) return false;
-    if ((reinterpret_cast<uintptr_t>(z_in) & 15u) != 0 || (z_stride & 3) != 0) return false;
+    if (!z_npu_tiled && ((reinterpret_cast<uintptr_t>(z_in) & 15u) != 0 || (z_stride & 3) != 0)) return false;
     if ((reinterpret_cast<uintptr_t>(conv_w) & 15u) != 0) return false;
     if ((reinterpret_cast<uintptr_t>(out_f16) & 7u) != 0) return false;
 
     const cudaStream_t s = cs(stream);
     if (v_heads == 32) {
-        return run_gdn_hip<32, true>(qkv_in, qkv_stride, z_in, z_stride, alpha_in, beta_in, ab_stride,
-                                     conv_w, hist, dt, ssm_a, state, o_norm, out_f16, eff_stride,
+        return run_gdn_hip<32, true>(qkv_in, qkv_stride, z_in, z_stride, z_npu_tiled, z_npu_row_off, alpha_in, beta_in,
+                                     ab_stride, conv_w, hist, dt, ssm_a, state, o_norm, out_f16, eff_stride,
                                      rows, eps, sigmoid_gate, s);
     }
-    return run_gdn_hip<48, true>(qkv_in, qkv_stride, z_in, z_stride, alpha_in, beta_in, ab_stride,
-                                 conv_w, hist, dt, ssm_a, state, o_norm, out_f16, eff_stride,
+    return run_gdn_hip<48, true>(qkv_in, qkv_stride, z_in, z_stride, z_npu_tiled, z_npu_row_off, alpha_in, beta_in,
+                                 ab_stride, conv_w, hist, dt, ssm_a, state, o_norm, out_f16, eff_stride,
                                  rows, eps, sigmoid_gate, s);
 }
 
