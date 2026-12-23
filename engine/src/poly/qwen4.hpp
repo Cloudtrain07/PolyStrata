@@ -317,6 +317,7 @@ protected:
     int current_pass() const override { return pass_; }
     bool reads_by_layer() const override { return !loop_on(); }
     bool tail_by_rows() const override { return loop_on(); }
+    bool whole_step_rec() const override { return true; }
     int carry_rows() const override;
     void carry_at(float* at) override;
     float* carried(int i) override;
@@ -335,7 +336,7 @@ protected:
                !opt_.dump && !basinkv_on() && snap_bits_ == 0 && !gelu_ && !(situ_beta_ > 0.f) &&
                sh_fo_ != nullptr && sg_ != nullptr && n >= 1 && n <= 31;
 #else
-        return whole_rec_ && !mtp_chain_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8;
+        return whole_rec_ && !mtp_chain_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 31;
 #endif
     }
 #if defined(STRATA_GPU_METAL)
