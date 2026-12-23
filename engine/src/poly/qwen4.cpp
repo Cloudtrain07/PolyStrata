@@ -79,6 +79,7 @@
 #include <unistd.h>
 #endif
 #include "ple_warmer_os.hpp"
+#include "strata/core/kv_restore_clear.hpp"
 
 namespace strata::poly {
 
@@ -2578,6 +2579,9 @@ void Qwen4::alloc_caches() {
 
     int8_t* codes = nullptr;
     uint16_t* scales = nullptr;
+    kv_rs_ = 0;
+    kv_codes_slab_ = nullptr;
+    kv_scales_slab_ = nullptr;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (opt_.kv_format == KvFmt::kQ8_0 && ring == 0) {
         int attn_n = 0;
@@ -2586,6 +2590,8 @@ void Qwen4::alloc_caches() {
         if (kv_rs_) {
             codes = (int8_t*) kv_alloc(kv_rs_, 1);
             scales = (uint16_t*) kv_alloc(kv_rs_ / 32 * sizeof(uint16_t), 1);
+            kv_codes_slab_ = codes;
+            kv_scales_slab_ = scales;
         }
     }
 #endif
@@ -17530,8 +17536,96 @@ void Qwen4::restore_extra_only(const uint8_t* src, int64_t pos) {
     sync_hot_ring(pos);
 }
 
+int Qwen4::clear_stale_kv_at_restore(int64_t pos) {
+    if (basinkv_on() || slots_.empty()) return (int) cudaSuccess;
+    const int64_t max_rows = (int64_t) opt_.max_context;
+    if (pos < 0) pos = 0;
+    if (pos >= max_rows) return (int) cudaSuccess;
+    // kv_alloc() cuts a cache to --kv-resident rows; kv_alloc_lazy() and seq_alloc() pools keep all of max_context.
+    const int64_t cap_rows = strata::core::kv_restore_cap_rows(max_rows, opt_.kv_resident);
+    const int ring = kv_ring();
+    // A ring stores logical row r in physical cell r % ring.  sync_hot_ring() has just rewritten every cell
+    // backed by the restored hot rows, so only cells [pos, ring) can still hold rows at/above pos; without a
+    // ring the rows are direct.  Host mirrors always hold all max_context rows.
+    const int64_t v0 = pos;
+    const int64_t v1 = ring > 0 ? std::min<int64_t>(ring, cap_rows) : cap_rows;
+    cudaError_t rc = cudaSuccess;
+    auto zero = [&](const void* p, size_t row_bytes, const char* what) {
+        if (rc == cudaSuccess && p) {
+            rc = (cudaError_t) kv_zero_rows(p, row_bytes, v0, v1, what);
+        }
+    };
+    auto zero_host = [&](const void* p, size_t row_bytes) {
+        strata::core::kv_restore_zero_host_rows(const_cast<void*>(p), row_bytes, pos, max_rows);
+    };
+    const bool slab_q8 = kv_codes_slab_ != nullptr;
+    if (slab_q8) {
+        // Q8_0 without a ring keeps every attention layer's K/V in two shared slabs: one row is one whole slab row.
+        zero(kv_codes_slab_, kv_rs_, "q8_0 codes slab");
+        zero(kv_scales_slab_, kv_rs_ / 32 * sizeof(uint16_t), "q8_0 scales slab");
+    }
+    const size_t width = (size_t) n_kv_ * head_dim_;
+    const size_t row = width * sizeof(uint16_t);
+    const size_t codes_row = width;
+    const size_t scales_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+    const size_t q4_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
+    const size_t nvfp4_row = nvfp4_kv() ? nvfp4_row_bytes() : 0;
+    for (const CacheSlot& S : slots_) {
+        if (nvfp4_kv()) {
+            zero(S.k_nvfp4, nvfp4_row, "nvfp4 k");
+            zero(S.v_nvfp4, nvfp4_row, "nvfp4 v");
+            zero_host(S.h_k_nvfp4, nvfp4_row);
+            zero_host(S.h_v_nvfp4, nvfp4_row);
+        } else if (opt_.kv_format == KvFmt::kQ4_0) {
+            zero(S.k_q4, q4_row, "q4_0 k_q4");
+            zero(S.v_q4, q4_row, "q4_0 v_q4");
+            zero(S.k_codes, codes_row, "q4_0 k_codes");
+            zero(S.v_codes, codes_row, "q4_0 v_codes");
+            zero(S.k_scales, scales_row, "q4_0 k_scales");
+            zero(S.v_scales, scales_row, "q4_0 v_scales");
+            zero_host(S.h_k_q4, q4_row);
+            zero_host(S.h_v_q4, q4_row);
+        } else if (opt_.kv_format == KvFmt::kQ8_0) {
+            if (!slab_q8) {
+                zero(S.k_codes, codes_row, "q8_0 k_codes");
+                zero(S.v_codes, codes_row, "q8_0 v_codes");
+                zero(S.k_scales, scales_row, "q8_0 k_scales");
+                zero(S.v_scales, scales_row, "q8_0 v_scales");
+            }
+            zero_host(S.h_k_codes, codes_row);
+            zero_host(S.h_v_codes, codes_row);
+            zero_host(S.h_k_scales, scales_row);
+            zero_host(S.h_v_scales, scales_row);
+        } else {
+            zero(S.keys, row, "fp16 keys");
+            zero(S.vals, row, "fp16 vals");
+            zero_host(S.h_keys, row);
+            zero_host(S.h_vals, row);
+        }
+        const Block& B = blocks_[(size_t) S.il];
+        if (S.idx_pool && B.idx_block > 0) {
+            // The restore reloaded the index blocks ending at or before pos; the block holding row pos was
+            // not reloaded (or belongs to the retired continuation) and keeps a stale block key.
+            const int64_t b0 = strata::core::kv_restore_first_idx_block(pos, B.idx_block);
+            const int64_t blocks_alloc = ring == 0
+                ? (cap_rows + B.idx_block - 1) / B.idx_block
+                : ((int64_t) opt_.max_context + B.idx_block - 1) / B.idx_block;
+            if (rc == cudaSuccess && b0 < blocks_alloc)
+                rc = (cudaError_t) kv_zero_rows(S.idx_pool, (size_t) idx_dim_ * sizeof(float), b0, blocks_alloc,
+                                                "qsa idx_pool");
+        }
+    }
+    return (int) rc;
+}
+
 void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
     restore_extra_only(src, pos);
+    // Cold restore only (burst_keep()'s rollback calls restore_extra_only() directly and re-runs the tokens):
+    // zero the rows and index blocks the restored prefix no longer backs before any step reads them.
+    const int clear_rc = clear_stale_kv_at_restore(pos);
+    if (clear_rc != 0)
+        throw std::runtime_error(std::string("Qwen4::load_extra: clear stale KV above restored position ") +
+                                 std::to_string(pos) + ": " + cudaGetErrorString((cudaError_t) clear_rc));
     if (df2_) {
 #if defined(STRATA_GPU_METAL)
         if (metal_win_batch_df2_active()) {
@@ -18531,11 +18625,13 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
                 std::memcpy((uint8_t*) B.h_k_q4 + at, src + sk, bytes); src += all;
                 std::memcpy((uint8_t*) B.h_v_q4 + at, src + sk, bytes); src += all;
             } else {
-                ck(cudaMemcpy((uint8_t*) B.k_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows k_q4");
+                ck(cudaMemcpyAsync((uint8_t*) B.k_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice, cs(st_)),
+                   "load rows k_q4");
                 dequant_q4_to_q8(B.k_q4 + (size_t) first * nb, B.k_codes + (size_t) first * kv_stride,
                                  B.k_scales + (size_t) first * nb, kv_stride, (int) n, st_);
                 src += all;
-                ck(cudaMemcpy((uint8_t*) B.v_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows v_q4");
+                ck(cudaMemcpyAsync((uint8_t*) B.v_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice, cs(st_)),
+                   "load rows v_q4");
                 dequant_q4_to_q8(B.v_q4 + (size_t) first * nb, B.v_codes + (size_t) first * kv_stride,
                                  B.v_scales + (size_t) first * nb, kv_stride, (int) n, st_);
                 src += all;

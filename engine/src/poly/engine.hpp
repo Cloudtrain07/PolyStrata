@@ -2379,6 +2379,12 @@ protected:
     /// As kv_alloc(), for a buffer that must reach the whole sequence even where the other attention arrays are cut to a ring
     /// (Qwen4's QSA indexer pool, --kv-block-stage-above): it grows with cover(), whatever kv_resident says, and trim_kv() leaves it.
     void* kv_alloc_lazy(size_t bytes, int per);
+    /// Zeroes rows [row0, row1) of a cache whose first row is `p` on st_'s stream (no synchronize): `row_bytes` is
+    /// a row (for a kv_alloc_lazy() pool, its `per`-row block).  A buffer in a kv_alloc()/kv_alloc_lazy() reservation
+    /// takes its stride and row count from the reservation and only its mapped rows are touched; the rest is left
+    /// alone and counted in skipped_rows.  Every memset is checked; the first error is logged with `what` and returned.
+    int kv_zero_rows(const void* p, size_t row_bytes, int64_t row0, int64_t row1, const char* what,
+                     int64_t* skipped_rows = nullptr);  // 0, or the cudaError_t that failed
     void cover_lazy(int64_t end);
     /// A buffer of the sequence's own that does not grow with it, such as a window layer's ring of rows.
     void* seq_alloc(size_t bytes, const char* what);
