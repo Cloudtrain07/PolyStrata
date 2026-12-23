@@ -97,6 +97,7 @@ class _FakeShmEntry:
         self.nbytes = len(data)
         self.key16 = key16
         self.tokens = tokens
+        self.meta = None
         self.refcount = 0
         self.evicted = False
         self.closed = False
@@ -537,7 +538,7 @@ class TestVisionLifecycleAndPrepare(unittest.TestCase):
                      mock.patch("serve.server.shm_available", return_value=True), \
                      mock.patch("serve.server.VisionShmIn", return_value=fresh_in) as mock_in_cls, \
                      mock.patch("serve.server.VisionShmEntry", _FakeShmEntryCtor), \
-                     mock.patch("serve.server_parts.vision_shm.VisionShmEntry", _FakeShmEntryCtor):
+                     mock.patch.object(vshm, "VisionShmEntry", _FakeShmEntryCtor):
                     dead3.__class__ = _FakeShmEntryCtor
                     obj, toks = v.encode(png)
 
@@ -622,6 +623,63 @@ class TestVisionLifecycleAndPrepare(unittest.TestCase):
                 self.assertTrue(e_batch_bad.closed)
                 self.assertIn("k_good", v.cache)
 
+                # 4) VisionMixedRef (meta + SHM) also invalidates dead SHM on engine ValueError.
+                e_mix_bad = _FakeShmEntry("/sv_mix_missing_1_abcdef0123", b"7777", "7777666655554444", 4)
+                v.cache["k_mix"] = (e_mix_bad, 4)
+                eng.batch = 0
+                e_mix_bad.alive = False
+                eng.err_msg = "shm_open(/sv_mix_missing_1_abcdef0123) failed (No such file or directory)"
+                with mock.patch.object(vshm, "VisionShmEntry", _FakeShmEntry):
+                    svc.embeddings.path = vshm.VisionMixedRef([vshm.VisionMetaRef("aaaa1111bbbb2222", 4, 2), e_mix_bad])
+                svc.embeddings.pad = 100
+                svc.embeddings.keys = ["aaaa1111bbbb2222", e_mix_bad.key16]
+                with self.assertRaises(ValueError):
+                    list(svc.run([1, 2, 3], False, None, 8, {}, threading.Event()))
+                self.assertNotIn("k_mix", v.cache)
+                self.assertTrue(e_mix_bad.evicted)
+                self.assertTrue(e_mix_bad.closed)
+                self.assertIn("k_good", v.cache)
+
+    def test_lookup_emb_cached_and_build_embeddings_ref_invalidate_dead_shm(self):
+        with tempfile.TemporaryDirectory() as td:
+            v = Vision.__new__(Vision)
+            v.dir = Path(td)
+            v.lock = threading.Lock()
+            v.cache = OrderedDict()
+
+            dead = _FakeShmEntry("/sv_lookup_dead_1_abcdef0123", b"DATA", "1111222233334444", 4)
+            dead.alive = False
+            v.cache["k_dead"] = (dead, 4)
+
+            with mock.patch("serve.server.VisionShmEntry", _FakeShmEntry):
+                self.assertIsNone(v.lookup_emb_cached("k_dead"))
+            self.assertNotIn("k_dead", v.cache)
+            self.assertTrue(dead.evicted)
+
+            # Fallback write_mixed_temporary OSError in _build_embeddings_ref (combined + mixed paths).
+            svc = Service.__new__(Service)
+            svc.vision = v
+            svc.engine = SimpleNamespace(info={})
+
+            e_comb = _FakeShmEntry("/sv_comb_err_1_abcdef012345", b"1234", "2222333344445555", 4)
+            e_comb.alive = False
+            v.cache["k_comb"] = (e_comb, 4)
+            with mock.patch("serve.server.VisionShmEntry", _FakeShmEntry), \
+                 mock.patch("serve.server.write_mixed_temporary", side_effect=OSError("shm_open failed")):
+                with self.assertRaises(OSError):
+                    svc._build_embeddings_ref([(e_comb, 4)], 100)
+            self.assertNotIn("k_comb", v.cache)
+            self.assertTrue(e_comb.evicted)
+
+            e_meta_mix = _FakeShmEntry("/sv_meta_err_1_abcdef012345", b"1234", "3333444455556666", 4)
+            e_meta_mix.alive = False
+            v.cache["k_meta_mix"] = (e_meta_mix, 4)
+            with mock.patch("serve.server.VisionShmEntry", _FakeShmEntry), \
+                 mock.patch("serve.server.write_mixed_temporary", side_effect=OSError("shm_open failed")):
+                with self.assertRaises(OSError):
+                    svc._build_embeddings_ref([(vshm.VisionMetaRef("aaaa1111bbbb2222", 4, 2), 4), (e_meta_mix, 4)], 100)
+            self.assertNotIn("k_meta_mix", v.cache)
+            self.assertTrue(e_meta_mix.evicted)
     def test_vision_encode_encs_error_clears_dead_or_shm_failed_in_shm(self):
         png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 16, 16) + b"\x08\x02\x00\x00\x00"
         with tempfile.TemporaryDirectory() as td:

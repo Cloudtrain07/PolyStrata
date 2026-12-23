@@ -8801,6 +8801,7 @@ class Vision:
                 mc.move_to_end(key16)
                 return hit
             self._ensure_dir()
+            self._evict_dead_shm_locked((key32,))
             cached = self.cache.get(key32)
             if cached is not None:
                 return self._record_meta_locked(key16, cached[0], cached[1])
@@ -8831,6 +8832,7 @@ class Vision:
         When `held_shm` and `held_temps` are supplied, retains SHM / stages `.sve` under `self.lock`."""
         with self.lock:
             self._ensure_dir()
+            self._evict_dead_shm_locked((key32,))
             if key32 in self.cache:
                 self.cache[key32] = self.cache.pop(key32)
                 obj, toks = self.cache[key32]
@@ -14082,7 +14084,9 @@ class Service:
                             tmp = self.vision.dir / f"{k16}-req-{uuid.uuid4().hex[:12]}.sve"
                             try:
                                 write_mixed_temporary(tmp, [p])
-                            except BaseException:
+                            except BaseException as e:
+                                if isinstance(e, OSError) and hasattr(self.vision, "invalidate_shm"):
+                                    self.vision.invalidate_shm([p], err_text=str(e))
                                 try:
                                     tmp.unlink(missing_ok=True)
                                 except OSError:
@@ -14134,7 +14138,14 @@ class Service:
                     raise
             else:
                 write_temporary(combined, [p for p, _ in encoded])
-        except BaseException:
+        except BaseException as e:
+            if (isinstance(e, OSError)
+                    and any(isinstance(p, VisionShmEntry) for p, _ in encoded)
+                    and hasattr(self.vision, "invalidate_shm")):
+                self.vision.invalidate_shm(
+                    [p for p, _ in encoded if isinstance(p, VisionShmEntry)],
+                    err_text=str(e),
+                )
             try:
                 combined.unlink(missing_ok=True)
             except OSError:
@@ -16735,8 +16746,11 @@ class Service:
                                 image_cache_miss = True
                             else:
                                 finish = "error"
-                                if isinstance(emb, VisionShmRef) and self.vision is not None and hasattr(self.vision, "invalidate_shm"):
-                                    self.vision.invalidate_shm(emb.entries, err_text=str(e))
+                                if self.vision is not None and hasattr(self.vision, "invalidate_shm"):
+                                    if isinstance(emb, VisionShmRef):
+                                        self.vision.invalidate_shm(emb.entries, err_text=str(e))
+                                    elif isinstance(emb, VisionMixedRef) and emb.shm_entries:
+                                        self.vision.invalidate_shm(emb.shm_entries, err_text=str(e))
                                 print(f"[strata] the engine reported an error: {e}", flush=True)
                                 raise
                         except GeneratorExit:               # the client went away: an engine that never acknowledges
