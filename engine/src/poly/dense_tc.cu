@@ -10,6 +10,9 @@
 #if defined(STRATA_USE_HIP)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
 #endif
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+#include "mmq_hip_wmma.hpp"
+#endif
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -317,6 +320,16 @@ bool thin_device_sm80() noexcept {
 bool gemm_bf16_f32(void* blas, const uint16_t* w_bf16, const uint16_t* x_bf16, float* y_f32,
                    int m, int n, int k, int ldc, float alpha, void* stream) {
     const float beta = 0.0f;
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+    static const bool use_bf16_wmma = [] {
+        const char* v = std::getenv("STRATA_POLY_HIP_BF16_WMMA");
+        return !(v && v[0] == '0');
+    }();
+    if (use_bf16_wmma &&
+        hip_bf16_wmma_dense(w_bf16, x_bf16, y_f32, m, n, k, ldc, alpha, stream)) {
+        return true;
+    }
+#endif
 #if defined(STRATA_USE_HIP)
     static const bool use_wmma = [] {
         const char* v = std::getenv("STRATA_POLY_HIP_DENSE_WMMA");
