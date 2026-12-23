@@ -219,8 +219,9 @@ protected:
         if (bell_) return false;
         if (whole_rec_ && (bells_on_ || ((full_graph_enabled() || mtp_chain_rec_) && !bell_))) return false;
 #if !defined(STRATA_GPU_SYCL)
-        if (all_card_routed_ && all_cached() && !split_ && !opt_.dump && !ecard_ && !in_read_ &&
-            d_slots_ != nullptr && card_routes() && n * n_used_ <= card_rows())
+        if (all_card_routed_ && all_cached() && !split_ && !opt_.dump && !ecard_ && !in_read_ && !block_pass_ &&
+            d_slots_ != nullptr && card_routes() && n < moe_stage_min_rows() &&
+            n * n_used_ <= card_rows())
             return false;
 #else
         (void) n;

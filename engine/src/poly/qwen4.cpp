@@ -16692,11 +16692,17 @@ void Qwen4::draft_step(int32_t token, int i) {
                             kernels::native_mmvq_ids_supported((int) L.d_type);
 #endif
     {
-        if (!draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+        if (!draft_card) {
+            if (!router_rows_to_host(1)) copy2(rl_, h_rl_, n_expert_, xn_, h_x_, n_embd_, st_);
+            ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+        }
         moe_shared(L, n_layer_, 1);
         tok_ = nullptr;
         if (!(draft_card && moe_card(L, n_layer_, 1))) {
-            if (draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+            if (draft_card) {
+                if (!router_rows_to_host(1)) copy2(rl_, h_rl_, n_expert_, xn_, h_x_, n_embd_, st_);
+                ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+            }
             if (moe(L, n_layer_, 1)) moe_add(1);
         }
     }
@@ -17168,11 +17174,17 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
 #else
         const bool draft_card = false;
 #endif
-        if (!draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+        if (!draft_card) {
+            if (!router_rows_to_host(m)) copy2(rl_, h_rl_, m * n_expert_, xn_, h_x_, m * n_embd_, st_);
+            ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+        }
         moe_shared(L, n_layer_, m);
         tok_ = nullptr;
         if (!(draft_card && moe_card(L, n_layer_, m))) {
-            if (draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+            if (draft_card) {
+                if (!router_rows_to_host(m)) copy2(rl_, h_rl_, m * n_expert_, xn_, h_x_, m * n_embd_, st_);
+                ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+            }
             if (moe(L, n_layer_, m)) moe_add(m);
         }
         q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, m, st_);
