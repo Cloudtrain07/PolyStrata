@@ -17352,6 +17352,7 @@ void Engine::save_state(uint8_t* dst) {
     sync_st("save state");
     if (compact_gdn_state_bf16()) unpack_saved_state(h_state_);
     pack_card_state(h_state_, dst);
+    on_state_saved(dst, card_state_bytes(), pos_);
     if (next_) next_->save_state(dst + card_state_bytes());
 }
 
@@ -17597,6 +17598,7 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     handle_kv_cow_pos_change(pos);
 #endif
     load_extra(src + card_state_data_bytes(), pos);
+    on_state_loaded(src, card_state_bytes(), pos);
     pos_ = draft_pos_ = pos;
     ahead_pos_ = -1;
     if (next_) next_->load_state(src + card_state_bytes(), pos);
@@ -34142,7 +34144,14 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (!next_->read(tokens, n, on.data(), n_marks, asked)) return false;
     }
     if (n_co > 0) on_co_read_done();
-    else if (n > 0) on_read_done(pos0, n);
+    else if (n > 0) {
+        on_read_done(pos0, n);
+        if (!checkpoint_packed()) {
+            for (int m = 0; m < n_marks; ++m)
+                if (marks[m].state && marks[m].at == n)
+                    on_state_saved(marks[m].state, card_state_bytes(), pos0 + marks[m].at);
+        }
+    }
     pos_ = pos0 + n;
     if (!draft_) draft_pos_ = pos_;
     stats_.tokens += n;
@@ -34261,7 +34270,14 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
         throw;
     }
     restore();
-    if (n > 0) on_read_done(pos0, n);
+    if (n > 0) {
+        on_read_done(pos0, n);
+        if (!checkpoint_packed()) {
+            for (int m = 0; m < n_marks; ++m)
+                if (marks[m].state && marks[m].at == n)
+                    on_state_saved(marks[m].state, card_state_bytes(), pos0 + marks[m].at);
+        }
+    }
     pos_ = pos0 + n;
     draft_pos_ = pos_;
     stats_.tokens += n;

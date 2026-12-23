@@ -19474,6 +19474,130 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
     }
 }
 
+namespace {
+uint64_t df2_state_fingerprint(const uint8_t* state, size_t bytes, int64_t pos) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(static_cast<uint64_t>(pos));
+    mix(static_cast<uint64_t>(bytes));
+    if (!state || bytes == 0) return h;
+    const size_t n64 = bytes >> 3;
+    const size_t step = n64 > 512 ? (n64 / 512) : 1;
+    for (size_t i = 0; i < n64; i += step) {
+        uint64_t w = 0;
+        std::memcpy(&w, state + i * 8, sizeof(w));
+        mix(w);
+    }
+    if ((bytes & 7u) != 0) {
+        uint64_t tail = 0;
+        std::memcpy(&tail, state + (n64 << 3), bytes & 7u);
+        mix(tail);
+    }
+    return h;
+}
+}  // namespace
+
+void Qwen4::on_state_saved(const uint8_t* state, size_t bytes, int64_t pos) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!df2_ || !state || bytes == 0 || pos < 32) return;
+    if (batch_df2_on_ || df2_owner_seq_ == bound_) {
+        if (df2_pending_n_ > 0) flush_df2_pending();
+        if (df2_ring_dirty_ && df2_ring_start_ >= 0 && df2_ring_end_ > df2_ring_start_)
+            upload_df2_ring(df2_ring_start_, df2_ring_end_ - df2_ring_start_);
+    }
+    int slot = 0;
+    int64_t synced = df2_synced_pos_;
+    int64_t warm = df2_warm_tokens_;
+    if (batch_df2_on_ && bound_ >= 0 && bound_ < df2_->num_slot_rings() &&
+        (size_t) bound_ < df2_slot_synced_pos_.size()) {
+        slot = bound_;
+        synced = df2_slot_synced_pos_[(size_t) bound_];
+        warm = df2_slot_warm_tokens_[(size_t) bound_];
+    } else if (df2_owner_seq_ != bound_ && df2_owner_seq_ >= 0) {
+        return;
+    }
+    if (synced != pos || warm < 32) return;
+    const size_t rbytes = df2_->slot_ring_bytes();
+    if (rbytes == 0) return;
+    const uint64_t key = df2_state_fingerprint(state, bytes, pos);
+    Df2RingSnap* target = nullptr;
+    for (auto& e : df2_ring_cache_) {
+        if (e.key == key && e.pos == pos) {
+            target = &e;
+            break;
+        }
+    }
+    if (!target) {
+        if (df2_ring_cache_.size() < kDf2RingCacheMax) {
+            df2_ring_cache_.emplace_back();
+            target = &df2_ring_cache_.back();
+        } else {
+            target = &df2_ring_cache_[0];
+            for (auto& e : df2_ring_cache_)
+                if (e.stamp < target->stamp) target = &e;
+        }
+    }
+    if (target->buf.size() != rbytes) target->buf.resize(rbytes);
+    int32_t epoch = 1;
+    std::string err;
+    if (!df2_->save_slot_ring_host(slot, target->buf.data(), epoch, err)) {
+        target->key = 0;
+        target->pos = -1;
+        return;
+    }
+    target->key = key;
+    target->pos = pos;
+    target->warm_tokens = warm;
+    target->epoch = epoch;
+    target->stamp = ++df2_ring_cache_clock_;
+#else
+    (void) state;
+    (void) bytes;
+    (void) pos;
+#endif
+}
+
+void Qwen4::on_state_loaded(const uint8_t* state, size_t bytes, int64_t pos) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!df2_ || !state || bytes == 0 || pos < 32 || df2_ring_cache_.empty()) return;
+    const size_t rbytes = df2_->slot_ring_bytes();
+    if (rbytes == 0) return;
+    const uint64_t key = df2_state_fingerprint(state, bytes, pos);
+    Df2RingSnap* hit = nullptr;
+    for (auto& e : df2_ring_cache_) {
+        if (e.key == key && e.pos == pos && e.buf.size() == rbytes) {
+            hit = &e;
+            break;
+        }
+    }
+    if (!hit) return;
+    const int slot = (batch_df2_on_ && bound_ >= 0 && bound_ < df2_->num_slot_rings()) ? bound_ : 0;
+    std::string err;
+    if (!df2_->load_slot_ring_host(slot, hit->buf.data(), hit->epoch, err)) return;
+    hit->stamp = ++df2_ring_cache_clock_;
+    if (batch_df2_on_ && bound_ >= 0 && (size_t) bound_ < df2_slot_synced_pos_.size()) {
+        df2_slot_synced_pos_[(size_t) bound_] = pos;
+        df2_slot_warm_tokens_[(size_t) bound_] = hit->warm_tokens;
+        if (df2_owner_seq_ == bound_ || bound_ == 0) {
+            df2_owner_seq_ = bound_;
+            df2_synced_pos_ = pos;
+            df2_warm_tokens_ = hit->warm_tokens;
+        }
+    } else {
+        df2_owner_seq_ = bound_;
+        df2_synced_pos_ = pos;
+        df2_warm_tokens_ = hit->warm_tokens;
+    }
+#else
+    (void) state;
+    (void) bytes;
+    (void) pos;
+#endif
+}
+
 void Qwen4::sync_hot_ring(int64_t pos) {
     const int ring = kv_ring();
     if (ring <= 0) return;
