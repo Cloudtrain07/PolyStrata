@@ -12709,6 +12709,14 @@ void Engine::reset_call_state() {
     reset_call();
 }
 
+bool Engine::metal_widem_verify_on() const noexcept {
+#if defined(STRATA_GPU_METAL)
+    return opt_.metal_optimize && poly::metal_widem_verify_enabled();
+#else
+    return false;
+#endif
+}
+
 size_t Engine::metal_stage_fit_bytes(size_t step_max, size_t down_max, int target_cold, bool ring,
                                      size_t min_bytes, size_t cap_bytes) noexcept {
     if (target_cold <= 0 || step_max + down_max == 0) return min_bytes;
@@ -15534,9 +15542,10 @@ void Engine::alloc() {
 #endif
     const int bw_cap = batch_window_rows_cap();
     const int bdf2_rows = step_ro_verify_supported() ? batch_df2_max_rows() : 0;
+    const int widem_rows = widem_verify_logit_rows(metal_widem_verify_on(), rows_);
     const size_t logit_rows =
         (size_t) std::max({opt_.window, (use_batch_mtp ? 2 : 1) * (opt_.batch + 1), bw_cap, min_logit_rows,
-                           metal_multi_rows, bdf2_rows});
+                           metal_multi_rows, bdf2_rows, widem_rows});
     wlogits_rows_ = (int) logit_rows;
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
@@ -27013,7 +27022,8 @@ void Engine::run(const int32_t* tokens, int n) {
     // leave no snapshots of the recurrent state, so their launches are others.
     // (never with the scratch in a prompt batch's layout: the recordings hold the few tokens' buffers)
     const bool ro_burst_graph = ro_verify_ && burst_ro_verify_;
-    const int graph_max_n = ro_burst_graph ? std::max(opt_.window, 15) : opt_.window;
+    const int ro_graph_cap = ro_burst_graph_cap(metal_widem_verify_on());
+    const int graph_max_n = ro_burst_graph ? std::max(opt_.window, ro_graph_cap) : opt_.window;
     bool replay = opt_.graphs && can_record(n) && n <= graph_max_n &&
                   (windowed_ || ro_burst_graph || block_pass_ || n == 1) &&
                   !opt_.dump && !prompt_scratch_;
@@ -27049,7 +27059,7 @@ void Engine::run(const int32_t* tokens, int n) {
     // tail(): what the layer does with the experts' sum.  `rec` numbers the recording of m tokens' launches: a
     // call's tokens together are [0, window) by their number, and a half of a window comes after those, by the
     // window's tokens and which half it is.  Which tokens leave their state is the window's, so its halves' too.
-    const size_t wn = (size_t) std::max(opt_.window, ro_verify_supported() ? 15 : 0);
+    const size_t wn = (size_t) std::max(opt_.window, ro_verify_supported() ? ro_graph_cap : 0);
     const size_t recs = 3 * wn + (size_t) opt_.batch + 1;   // step()'s rows after
     // A window's tokens together, where a token alone is routed on the card (the doorbell): moe() takes the card's
     // picks for them, as step() does for its rows, so each token gets the weights and experts it gets alone.
@@ -28455,6 +28465,9 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
                 const Row*& p;
                 ~RowsClear() { p = nullptr; }
             } rows_clear{rows_of_};
+#if defined(STRATA_GPU_METAL)
+            StepWaveGuard step_wave_guard(*this, poly::metal_step_parallel_wave_enabled() && !bell_);
+#endif
             for (int il = lo_; il < hi_; il = next_layer(il)) {
                 Layer& L = layers_[(size_t) il];
                 rows_of_ = rows.data();
@@ -28462,8 +28475,13 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
                 layer_head(L, il, R);
                 if (!tail_by_rows() || !L.moe) rows_of_ = nullptr;
                 if (!L.moe) continue;
-                moe_shared(L, il, R);
-                moe_card(L, il, R);
+#if defined(STRATA_GPU_METAL)
+                if (!moe_parallel_wave(L, il, R))
+#endif
+                {
+                    moe_shared(L, il, R);
+                    moe_card(L, il, R);
+                }
                 layer_tail(L, il, R);
                 rows_of_ = nullptr;
             }
@@ -28530,6 +28548,14 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
         for (int il = lo_; il < hi_; il = next_layer(il))
             stats_.gpu_experts += layers_[(size_t) il].moe ? R * n_used_ : 0;
     } else {
+#if defined(STRATA_GPU_METAL)
+        bool eager_wave = poly::metal_step_parallel_wave_enabled() && !opt_.dump && !replay && card && !bell_ && batch_heads();
+        for (int il = lo_; il < hi_ && eager_wave; ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (L.moe && (L.card != 1 || batched(L, R))) eager_wave = false;
+        }
+        StepWaveGuard step_wave_guard(*this, eager_wave);
+#endif
         for (int il = lo_; il < hi_; il = next_layer(il)) {
             Layer& L = layers_[(size_t) il];
             rows_of_ = rows.data();
@@ -28540,13 +28566,20 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
             if (batched(L, R)) {
                 moe_rows(L, il, R);
             } else {
-                ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
-                moe_shared(L, il, R);
-                const bool on_card = card && moe_card(L, il, R);
-                if (on_card) {
+#if defined(STRATA_GPU_METAL)
+                if (eager_wave && moe_parallel_wave(L, il, R)) {
                     stats_.gpu_experts += R * n_used_;
-                } else if (moe(L, il, R)) {
-                    moe_add(R);
+                } else
+#endif
+                {
+                    ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+                    moe_shared(L, il, R);
+                    const bool on_card = card && moe_card(L, il, R);
+                    if (on_card) {
+                        stats_.gpu_experts += R * n_used_;
+                    } else if (moe(L, il, R)) {
+                        moe_add(R);
+                    }
                 }
             }
             if (tail_by_rows()) {
@@ -28877,7 +28910,8 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     carry_in(0, R);
     copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
 
-    const size_t wn = (size_t) std::max(opt_.window, ro_verify_supported() ? 15 : 0);
+    const size_t wn =
+        (size_t) std::max(opt_.window, ro_verify_supported() ? ro_burst_graph_cap(metal_widem_verify_on()) : 0);
     const size_t recs = 3 * wn + (size_t) opt_.batch + 1, rec = (size_t) R - 1;
     const bool replay = opt_.graphs && can_record(any_guess ? 2 : 1) && !opt_.dump && !prompt_scratch_;
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) -> bool {
@@ -29042,6 +29076,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                     const Row*& p;
                     ~RowsClear() { p = nullptr; }
                 } rows_clear{rows_of_};
+                StepWaveGuard step_wave_guard(*this, poly::metal_step_parallel_wave_enabled() && !bell_ && max_moe == 0);
                 for (int moe_done = 0; il < hi_;) {
                     Layer& L = layers_[(size_t) il];
                     rows_of_ = rows.data();
@@ -29067,8 +29102,10 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                         metal_bell_slot_ = cur_slot;
                         metal_bell_prev_slot_ = (bell_defer_ && !direct_ && cur_slot > 0) ? (cur_slot - 1) : -1;
                     }
-                    moe_shared(L, il, R);
-                    moe_card(L, il, R, bell_defer_, prev_il, prev_pass, bell_defer_ && can_defer_step(il));
+                    if (!moe_parallel_wave(L, il, R)) {
+                        moe_shared(L, il, R);
+                        moe_card(L, il, R, bell_defer_, prev_il, prev_pass, bell_defer_ && can_defer_step(il));
+                    }
                     metal_bell_slot_ = -1;
                     metal_bell_prev_slot_ = -1;
                     prev_il = il;
@@ -29555,6 +29592,15 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         }
     } step_defer_guard{*this, step_pending};
     int step_prev_il = -1, step_prev_pass = 0;
+#if defined(STRATA_GPU_METAL)
+    bool eager_step_wave = poly::metal_step_parallel_wave_enabled() && !opt_.dump && !halved && !whole &&
+                           !direct_bell && !replay && card && !bell_ && !defer_call && batch_heads();
+    for (int il = lo_; il < hi_ && eager_step_wave; ++il) {
+        const Layer& L = layers_[(size_t) il];
+        if (L.moe && (L.card != 1 || batched(L, R))) eager_step_wave = false;
+    }
+    StepWaveGuard eager_step_wave_guard(*this, eager_step_wave);
+#endif
     for (int il = lo_; il < hi_ && !halved && !whole && !direct_bell; il = next_layer(il)) {
         Layer& L = layers_[(size_t) il];
         if (batch_heads()) {
@@ -29616,6 +29662,12 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             }
             moe_rows(L, il, R);
         } else {
+#if defined(STRATA_GPU_METAL)
+            if (eager_step_wave && moe_parallel_wave(L, il, R)) {
+                stats_.gpu_experts += R * n_used_;
+            } else
+#endif
+            {
             // Rows the host takes, where a token alone is routed on the card (the doorbell's route_card()): they take
             // the card's picks too (moe(), step_ids_).  The host's route() computes the gates' sigmoid with its own
             // exp, which can differ from the card's in the last bit, and a row would not get the weights, or now
@@ -29698,6 +29750,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                 } else if (moe(L, il, R)) {
                     moe_add(R);
                 }
+            }
             }
         }
         if (tail_by_rows()) {   // the rows' own states: recorded by their sequences
@@ -33266,7 +33319,8 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
         if (on_slice) (void) on_slice(0, t);
         return;
     }
-    const int slice_cap = std::max(1, std::min({wlogits_rows_, opt_.window, 8}));
+    const int slice_cap =
+        burst_window_slice_cap(wlogits_rows_, opt_.window, metal_widem_verify_on(), use_picks, d_picks_rows_);
     for (int off = 0; off < t; off += slice_cap) {
         const int m = std::min(slice_cap, t - off);
         if (use_picks && !keep_logits && try_bitplane_picks(h + (size_t) off * (size_t) n_embd_, m, d_picks_)) {

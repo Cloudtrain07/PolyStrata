@@ -27,6 +27,7 @@
 #endif
 #include "runtime.hpp"
 #include "vram_physical.hpp"
+#include "wide_cap.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/cold_budget.hpp"
 #include "strata/kernels/cvec.hpp"
@@ -3400,6 +3401,16 @@ void Qwen4::assign_scratch() {
     sg_ = fbuf(n);
 }
 
+void Qwen4::reset_step_wave_state() {
+    gr_part_ss_valid_ = false;
+    gr_part_ss_rows_ = 0;
+    sh_gu_mode_ = 0;
+    attn_xh_ = nullptr;
+    attn_xq_skipped_ = false;
+    ffn_xh_ = nullptr;
+    ffn_xq_skipped_ = false;
+}
+
 void Qwen4::reset_call() {
 #if defined(STRATA_POLY_HIP_F16_WMMA)
     q4_hip_res16_reset(static_cast<const Engine*>(this));
@@ -3409,13 +3420,7 @@ void Qwen4::reset_call() {
     gr_deferred_write_ = false;
     gr_deferred_moe_combine_ = false;
     gr_deferred_inj_ptr_ = nullptr;
-    gr_part_ss_valid_ = false;
-    gr_part_ss_rows_ = 0;
-    sh_gu_mode_ = 0;
-    attn_xh_ = nullptr;
-    attn_xq_skipped_ = false;
-    ffn_xh_ = nullptr;
-    ffn_xq_skipped_ = false;
+    reset_step_wave_state();
     df2_row_off_ = 0;
     df2_l36_ev_ready_ = false;
 #if defined(STRATA_GPU_METAL)
@@ -13753,7 +13758,8 @@ void Qwen4::alloc_ro_verify() {
     // and 15 rows on smaller unified-memory Macs (+28.7 MiB stash).
 #if defined(STRATA_GPU_METAL)
     const bool wide_ro_mac = metal_detail::hw_topo().host_ram_bytes >= (64ULL << 30);
-    gdn_ro_max_rows_ = wide_ro_mac ? std::max(std::min(rows_, 64), 15) : std::max(std::min(opt_.window, 16), 15);
+    const int min_ro = ro_burst_graph_cap(metal_widem_verify_on());
+    gdn_ro_max_rows_ = wide_ro_mac ? std::max(std::min(rows_, 64), min_ro) : std::max(std::min(opt_.window, 16), min_ro);
     if (opt_.batch > 0 && batch_df2_enabled()) gdn_ro_max_rows_ = std::max(gdn_ro_max_rows_, 32);
     if (metal_batch_mtp_k_ >= 2 && opt_.batch > 0 && batch_mtp_enabled() && draft_ && !block_guess_ &&
         opt_.draft_model.empty() && !basinkv_on() && kv_ring() == 0) {
@@ -15128,6 +15134,7 @@ void Qwen4::on_after_step(const int* seqs, const int64_t* pos0, int n) {
 }
 
 void Qwen4::on_step_abort() {
+    reset_step_wave_state();
 #if defined(STRATA_GPU_METAL)
     df2_step_capture_ = false;
 #endif
@@ -15300,6 +15307,7 @@ void Qwen4::on_keep_step(const int* seqs, const int64_t* pos0, const int* tok_of
 }
 
 void Qwen4::on_abandon_step() {
+    reset_step_wave_state();
 #if defined(STRATA_GPU_METAL)
     df2_step_capture_ = false;
     df2_tap_ev_pre_recorded_ = false;
@@ -15956,9 +15964,17 @@ bool Qwen4::launch_sh_gu_swiglu_q8(const Layer& L, int il, int n) {
     return native_mmvq_ids_gu_swiglu_q8((int) L.sh_gate.type, gu, n, n_embd_, n_ff_shexp_, st_);
 }
 
+bool Qwen4::step_parallel_wave_active(int n) const {
+    const int max_n = std::min(poly::metal_a10_max_decode_rows(), kStageRows - 1);
+    return in_step_ && step_wave_pass_ && !opt_.dump && poly::metal_step_parallel_wave_enabled() &&
+           n >= poly::metal_a10_small_n_moe_min_rows() &&
+           n <= max_n;
+}
+
 bool Qwen4::can_moe_parallel_wave(const Layer& L, int il, int n) const {
     if (!q4_metal_parallel_waves_enabled() || !opt_.metal_optimize || !L.moe) return false;
-    if (!whole_rec_ || bell_ || !all_cached() || prefetch_k_ > 0 || L.card != 1) return false;
+    const bool rec_or_step = whole_rec_ || step_parallel_wave_active(n);
+    if (!rec_or_step || bell_ || !all_cached() || prefetch_k_ > 0 || L.card != 1) return false;
     if (opt_.gpu_route_top > 0 || opt_.gpu_skip_weight > 0.f) return false;
     if (n < 1 || n >= kStageRows || L.gate_inp.scale != 1.0f) return false;
     if (!can_sh_gu_swiglu_q8(L, il, n) && !can_sh_lin_pair_wave(L, il, n)) return false;

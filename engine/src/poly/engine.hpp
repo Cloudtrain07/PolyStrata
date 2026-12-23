@@ -1464,6 +1464,8 @@ protected:
     virtual int streams() const = 0;
     /// Clear any per-call state before run(), step(), or read_groups() starts (or unwinds).
     virtual void reset_call() {}
+    /// Clear transient parallel-wave / fused-epilogue state when a contiguous step wave pass exits or unwinds.
+    virtual void reset_step_wave_state() {}
     /// Optional host hook called in run() and step() after r_ (and at_) upload, before any layer or CUDA Graph launch.
     virtual void begin_step(const int32_t* tokens, int n) { (void) tokens; (void) n; }
     /// Called before any forward pass (eval, full-graph eval/window, burst_window, step/step_multi/step_batch,
@@ -1717,6 +1719,7 @@ protected:
     }
     bool whole_rec_ = false;         ///< a call's whole pass is being recorded (head, experts and tail of every layer)
     bool whole_chunk_end_ = false;   ///< last layer run of a split whole-pass chunk (blocks cross-layer fusion)
+    bool step_wave_pass_ = false;    ///< contiguous single-pass step()/step_multi()/step_windows() calling moe_parallel_wave() without per-layer graph splits
 #if defined(STRATA_GPU_METAL)
     bool planar_q8_ok_ = false;
     int planar_repack_tensors_ = 0;
@@ -2237,6 +2240,27 @@ protected:
     bool ring_plan_for(const Layer& L, int* half);
     void drop_ring_next();
     void reset_call_state();
+    bool metal_widem_verify_on() const noexcept;
+#if defined(STRATA_GPU_METAL)
+    struct StepWaveGuard {
+        Engine& e;
+        bool prev = false;
+        bool active = false;
+        StepWaveGuard(Engine& eng, bool en) : e(eng), prev(eng.step_wave_pass_), active(en) {
+            if (active) {
+                e.reset_step_wave_state();
+                e.step_wave_pass_ = true;
+            }
+        }
+        ~StepWaveGuard() {
+            if (!active) return;
+            e.step_wave_pass_ = prev;
+            e.moe_left_ = false;
+            e.moe_left_scale_ = nullptr;
+            try { e.reset_step_wave_state(); } catch (...) {}
+        }
+    };
+#endif
 #if defined(STRATA_GPU_METAL)
     static int parse_metal_moe_dq_min_rows_env(const char* raw);
     void fit_metal_stage();
