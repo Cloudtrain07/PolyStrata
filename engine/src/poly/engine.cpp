@@ -1986,7 +1986,8 @@ void Engine::release_metal_moe_mmq_buffers() {
 #endif
 
 uint64_t Engine::engine_ledger_vram_bytes() const {
-    return vram_saturating_add(dev_alloc_bytes_, static_cast<uint64_t>(pool_bytes_total()));
+    return compute_engine_ledger_vram_bytes(dev_alloc_bytes_, static_cast<uint64_t>(pool_bytes_total()),
+                                            subsystem_vram_bytes());
 }
 
 uint64_t Engine::engine_vram_used_bytes(const VramBudgetSnapshot* snap) const {
