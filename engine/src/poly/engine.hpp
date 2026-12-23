@@ -644,8 +644,26 @@ public:
         int64_t start_pos = 0;
     };
     bool co_reads() const { return !next_ && !split_ && read_rows_ > rows_ && reads_by_layer(); }
+    /// True when `read(..., want_last_logits=true)` can evaluate the prompt's last token inside the final
+    /// prefill batch and produce next-token FP32 logits directly without splitting out a separate `eval(1, true)`.
+    virtual bool can_read_with_logits() const noexcept {
+#if defined(STRATA_GPU_METAL)
+        return !next_ && !split_ && all_cached() && !(opt_.moe_agg && supports_moe_agg());
+#else
+        return !next_ && !split_ && all_cached();
+#endif
+    }
+    /// True when a short trailing segment after `mark_row` (e.g. 5-token chat `turn_at` header) can be merged
+    /// into a single `call_rows` prefill pass with an in-pass recurrent-state snapshot at `mark_row` (avoiding a
+    /// full second 40-layer pass over all model weights).
+    virtual bool supports_in_pass_mark(int call_rows, int mark_row) const noexcept {
+        (void) call_rows;
+        (void) mark_row;
+        return false;
+    }
     bool read(const int32_t* tokens, int n, const Mark* marks = nullptr, int n_marks = 0,
-              const std::function<bool(int, int)>* turn = nullptr, const CoRead* co = nullptr, int n_co = 0);
+              const std::function<bool(int, int)>* turn = nullptr, const CoRead* co = nullptr, int n_co = 0,
+              bool want_last_logits = false);
     /// Pre-grow the bound sequence's attention caches once for a prompt reaching `end` rows before a multi-chunk
     /// read() loop (Metal balanced + kv_grow only; no-op elsewhere or when `end` is out of range or already covered).
     void prepare_prompt_kv(int64_t end);
@@ -2922,6 +2940,8 @@ protected:
         int seq;              ///< its sequence (bound_ for the read's own)
         int64_t pos;          ///< its first token's place in that sequence
         const int32_t* tok;   ///< and its tokens
+        int in_pass_mark = -1; ///< optional trailing mark captured in-pass inside this call (`-1`: none)
+        int in_pass_row = 0;   ///< row offset within `m` where `in_pass_mark` state is snapshotted
     };
     std::vector<Call> calls_;
     // With co-reads, calls go through a layer's routed experts together while their rows fit the scratch
@@ -3199,6 +3219,8 @@ protected:
     size_t marks_wanted_ = 0;         ///< the most checkpoints after the first that a read has had
     bool in_read_ = false;            ///< true while Engine::read() / read_groups() holds staged mark pointers
     bool in_co_read_ = false;         ///< true while Engine::read() runs multi-sequence co-reads (n_co > 0)
+    int in_pass_mark_row_ = 0;        ///< > 0 while eval() captures an in-pass recurrent-state checkpoint at this row
+    uint8_t* in_pass_mark_dst_ = nullptr; ///< staging/destination buffer for in-pass save_layer() + save_last()
     const Pack* active_pack_ = nullptr; ///< active Pack while Engine::layer_pack() runs (for co-read output taps)
 #if defined(__linux__) && defined(STRATA_USE_HIP)
     std::vector<std::pair<const uint8_t*, size_t>> uma_uploaded_;  ///< mmap'd tensor ranges already copied to iGPU VRAM

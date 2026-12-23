@@ -1293,7 +1293,13 @@ struct Session {
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
         drain_completed_prefix_saves();
-        r.resume = kept.resume(ids, prefill_only, ephemeral);
+        static const bool fuse_last_token_on = [] {
+            const char* v = std::getenv("STRATA_POLY_FUSE_LAST_TOKEN");
+            return !(v && v[0] == '0');
+        }();
+        const bool allow_exact_logits =
+            fuse_last_token_on && !prefill_only && !defer_first_token && pictures.at.empty() && co_read.empty();
+        r.resume = kept.resume(ids, prefill_only, ephemeral, allow_exact_logits);
         if (r.resume < 0) {
             r.ephemeral_refused = true;
             r.finish = "ephemeral_would_evict";
@@ -1302,6 +1308,8 @@ struct Session {
         if (kept.multi_gpu_enabled()) {
             min_prefill_scope = std::max(min_prefill_scope, kept.last_resumed_yielded_unread());
         }
+        const float* const cached_prompt_logits =
+            (allow_exact_logits && r.resume == n) ? kept.resumed_logits() : nullptr;
         if (prefill_only && ephemeral && r.resume == n) {
             asked += n;
             reused += r.resume;
@@ -1406,29 +1414,33 @@ struct Session {
                 if (on_cache_change && *on_cache_change) (*on_cache_change)();
             }
         };
+        const bool fuse_last = fuse_last_token_on && !prefill_only && !defer_first_token &&
+                               !pictures_any && co_read.empty() && engine.can_read_with_logits();
+        bool fused_last_done = false;
         for (int64_t i = r.resume; i < n;) {
             if (stop.load()) {
                 r.finish = "cancel";
                 break;
             }
-            const bool last = i == n - 1;
+            const bool last = !fuse_last && (i == n - 1);
+            const int64_t end_target = fuse_last ? n : (n - 1);
             const int64_t most =
                 between ? (piece_max_tokens > 0 ? piece_max_tokens : (int64_t) piece_calls * engine.max_rows())
                         : INT64_MAX;
-            // How far the text from i runs: to the next picture's first row, or to the last token, which goes in
-            // alone.  read() takes no row of a picture, so only a run of text can go through it.  A run shorter
-            // than a call keeps to eval(): its pieces are the calls it would take anyway.
+            // How far the text from i runs: to the next picture's first row, or to end_target (`n` when fusing the
+            // last token into the final prefill batch + saving logits in ccache, else `n - 1`).
             int64_t picture_at = n;
             bool in_picture = false;
             for (const auto& im : pictures.at) {
                 if (i >= im.at && i < im.at + im.n) in_picture = true;
                 else if (im.at > i && im.at < picture_at) picture_at = im.at;
             }
-            const int64_t text_run = in_picture ? 0 : std::min<int64_t>(picture_at, n - 1) - i;
+            const int64_t text_run = in_picture ? 0 : std::min<int64_t>(picture_at, end_target) - i;
             const bool text = !pictures_any || text_run >= engine.max_rows();
-            const int64_t room = std::min<int64_t>({text ? text_run : n - 1 - i,
+            const int64_t room = std::min<int64_t>({text ? text_run : (end_target - i),
                                                     text ? engine.max_read() : engine.max_rows(), most});
             const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
+            const bool piece_ends_prompt = fuse_last && (i + m == n);
             kept.before(i, last);
             if (text && !last) {
                 kept.inside(i, m, due);
@@ -1447,7 +1459,8 @@ struct Session {
                 // the prompts co_read holds go in the same pass as this request's first read (Strata's BCO)
                 const bool with_co = !co_read.empty();
                 if (!engine.read(ids.data() + i, (int) m, marks.data(), (int) marks.size(), &turn,
-                                 with_co ? co_read.data() : nullptr, (int) co_read.size())) {
+                                 with_co ? co_read.data() : nullptr, (int) co_read.size(),
+                                 piece_ends_prompt)) {
                     co_read.clear();
                     kept.rewind();
                     r.finish = "cancel";
@@ -1455,6 +1468,7 @@ struct Session {
                 }
                 co_done = with_co;
                 co_read.clear();
+                if (piece_ends_prompt) fused_last_done = true;
             } else {
                 // A request with nothing to read but its last token (the server's: one that wrote alone and goes on
                 // in a slot, its prompt in the conversation) reads the BCO prompts on their own first.
@@ -1479,8 +1493,8 @@ struct Session {
             // `(*between)(i)` so PP/TTRACE report true GPU piece latency, active decode bursts see
             // real prefill time (piece_ms) without absorbing queued prefill in their first step(),
             // and batched prefills don't enqueue back-to-back GPU pieces ahead of BYIELD.
-            if (between && i < n - 1) engine.sync_stream("prefill_piece");
-            if (ms_since(shown) >= 500.0 || last) {
+            if (between && i < end_target) engine.sync_stream("prefill_piece");
+            if (ms_since(shown) >= 500.0 || last || piece_ends_prompt) {
                 on_progress(i, n, ms_since(t0), false);
                 shown = Clock::now();
             }
@@ -1489,13 +1503,16 @@ struct Session {
                 sync_policy_all_cached();
                 if (on_cache_change && *on_cache_change) (*on_cache_change)();
             }
-            if (between && i < n - 1 && !(*between)(i)) {
+            if (between && i < end_target && !(*between)(i)) {
                 r.gave_way = i;
                 r.finish = "cancel";
                 break;
             }
         }
         finish_read(/*allow_refill=*/std::strcmp(r.finish, "cancel") != 0 && !stop.load());
+        if (fused_last_done && std::strcmp(r.finish, "cancel") != 0 && !stop.load()) {
+            kept.after_prompt(n, engine.logits(), (size_t) engine.n_vocab());
+        }
         kept.prompt_was(r.deferred_first_token ? (n - 1) : n);
         r.prompt_ms = ms_since(t0);
         if (std::strcmp(r.finish, "cancel") == 0) return r;
@@ -1702,7 +1719,7 @@ struct Session {
             int32_t prefetched_anchor = -1;
             int64_t prefetched_pos = -1;
             bool tree16_oom_disabled = false;
-            int32_t t = pick(engine.logits());   // picked, and not shown yet
+            int32_t t = pick(cached_prompt_logits ? cached_prompt_logits : engine.logits());   // picked, and not shown yet
             while (show(t)) {
                 maybe_shrink_host_ram(false);
                 // Native thinking budget gate: disable GPU argmax while soft bias or hard injection is active,

@@ -45856,6 +45856,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_FUSE_LAST_TOKEN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 1297,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "poly",
+   "note": "Fuse the final prompt token into Engine::read(want_last_logits=true) and cache FP32 prompt-end logits in Host RAM for 0-read exact prompt resume (default ON; =0 restores legacy n-1 + eval(1) split).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_GDN_PROMPT",
    "backends": [
     "cuda-hip"
@@ -46759,6 +46787,34 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Opt-in instant SAM M=15 burst during sampled decode (0=greedy only [default], 1=also allow when all routed experts are cached on non-pre-SM80 GPUs, 2=allow unconditionally for benchmarking).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_IN_PASS_MARK",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 17807,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "hip/poly",
+   "note": "Merge trailing prompt marks (e.g. 5-token turn_at chat headers) into the final prefill pass via in-pass recurrent-state snapshots (default ON on HIP Qwen4; =0 splits into two passes).",
    "retire_after": "",
    "retired_in": ""
   },

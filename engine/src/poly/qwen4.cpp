@@ -5519,9 +5519,20 @@ void Qwen4::ple(Block& B, int n) {
                                hc_dim_, ple_conv_k_, ple_dil_, n, st_);
             return;
         }
-        q4_ple_conv_res(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, r_, hc_dim_, ple_conv_k_, ple_dil_,
-                        n, st_, snap_bits_ ? snap_ptr(snap_at_, (size_t) (B.ple_hist - state_)) : nullptr, snap_stride_,
-                        snap_bits_, (int) snap_dtype_, d_snap_ovf_);
+        if (in_pass_mark_row_ > 0 && in_pass_mark_row_ < n && in_pass_mark_dst_) {
+            const int m1 = in_pass_mark_row_;
+            const int m2 = n - m1;
+            q4_ple_conv_res(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, r_, hc_dim_, ple_conv_k_, ple_dil_,
+                            m1, st_, nullptr, 0, 0, (int) snap_dtype_, nullptr);
+            save_ple_state_at(B, pos_ + m1, in_pass_mark_dst_);
+            const size_t off = (size_t) m1 * (size_t) hc_dim_;
+            q4_ple_conv_res(ple_conv_in_ + off, ple_gated_ + off, fp(B.ple_conv1d), B.ple_hist, r_ + off, hc_dim_,
+                            ple_conv_k_, ple_dil_, m2, st_, nullptr, 0, 0, (int) snap_dtype_, nullptr);
+        } else {
+            q4_ple_conv_res(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, r_, hc_dim_, ple_conv_k_, ple_dil_,
+                            n, st_, snap_bits_ ? snap_ptr(snap_at_, (size_t) (B.ple_hist - state_)) : nullptr, snap_stride_,
+                            snap_bits_, (int) snap_dtype_, d_snap_ovf_);
+        }
     }
 }
 
@@ -6545,15 +6556,37 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                     ? (d_inner_ + 64)
                     : d_inner_;
             invalidate_mqx();
-            if (q4_gdn_prompt_fused_f16(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
-                                        fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
-                                        mqx_, wo_stride_h, s_dim_, v_heads_, k_heads_, n, rms_eps_, true, st_)) {
+            bool gdn_ok = false;
+            if (in_pass_mark_row_ > 0 && in_pass_mark_row_ < n && in_pass_mark_dst_) {
+                const int m1 = in_pass_mark_row_;
+                const int m2 = n - m1;
+                if (q4_gdn_prompt_fused_f16(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
+                                            fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                                            mqx_, wo_stride_h, s_dim_, v_heads_, k_heads_, m1, rms_eps_, true, st_)) {
+                    save_gdn_state_at(S, in_pass_mark_dst_);
+                    gdn_ok = q4_gdn_prompt_fused_f16(
+                        qkv_src + (size_t) m1 * (size_t) qkv_str, qkv_str,
+                        z_src + (size_t) m1 * (size_t) z_str, z_str,
+                        a_src + (size_t) m1 * (size_t) ab_str, b_src + (size_t) m1 * (size_t) ab_str, ab_str,
+                        fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                        static_cast<uint16_t*>(mqx_) + (size_t) m1 * (size_t) wo_stride_h, wo_stride_h,
+                        s_dim_, v_heads_, k_heads_, m2, rms_eps_, true, st_);
+                }
+            } else {
+                gdn_ok = q4_gdn_prompt_fused_f16(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
+                                                 fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                                                 mqx_, wo_stride_h, s_dim_, v_heads_, k_heads_, n, rms_eps_, true, st_);
+            }
+            if (gdn_ok) {
                 if (!hip_f16_wmma_dense((int) B.wo.type, B.wo.p, B.wo.n_out, B.wo.n_in,
                                         mqx_, n, ao_, B.wo.n_out, st_, wo_stride_h)) {
                     throw std::logic_error("gdn: hip_f16_wmma_dense(B.wo) failed after q4_gdn_prompt_fused_f16");
                 }
                 if (B.wo.scale != 1.0f) axpy(ao_, B.wo.scale, ao_, n * B.wo.n_out, false, st_);
                 return;
+            }
+            if (in_pass_mark_row_ > 0 && in_pass_mark_row_ < n && in_pass_mark_dst_) {
+                throw std::logic_error("gdn: in-pass mark requires q4_gdn_prompt_fused_f16");
             }
         }
 #endif
@@ -6915,16 +6948,26 @@ void Qwen4::qsa_score_pool(const float* idx_q, const void* pool_base, float* sco
 
 void Qwen4::idx_store_pool(Block& B, CacheSlot& S, int64_t pos, int n) {
     if (B.idx_block <= 0) return;
-    int64_t first;
-    turns(pos, n, &first);
-    const int32_t* baxes = recording_ ? nullptr : block_turns(pos, n, B.idx_block);
-    const long long* at = recording_ ? at_ : nullptr;
-    idx_store_pool_raw(idx_kraw_, fp(B.idx_k_norm), S.idx_raw_ring, idx_pool_ptr(S),
-                       B.idx_block, pos, first, n, at, baxes
+    const auto store_slice = [&](int row_off, int64_t p, int rows) {
+        int64_t first;
+        turns(p, rows, &first);
+        const int32_t* baxes = recording_ ? nullptr : block_turns(p, rows, B.idx_block);
+        const long long* at = recording_ ? at_ : nullptr;
+        idx_store_pool_raw(idx_kraw_ + (size_t) row_off * (size_t) idx_dim_, fp(B.idx_k_norm), S.idx_raw_ring,
+                           idx_pool_ptr(S), B.idx_block, p, first, rows, at, baxes
 #if defined(STRATA_GPU_METAL)
-                       , (int32_t) seq_kv_cow_pfx_blocks(bound_)
+                           , (int32_t) seq_kv_cow_pfx_blocks(bound_)
 #endif
-                       );
+                           );
+    };
+    if (in_pass_mark_row_ > 0 && in_pass_mark_row_ < n && in_pass_mark_dst_) {
+        const int m1 = in_pass_mark_row_;
+        store_slice(0, pos, m1);
+        save_qsa_idx_state_at(B, S, pos + m1, in_pass_mark_dst_);
+        store_slice(m1, pos + m1, n - m1);
+        return;
+    }
+    store_slice(0, pos, n);
 }
 
 void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_done, bool k_rope_done) {
@@ -17754,6 +17797,110 @@ void Qwen4::save_extra_only(uint8_t* dst) {
                                    cudaMemcpyDeviceToHost, cs(st_)),
                    "save extra compact idx tail block");
             }
+        }
+    }
+}
+
+bool Qwen4::supports_in_pass_mark(int call_rows, int mark_row) const noexcept {
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+    static const bool in_pass_on = [] {
+        const char* v = std::getenv("STRATA_POLY_IN_PASS_MARK");
+        return !(v && v[0] == '0');
+    }();
+    if (!in_pass_on) return false;
+    const int rem = call_rows - mark_row;
+    if (loop_on() || recording_ || snap_bits_ || gdn_state_bf16_ || opt_.dump || !images_.empty() ||
+        prompt_lent_ || work_lent_ || !mmq_ || mqx_ == nullptr || !q4_gdn_prompt_enabled() ||
+        !hip_f16_wmma_enabled()) {
+        return false;
+    }
+    if (mark_row < 16 || rem < 1 || rem > 24 || call_rows > rows_ || call_rows < 32) return false;
+    if (has_ple_ && (ple_ngram_ + rem > kPleRing)) return false;
+    if (s_dim_ != 128 || k_heads_ != 16 || (v_heads_ != 32 && v_heads_ != 48)) return false;
+    if (((reinterpret_cast<uintptr_t>(mqx_) & 7u) != 0u) ||
+        (size_t) call_rows * (size_t) d_inner_ * sizeof(uint16_t) > mqx_bytes_) {
+        return false;
+    }
+    for (int il = lo_; il < hi_; ++il) {
+        const Block& B = blocks_[(size_t) il];
+        if (!B.gdn) continue;
+        if (!B.wo.p || B.wo.n_in != d_inner_ || B.wo.n_out != n_embd_ ||
+            ((B.wo.type == kTypeF32 || B.wo.type == kTypeBF16) && (reinterpret_cast<uintptr_t>(B.wo.p) & 15u) != 0u) ||
+            !hip_f16_wmma_dense_takes((int) B.wo.type, B.wo.n_out, B.wo.n_in)) {
+            return false;
+        }
+    }
+    return true;
+#else
+    (void) call_rows;
+    (void) mark_row;
+    return false;
+#endif
+}
+
+void Qwen4::save_ple_state_at(const Block& B, int64_t pos, uint8_t* dst) {
+    if (!B.has_ple || !B.ple_hist) return;
+    const size_t ple_n = size_t(ple_hist_len_) * (size_t) hc_dim_;
+    const size_t ple_off = gdn_state_bf16_ ? ple_logical_off_ : (size_t) (B.ple_hist - state_);
+    ck(cudaMemcpyAsync(dst + ple_off * sizeof(float), B.ple_hist, ple_n * sizeof(float),
+                       cudaMemcpyDeviceToHost, cs(st_)), "save ple_hist");
+    const int n_prev = ple_ngram_ - 1;
+    int32_t prev[8];
+    const auto& rg = ple_ring_[(size_t) bound_];
+    for (int s = 0; s < n_prev; ++s)
+        prev[s] = (pos >= s + 1) ? rg[(size_t) ((pos - (s + 1)) & (kPleRing - 1))] : ple_eos_;
+    std::memcpy(dst + state_n_ * sizeof(float) + ple_extra_off_, prev, (size_t) n_prev * sizeof(int32_t));
+}
+
+void Qwen4::save_gdn_state_at(const CacheSlot& S, uint8_t* dst) {
+    if (!S.past) return;
+    if (gdn_state_bf16_) {
+        const size_t past_n = size_t(3) * conv_dim_;
+        const size_t s_n = size_t(v_heads_) * s_dim_ * s_dim_;
+        ck(cudaMemcpyAsync(dst + S.logical_past_off * sizeof(float), S.past, past_n * sizeof(float),
+                           cudaMemcpyDeviceToHost, cs(st_)), "save gdn past");
+        ck(cudaMemcpyAsync(dst + S.logical_s_off * sizeof(float), S.s, s_n * sizeof(uint16_t),
+                           cudaMemcpyDeviceToHost, cs(st_)), "save gdn state bf16");
+    } else {
+        const size_t n = size_t(3) * conv_dim_ + size_t(v_heads_) * s_dim_ * s_dim_;
+        ck(cudaMemcpyAsync(dst + (size_t) (S.past - state_) * sizeof(float), S.past, n * sizeof(float),
+                           cudaMemcpyDeviceToHost, cs(st_)), "save gdn state");
+    }
+}
+
+void Qwen4::save_qsa_idx_state_at(const Block& B, const CacheSlot& S, int64_t pos, uint8_t* dst) {
+    if (B.gdn || B.idx_block <= 0 || !S.idx_raw_ring) return;
+    uint8_t* edst = dst + state_n_ * sizeof(float) + S.extra_off;
+    const size_t row_b = (size_t) idx_dim_ * sizeof(float);
+    const bool compact = compact_idx_slot(B);
+    const int tail = (int) (pos % B.idx_block);
+    std::memset(edst, 0, (size_t) (compact ? B.idx_block : (B.idx_block - 1)) * row_b);
+    for (int k = 0; k < tail; ++k) {
+        const int64_t pt = pos - tail + k;
+        const int slot = (int) (pt & (kIdxRawRing - 1));
+        ck(cudaMemcpyAsync(edst + (size_t) k * row_b, S.idx_raw_ring + (size_t) slot * idx_dim_, row_b,
+                           cudaMemcpyDeviceToHost, cs(st_)), "save idx raw tail");
+    }
+    if (compact && pos >= B.idx_block) {
+        const int64_t b_last = pos / B.idx_block - 1;
+        const float* b_src = nullptr;
+#if defined(STRATA_GPU_METAL)
+        const int64_t pfx_blks = seq_kv_cow_pfx_blocks(bound_);
+        if (pfx_blks > 0 && S.idx_pool_buf_idx != SIZE_MAX) {
+            const auto ip = kv_cow_buf_view(bound_, S.idx_pool_buf_idx);
+            if (b_last < ip.pfx_blocks) {
+                if (ip.pfx) b_src = static_cast<const float*>(ip.pfx) + (size_t) b_last * idx_dim_;
+            } else if (S.idx_pool) {
+                b_src = S.idx_pool + (size_t) (b_last - ip.pfx_blocks) * idx_dim_;
+            }
+        } else
+#endif
+        if (S.idx_pool) {
+            b_src = S.idx_pool + (size_t) b_last * idx_dim_;
+        }
+        if (b_src) {
+            ck(cudaMemcpyAsync(edst + (size_t) (B.idx_block - 1) * row_b, b_src, row_b,
+                               cudaMemcpyDeviceToHost, cs(st_)), "save compact idx tail block");
         }
     }
 }

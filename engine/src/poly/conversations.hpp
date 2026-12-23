@@ -397,10 +397,13 @@ public:
     /// Leaves the engine at the furthest point of `ids` that can be come back to, and returns that position.
     /// When `allow_exact` is true (used only by prefill-only warm-ups that need no next-token logits), an exact
     /// full-length match (`n`) can be resumed directly without rereading the last token.
+    /// When `allow_exact_logits` is true, an exact full-length match (`n`) is also resumed directly whenever the
+    /// matching slot/checkpoint holds saved FP32 next-token logits at `n` (accessible via `resumed_logits()`).
     /// When `ephemeral` is true, switching away from `cur()` must keep `cur()` in RAM without evicting any
     /// protected long conversation (>= kProtectedLongTokens) or spilling to disk; if it cannot, `resume()` leaves
     /// all state untouched and returns `-1`.
-    int64_t resume(const std::vector<int32_t>& ids, bool allow_exact = false, bool ephemeral = false) {
+    int64_t resume(const std::vector<int32_t>& ids, bool allow_exact = false, bool ephemeral = false,
+                   bool allow_exact_logits = false) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         struct EphemeralScope {
             bool& guard;
@@ -426,6 +429,8 @@ public:
         const int64_t prev_resumed_yielded_unread = last_resumed_yielded_unread_;
         const size_t orig_cur = cur_;
         const int orig_seq = active_seq_;
+        const BlobPtr prev_resumed_logits = resumed_logits_;
+        if (ephemeral) allow_exact_logits = false;
         std::vector<int64_t> prev_extra_marks;
         if (ephemeral) prev_extra_marks = extra_marks_;
         auto abort_ephemeral = [&]() -> int64_t {
@@ -436,6 +441,7 @@ public:
             fork_ = prev_fork;
             reused_branch_ = prev_reused_branch;
             last_resumed_yielded_unread_ = prev_resumed_yielded_unread;
+            resumed_logits_ = prev_resumed_logits;
             extra_marks_ = std::move(prev_extra_marks);
             if (cur_ != orig_cur || active_seq_ != orig_seq) {
                 cur_ = orig_cur;
@@ -445,6 +451,7 @@ public:
         };
         const int64_t n = (int64_t) ids.size();
         last_trace_ = ResumeTrace{};
+        resumed_logits_.reset();
         turn_ = -1;
         prefix_ = -1;
         reset_radix_request();
@@ -455,6 +462,9 @@ public:
         prune_dead_cow_locked();
         const int64_t best_lcp = o_.radix_prefix ? best_lcp_locked(ids) : 0;
         const auto resumed = [&](int64_t pos) {
+            if (allow_exact_logits && !allow_exact && pos == n) {
+                resumed_logits_ = slot_logits_at(cur(), n);
+            }
             arm_radix_fork(best_lcp, pos, n);
             return pos;
         };
@@ -486,7 +496,8 @@ public:
             int64_t at = 0, same = 0;
             for (size_t i = 0; i < slots_.size(); ++i) {
                 if (slots_[i].batch_locked) continue;
-                const int64_t c = common(slots_[i].seq, ids), r = reach(i, c, n, allow_exact, !skip_live_trim);
+                const int64_t c = common(slots_[i].seq, ids),
+                              r = reach(i, c, n, allow_exact, !skip_live_trim, allow_exact_logits);
                 if (!multi_gpu_enabled()) {
                     if (r > at || (r == at && i == cur_)) best = i, at = r, same = c;
                 } else {
@@ -512,7 +523,7 @@ public:
                 if (pinned_[i].disk_lazy && (pinned_[i].disk_path.empty() || !has_disk_pin_loader())) continue;
                 const int64_t c = common(pinned_[i].slot.seq, ids);
                 const int64_t f = pinned_[i].disk_lazy ? marked(pinned_[i].slot, c, n, allow_exact)
-                                                       : pinned_reach(pinned_[i].slot, c, n, allow_exact);
+                                                       : pinned_reach(pinned_[i].slot, c, n, allow_exact, allow_exact_logits);
                 if (f > best_far) {
                     best_pin = i;
                     best_far = f;
@@ -542,8 +553,8 @@ public:
                 if (ephemeral_guard_ && disk_only) continue;
                 const int64_t c = common(p.slot.seq, ids);
                 const int64_t f = disk_only ? disk_auto_reach(p, c, n, allow_exact)
-                                            : (p.cow_id != 0 ? marked(p.slot, c, n, allow_exact)
-                                                             : pinned_reach(p.slot, c, n, allow_exact));
+                                            : (p.cow_id != 0 ? marked(p.slot, c, n, allow_exact, allow_exact_logits)
+                                                             : pinned_reach(p.slot, c, n, allow_exact, allow_exact_logits));
                 if (f > best_auto_far ||
                     (f == best_auto_far && best_auto < auto_prefixes_.size() &&
                      (c > best_auto_same ||
@@ -848,6 +859,7 @@ public:
                     reused_branch_ = prev_reused_branch;
                     last_resumed_yielded_unread_ = prev_resumed_yielded_unread;
                     extra_marks_ = std::move(prev_extra_marks);
+                    if (allow_exact_logits && !allow_exact) resumed_logits_ = slot_logits_at(cur(), n);
                     return at;
                 }
                 if (best != cur_) {
@@ -1057,6 +1069,53 @@ public:
         return want;
     }
 
+    /// Cached FP32 next-token logits produced by the last `resume(..., allow_exact_logits=true)` exact match,
+    /// or nullptr when tokens must be read/evaluated.
+    const float* resumed_logits() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return resumed_logits_ ? reinterpret_cast<const float*>(resumed_logits_->data()) : nullptr;
+    }
+    size_t resumed_logits_count() const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return resumed_logits_ ? (resumed_logits_->bytes() / sizeof(float)) : 0u;
+    }
+
+    /// After reading a full prompt up to `at` (including its last token) and computing FP32 next-token `logits`
+    /// of length `n_vocab`: save a prompt-end checkpoint at `at` (when checkpoints are enabled) together with a
+    /// Host-RAM Spill copy of `logits` (0 B VRAM), so exact-match future resumes skip re-evaluating the last token.
+    void after_prompt(int64_t at, const float* logits, size_t n_vocab) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        Slot& s = cur();
+        BlobPtr lblob;
+        if (logits && n_vocab > 0) {
+            const size_t lbytes = n_vocab * sizeof(float);
+            lblob = blob(lbytes);
+            if (lblob) std::memcpy(lblob->data(), logits, lbytes);
+        }
+        if (lblob) {
+            s.tip_logits = lblob;
+            s.tip_logits_pos = at;
+        } else {
+            s.tip_logits.reset();
+            s.tip_logits_pos = -1;
+        }
+        if (o_.checkpoints < 1 || at < 1) return;
+        const bool is_extra = is_extra_mark(at);
+        for (Checkpoint& m : s.marks) {
+            if (m.pos == at) {
+                if (lblob) m.logits = lblob;
+                if (at == turn_) s.last_turn = at;
+                if (at == prefix_) s.last_prefix = at;
+                if (at == fork_) s.last_fork = at;
+                return;
+            }
+        }
+        if (const BlobPtr b = mark(at, is_extra, lblob)) e_.save_state(b->data());
+        if (at == turn_ && has_mark(s, at)) s.last_turn = at;
+        if (at == prefix_ && has_mark(s, at)) s.last_prefix = at;
+        if (at == fork_ && has_mark(s, at)) s.last_fork = at;
+    }
+
     /// Before the engine reads the token at `at`; `last` says it is the prompt's last.  Takes a checkpoint if one is
     /// due.  One sits before the last token of every prompt, so coming back to it leaves a token to read and the
     /// logits that come with it.
@@ -1120,6 +1179,10 @@ public:
         std::lock_guard<std::recursive_mutex> lk(m_);
         Slot& s = cur();
         s.seq.insert(s.seq.end(), t, t + n);
+        if (s.tip_logits && len(s) > s.tip_logits_pos) {
+            s.tip_logits.reset();
+            s.tip_logits_pos = -1;
+        }
         if (turn_ > 0 && turn_ <= len(s)) s.known_turn = turn_;
         if (due_.empty()) return;
         const auto stays = [&](const Checkpoint& m) {
@@ -1167,6 +1230,7 @@ public:
     int64_t rewind() {
         std::lock_guard<std::recursive_mutex> lk(m_);
         due_.clear();
+        resumed_logits_.reset();
         reset_radix_request();
         Slot& s = cur();
         if (s.marks.empty()) {
@@ -1201,6 +1265,7 @@ public:
     /// After an engine error: the conversation being read is lost.  The caller resets the engine.
     void drop() {
         std::lock_guard<std::recursive_mutex> lk(m_);
+        resumed_logits_.reset();
         drain_pending_kv_cow_releases_locked();
         clear_slot_keep_gpu(cur_);
         cur_fresh_ = false;
@@ -2114,7 +2179,10 @@ public:
 
         std::vector<const Blob*> cur_blobs;
         const auto marks = prefix_marks(s, at);
-        for (const Checkpoint* m : marks) cur_blobs.push_back(m->state.get());
+        for (const Checkpoint* m : marks) {
+            if (m && m->state) cur_blobs.push_back(m->state.get());
+            if (m && m->logits) cur_blobs.push_back(m->logits.get());
+        }
         for (const Rows& r : s.rows)
             if (r.first < at && r.blob) cur_blobs.push_back(r.blob.get());
         std::sort(cur_blobs.begin(), cur_blobs.end());
@@ -2401,22 +2469,32 @@ public:
         std::lock_guard<std::recursive_mutex> lk(m_);
         for (size_t i = 0; i < slots_.size(); ++i) {
             if (i == cur_) continue;
-            for (const Checkpoint& m : slots_[i].marks)
+            for (const Checkpoint& m : slots_[i].marks) {
                 if (m.state && !is_resident_pinned(m.state.get())) m.state->release();
+                if (m.logits && !is_resident_pinned(m.logits.get())) m.logits->release();
+            }
+            if (slots_[i].tip_logits && !is_resident_pinned(slots_[i].tip_logits.get()))
+                slots_[i].tip_logits->release();
             for (const Rows& r : slots_[i].rows)
                 if (r.blob && !is_resident_pinned(r.blob.get())) r.blob->release();
         }
         for (const PinnedEntry& p : pinned_) {
             if (p.resident || p.disk_lazy) continue;
-            for (const Checkpoint& m : p.slot.marks)
+            for (const Checkpoint& m : p.slot.marks) {
                 if (m.state && !is_resident_pinned(m.state.get())) m.state->release();
+                if (m.logits && !is_resident_pinned(m.logits.get())) m.logits->release();
+            }
+            if (p.slot.tip_logits && !is_resident_pinned(p.slot.tip_logits.get())) p.slot.tip_logits->release();
             for (const Rows& r : p.slot.rows)
                 if (r.blob && !is_resident_pinned(r.blob.get())) r.blob->release();
         }
         for (const PinnedEntry& p : auto_prefixes_) {
             if (p.disk_lazy) continue;
-            for (const Checkpoint& m : p.slot.marks)
+            for (const Checkpoint& m : p.slot.marks) {
                 if (m.state && !is_resident_pinned(m.state.get())) m.state->release();
+                if (m.logits && !is_resident_pinned(m.logits.get())) m.logits->release();
+            }
+            if (p.slot.tip_logits && !is_resident_pinned(p.slot.tip_logits.get())) p.slot.tip_logits->release();
             for (const Rows& r : p.slot.rows)
                 if (r.blob && !is_resident_pinned(r.blob.get())) r.blob->release();
         }
@@ -2575,7 +2653,11 @@ public:
                 seen.push_back(raw);
                 watched.push_back({bp, bp->bytes()});
             };
-            for (const Checkpoint& m : s.marks) add(m.state);
+            for (const Checkpoint& m : s.marks) {
+                add(m.state);
+                add(m.logits);
+            }
+            add(s.tip_logits);
             for (const Rows& r : s.rows) add(r.blob);
             return watched;
         };
@@ -3618,6 +3700,7 @@ private:
         int64_t pos;
         BlobPtr state;
         bool explicit_mark = false;   // carried into a later branch even if the client omits cache_control
+        BlobPtr logits;               // optional saved next-token FP32 logits [n_vocab] at `pos` (Host RAM/Spill)
     };
     // The blob holds `count` rows from row `first`; the first `keep` of them are this conversation's.
     struct Rows {
@@ -3639,6 +3722,8 @@ private:
         int64_t turn_prompt_end = -1;   // pre-batch prompt boundary for effort_position="end" header verification; -1: use prompt
         uint64_t lineage_id = 0;        // monotonic provenance token for safe batch-slot adopt() inheritance
         std::vector<Checkpoint> marks;  // by position
+        BlobPtr tip_logits;             // optional FP32 logits at live prompt tip (`tip_logits_pos`), 0 B VRAM
+        int64_t tip_logits_pos = -1;
         std::vector<Rows> rows;         // back to back from row 0 (or from kv_cow_len when kv_cow_id != 0)
         uint64_t kv_cow_id = 0;         // Metal 2-segment CoW Q8_0 KV slab id (0: none)
         int64_t kv_cow_len = 0;         // immutable prefix rows held in kv_cow_id
@@ -3913,8 +3998,10 @@ private:
         const auto marks = prefix_marks(s, at);
         if (marks.empty()) return Restored::other;
         std::vector<const Blob*> cur_blobs;
-        for (const Checkpoint* m : marks)
+        for (const Checkpoint* m : marks) {
             if (m && m->state) cur_blobs.push_back(m->state.get());
+            if (m && m->logits) cur_blobs.push_back(m->logits.get());
+        }
         std::sort(cur_blobs.begin(), cur_blobs.end());
         cur_blobs.erase(std::unique(cur_blobs.begin(), cur_blobs.end()), cur_blobs.end());
 
@@ -4032,8 +4119,16 @@ private:
     }
     size_t slot_bytes(const Slot& s) const {
         size_t bytes = 0;
-        for (const Checkpoint& m : s.marks)
+        const Blob* tip_ptr = s.tip_logits.get();
+        bool tip_counted = false;
+        for (const Checkpoint& m : s.marks) {
             if (m.state) bytes += m.state->bytes();
+            if (m.logits) {
+                bytes += m.logits->bytes();
+                if (m.logits.get() == tip_ptr) tip_counted = true;
+            }
+        }
+        if (s.tip_logits && !tip_counted) bytes += s.tip_logits->bytes();
         for (const Rows& r : s.rows)
             if (r.blob) bytes += r.blob->bytes();
         if (s.kv_cow_id != 0) bytes += cow2_bytes(s.kv_cow_id);
@@ -4062,7 +4157,8 @@ private:
         for (const PinnedEntry& p : pinned_) {
             if (p.disk_lazy) continue;
             for (const Checkpoint& m : p.slot.marks)
-                if (m.state.get() == b) return true;
+                if (m.state.get() == b || m.logits.get() == b) return true;
+            if (p.slot.tip_logits.get() == b) return true;
             for (const Rows& r : p.slot.rows)
                 if (r.blob.get() == b) return true;
         }
@@ -4073,7 +4169,8 @@ private:
         for (const PinnedEntry& p : auto_prefixes_) {
             if (p.disk_lazy) continue;
             for (const Checkpoint& m : p.slot.marks)
-                if (m.state.get() == b) return true;
+                if (m.state.get() == b || m.logits.get() == b) return true;
+            if (p.slot.tip_logits.get() == b) return true;
             for (const Rows& r : p.slot.rows)
                 if (r.blob.get() == b) return true;
         }
@@ -4086,8 +4183,11 @@ private:
             if (p.disk_lazy) continue;
             if (p.slot.kv_cow_id != 0 && !is_pinned_kv_cow(p.slot.kv_cow_id))
                 seen_cow2.push_back(p.slot.kv_cow_id);
-            for (const Checkpoint& m : p.slot.marks)
+            for (const Checkpoint& m : p.slot.marks) {
                 if (m.state) seen.push_back(m.state.get());
+                if (m.logits) seen.push_back(m.logits.get());
+            }
+            if (p.slot.tip_logits) seen.push_back(p.slot.tip_logits.get());
             for (const Rows& r : p.slot.rows)
                 if (r.blob) seen.push_back(r.blob.get());
         }
@@ -4147,8 +4247,11 @@ private:
                 cow_total += cow_bytes(p.cow_id);
                 if (p.slot.kv_cow_id != 0 && !is_pinned_kv_cow(p.slot.kv_cow_id))
                     seen_cow2.push_back(p.slot.kv_cow_id);
-                for (const Checkpoint& m : p.slot.marks)
+                for (const Checkpoint& m : p.slot.marks) {
                     if (m.state) seen.push_back(m.state.get());
+                    if (m.logits) seen.push_back(m.logits.get());
+                }
+                if (p.slot.tip_logits) seen.push_back(p.slot.tip_logits.get());
                 for (const Rows& r : p.slot.rows)
                     if (r.blob) seen.push_back(r.blob.get());
             }
@@ -4483,15 +4586,19 @@ private:
         for (const PinnedEntry& p : pinned_) {
             if (!p.resident || p.disk_lazy) continue;
             for (const Checkpoint& m : p.slot.marks)
-                if (m.state.get() == b) return true;
+                if (m.state.get() == b || m.logits.get() == b) return true;
+            if (p.slot.tip_logits.get() == b) return true;
             for (const Rows& r : p.slot.rows)
                 if (r.blob.get() == b) return true;
         }
         return false;
     }
     void release_unpinned_blobs(const Slot& slot) const {
-        for (const Checkpoint& m : slot.marks)
+        for (const Checkpoint& m : slot.marks) {
             if (m.state && !is_resident_pinned(m.state.get())) m.state->unpin_ram();
+            if (m.logits && !is_resident_pinned(m.logits.get())) m.logits->unpin_ram();
+        }
+        if (slot.tip_logits && !is_resident_pinned(slot.tip_logits.get())) slot.tip_logits->unpin_ram();
         for (const Rows& r : slot.rows)
             if (r.blob && !is_resident_pinned(r.blob.get())) r.blob->unpin_ram();
     }
@@ -4506,8 +4613,11 @@ private:
             if (p.disk_lazy) continue;
             if (exclude && p.name == *exclude) continue;
             if (p.slot.kv_cow_id != 0) seen_cow2.push_back(p.slot.kv_cow_id);
-            for (const Checkpoint& m : p.slot.marks)
+            for (const Checkpoint& m : p.slot.marks) {
                 if (m.state) seen.push_back(m.state.get());
+                if (m.logits) seen.push_back(m.logits.get());
+            }
+            if (p.slot.tip_logits) seen.push_back(p.slot.tip_logits.get());
             for (const Rows& r : p.slot.rows)
                 if (r.blob) seen.push_back(r.blob.get());
         }
@@ -4660,14 +4770,24 @@ private:
         }
     }
 
+    static BlobPtr slot_logits_at(const Slot& s, int64_t pos) {
+        if (s.tip_logits && s.tip_logits_pos == pos) return s.tip_logits;
+        for (const Checkpoint& m : s.marks)
+            if (m.pos == pos && m.logits) return m.logits;
+        return nullptr;
+    }
+
     // How far into a prompt of n tokens slot i gets it, given that they start with `same` tokens alike.
-    int64_t reach(size_t i, int64_t same, int64_t n, bool allow_exact = false, bool allow_live_trim = true) const {
+    int64_t reach(size_t i, int64_t same, int64_t n, bool allow_exact = false, bool allow_live_trim = true,
+                  bool allow_exact_logits = false) const {
         const Slot& s = slots_[i];
         if (s.batch_locked) return 0;
         const bool gpu_live = (i == cur_) || (multi_gpu_enabled() && s.gpu_seq >= 0 && !s.batch_locked);
-        if (gpu_live && same > 0 && same == len(s) && (allow_exact ? n >= same : n > same))
-            return same;   // live on GPU right there
-        const int64_t m = marked(s, same, n, allow_exact);
+        if (gpu_live && same > 0 && same == len(s)) {
+            if (n > same || (n == same && (allow_exact || (allow_exact_logits && slot_logits_at(s, n) != nullptr))))
+                return same;   // live on GPU right there
+        }
+        const int64_t m = marked(s, same, n, allow_exact, allow_exact_logits);
         int64_t lim = allow_exact ? std::min(same, n) : std::min(same, n - 1);
         if (stateless_kv() && lim >= kStatelessMinMatch) {
             if (gpu_live) return std::max(m, std::min(len(s), lim));
@@ -4689,8 +4809,9 @@ private:
         }
         return m;
     }
-    int64_t pinned_reach(const Slot& s, int64_t same, int64_t n, bool allow_exact = false) const {
-        int64_t f = marked(s, same, n, allow_exact);
+    int64_t pinned_reach(const Slot& s, int64_t same, int64_t n, bool allow_exact = false,
+                         bool allow_exact_logits = false) const {
+        int64_t f = marked(s, same, n, allow_exact, allow_exact_logits);
         if (stateless_kv()) {
             const int64_t lim = allow_exact ? std::min(same, n) : std::min(same, n - 1);
             if (lim >= kStatelessMinMatch) f = std::max(f, std::min(saved_rows(s), lim));
@@ -4698,11 +4819,15 @@ private:
         return f;
     }
     // The last checkpoint of s a prompt of n tokens can be taken up from, when they start with `same` tokens alike.
-    static int64_t marked(const Slot& s, int64_t same, int64_t n, bool allow_exact = false) {
+    static int64_t marked(const Slot& s, int64_t same, int64_t n, bool allow_exact = false,
+                          bool allow_exact_logits = false) {
         int64_t at = 0;
-        const int64_t lim = allow_exact ? std::min(same, n) : std::min(same, n - 1);
-        for (const Checkpoint& m : s.marks)
-            if (m.pos <= lim) at = m.pos;
+        const int64_t lim = (allow_exact || allow_exact_logits) ? std::min(same, n) : std::min(same, n - 1);
+        for (const Checkpoint& m : s.marks) {
+            if (m.pos > lim) continue;
+            if (m.pos == n && !allow_exact && (!allow_exact_logits || !m.logits)) continue;
+            at = m.pos;
+        }
         return at;
     }
     static int64_t disk_auto_reach(const PinnedEntry& p, int64_t same, int64_t n, bool allow_exact) {
@@ -4989,12 +5114,12 @@ private:
 
     // A checkpoint of the current conversation at `at`, its state still to be written.  Null: there is one there,
     // or no memory for it.
-    BlobPtr mark(int64_t at, bool explicit_mark) {
+    BlobPtr mark(int64_t at, bool explicit_mark, BlobPtr logits = nullptr) {
         Slot& s = cur();
         if (!s.marks.empty() && s.marks.back().pos == at) return nullptr;
         const BlobPtr b = blob(e_.state_bytes());
         if (!b) return nullptr;
-        s.marks.push_back({at, b, explicit_mark});
+        s.marks.push_back({at, b, explicit_mark, std::move(logits)});
         while (s.marks.size() > (size_t) o_.checkpoints) {
             std::vector<int64_t> pos;
             for (const Checkpoint& m : s.marks) pos.push_back(m.pos);
@@ -5095,6 +5220,10 @@ private:
         if (s.last_fork > at) s.last_fork = -1;
         if (s.known_prefix > at) s.known_prefix = -1;
         if (s.turn_prompt_end > at) s.turn_prompt_end = -1;
+        if (s.tip_logits_pos > at) {
+            s.tip_logits.reset();
+            s.tip_logits_pos = -1;
+        }
         while (!s.marks.empty() && s.marks.back().pos > at) s.marks.pop_back();
         while (!s.rows.empty() && s.rows.back().first >= at) s.rows.pop_back();
         if (!s.rows.empty()) s.rows.back().keep = std::min(s.rows.back().keep, at - s.rows.back().first);
@@ -5152,8 +5281,11 @@ private:
     }
 
     static bool slot_has_heap(const Slot& s) {
-        for (const Checkpoint& m : s.marks)
+        for (const Checkpoint& m : s.marks) {
             if (m.state && m.state->bytes() > 0 && m.state->has_heap()) return true;
+            if (m.logits && m.logits->bytes() > 0 && m.logits->has_heap()) return true;
+        }
+        if (s.tip_logits && s.tip_logits->bytes() > 0 && s.tip_logits->has_heap()) return true;
         for (const Rows& r : s.rows)
             if (r.blob && r.blob->bytes() > 0 && r.blob->has_heap()) return true;
         return false;
@@ -5164,8 +5296,11 @@ private:
                                 std::vector<const Blob*>* newly_charged = nullptr) const {
         if (heap_bytes) *heap_bytes = 0;
         std::vector<const Blob*> mine;
-        for (const Checkpoint& m : s.marks)
+        for (const Checkpoint& m : s.marks) {
             if (m.state) mine.push_back(m.state.get());
+            if (m.logits) mine.push_back(m.logits.get());
+        }
+        if (s.tip_logits) mine.push_back(s.tip_logits.get());
         for (const Rows& r : s.rows)
             if (r.blob) mine.push_back(r.blob.get());
         std::sort(mine.begin(), mine.end());
@@ -5181,7 +5316,8 @@ private:
             for (size_t j = 0; j < slots_.size() && !other; ++j) {
                 if (j == skip_idx || slots_[j].seq.empty()) continue;
                 for (const Checkpoint& m : slots_[j].marks)
-                    if (m.state.get() == b) { other = true; break; }
+                    if (m.state.get() == b || m.logits.get() == b) { other = true; break; }
+                if (!other && slots_[j].tip_logits.get() == b) other = true;
                 for (const Rows& r : slots_[j].rows)
                     if (!other && r.blob.get() == b) { other = true; break; }
             }
@@ -5740,8 +5876,13 @@ private:
             if (s.seq.empty()) continue;
             if (i != with && (i == cur_ || s.gpu_seq >= 0)) continue;
             ++h.count;
-            for (const Checkpoint& m : s.marks) seen.push_back(m.state.get());
-            for (const Rows& r : s.rows) seen.push_back(r.blob.get());
+            for (const Checkpoint& m : s.marks) {
+                if (m.state) seen.push_back(m.state.get());
+                if (m.logits) seen.push_back(m.logits.get());
+            }
+            if (s.tip_logits) seen.push_back(s.tip_logits.get());
+            for (const Rows& r : s.rows)
+                if (r.blob) seen.push_back(r.blob.get());
             if (s.kv_cow_id != 0) seen_cow2.push_back(s.kv_cow_id);
         }
         std::sort(seen.begin(), seen.end());
@@ -5763,8 +5904,13 @@ private:
         std::vector<uint64_t> seen_cow2;
         auto collect = [&](const Slot& s) {
             if (s.seq.empty()) return;
-            for (const Checkpoint& m : s.marks) seen.push_back(m.state.get());
-            for (const Rows& r : s.rows) seen.push_back(r.blob.get());
+            for (const Checkpoint& m : s.marks) {
+                if (m.state) seen.push_back(m.state.get());
+                if (m.logits) seen.push_back(m.logits.get());
+            }
+            if (s.tip_logits) seen.push_back(s.tip_logits.get());
+            for (const Rows& r : s.rows)
+                if (r.blob) seen.push_back(r.blob.get());
             if (s.kv_cow_id != 0) seen_cow2.push_back(s.kv_cow_id);
         };
         collect(slots_[cur_]);
@@ -8254,6 +8400,7 @@ private:
     int64_t tail_every_ = -1;       // nearest every-aligned checkpoint (< prompt_end - 1) protected with tail_mark_; -1: none
     bool suppress_every_ = false;   // single-pack BCO co-read: suppress periodic every/tail splits for this request only
     std::vector<int64_t> extra_marks_;  // explicit client breakpoints from extra_marks(); empty when none
+    BlobPtr resumed_logits_;            // cached FP32 logits from exact-match resume(..., allow_exact_logits=true)
     ResumeTrace last_trace_{};
     size_t loading_slot_ = SIZE_MAX;          // slot index currently being restored via e_.load_rows()
     size_t loading_auto_prefix_ = SIZE_MAX;   // auto_prefixes_ index currently being restored via from_pinned()

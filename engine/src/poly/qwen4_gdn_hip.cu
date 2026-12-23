@@ -805,7 +805,7 @@ bool q4_gdn_prompt_fused_f16(const float* qkv_in, int qkv_stride, const float* z
                              float* state, const float* o_norm, void* out_f16, int out_stride_h,
                              int s_dim, int v_heads, int k_heads, int rows, float eps,
                              bool sigmoid_gate, void* stream) {
-    if (!q4_gdn_prompt_enabled() || rows < 16) return false;
+    if (!q4_gdn_prompt_enabled() || rows < 1) return false;
     if (s_dim != kS || k_heads != kHK || (v_heads != 32 && v_heads != 48)) return false;
     if (!qkv_in || !z_in || !alpha_in || !beta_in || !conv_w || !hist || !dt || !ssm_a || !state || !o_norm ||
         !out_f16)
