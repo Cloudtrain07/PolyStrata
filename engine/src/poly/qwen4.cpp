@@ -3908,7 +3908,7 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
         return !(v != nullptr && v[0] == '0');
     }();
     const bool hip_up_f32 =
-        hip_gr_fast && n >= 1 && n <= 8 && hc_ == 4 && hc_lr_ == 256 && n_embd_ > 0 && (n_embd_ % 32 == 0) &&
+        hip_gr_fast && n >= 1 && n <= 31 && hc_ == 4 && hc_lr_ == 256 && n_embd_ > 0 && (n_embd_ % 32 == 0) &&
         w.up.p && w.up.scale == 1.0f && w.up.type == 8u;
     const bool q_up = !hip_up_f32 && needs_q8(w.up) && (hc_lr_ % 32 == 0);
 #else
@@ -4071,7 +4071,11 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
     (void) lo_f16_buf;
 
 #if !defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP)
+    if (!gr_f16_ready && n >= 1 && n <= (r_fused ? kStageRows - 1 : 31) && w.up.p && w.up.scale == 1.0f &&
+#else
     if (!gr_f16_ready && n >= 1 && n <= (r_fused ? kStageRows - 1 : 16) && w.up.p && w.up.scale == 1.0f &&
+#endif
         q4_gr_up_gate_mean_quant((int) w.up.type, w.up.p, lo_xq_buf, gr_lo_, gr_xn_, out_mixed, out_xq, gr_q8_cnt_,
                                  n_embd_, hc_, hc_lr_, n, st_)) {
         return;
@@ -9872,8 +9876,16 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
             q4_idx_store_pool_seg(idx_kraw_, fp(B.idx_k_norm), layer_slots, row_map, at,
                                   idx_dim_, B.idx_block, n_rot_, theta_scale_, sections_, n, rms_eps_, st_);
         }
-        if (!store_only) lin(B.wq, xn_, qg_, n, xq_);
-        lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+        if (!store_only) {
+            const Dev* ws3[3] = {&B.wq, &B.wk, &B.wv};
+            float* ys3[3] = {qg_, kraw_, v_};
+            if (!lin_mixed(ws3, ys3, 3, n)) {
+                lin(B.wq, xn_, qg_, n, xq_);
+                lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+            }
+        } else {
+            lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+        }
 
         if (!store_only) {
             head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_,

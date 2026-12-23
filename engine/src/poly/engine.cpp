@@ -29893,7 +29893,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                     bool pdl;
                     ~Whole() { on = false, whole_pdl_scope() = pdl; }
                 } whole_rec{whole_rec_, whole_pdl_scope()};
-                whole_rec_ = tail_by_rows();
+                whole_rec_ = whole_step_rec();
                 whole_pdl_scope() = whole_pdl();
                 // the layers' runs in next_layer()'s order (a looped core's layers run more than once a token)
                 int prev_il = -1, prev_pass = 0;
@@ -30861,7 +30861,7 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
                 bool pdl;
                 ~Whole() { on = false, whole_pdl_scope() = pdl; }
             } whole_rec{whole_rec_, whole_pdl_scope()};
-            whole_rec_ = tail_by_rows();
+            whole_rec_ = whole_step_rec();
             whole_pdl_scope() = whole_pdl();
             int prev_il = -1, prev_pass = 0;
             for (int il = lo_; il < hi_; il = next_layer(il)) {

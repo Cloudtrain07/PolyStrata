@@ -933,8 +933,8 @@ poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                 }
 #if defined(__HIPCC__)
                 int k = lane;
-                // 2-step K load-ahead ONLY for low-register NTC<=2; keeps VGPRs low (~64) for high WGP occupancy.
-                if constexpr (NTC <= 2 && (TG == 8 || TG == 12 || TG == 13 || TG == 14)) {
+                // 2-step K load-ahead ONLY for NTC==1 (C=1); for NTC==2, 4 live blocks inflate VGPRs to 112-120.
+                if constexpr (NTC == 1 && (TG == 8 || TG == 12 || TG == 13 || TG == 14)) {
                     for (; k + 32 < n_items; k += 64) {
                         const int kbx0 = k / F::ipb, iqs0 = F::step * (k % F::ipb);
                         const int k1 = k + 32;
@@ -992,6 +992,9 @@ poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyM
             };
             if constexpr (MAX_CN == 1) {
                 pass(std::integral_constant<int, 1>{});
+            } else if constexpr (MAX_CN == 2) {
+                if (cn == 1) pass(std::integral_constant<int, 1>{});
+                else pass(std::integral_constant<int, 2>{});
             } else if constexpr (MAX_CN == 4) {
                 switch (cn) {
                     case 1: pass(std::integral_constant<int, 1>{}); break;
@@ -1138,6 +1141,9 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                 };
                 if constexpr (MAX_CN == 1) {
                     pass16(std::integral_constant<int, 1>{});
+                } else if constexpr (MAX_CN == 2) {
+                    if (cn == 1) pass16(std::integral_constant<int, 1>{});
+                    else pass16(std::integral_constant<int, 2>{});
                 } else if constexpr (MAX_CN == 4) {
                     switch (cn) {
                         case 1: pass16(std::integral_constant<int, 1>{}); break;
@@ -1242,6 +1248,9 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
             };
             if constexpr (MAX_CN == 1) {
                 pass(std::integral_constant<int, 1>{});
+            } else if constexpr (MAX_CN == 2) {
+                if (cn == 1) pass(std::integral_constant<int, 1>{});
+                else pass(std::integral_constant<int, 2>{});
             } else if constexpr (MAX_CN == 4) {
                 switch (cn) {
                     case 1: pass(std::integral_constant<int, 1>{}); break;
@@ -1432,7 +1441,13 @@ bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, void
     const size_t gu_row = fmt_row_bytes(gu_type, a.n_embd);
     const size_t d_row = fmt_row_bytes(d_type, a.n_ff);
     const size_t up_off = a.up_off ? a.up_off : static_cast<size_t>(a.n_ff) * gu_row;
+#if defined(__HIPCC__)
+    // On RDNA3/3.5 HIP, MAX_CN=8 inflates VGPRs to 136-144 and sh_gu LDS to 20 KiB, halving WGP occupancy,
+    // while >98% of active experts at n_tok<=8 have cn<=2. Cap MAX_CN=2 for n_tok<=8 and MAX_CN=4 for n_tok>8.
+    const int chunk_nt = !use_grp ? 1 : (a.n_tok <= 8 ? 2 : 4);
+#else
     const int chunk_nt = !use_grp ? 1 : (a.n_tok <= 4 ? 4 : kLdsNt);
+#endif
     const size_t sh_gu = static_cast<size_t>(chunk_nt) * static_cast<size_t>(a.n_embd / 32) * sizeof(block_q8_1);
     const size_t sh_dn = static_cast<size_t>(chunk_nt) * static_cast<size_t>(a.n_ff / 32) * sizeof(block_q8_1);
     const dim3 grid_gu(static_cast<unsigned>(a.n_ff / 32), static_cast<unsigned>(rr));
@@ -1461,6 +1476,14 @@ bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, void
         launch_down<256, 1>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
                             static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
         check_launch("poly_down_lds_kernel<256,1>");
+    } else if (chunk_nt == 2) {
+        launch_gu<256, 2>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
+                          static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
+                          a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
+        check_launch("poly_gu_fused_kernel<256,2>");
+        launch_down<256, 2>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
+                            static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
+        check_launch("poly_down_lds_kernel<256,2>");
     } else if (chunk_nt == 4) {
         launch_gu<256, 4>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
                           static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
