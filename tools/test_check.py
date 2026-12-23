@@ -971,6 +971,32 @@ class CmakeDefineAndShard(unittest.TestCase):
         self.assertEqual(set(shard1) | set(shard2), set(expected))
         self.assertEqual(sorted(shard1 + shard2), expected)
 
+    def test_heavy_workflows_resume_on_ready_and_allow_draft_opt_in(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("requires PyYAML")
+        for name in ("check", "check-macos", "snapshot", "terminal-minimal-server", "terminal-portable-monitor"):
+            with self.subTest(workflow=name):
+                workflow = ROOT / ".github" / "workflows" / (name + ".yml")
+                data = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+                events = data[True]
+                self.assertEqual(set(events["pull_request"]["types"]),
+                                 {"opened", "reopened", "synchronize", "ready_for_review", "labeled"})
+                self.assertIn("workflow_dispatch", events)
+                self.assertIn("github.run_id", data["concurrency"]["group"])
+                self.assertEqual(data["concurrency"]["cancel-in-progress"],
+                                 "${{ github.event_name == 'pull_request' }}")
+                for job in data["jobs"].values():
+                    self.assertIn("run-ci", job["if"])
+                    self.assertIn("github.event.pull_request.draft", job["if"])
+                    for step in job["steps"]:
+                        options = step.get("with", {})
+                        if options.get("cache") == "pip":
+                            self.assertEqual(options["cache-dependency-path"], "terminal/requirements*.txt")
+                            for event in ("push", "pull_request"):
+                                self.assertIn("terminal/requirements*.txt", events[event]["paths"])
+
     def test_check_workflow_structure_sanity(self):
         wf_path = ROOT / ".github" / "workflows" / "check.yml"
         text = wf_path.read_text(encoding="utf-8")
@@ -1002,11 +1028,15 @@ class CmakeDefineAndShard(unittest.TestCase):
             mac = yaml.safe_load(wf_path.with_name("check-macos.yml").read_text(encoding="utf-8"))
             self.assertNotEqual(mac["concurrency"]["group"], data["concurrency"]["group"])
             self.assertTrue(any("--only py-tools" in step.get("run", "") for step in mac["jobs"]["macos"]["steps"]))
-            for event in ("push", "pull_request"):
-                # PyYAML parses the unquoted workflow key 'on' as True.
-                triggers = data[True][event]
-                self.assertEqual(set(mac[True][event]["paths"]),
-                                 set(triggers["paths"]) | {".github/workflows/check-macos.yml"})
+            # PyYAML parses the unquoted workflow key 'on' as True.
+            self.assertEqual(set(mac[True]["push"]["paths"]),
+                             set(data[True]["push"]["paths"]) | {".github/workflows/check-macos.yml"})
+            mac_pr = mac[True]["pull_request"]["paths"]
+            self.assertNotIn("engine/src/**", mac_pr)
+            self.assertNotIn("engine/metal/**", mac_pr)
+            for pattern in ("terminal/tools/**", "tools/packaging/**", "engine/metal/setup_mac.py",
+                            "terminal/requirements*.txt", "tools/check", "tools/test_*.py"):
+                self.assertIn(pattern, mac_pr)
             inc = win["strategy"]["matrix"]["include"]
             self.assertEqual([(e["only"], e.get("shard")) for e in inc[:2]], [("py-tests", "1/2"), ("py-tests", "2/2")])
             self.assertEqual({e["only"] for e in inc}, {"py-tests", "py-serve", "py-tools", "cmake-cpu"})
