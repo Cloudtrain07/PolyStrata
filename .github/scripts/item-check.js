@@ -175,7 +175,7 @@ function checklist(missing) {
   return missing.map((m) => '- [ ] ' + m).join('\n');
 }
 
-const CONTRIB = 'https://github.com/Niko1221/Strata/blob/main/.github/CONTRIBUTING.md';
+const CONTRIB = 'https://github.com/simplexai-labs/PolyStrata/blob/main/.github/CONTRIBUTING.md';
 
 function intakeComment(isPull, missing) {
   return [
