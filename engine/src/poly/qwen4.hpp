@@ -44,6 +44,9 @@ class Qwen4 final : public Engine {
     friend struct PleGlobalPrefetchTestAccess;
     friend struct Qwen4RoVerifyTestAccess;
     friend struct MultiSeqBindTestAccess;
+#if defined(STRATA_GPU_METAL)
+    friend struct BatchMtpChainTestAccess;
+#endif
 public:
     ~Qwen4() override;
     void prompt_begins(const int32_t* tokens, int64_t pos0, int64_t total_n) override;
