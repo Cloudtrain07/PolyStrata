@@ -94,7 +94,6 @@ inline int clamp_burst_want(int most, int aimd_win, int live_max_burst, int64_t 
         std::min<int64_t>({(int64_t) aimd_win, (int64_t) live_max_burst, proposed_cap, ctx_room, tok_room});
     return cap > (int64_t) most ? (int) cap : 0;
 }
-
 class WideCap {
 public:
     static constexpr int kLo = 2;              ///< the cap an answer starts at: the auto window's two tokens

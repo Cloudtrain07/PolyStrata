@@ -309,7 +309,6 @@ void test_clamp_burst_want() {
     CHECK(clamp_burst_want(8, 48, 64, 12, 1000) == 12);
     CHECK(clamp_burst_want(8, 48, 64, 1000, 11, 20) == 11);
 }
-
 }  // namespace
 
 int main() {

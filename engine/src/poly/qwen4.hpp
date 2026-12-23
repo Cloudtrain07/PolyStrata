@@ -133,6 +133,13 @@ protected:
     void prepare_tree_verify(const PolyTreeSpec& tree) override;
     void commit_ro_verify_tree(int n, const PolyCommitPath& path) override;
 #endif
+#if defined(STRATA_GPU_METAL)
+    bool tree16_verify_supported() const override;
+    int tree16_window_cap() const override;
+    const PolyTreeSpec16* block_tree16() const override;
+    bool tree16_verify_active(int t) const override;
+    void prepare_tree16_verify(const PolyTreeSpec16& tree) override;
+#endif
     void guess_block(int32_t token) override;
     void on_trunk_done(int64_t pos0, int n) override;
     void on_eval_done(int64_t pos0, int n) override;
@@ -1241,6 +1248,20 @@ private:
     PolyTreeSpec* d_batch_trees_ = nullptr;
     long long* d_kv_at_ = nullptr;
     std::vector<PolyTreeSpec> batch_tree_hosts_;
+#if defined(STRATA_GPU_METAL)
+    bool tree16_en_ = false;
+    bool tree16_layers_ok_ = false;
+    bool tree16_has_dense_only_attn_ = false;
+    int tree16_max_nodes_ = 0;
+    int tree16_width_ = 3;
+    float tree16_temp_ = 1.0f;
+    float tree16_decay_ = 0.96f;
+    PolyTreeSpec16* d_tree16_ = nullptr;
+    PolyTreeSpec16* h_tree16_pin_ = nullptr;
+    long long* d_tree_at_ = nullptr;
+    void stash_tree16_idx_kraw(const Block& B, const CacheSlot& S, bool use_qsa, int64_t pos, int64_t first,
+                               int n, const long long* at);
+#endif
 #endif
     bool bells_on_ = false;
     bool all_card_routed_ = false;        ///< opt-in STRATA_QWEN4_BELL=1: GPU doorbell for partial-VRAM spill
