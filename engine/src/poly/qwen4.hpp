@@ -56,6 +56,8 @@ public:
     void draft_batch_slots(const int* seqs, const int32_t* anchors, int n, int max_drafts,
                            int32_t* out_toks, float* out_probs) override;
 #endif
+    PleTableStats ple_table_stats() const override;
+    HostKvCacheStats host_kv_cache_stats(bool allow_sync = true) override;
 
 protected:
     using Engine::draft_rows;

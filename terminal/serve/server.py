@@ -2905,6 +2905,7 @@ class StrataEngine:
         if "_info_lock" not in self.__dict__:  # restart re-enters __init__ on the same engine
             self._info_lock = threading.Lock()
         start_info = {}                  # Build this process's INFO snapshot privately until READY.
+        self.reader_metrics = {}         # #756: live PLE / host-KV block cache counters updated on INFO / DONE / BDONE
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
         self.terminal_batch_sample: dict | None = None
         self.terminal_stage_sample: dict | None = None
@@ -3049,6 +3050,11 @@ class StrataEngine:
                 for kv in line.split()[1:]:
                     k, _, v = kv.partition("=")
                     start_info[k] = int(v) if v.lstrip("-").isdigit() else v
+                if start_info.get("ple_direct") in (1, "1", True):
+                    self.reader_metrics["ple_table"] = {
+                        "rows_asked": 0, "row_cache_hits": 0, "ssd_reads": 0,
+                        "ssd_read_bytes": 0, "collect_wait_ms": 0.0,
+                    }
             if line.startswith("READY"):
                 f = line.split()
                 self.max_context = int(f[1])
@@ -3598,6 +3604,43 @@ class StrataEngine:
                 with self.slot_cv:               # #1012: wake the requests that waited through it: they go on with the
                     self.slot_cv.notify_all()    # new engine, or (it did not start) end with a clean EngineDied
 
+    def _update_reader_metrics(self, tokens: list[str]) -> None:
+        """Parse optional live `--ple-direct` (`ple_*`) and `--kv-block-cache` (`hk_*`) counters (#756)."""
+        kv = {}
+        for tok in tokens:
+            key, eq, value = tok.partition("=")
+            if eq:
+                kv[key] = value
+        rm = dict(getattr(self, "reader_metrics", None) or {})
+        if any(k in kv for k in ("ple_rows", "ple_hits", "ple_reads", "ple_bytes", "ple_wait_ms")):
+            prev = dict(rm.get("ple_table") or {})
+            for dst_k, src_k, cast in (("rows_asked", "ple_rows", int),
+                                       ("row_cache_hits", "ple_hits", int),
+                                       ("ssd_reads", "ple_reads", int),
+                                       ("ssd_read_bytes", "ple_bytes", int),
+                                       ("collect_wait_ms", "ple_wait_ms", float)):
+                if src_k in kv:
+                    try:
+                        prev[dst_k] = cast(kv[src_k])
+                    except ValueError:
+                        pass
+            rm["ple_table"] = prev
+        if any(k in kv for k in ("hk_calls", "hk_missed", "hk_bypassed", "hk_sel_max")):
+            prev = dict(rm.get("host_kv_block_cache") or {})
+            for dst_k, src_k in (("calls", "hk_calls"), ("missed", "hk_missed"),
+                                 ("bypassed", "hk_bypassed"), ("selected_max", "hk_sel_max")):
+                if src_k in kv:
+                    try:
+                        prev[dst_k] = int(kv[src_k])
+                    except ValueError:
+                        pass
+            calls = prev.get("calls") or 0
+            if calls > 0:
+                prev["missed_per_call"] = round((prev.get("missed") or 0) / calls, 1)
+                prev["bypass_share"] = round((prev.get("bypassed") or 0) / calls, 3)
+            rm["host_kv_block_cache"] = prev
+        self.reader_metrics = rm
+
     def _parse_done(self, line):
         f = line.split()
         self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
@@ -3619,6 +3662,8 @@ class StrataEngine:
                     self.last[key] = int(value)
                 except ValueError:
                     pass
+        if len(f) > 16:
+            StrataEngine._update_reader_metrics(self, f[16:])
 
     @contextlib.contextmanager
     def _exclusive_control(self, busy_exc=ValueError, cancel=None, deadline=None, wake_solo: bool = False):
@@ -4547,6 +4592,8 @@ class StrataEngine:
                     if colon and offered.isdigit() and accepted.isdigit():
                         self.last["drafts_offered"] = (self.last.get("drafts_offered") or 0) + int(offered)
                         self.last["drafts_accepted"] = (self.last.get("drafts_accepted") or 0) + int(accepted)
+        if len(f) > 5:
+            StrataEngine._update_reader_metrics(self, f[5:])
 
     def _raise_if_fatal_gpu(self, line: str) -> None:
         """#4350: the engine's ERR line "fatal GPU error: ..." means it is ending (its GPU context is gone).  The request in flight fails
@@ -12556,7 +12603,8 @@ class Service:
                   # #4636: the engine process generation; a history record from an earlier one is from before a restart, so its
                   # KV cache is gone and the Context gauge must not show it as cached
                   "gen": getattr(self.engine, "gen", None),
-                  **dict(getattr(self.engine, "info", {}) or {})}
+                  **dict(getattr(self.engine, "info", {}) or {}),
+                  **dict(getattr(self.engine, "reader_metrics", None) or {})}
         if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
             engine["vision_note"] = self.vision.cpu_note
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
@@ -12700,6 +12748,23 @@ class Service:
             ("strata:conversation_cache_restores_total", "counter", "Parked conversations restored", cc["restores"]),
             ("strata:conversation_cache_evictions_total", "counter", "Parked conversations evicted", cc["evictions"]),
         ]
+        rm = getattr(self.engine, "reader_metrics", None) or {}
+        if isinstance(rm.get("ple_table"), dict):
+            pt = rm["ple_table"]
+            rows += [
+                ("strata:ple_table_rows_asked_total", "counter", "PLE table rows requested (--ple-direct)", pt.get("rows_asked", 0)),
+                ("strata:ple_table_row_cache_hits_total", "counter", "PLE table row cache hits", pt.get("row_cache_hits", 0)),
+                ("strata:ple_table_ssd_reads_total", "counter", "PLE table SSD read operations", pt.get("ssd_reads", 0)),
+                ("strata:ple_table_ssd_read_bytes_total", "counter", "PLE table SSD bytes read", pt.get("ssd_read_bytes", 0)),
+                ("strata:ple_table_collect_wait_seconds_total", "counter", "PLE table collect wait time", round((pt.get("collect_wait_ms") or 0.0) / 1000.0, 3)),
+            ]
+        if isinstance(rm.get("host_kv_block_cache"), dict):
+            hk = rm["host_kv_block_cache"]
+            rows += [
+                ("strata:host_kv_block_cache_calls_total", "counter", "Host-KV block cache lookup calls", hk.get("calls", 0)),
+                ("strata:host_kv_block_cache_missed_blocks_total", "counter", "Host-KV block cache missed blocks", hk.get("missed", 0)),
+                ("strata:host_kv_block_cache_bypassed_total", "counter", "Host-KV block cache bypassed tokens", hk.get("bypassed", 0)),
+            ]
         refused = "strata:conversation_cache_refused_total"
         return ("".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n" for name, kind, help_, value in rows) +
                 f"# HELP {refused} Conversations the cache did not park, by reason\n# TYPE {refused} counter\n" +

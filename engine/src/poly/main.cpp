@@ -41,6 +41,7 @@
 #include <cmath>
 #include <cctype>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -190,6 +191,57 @@ bool is_fatal_gpu_exception(const std::exception& e) noexcept {
     std::printf("ERR fatal GPU error: %s\n", clean.c_str());
     std::fflush(stdout);
     std::_Exit(3);
+}
+
+// Handle the first SIGTERM/SIGINT (and non-ignored SIGHUP) by interrupting the active request and taking the clean
+// QUIT exit path so exit summaries, cache flushes, and profiles are preserved under systemd default stops (#756).
+volatile std::sig_atomic_t g_sig_quit = 0;
+volatile std::sig_atomic_t g_sig_count = 0;
+
+extern "C" void poly_on_stop_signal(int sig) {
+    if (g_sig_count == 0) {
+        g_sig_count = 1;
+        g_sig_quit = 1;
+    } else {
+        std::signal(sig, SIG_DFL);
+        std::raise(sig);
+    }
+}
+
+void install_poly_stop_signals() {
+#if !defined(STRATA_GPU_SYCL)
+    std::signal(SIGTERM, poly_on_stop_signal);
+    std::signal(SIGINT, poly_on_stop_signal);
+#ifdef SIGHUP
+    const auto prev_hup = std::signal(SIGHUP, SIG_IGN);
+    if (prev_hup != SIG_IGN) std::signal(SIGHUP, poly_on_stop_signal);
+#endif
+#endif
+}
+
+std::string format_reader_metrics_tail(const strata::poly::PleTableStats& ple,
+                                     const strata::poly::HostKvCacheStats& hk) {
+    std::string tail;
+    char buf[256];
+    if (ple.active) {
+        std::snprintf(buf, sizeof(buf),
+                      " ple_rows=%llu ple_hits=%llu ple_reads=%llu ple_bytes=%llu ple_wait_ms=%.1f",
+                      (unsigned long long) ple.requests, (unsigned long long) ple.cache_hits,
+                      (unsigned long long) ple.reads, (unsigned long long) ple.bytes, ple.wait_ms);
+        tail += buf;
+    }
+    if (hk.active && hk.calls > 0) {
+        std::snprintf(buf, sizeof(buf),
+                      " hk_calls=%llu hk_missed=%llu hk_bypassed=%llu hk_sel_max=%d",
+                      (unsigned long long) hk.calls, (unsigned long long) hk.missed,
+                      (unsigned long long) hk.bypassed, hk.selected_max);
+        tail += buf;
+    }
+    return tail;
+}
+
+std::string reader_metrics_tail(Engine& engine, bool allow_sync = true) {
+    return format_reader_metrics_tail(engine.ple_table_stats(), engine.host_kv_cache_stats(allow_sync));
 }
 
 int64_t unix_ms_now() {
@@ -558,7 +610,11 @@ public:
 
     std::string pop() {
         std::unique_lock<std::mutex> l(m_);
-        cv_.wait(l, [this] { return !q_.empty(); });
+        for (;;) {
+            check_signal_locked();
+            if (!q_.empty()) break;
+            cv_.wait_for(l, std::chrono::milliseconds(50), [this] { return !q_.empty() || g_sig_quit != 0; });
+        }
         Item it = std::move(q_.front());
         q_.pop_front();
         last_ids_ = std::move(it.ids);
@@ -568,11 +624,13 @@ public:
     /// True when at least one command line is already queued from stdin (non-blocking).
     bool has_waiting() {
         std::lock_guard<std::mutex> l(m_);
+        check_signal_locked();
         return !q_.empty();
     }
     /// The next line when there is one.
     bool try_pop(std::string& line) {
         std::lock_guard<std::mutex> l(m_);
+        check_signal_locked();
         if (q_.empty()) return false;
         Item it = std::move(q_.front());
         q_.pop_front();
@@ -584,8 +642,17 @@ public:
     /// The next line when one comes within `ms`.
     bool pop_for(std::string& line, double ms) {
         std::unique_lock<std::mutex> l(m_);
-        if (!cv_.wait_for(l, std::chrono::duration<double, std::milli>(ms), [this] { return !q_.empty(); }))
-            return false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double, std::milli>(ms);
+        for (;;) {
+            check_signal_locked();
+            if (!q_.empty()) break;
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return false;
+            const auto rem = std::chrono::duration<double, std::milli>(deadline - now);
+            const auto slice = std::min<std::chrono::duration<double, std::milli>>(
+                rem, std::chrono::duration<double, std::milli>(50.0));
+            cv_.wait_for(l, slice, [this] { return !q_.empty() || g_sig_quit != 0; });
+        }
         Item it = std::move(q_.front());
         q_.pop_front();
         last_ids_ = std::move(it.ids);
@@ -630,7 +697,7 @@ public:
                 break;
             }
         }
-        if (!gen_waits && line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
+        if (g_sig_quit == 0 && !gen_waits && line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
             stop.store(false);
         }
     }
@@ -746,7 +813,7 @@ private:
             std::lock_guard<std::mutex> l(m_);
             // A STOP read before this GEN / GENI line is stale; one read after it is for this request (#8275).
             // BGEN / BGENI are not cleared here: in --batch they can be queued while another slot is stopping.
-            if (it.line.rfind("GEN ", 0) == 0 || it.line.rfind("GENI ", 0) == 0) {
+            if (g_sig_quit == 0 && (it.line.rfind("GEN ", 0) == 0 || it.line.rfind("GENI ", 0) == 0)) {
                 stop.store(false);
             }
             q_.push_back(std::move(it));
@@ -754,6 +821,16 @@ private:
         cv_.notify_one();
     }
 
+    void check_signal_locked() {
+        if (!sig_queued_ && g_sig_quit != 0) {
+            sig_queued_ = true;
+            stop.store(true);
+            stop_seq.fetch_add(1);
+            q_.push_front(Item{"QUIT", {}});
+        }
+    }
+
+    bool sig_queued_ = false;
     std::mutex m_;
     std::condition_variable cv_;
     std::deque<Item> q_;
@@ -1365,7 +1442,7 @@ struct Session {
             }
         };
         for (int64_t i = r.resume; i < n;) {
-            if (stop.load()) {
+            if (stop.load() || g_sig_quit != 0) {
                 r.finish = "cancel";
                 break;
             }
@@ -1395,7 +1472,7 @@ struct Session {
                 // A long prompt is one read.  Between its layers the read says how far it is, and a request that
                 // was stopped gives it up there: the conversation is then at its last checkpoint.
                 const std::function<bool(int, int)> turn = [&](int done, int of) {
-                    if (stop.load()) return false;
+                    if (stop.load() || g_sig_quit != 0) return false;
                     if (ms_since(shown) >= 500.0) {
                         on_progress(i + m * done / of, n, ms_since(t0), false);
                         shown = Clock::now();
@@ -1446,6 +1523,10 @@ struct Session {
             if (engine.rebalance_memory(/*allow_grow=*/false, /*mid_gen=*/true)) {
                 sync_policy_all_cached();
                 if (on_cache_change && *on_cache_change) (*on_cache_change)();
+            }
+            if (stop.load() || g_sig_quit != 0) {
+                r.finish = "cancel";
+                break;
             }
             if (between && i < n - 1 && !(*between)(i)) {
                 r.gave_way = i;
@@ -1576,7 +1657,7 @@ struct Session {
             }
             if (omni_tree_on && most > 1) sam.push(t);
             if (is_eos(t)) r.finish = "stop";
-            else if (stop.load()) r.finish = "cancel";
+            else if (stop.load() || g_sig_quit != 0) r.finish = "cancel";
             else return r.produced < max_new;
             return false;
         };
@@ -3778,7 +3859,7 @@ int serve(Session& ss) {
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 "
                 "batch_slots=%d slot_cache=%d co_read=%d co_wave=1 sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 think_budget=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
-                "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 cold_expert_prefetch=%d engine=" STRATA_VERSION,
+                "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 cold_expert_prefetch=%d ple_direct=%d engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
                 (total_experts == 0 || cached_experts >= total_experts) ? 1 : 0,
                 (long long) (engine.cached_gib() * 1024.0),
@@ -3789,7 +3870,7 @@ int serve(Session& ss) {
                 !ss.shared_prefix_dir.empty() ? 1 : 0, ss.flags.o.radix_prefix ? 1 : 0,
                 engine.prefill_cache_bias(), engine.prefill_cache_bias_max(), engine.prefill_prefetch() ? 1 : 0,
                 ss.grammar_engine ? 1 : 0, ss.grammar_engine ? 1 : 0, engine.stage_fit() ? 1 : 0, engine.moe_agg() ? 1 : 0,
-                engine.cold_expert_prefetch() ? 1 : 0);
+                engine.cold_expert_prefetch() ? 1 : 0, engine.ple_table_stats().active ? 1 : 0);
     if (extra_conv_info) {
         std::printf(" checkpoint_dtype=%s park_checkpoints=%d conversation_cache_disk_mib=%lld",
                     strata::poly::checkpoint_dtype_name(engine.checkpoint_dtype()), ss.flags.o.park_checkpoints,
@@ -3905,7 +3986,8 @@ int serve(Session& ss) {
             emit_ttrace_stats("request_done", unix_ms_now(), sl.prompt_ms + dec_ms, cur, sl.trace_start_st, extra);
         }
         std::printf("BDONE %zu %lld %s %.1f%s\n", b, sl.produced, fin ? fin : "length", dec_ms,
-                    strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                    (strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc) +
+                     reader_metrics_tail(engine, /*allow_sync=*/false)).c_str());
     };
     // A token for every slot that writes: BT <slot> <token> each, and BDONE <slot> <produced> <finish> <ms> for a
     // slot that ends with it.  False when the engine failed, which leaves it in no known state.
@@ -7153,7 +7235,7 @@ int serve(Session& ss) {
                 std::printf("T %d\n", (int) first);
                 std::fflush(stdout);
                 r.produced = 1;
-                r.finish = ss.is_eos(first) ? "stop" : lines.stop.load() ? "cancel" : "length";
+                r.finish = ss.is_eos(first) ? "stop" : (lines.stop.load() || g_sig_quit != 0) ? "cancel" : "length";
             } else {
                 engine.bind(0);
                 if (!req_ephemeral) from_slot(ids, &resumed_yielded_unread, &yielded_slot, req_prefill_only);
@@ -7795,9 +7877,10 @@ int serve(Session& ss) {
         // the cache's share of the experts looked up while answering: a prompt batch's go through VRAM either way
         const long long hits = now.gpu_experts - before.gpu_experts;
         const long long misses = now.cpu_experts - before.cpu_experts;
-        std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld 0 0 0.0 %lld 0\n", (long long) r.produced, n,
+        std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld 0 0 0.0 %lld 0%s\n", (long long) r.produced, n,
                     r.prompt_ms, r.decode_ms, r.finish, (long long) r.guessed_right, (long long) r.guessed,
-                    (long long) r.resume, hits, hits + misses, (long long) r.read);
+                    (long long) r.resume, hits, hits + misses, (long long) r.read,
+                    reader_metrics_tail(engine, /*allow_sync=*/true).c_str());
         std::fflush(stdout);
         engine.trim();
         maybe_emit_cache();
@@ -8928,6 +9011,7 @@ static bool poly_load_control_vectors(const Options& o, std::string& err) {
 
 int main(int argc, char** argv) {
     std::set_terminate(on_terminate);
+    install_poly_stop_signals();
     no_power_throttling();
 #if defined(__aarch64__) || defined(_M_ARM64)
     // Enable ARM64 NEON multi-row dot kernels by default unless the caller explicitly sets STRATA_NEON_DOT_ROWS (e.g. =0).

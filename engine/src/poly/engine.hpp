@@ -445,6 +445,23 @@ struct Stats {
     double cpu_ms = 0, route_wait_ms = 0, stage_wait_ms = 0;
 };
 
+struct PleTableStats {
+    bool active = false;
+    uint64_t requests = 0;
+    uint64_t cache_hits = 0;
+    uint64_t reads = 0;
+    uint64_t bytes = 0;
+    double wait_ms = 0.0;
+};
+
+struct HostKvCacheStats {
+    bool active = false;
+    uint64_t calls = 0;
+    uint64_t missed = 0;
+    uint64_t bypassed = 0;
+    int selected_max = 0;
+};
+
 /// The most likely token of n logits: the first of the largest.
 int most_likely(const float* logits, int n);
 
@@ -452,7 +469,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 49;
+constexpr uint32_t kPolyEngineAbiRev = 50;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -953,6 +970,12 @@ public:
     void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n);
 
     const Stats& stats() const;
+    virtual PleTableStats ple_table_stats() const {
+        return next_ ? next_->ple_table_stats() : PleTableStats{};
+    }
+    virtual HostKvCacheStats host_kv_cache_stats(bool allow_sync = true) {
+        return next_ ? next_->host_kv_cache_stats(allow_sync) : HostKvCacheStats{};
+    }
     /// Between requests, and once after the load: of the experts the card has, the pages of the half used most
     /// lately leave this process's working set (after the load only under Options::ram_experts_mib), and so do the
     /// CPU's experts' under Options::ram_experts_mib and cuBLAS's pages; the pinned memory only a long prompt needs
