@@ -1604,7 +1604,8 @@ q4_qsa_topk_kernel(const float* __restrict__ score, int score_stride,
 __global__ void __launch_bounds__(256)
 q4_qsa_topk_coal_kernel(const float* __restrict__ score, int score_stride,
                         int32_t* __restrict__ sel_ids, int sel_cap, int32_t* __restrict__ sel_count,
-                        int top_blocks, int idx_block, long long pos, const long long* __restrict__ at) {
+                        int top_blocks, int idx_block, long long pos, const long long* __restrict__ at,
+                        uint32_t* __restrict__ sel_mask, int mask_words) {
     __shared__ int hist[256];
     __shared__ int s_digit, s_above;
     __shared__ int s_wg[8], s_we[8];
@@ -1616,11 +1617,27 @@ q4_qsa_topk_coal_kernel(const float* __restrict__ score, int score_stride,
     const int n_kv = (int) (p + 1);
     const int nv = n_kv / idx_block;
     const int n_tail = n_kv - nv * idx_block;
-    int32_t* out = sel_ids + (size_t) qi * sel_cap;
+    int32_t* out = sel_ids ? (sel_ids + (size_t) qi * sel_cap) : nullptr;
+    uint32_t* mask = (sel_mask && mask_words > 0) ? (sel_mask + (size_t) qi * (size_t) mask_words) : nullptr;
 
     if (nv <= top_blocks) {
-        if (tid == 0) sel_count[qi] = n_kv;
-        for (int j = tid; j < n_kv; j += 256) out[j] = j;
+        if (sel_count && tid == 0) sel_count[qi] = n_kv;
+        if (out) {
+            for (int j = tid; j < n_kv; j += 256) out[j] = j;
+        }
+        if (mask) {
+            const int total_bits = nv + (n_tail > 0 ? 1 : 0);
+            for (int w = tid; w < mask_words; w += 256) {
+                const int b0 = w << 5;
+                uint32_t v = 0u;
+                if (b0 + 32 <= total_bits) {
+                    v = 0xffffffffu;
+                } else if (b0 < total_bits) {
+                    v = (1u << (total_bits - b0)) - 1u;
+                }
+                mask[w] = v;
+            }
+        }
         return;
     }
 
@@ -1654,6 +1671,8 @@ q4_qsa_topk_coal_kernel(const float* __restrict__ score, int score_stride,
     const uint32_t thr = prefix;
     const int eq_budget = top_blocks - above;
     const unsigned lt = (1u << lane) - 1u;
+    const int tail_w = nv >> 5;
+    const uint32_t tail_bit = (n_tail > 0) ? (1u << (nv & 31)) : 0u;
     int eq_seen = 0, written = 0;
     for (int base = 0; base < nv; base += 256) {
         const int b = base + tid;
@@ -1670,25 +1689,42 @@ q4_qsa_topk_coal_kernel(const float* __restrict__ score, int score_stride,
         }
         const bool sel = g || (e && e_before + __popc(me & lt) < eq_budget);
         const unsigned ms = __ballot_sync(0xffffffffu, sel);
-        if (lane == 0) s_wg[warp] = __popc(ms);
-        __syncthreads();
-        int s_before = written, s_round = 0;
-        for (int w = 0; w < 8; ++w) {
-            s_before += w < warp ? s_wg[w] : 0;
-            s_round += s_wg[w];
+        if (mask && lane == 0) {
+            const int w = (base >> 5) + warp;
+            if (w < mask_words) {
+                uint32_t mw = ms;
+                if (tail_bit != 0u && w == tail_w) mw |= tail_bit;
+                mask[w] = mw;
+            }
         }
-        if (sel) {
-            int wpos = (s_before + __popc(ms & lt)) * idx_block;
-            for (int c = 0; c < idx_block; ++c) out[wpos++] = b * idx_block + c;
+        if (out) {
+            if (lane == 0) s_wg[warp] = __popc(ms);
+            __syncthreads();
+            int s_before = written, s_round = 0;
+            for (int w = 0; w < 8; ++w) {
+                s_before += w < warp ? s_wg[w] : 0;
+                s_round += s_wg[w];
+            }
+            if (sel) {
+                int wpos = (s_before + __popc(ms & lt)) * idx_block;
+                for (int c = 0; c < idx_block; ++c) out[wpos++] = b * idx_block + c;
+            }
+            written += s_round;
         }
         eq_seen += e_round;
-        written += s_round;
         __syncthreads();   // s_we / s_wg are rewritten next round
     }
-    if (tid < n_tail) {
+    if (mask) {
+        const int zero_start = ((nv + 255) >> 8) * 8;
+        for (int w = zero_start + tid; w < mask_words; w += 256) mask[w] = 0u;
+        if (n_tail > 0 && (nv & 255) == 0 && tid == 0 && tail_w < mask_words) {
+            mask[tail_w] = 1u;
+        }
+    }
+    if (out && tid < n_tail) {
         out[top_blocks * idx_block + tid] = nv * idx_block + tid;
     }
-    if (tid == 0) sel_count[qi] = top_blocks * idx_block + n_tail;
+    if (sel_count && tid == 0) sel_count[qi] = top_blocks * idx_block + n_tail;
 }
 
 // Sparse GQA KV loaders (FP16 or Q8_0).
@@ -4905,18 +4941,24 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
 }
 
 void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
-                 int top_blocks, int idx_block, int64_t pos, int rows, void* stream, const long long* at) {
+                 int top_blocks, int idx_block, int64_t pos, int rows, void* stream, const long long* at,
+                 uint32_t* sel_mask, int mask_words) {
     if (rows <= 0) return;
+    const bool want_mask = (sel_mask != nullptr && mask_words > 0);
+    if (!want_mask && sel_ids == nullptr) {
+        throw std::invalid_argument("q4_qsa_topk: sel_ids and sel_mask cannot both be null");
+    }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-    if (q4_qsa_select_v2_enabled() &&
+    if (!want_mask && q4_qsa_select_v2_enabled() &&
         q4_qsa_topk_v2(score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, pos, rows, stream,
                        at)) {
         return;
     }
 #endif
-    if (g_qsa_score_tiled) {
+    if (want_mask || g_qsa_score_tiled) {
         q4_qsa_topk_coal_kernel<<<rows, 256, 0, cs(stream)>>>(
-            score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, (long long) pos, at);
+            score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, (long long) pos, at,
+            want_mask ? sel_mask : nullptr, want_mask ? mask_words : 0);
         launched("q4_qsa_topk");
         return;
     }
