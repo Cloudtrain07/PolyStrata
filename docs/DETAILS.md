@@ -20,6 +20,7 @@ New here? Start with the [README](../README.md). Installing is in [INSTALL.md](I
 **Which flags go where.** Setup's own flags go on the `START-HERE.bat` or `./setup.sh` line (`--help` lists them). The
 engine and server flags below go in the `"args"` list of `strata-<model>.json` (setup writes it, in the `terminal` folder) or
 on the `terminal/serve/server.py` command line.
+Every key of `strata-<model>.json` is listed in [RUN_CONFIG_KEYS.md](RUN_CONFIG_KEYS.md), and every `strata-poly` option, with which setting wins, in [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md).
 
 ## Quick start
 
