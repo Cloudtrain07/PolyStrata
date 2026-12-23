@@ -7631,12 +7631,25 @@ def sm120_nvcc(nvcc, cuda_v, archs):
     return nvcc, cuda_v
 
 
+CUDA_APT_REPOS = ("ubuntu2204", "ubuntu2404", "debian12", "debian13")
+# a derivative's os-release names the release it is built on: Linux Mint 22 says UBUNTU_CODENAME=noble
+CUDA_APT_BASES = {"UBUNTU_CODENAME": {"jammy": "ubuntu2204", "noble": "ubuntu2404"},
+                  "DEBIAN_CODENAME": {"bookworm": "debian12", "trixie": "debian13"}}
+
+
 def cuda_apt_repo(osr):
     """The NVIDIA apt repo for this distribution ("ubuntu2404", "debian13") from /etc/os-release, or None when it is
-    not one setup adds the CUDA keyring for.  Both families publish cuda-keyring and CUDA 13.x."""
-    ver = osr.get("VERSION_ID", "").strip('"').replace(".", "")
-    repo = {"ubuntu": "ubuntu", "debian": "debian"}.get(osr.get("ID", ""), "") + ver
-    return repo if repo in ("ubuntu2204", "ubuntu2404", "debian12", "debian13") else None
+    not one setup adds the CUDA keyring for.  Both families publish cuda-keyring and CUDA 13.x.  A distribution built
+    on one of them (Linux Mint, for example) gets its base's repo from UBUNTU_CODENAME / DEBIAN_CODENAME; Ubuntu and
+    Debian themselves are still read from ID and VERSION_ID first."""
+    val = lambda key: osr.get(key, "").strip().strip('"')
+    repo = {"ubuntu": "ubuntu", "debian": "debian"}.get(val("ID"), "") + val("VERSION_ID").replace(".", "")
+    if repo in CUDA_APT_REPOS:
+        return repo
+    for key, repos in CUDA_APT_BASES.items():
+        if val(key) in repos:
+            return repos[val(key)]
+    return None
 
 
 def install_build_tools(gpu, yes):
@@ -7701,7 +7714,8 @@ def install_build_tools(gpu, yes):
             osr = dict(line.split("=", 1) for line in open("/etc/os-release").read().splitlines() if "=" in line)
             repo = cuda_apt_repo(osr)
             if repo is None:
-                fail("the CUDA Toolkit can be installed automatically on Ubuntu 22.04 / 24.04 and Debian 12 / 13 only",
+                fail("the CUDA Toolkit can be installed automatically on Ubuntu 22.04 / 24.04 and Debian 12 / 13 "
+                     "(or a distribution built on them) only",
                      "install it from https://developer.nvidia.com/cuda-downloads and run it again")
             deb = Path("/tmp/cuda-keyring.deb")
             # NVIDIA's arm64 server repository is "sbsa" (a DGX Spark; DGX OS normally has the toolkit already)
