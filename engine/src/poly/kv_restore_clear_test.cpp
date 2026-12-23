@@ -157,6 +157,40 @@ int main() {
         expect(done == big, "chunks cover the whole span exactly");
     }
 
+    // Metal FP16 index pool (idx_pool_f16) and KV CoW suffix prefix shift (ring == 0, pfx_len > 0):
+    // physical suffix rows start at logical pfx_len, and physical index blocks start at logical pfx_blks.
+    {
+        int64_t v0 = 0, v1 = 0;
+        // Normal non-CoW (pfx_len == 0): direct [pos, cap_rows)
+        kv_restore_device_row_span(300, 1024, /*ring=*/0, /*pfx_len=*/0, v0, v1);
+        expect(v0 == 300 && v1 == 1024, "direct non-CoW span [300, 1024)");
+        // Metal KV CoW (pfx_len == 256): logical [300, 1024) -> physical [44, 768)
+        kv_restore_device_row_span(300, 1024, /*ring=*/0, /*pfx_len=*/256, v0, v1);
+        expect(v0 == 44 && v1 == 768, "Metal KV CoW span shifts pos>=pfx_len to [44, 768)");
+        // Metal KV CoW with pos < pfx_len: clamps v0 to 0 so all suffix rows [0, 768) are cleared
+        kv_restore_device_row_span(120, 1024, /*ring=*/0, /*pfx_len=*/256, v0, v1);
+        expect(v0 == 0 && v1 == 768, "Metal KV CoW span clamps pos<pfx_len to [0, 768)");
+        // Ring mode ignores pfx_len
+        kv_restore_device_row_span(10, 1024, /*ring=*/24, /*pfx_len=*/256, v0, v1);
+        expect(v0 == 10 && v1 == 24, "ring mode keeps [10, 24) unshifted");
+
+        int64_t b0 = 0, blocks_alloc = 0;
+        // Index pool blocks: idx_block = 64, pfx_blks = 4 (256 rows)
+        kv_restore_idx_block_span(300, 1024, 1024, /*ring=*/0, /*idx_block=*/64, /*pfx_blks=*/4, b0, blocks_alloc);
+        expect(b0 == 0 && blocks_alloc == 12, "Metal KV CoW idx blocks [4, 16) shift to [0, 12)");
+        kv_restore_idx_block_span(400, 1024, 1024, /*ring=*/0, /*idx_block=*/64, /*pfx_blks=*/4, b0, blocks_alloc);
+        expect(b0 == 2 && blocks_alloc == 12, "Metal KV CoW idx blocks [6, 16) shift to [2, 12)");
+        kv_restore_idx_block_span(100, 1024, 1024, /*ring=*/0, /*idx_block=*/64, /*pfx_blks=*/4, b0, blocks_alloc);
+        expect(b0 == 0 && blocks_alloc == 12, "Metal KV CoW idx blocks clamp b0<pfx_blks to 0");
+
+        // Metal FP16 idx_pool_f16 stride: idx_dim * sizeof(uint16_t) = 128 B (half of FP32 256 B)
+        const size_t f16_blk_bytes = 64 * sizeof(uint16_t);
+        std::vector<uint8_t> f16_buf(12 * f16_blk_bytes, 0);
+        KvRestoreRange f16_r = kv_restore_range(f16_buf.data(), f16_blk_bytes, b0, blocks_alloc, nullptr, 12);
+        expect(f16_r.stride == f16_blk_bytes && f16_r.first_row == 0 && f16_r.clear_end == 12,
+               "Metal FP16 idx_pool_f16 range uses FP16 block width and shifted suffix capacity");
+    }
+
     if (fails) {
         std::fprintf(stderr, "kv_restore_clear_test: %d failure(s)\n", fails);
         return 1;

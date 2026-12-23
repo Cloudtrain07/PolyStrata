@@ -87,6 +87,39 @@ inline int64_t kv_restore_first_idx_block(int64_t pos, int idx_block) {
     return pos / idx_block;
 }
 
+/// Physical [v0, v1) row span to clear in a device K/V cache on restore at logical `pos`.
+/// When `ring == 0` and a Metal KV CoW prefix of `pfx_len` rows is mounted, the suffix buffer starts at logical
+/// row `pfx_len`, so logical [pos, cap_rows) shifts to physical [max(0, pos - pfx_len), max(0, cap_rows - pfx_len)).
+inline void kv_restore_device_row_span(int64_t pos, int64_t cap_rows, int ring, int64_t pfx_len,
+                                       int64_t& v0, int64_t& v1) {
+    v0 = pos < 0 ? 0 : pos;
+    v1 = ring > 0 ? std::min<int64_t>(ring, cap_rows) : cap_rows;
+    if (ring == 0 && pfx_len > 0) {
+        v0 = std::max<int64_t>(0, v0 - pfx_len);
+        v1 = std::max<int64_t>(0, v1 - pfx_len);
+    }
+}
+
+/// Physical [b0, blocks_alloc) index-block span to clear in a QSA index pool (FP32 or Metal FP16).
+/// When `ring == 0` and a Metal KV CoW prefix of `pfx_blks` index blocks is mounted, both bounds shift by `pfx_blks`.
+inline void kv_restore_idx_block_span(int64_t pos, int64_t cap_rows, int64_t max_context, int ring,
+                                      int idx_block, int64_t pfx_blks,
+                                      int64_t& b0, int64_t& blocks_alloc) {
+    if (idx_block <= 0) {
+        b0 = 0;
+        blocks_alloc = 0;
+        return;
+    }
+    b0 = kv_restore_first_idx_block(pos, idx_block);
+    blocks_alloc = ring == 0
+        ? (cap_rows + idx_block - 1) / idx_block
+        : (max_context + idx_block - 1) / idx_block;
+    if (ring == 0 && pfx_blks > 0) {
+        b0 = std::max<int64_t>(0, b0 - pfx_blks);
+        blocks_alloc = std::max<int64_t>(0, blocks_alloc - pfx_blks);
+    }
+}
+
 /// Zeroes rows [row0, rows) of a host mirror of a cache; host mirrors always hold all max_context rows.
 inline void kv_restore_zero_host_rows(void* p, size_t row_bytes, int64_t row0, int64_t rows) {
     if (!p || row_bytes == 0 || row0 >= rows) return;

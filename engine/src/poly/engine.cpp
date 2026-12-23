@@ -2771,6 +2771,8 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim
             if ((more > vpool_bytes() || dec.action == VramPressureAction::ShrinkAndFree) && carry_lent_) {
                 finish_async_loan_return(true);
                 if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
+                if (rs_) ck(cudaStreamSynchronize(cs(rs_)), "a read's rows");
+                if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "a read's rows");
                 sync_st("a read's rows");
                 const size_t before = vpool_bytes();
                 vmm_unmap(carry_map_, 0);
@@ -2865,6 +2867,8 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim
         if (carry_lent_ && (over_budget || dec.action == VramPressureAction::ShrinkAndFree)) {
             finish_async_loan_return(true);
             if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
+            if (rs_) ck(cudaStreamSynchronize(cs(rs_)), "a read's rows");
+            if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "a read's rows");
             sync_st("a read's rows");
             const size_t had_carry = carry_map_.mapped;
             vmm_unmap(carry_map_, 0);
@@ -12298,7 +12302,9 @@ void Engine::end_read(bool allow_refill) {
         if (carry_lent_ || carry_cut_ > 0) {
             if (carry_lent_) {
                 finish_async_loan_return(true);
-                ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
+                if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
+                if (rs_) ck(cudaStreamSynchronize(cs(rs_)), "a read's rows");
+                if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "a read's rows");
                 sync_st("a read's rows");
                 vmm_unmap(carry_map_, 0);
                 carry_lent_ = false;

@@ -3953,6 +3953,7 @@ void test_packed_io_opt_multisegment_and_deferred(BasinIndexMode idx_mode, Basin
     check_cuda(cudaMalloc(&d_oa, hq_stride * sizeof(float)), "t25 oa");
     check_cuda(cudaMalloc(&d_ob, hq_stride * sizeof(float)), "t25 ob");
     check_cuda(cudaMalloc(&d_sc, static_cast<size_t>(Hk) * cfg.max_blocks() * sizeof(float)), "t25 sc");
+    check_cuda(cudaMemset(d_sc, 0, static_cast<size_t>(Hk) * cfg.max_blocks() * sizeof(float)), "t25 zero sc");
     check_cuda(cudaMalloc(&d_score, static_cast<size_t>(Hq) * static_cast<size_t>(cfg.max_seq_len) * sizeof(float)), "t25 score");
     check_cuda(cudaMalloc(&d_mka, static_cast<size_t>(total_n) * kv_stride * sizeof(uint16_t)), "t25 mka");
     check_cuda(cudaMalloc(&d_mva, static_cast<size_t>(total_n) * kv_stride * sizeof(uint16_t)), "t25 mva");
@@ -4041,22 +4042,42 @@ void test_packed_io_opt_multisegment_and_deferred(BasinIndexMode idx_mode, Basin
                         "t25 unaligned block-major slice export_rows_packed is 100% bit-identical");
         }
 
-        // Rebuilt Quest / Sphere summaries (V-skip rebuild) must match bit-for-bit and rank planted needle #1.
+        // Rebuilt Quest / Sphere summaries (V-skip rebuild) must match bit-for-bit across all valid flushed blocks
+        // [0..flushed_blks) and rank planted needle #1 (avoid comparing unsealed trailing blocks past flushed_blks).
+        const int32_t flushed_blks = import_len / B;
         if (idx_mode == BasinIndexMode::kQuestInt8) {
             std::vector<int8_t> mn_s, mx_s, mn_m, mx_m;
             std::vector<float> smn_s, smx_s, smn_m, smx_m;
             single_pool.read_quest_index(l, mn_s, mx_s, smn_s, smx_s, st);
             multi_pool.read_quest_index(l, mn_m, mx_m, smn_m, smx_m, st);
-            expect_true(mn_s == mn_m && mx_s == mx_m && smn_s == smn_m && smx_s == smx_m,
-                        "t25 multi-segment Quest summary index matches single-segment bit-identically");
+            bool eq = true;
+            for (int32_t h = 0; h < Hk && eq; ++h) {
+                for (int32_t b = 0; b < flushed_blks && eq; ++b) {
+                    const size_t idx = static_cast<size_t>(h) * cfg.max_blocks() + b;
+                    if (smn_s[idx] != smn_m[idx] || smx_s[idx] != smx_m[idx]) eq = false;
+                    const size_t off = idx * static_cast<size_t>(D);
+                    if (std::memcmp(mn_s.data() + off, mn_m.data() + off, static_cast<size_t>(D)) != 0 ||
+                        std::memcmp(mx_s.data() + off, mx_m.data() + off, static_cast<size_t>(D)) != 0) eq = false;
+                }
+            }
+            expect_true(eq, "t25 multi-segment Quest summary index matches single-segment bit-identically");
         } else {
             std::vector<uint8_t> pk_s, pk_m;
             std::vector<float> sc_s, sc_m;
             std::vector<uint16_t> rad_s, rad_m;
             single_pool.read_sphere_index(l, pk_s, sc_s, rad_s, st);
             multi_pool.read_sphere_index(l, pk_m, sc_m, rad_m, st);
-            expect_true(pk_s == pk_m && sc_s == sc_m && rad_s == rad_m,
-                        "t25 multi-segment Sphere summary index matches single-segment bit-identically");
+            bool eq = true;
+            for (int32_t h = 0; h < Hk && eq; ++h) {
+                for (int32_t b = 0; b < flushed_blks && eq; ++b) {
+                    const size_t idx = static_cast<size_t>(h) * cfg.max_blocks() + b;
+                    if (sc_s[idx] != sc_m[idx]) eq = false;
+                    if (rad_s[idx * 2] != rad_m[idx * 2] || rad_s[idx * 2 + 1] != rad_m[idx * 2 + 1]) eq = false;
+                    const size_t off = idx * static_cast<size_t>(D / 2);
+                    if (std::memcmp(pk_s.data() + off, pk_m.data() + off, static_cast<size_t>(D / 2)) != 0) eq = false;
+                }
+            }
+            expect_true(eq, "t25 multi-segment Sphere summary index matches single-segment bit-identically");
         }
 
         multi_pool.score_layer_f32(l, d_q, d_sc, st);
@@ -4292,6 +4313,96 @@ void test_vram_bytes_lifecycle() {
     expect_true(pool.vram_bytes() == 0u, "t_vram destroyed pool reports 0");
 }
 
+// Test 27: Cross-stream io_scratch_dev fencing across import_rows_packed (stream A),
+// pad_zeros_to (stream B), and export_rows_f16 / import_rows_f16 (stream A).
+void test_cross_stream_io_scratch_fence() {
+    std::printf("Test 27: Cross-stream io_scratch_dev fence (import_rows_packed -> pad_zeros_to -> export_rows_f16)...\n");
+    BasinKvConfig cfg;
+    cfg.n_layers = 1;
+    cfg.n_head_q = 4;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 64;
+    cfg.rope_dim = 64;
+    cfg.block_size = 16;
+    cfg.sink_blocks = 2;
+    cfg.sparse_blocks = 4;
+    cfg.local_blocks = 2;
+    cfg.max_seq_len = 256;
+    cfg.index_mode = BasinIndexMode::kQuestInt8;
+    cfg.host_quant = BasinHostQuant::kInt8;
+    cfg.hot_quant = BasinHotQuant::kF16;
+
+    cudaStream_t st_a = nullptr, st_b = nullptr;
+    check_cuda(cudaStreamCreateWithFlags(&st_a, cudaStreamNonBlocking), "t27 st_a");
+    check_cuda(cudaStreamCreateWithFlags(&st_b, cudaStreamNonBlocking), "t27 st_b");
+
+    const int32_t n0 = 96;
+    const int32_t n1 = 128;
+    const size_t row_elems = static_cast<size_t>(cfg.n_head_kv) * cfg.head_dim;
+    std::vector<float> h_k(static_cast<size_t>(n0) * row_elems);
+    std::vector<float> h_v(static_cast<size_t>(n0) * row_elems);
+    for (size_t i = 0; i < h_k.size(); ++i) {
+        h_k[i] = 0.01f * static_cast<float>((i % 37) - 18);
+        h_v[i] = 0.02f * static_cast<float>((i % 29) - 14);
+    }
+    float *d_k = nullptr, *d_v = nullptr;
+    check_cuda(cudaMalloc(&d_k, h_k.size() * sizeof(float)), "t27 dk");
+    check_cuda(cudaMalloc(&d_v, h_v.size() * sizeof(float)), "t27 dv");
+    check_cuda(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice), "t27 h2d k");
+    check_cuda(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice), "t27 h2d v");
+
+    BasinKvPool src, dst;
+    src.init(cfg);
+    dst.init(cfg);
+    src.append_prefill_chunk_f32(0, d_k, d_v, 0, n0, st_a);
+    const size_t row_b = src.packed_row_bytes();
+    std::vector<uint8_t> packed(static_cast<size_t>(n0) * row_b);
+    src.export_rows_packed(0, 0, n0, packed.data(), st_a);
+
+    // Import packed on stream A, immediately pad_zeros_to on stream B (shares io_scratch_dev),
+    // then export_rows_f16 on stream A without manual stream sync between calls.
+    dst.import_rows_packed(0, packed.data(), 0, n0, st_a);
+    dst.pad_zeros_to(0, n1, st_b);
+    std::vector<uint16_t> ek(static_cast<size_t>(n1) * row_elems, 0x1234);
+    std::vector<uint16_t> ev(static_cast<size_t>(n1) * row_elems, 0x1234);
+    dst.export_rows_f16(0, 0, n1, ek.data(), ev.data(), st_a);
+
+    // Export reference prefix from src on stream B and compare.
+    std::vector<uint16_t> rk(static_cast<size_t>(n0) * row_elems, 0);
+    std::vector<uint16_t> rv(static_cast<size_t>(n0) * row_elems, 0);
+    src.export_rows_f16(0, 0, n0, rk.data(), rv.data(), st_b);
+
+    expect_true(std::memcmp(ek.data(), rk.data(), rk.size() * sizeof(uint16_t)) == 0 &&
+                std::memcmp(ev.data(), rv.data(), rv.size() * sizeof(uint16_t)) == 0,
+                "t27 cross-stream import_rows_packed -> pad_zeros_to -> export_rows_f16 prefix bit-exact");
+    bool zeros_ok = true;
+    for (size_t i = static_cast<size_t>(n0) * row_elems; i < ek.size(); ++i) {
+        if (ek[i] != 0 || ev[i] != 0) { zeros_ok = false; break; }
+    }
+    expect_true(zeros_ok, "t27 cross-stream pad_zeros_to tail is exact zeros");
+
+    // Also test import_rows_f16 on stream B right after export_rows_f16 on stream A.
+    BasinKvPool dst2;
+    dst2.init(cfg);
+    dst2.import_rows_f16(0, ek.data(), ev.data(), 0, n1, st_b);
+    std::vector<uint16_t> ek2(static_cast<size_t>(n1) * row_elems, 0x5678);
+    std::vector<uint16_t> ev2(static_cast<size_t>(n1) * row_elems, 0x5678);
+    dst2.export_rows_f16(0, 0, n1, ek2.data(), ev2.data(), st_a);
+    bool zeros2_ok = true;
+    for (size_t i = static_cast<size_t>(n0) * row_elems; i < ek2.size(); ++i) {
+        if (ek2[i] != 0 || ev2[i] != 0) { zeros2_ok = false; break; }
+    }
+    expect_true(zeros2_ok, "t27 cross-stream import_rows_f16 -> export_rows_f16 zero tail intact");
+
+    dst2.destroy();
+    dst.destroy();
+    src.destroy();
+    cudaFree(d_k);
+    cudaFree(d_v);
+    cudaStreamDestroy(st_a);
+    cudaStreamDestroy(st_b);
+}
+
 }  // namespace
 
 int main() {
@@ -4362,6 +4473,7 @@ int main() {
     test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, BasinHotQuant::kQ8_0, false, true);
     test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, BasinHotQuant::kQ8_0, true,  false);
     test_vram_bytes_lifecycle();
+    test_cross_stream_io_scratch_fence();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_basinkv_test: %d failure(s)\n", g_failures);

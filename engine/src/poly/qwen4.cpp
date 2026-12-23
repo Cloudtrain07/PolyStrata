@@ -3397,6 +3397,9 @@ void Qwen4::assign_scratch() {
     idx_kraw_ = at(layout.b[9]);
     qsa_sel_ids_ = (int32_t*) at(layout.b[10]);
     qsa_sel_count_ = (int32_t*) at(layout.b[11]);
+    if (qsa_sel_ids_ && sel_sz > 0) ck(cudaMemset(qsa_sel_ids_, 0, sel_sz * sizeof(int32_t)), "zero qsa_sel_ids");
+    if (qsa_sel_count_ && qsa_sel_cap_ > 0 && !basinkv_on())
+        ck(cudaMemset(qsa_sel_count_, 0, n * sizeof(int32_t)), "zero qsa_sel_count");
     if (hostkv_planned() && qsa_sel_cap_ > 0 && hk_ids_ == nullptr) {   // assign_scratch() runs more than once: allocate once
         const size_t miss_cap = (size_t) kHkRows * (size_t) (qsa_sel_cap_ / 4 + 2);
         const size_t blocks = (size_t) (opt_.max_context + 3) / 4 + 8;
@@ -17945,11 +17948,20 @@ int Qwen4::clear_stale_kv_at_restore(int64_t pos) {
     // kv_alloc() cuts a cache to --kv-resident rows; kv_alloc_lazy() and seq_alloc() pools keep all of max_context.
     const int64_t cap_rows = strata::core::kv_restore_cap_rows(max_rows, opt_.kv_resident);
     const int ring = kv_ring();
+    int64_t pfx_len = 0;
+    int64_t pfx_blks = 0;
+#if defined(STRATA_GPU_METAL)
+    if (ring == 0) {
+        pfx_len = seq_kv_cow_pfx_len(bound_);
+        pfx_blks = seq_kv_cow_pfx_blocks(bound_);
+    }
+#endif
     // A ring stores logical row r in physical cell r % ring.  sync_hot_ring() has just rewritten every cell
     // backed by the restored hot rows, so only cells [pos, ring) can still hold rows at/above pos; without a
-    // ring the rows are direct.  Host mirrors always hold all max_context rows.
-    const int64_t v0 = pos;
-    const int64_t v1 = ring > 0 ? std::min<int64_t>(ring, cap_rows) : cap_rows;
+    // ring the rows are direct (or shifted by pfx_len when Metal KV CoW mounts a shared prefix).
+    // Host mirrors always hold all max_context logical rows.
+    int64_t v0 = 0, v1 = 0;
+    strata::core::kv_restore_device_row_span(pos, cap_rows, ring, pfx_len, v0, v1);
     cudaError_t rc = cudaSuccess;
     auto zero = [&](const void* p, size_t row_bytes, const char* what) {
         if (rc == cudaSuccess && p) {
@@ -18004,16 +18016,16 @@ int Qwen4::clear_stale_kv_at_restore(int64_t pos) {
             zero_host(S.h_vals, row);
         }
         const Block& B = blocks_[(size_t) S.il];
-        if (S.idx_pool && B.idx_block > 0) {
+        void* idx_p = idx_pool_ptr(S);
+        if (idx_p && B.idx_block > 0) {
             // The restore reloaded the index blocks ending at or before pos; the block holding row pos was
             // not reloaded (or belongs to the retired continuation) and keeps a stale block key.
-            const int64_t b0 = strata::core::kv_restore_first_idx_block(pos, B.idx_block);
-            const int64_t blocks_alloc = ring == 0
-                ? (cap_rows + B.idx_block - 1) / B.idx_block
-                : ((int64_t) opt_.max_context + B.idx_block - 1) / B.idx_block;
+            int64_t b0 = 0, blocks_alloc = 0;
+            strata::core::kv_restore_idx_block_span(pos, cap_rows, (int64_t) opt_.max_context, ring, B.idx_block,
+                                                    pfx_blks, b0, blocks_alloc);
             if (rc == cudaSuccess && b0 < blocks_alloc)
-                rc = (cudaError_t) kv_zero_rows(S.idx_pool, (size_t) idx_dim_ * sizeof(float), b0, blocks_alloc,
-                                                "qsa idx_pool");
+                rc = (cudaError_t) kv_zero_rows(idx_p, idx_pool_block_bytes(), b0, blocks_alloc,
+                                                idx_pool_fp16() ? "qsa idx_pool_f16" : "qsa idx_pool");
         }
     }
     return (int) rc;

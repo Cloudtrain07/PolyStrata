@@ -5503,6 +5503,10 @@ void BasinKvPool::init(const BasinKvConfig& cfg, std::shared_ptr<BasinKvBlockSto
                 bck(cudaMalloc(&st.stg_v, impl_->S->blk_codes), "stg_v");
                 bck(cudaMalloc(&st.stg_sk, impl_->S->blk_scales * sizeof(float)), "stg_sk");
                 bck(cudaMalloc(&st.stg_sv, impl_->S->blk_scales * sizeof(float)), "stg_sv");
+                bck(cudaMemset(st.stg_k, 0, impl_->S->blk_codes), "zero stg_k");
+                bck(cudaMemset(st.stg_v, 0, impl_->S->blk_codes), "zero stg_v");
+                bck(cudaMemset(st.stg_sk, 0, impl_->S->blk_scales * sizeof(float)), "zero stg_sk");
+                bck(cudaMemset(st.stg_sv, 0, impl_->S->blk_scales * sizeof(float)), "zero stg_sv");
                 bck(cudaEventCreateWithFlags(&st.commit_event, cudaEventDisableTiming), "commit_event");
                 st.commit_armed = false;
                 st.commit_in_graph = false;
@@ -5550,16 +5554,31 @@ void BasinKvPool::init(const BasinKvConfig& cfg, std::shared_ptr<BasinKvBlockSto
             // their seal kernels see null and skip the write. ~16 MiB/layer at 256K context.
             if (cfg.layer_has_summary(l)) {
                 if (cfg.index_mode == BasinIndexMode::kSphereInt4) {
-                    bck(cudaMalloc(&st.sphere_packed, static_cast<size_t>(Hk) * M * (D / 2)), "sphere_packed");
-                    bck(cudaMalloc(&st.sphere_scale,  static_cast<size_t>(Hk) * M * sizeof(float)), "sphere_scale");
-                    bck(cudaMalloc(&st.sphere_radii,  static_cast<size_t>(Hk) * M * 2 * sizeof(half)), "sphere_radii");
+                    const size_t sp_b = static_cast<size_t>(Hk) * M * (D / 2);
+                    const size_t ss_b = static_cast<size_t>(Hk) * M * sizeof(float);
+                    const size_t sr_b = static_cast<size_t>(Hk) * M * 2 * sizeof(half);
+                    bck(cudaMalloc(&st.sphere_packed, sp_b), "sphere_packed");
+                    bck(cudaMalloc(&st.sphere_scale,  ss_b), "sphere_scale");
+                    bck(cudaMalloc(&st.sphere_radii,  sr_b), "sphere_radii");
+                    bck(cudaMemset(st.sphere_packed, 0, sp_b), "zero sphere_packed");
+                    bck(cudaMemset(st.sphere_scale,  0, ss_b), "zero sphere_scale");
+                    bck(cudaMemset(st.sphere_radii,  0, sr_b), "zero sphere_radii");
                 } else {
-                    bck(cudaMalloc(&st.idx_k_min,  static_cast<size_t>(Hk) * M * D), "idx_k_min");
-                    bck(cudaMalloc(&st.idx_k_max,  static_cast<size_t>(Hk) * M * D), "idx_k_max");
-                    bck(cudaMalloc(&st.idx_smin,   static_cast<size_t>(Hk) * M * sizeof(float)), "idx_smin");
-                    bck(cudaMalloc(&st.idx_smax,   static_cast<size_t>(Hk) * M * sizeof(float)), "idx_smax");
-                    bck(cudaMalloc(&st.tail_k_min, static_cast<size_t>(Hk) * D * sizeof(float)), "tail_k_min");
-                    bck(cudaMalloc(&st.tail_k_max, static_cast<size_t>(Hk) * D * sizeof(float)), "tail_k_max");
+                    const size_t ik_b = static_cast<size_t>(Hk) * M * D;
+                    const size_t is_b = static_cast<size_t>(Hk) * M * sizeof(float);
+                    const size_t tk_b = static_cast<size_t>(Hk) * D * sizeof(float);
+                    bck(cudaMalloc(&st.idx_k_min,  ik_b), "idx_k_min");
+                    bck(cudaMalloc(&st.idx_k_max,  ik_b), "idx_k_max");
+                    bck(cudaMalloc(&st.idx_smin,   is_b), "idx_smin");
+                    bck(cudaMalloc(&st.idx_smax,   is_b), "idx_smax");
+                    bck(cudaMalloc(&st.tail_k_min, tk_b), "tail_k_min");
+                    bck(cudaMalloc(&st.tail_k_max, tk_b), "tail_k_max");
+                    bck(cudaMemset(st.idx_k_min,  0, ik_b), "zero idx_k_min");
+                    bck(cudaMemset(st.idx_k_max,  0, ik_b), "zero idx_k_max");
+                    bck(cudaMemset(st.idx_smin,   0, is_b), "zero idx_smin");
+                    bck(cudaMemset(st.idx_smax,   0, is_b), "zero idx_smax");
+                    bck(cudaMemset(st.tail_k_min, 0, tk_b), "zero tail_k_min");
+                    bck(cudaMemset(st.tail_k_max, 0, tk_b), "zero tail_k_max");
                 }
             }
 
@@ -5579,8 +5598,10 @@ void BasinKvPool::init(const BasinKvConfig& cfg, std::shared_ptr<BasinKvBlockSto
             bck(cudaMalloc(&st.admit_valid,        static_cast<size_t>(Hk) * plan_cap * sizeof(uint8_t)), "admit_valid");
             bck(cudaMalloc(&st.admitted_counter,   sizeof(uint64_t)), "admitted_counter");
             bck(cudaMalloc(&st.q_staging,          static_cast<size_t>(Hq) * D * sizeof(float)), "q_staging");
+            bck(cudaMemset(st.q_staging, 0,        static_cast<size_t>(Hq) * D * sizeof(float)), "zero q_staging");
             if (cfg.external_scores) {
                 bck(cudaMalloc(&st.ext_scores, static_cast<size_t>(Hk) * M * sizeof(float)), "ext_scores");
+                bck(cudaMemset(st.ext_scores, 0, static_cast<size_t>(Hk) * M * sizeof(float)), "zero ext_scores");
             }
 
             bck(cudaEventCreateWithFlags(&st.q_ready_event, cudaEventDisableTiming), "q_ready_event");
@@ -5596,6 +5617,12 @@ void BasinKvPool::init(const BasinKvConfig& cfg, std::shared_ptr<BasinKvBlockSto
             bck(cudaMalloc(&impl_->stage_sv_dev, cap * B * sizeof(float)), "stage_sv_dev");
             bck(cudaMalloc(&impl_->stage_h_dev,  cap * sizeof(int32_t)), "stage_h_dev");
             bck(cudaMalloc(&impl_->stage_s_dev,  cap * sizeof(int32_t)), "stage_s_dev");
+            bck(cudaMemset(impl_->stage_k_dev,  0, cap * B * static_cast<size_t>(hd)), "zero stage_k_dev");
+            bck(cudaMemset(impl_->stage_v_dev,  0, cap * B * static_cast<size_t>(hd)), "zero stage_v_dev");
+            bck(cudaMemset(impl_->stage_sk_dev, 0, cap * B * sizeof(float)), "zero stage_sk_dev");
+            bck(cudaMemset(impl_->stage_sv_dev, 0, cap * B * sizeof(float)), "zero stage_sv_dev");
+            bck(cudaMemset(impl_->stage_h_dev,  0, cap * sizeof(int32_t)), "zero stage_h_dev");
+            bck(cudaMemset(impl_->stage_s_dev,  0, cap * sizeof(int32_t)), "zero stage_s_dev");
         }
 
         impl_->initialized = true;
@@ -6755,6 +6782,7 @@ void BasinKvPool::export_rows_f16(int32_t layer, int32_t first, int32_t count,
     ScopedDevice dev(impl_->cfg.device_id);
     cudaStream_t ms = to_stream(main_stream);
     wait_layer_ready(layer, main_stream);
+    impl_->fence_writers(ms);
     impl_->sync_layer_if_dirty(layer, ms);
 
     const int32_t row_elems = impl_->cfg.n_head_kv * impl_->cfg.head_dim;
@@ -6783,6 +6811,7 @@ void BasinKvPool::import_rows_f16(int32_t layer, const uint16_t* src_k_host, con
     ScopedDevice dev(impl_->cfg.device_id);
     cudaStream_t ms = to_stream(main_stream);
     wait_layer_ready(layer, main_stream);
+    impl_->fence_writers(ms);
     impl_->sync_layer_if_dirty(layer, ms);
 
     const int32_t row_elems = impl_->cfg.n_head_kv * impl_->cfg.head_dim;
@@ -6821,6 +6850,7 @@ void BasinKvPool::pad_zeros_to(int32_t layer, int32_t target_seq_len, void* main
     ScopedDevice dev(impl_->cfg.device_id);
     cudaStream_t ms = to_stream(main_stream);
     wait_layer_ready(layer, main_stream);
+    impl_->fence_writers(ms);
     impl_->sync_layer_if_dirty(layer, ms);
     const int32_t cur = impl_->layers[static_cast<size_t>(layer)].seq_len;
     if (cur >= target_seq_len) return;
@@ -6836,6 +6866,7 @@ void BasinKvPool::pad_zeros_to(int32_t layer, int32_t target_seq_len, void* main
         append_prefill_chunk_f32(layer, z, z, pos, m, main_stream);
         pos += m;
     }
+    impl_->record_write_stream(ms);
 }
 
 void BasinKvPool::copy_from(const BasinKvPool& src, void* main_stream) {

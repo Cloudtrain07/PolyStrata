@@ -1479,10 +1479,13 @@ void Qwen35::on_copy_seq(int from, int to) {
 
 void Qwen35::on_keep_truncate(int64_t new_pos, int, int) {
     BasinKvPool* pool = basinkv_cur();
-    if (!pool) return;
-    for (int il = 0; il < n_layer_; ++il) {
-        if (runs(il) && blocks_[(size_t) il].basin_layer >= 0)
-            pool->truncate_layer(blocks_[(size_t) il].basin_layer, (int32_t) new_pos, st_);
+    if (pool) {
+        for (int il = 0; il < n_layer_; ++il) {
+            if (runs(il) && blocks_[(size_t) il].basin_layer >= 0)
+                pool->truncate_layer(blocks_[(size_t) il].basin_layer, (int32_t) new_pos, st_);
+        }
+    } else if (kv_ring() > 0) {
+        sync_hot_ring(new_pos);
     }
 }
 
