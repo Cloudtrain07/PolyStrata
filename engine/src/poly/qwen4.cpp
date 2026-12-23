@@ -108,6 +108,14 @@ inline bool q4_score_v3_pools_ok(const float* idx_q, const void* idx_pool, int m
     if (!idx_q || !idx_pool || max_blocks <= 0) return false;
     return ((uintptr_t(idx_q) | uintptr_t(idx_pool)) & 15u) == 0u;
 }
+// Opt-in Metal Tree16 pre-commit overlap of ev_df2_tap_ + async commit submit (default OFF =0).
+bool q4_metal_tree16_overlap_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_TREE16_OVERLAP");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
 #endif
 #if defined(STRATA_GPU_SYCL)
 // layer_tail()'s deferred FFN residual write for a prompt batch (on unless STRATA_SYCL_Q4_DEFER_GR=0)
@@ -13958,7 +13966,7 @@ void Qwen4::on_keep_replay(bool active) {
 
 void Qwen4::on_keep(int64_t pos0, int n) {
 #if defined(STRATA_GPU_METAL)
-    df2_tap_ev_pre_recorded_ = false;
+    const bool pre_ev_recorded = std::exchange(df2_tap_ev_pre_recorded_, false);
 #endif
     if (dmtp_ && n > 0) {
         dmtp_in_window_out_ = false;
@@ -14011,7 +14019,9 @@ void Qwen4::on_keep(int64_t pos0, int n) {
         if (bound_ == 0) df2_early_n_ = 0;
         ensure_win_df2_slot_for_pos(bound_, pos0);
         flush_df2_seq_pending(bound_);
-        ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap");
+        if (!pre_ev_recorded) {
+            ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap");
+        }
         Df2SeqState& st = df2_seqs_[(size_t) bound_];
         st.pending_pos0 = pos0;
         st.pending_n = n;
@@ -14053,7 +14063,10 @@ void Qwen4::on_keep(int64_t pos0, int n) {
     }
     df2_early_n_ = 0;
     ensure_df2_owner_for_pos(pos0);
-    ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap");
+#if defined(STRATA_GPU_METAL)
+    if (!pre_ev_recorded)
+#endif
+        ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap");
 #if defined(STRATA_GPU_METAL)
     if (df2_multi_on_ && bound_ >= 0 && bound_ < (int) df2_slots_.size()) {
         if (df2_landing_owner_ >= 0 && df2_landing_owner_ != bound_) flush_df2_landing(df2_landing_owner_);
@@ -16736,8 +16749,28 @@ void Qwen4::prepare_tree16_verify(const PolyTreeSpec16& tree) {
 
 void Qwen4::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
     if (n <= 0 || !d_gdn_ro_ || gdn_ro_count_ <= 0) return;
+    if (n > 16) throw std::invalid_argument("commit_ro_verify_tree: n > 16");
     if (bound_ < 0 || bound_ >= sequences()) throw std::logic_error("commit_ro_verify_tree: invalid bound sequence");
+    bool need_compact = false;
+    for (int i = 0; i < n; ++i) {
+        if ((int) path.idx[i] != i) {
+            need_compact = true;
+            break;
+        }
+    }
 #if defined(STRATA_GPU_METAL)
+    const bool tree16_ov = q4_metal_tree16_overlap_enabled() && df2_ != nullptr && df2_->landing() != nullptr &&
+                           ev_df2_tap_ != nullptr && !in_read_ && !df2_ring_dirty_ &&
+                           n <= DFlash2Drafter::kLandingRows;
+    bool df2_landing_compacted = false;
+    if (tree16_ov) {
+        if (need_compact) {
+            q4_compact_rows_f32(df2_->landing(), (size_t) df2_->n_taps() * (size_t) n_embd_, n, path, st_);
+            df2_landing_compacted = true;
+        }
+        ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap tree16 pre-commit");
+        ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "tree16 pre-commit submit");
+    }
     if (bound_ != 0 && !h_gdn_ro_seq_.empty()) {
         std::vector<Q4GdnRoLayer> cur_layers((size_t) gdn_ro_count_);
         for (int i = 0; i < gdn_ro_count_; ++i) {
@@ -16769,13 +16802,6 @@ void Qwen4::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
             rg[(size_t) ((pos_ + step) & (kPleRing - 1))] = win_tok_[(int) path.idx[step]];
         }
     }
-    bool need_compact = false;
-    for (int i = 0; i < n; ++i) {
-        if ((int) path.idx[i] != i) {
-            need_compact = true;
-            break;
-        }
-    }
     if (need_compact) {
         if (d_kv_compact_ && kv_compact_count_ > 0) {
             refresh_kv_compact_table();
@@ -16788,7 +16814,11 @@ void Qwen4::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
 #endif
                                      );
         }
-        if (df2_) {
+        if (df2_
+#if defined(STRATA_GPU_METAL)
+            && !df2_landing_compacted
+#endif
+        ) {
             q4_compact_rows_f32(df2_->landing(), (size_t) df2_->n_taps() * (size_t) n_embd_, n, path, st_);
         }
         if (dmtp_) {
@@ -16817,6 +16847,12 @@ void Qwen4::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
 #endif
         }
     }
+#if defined(STRATA_GPU_METAL)
+    if (tree16_ov) {
+        ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "tree16 commit submit");
+        df2_tap_ev_pre_recorded_ = true;
+    }
+#endif
 }
 #endif
 #if !defined(STRATA_GPU_METAL)
@@ -19685,6 +19721,130 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
         dmtp_last_offered_ = 0;
         dmtp_conf_adapt_.reset();
     }
+}
+
+namespace {
+uint64_t df2_state_fingerprint(const uint8_t* state, size_t bytes, int64_t pos) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(static_cast<uint64_t>(pos));
+    mix(static_cast<uint64_t>(bytes));
+    if (!state || bytes == 0) return h;
+    const size_t n64 = bytes >> 3;
+    const size_t step = n64 > 512 ? (n64 / 512) : 1;
+    for (size_t i = 0; i < n64; i += step) {
+        uint64_t w = 0;
+        std::memcpy(&w, state + i * 8, sizeof(w));
+        mix(w);
+    }
+    if ((bytes & 7u) != 0) {
+        uint64_t tail = 0;
+        std::memcpy(&tail, state + (n64 << 3), bytes & 7u);
+        mix(tail);
+    }
+    return h;
+}
+}  // namespace
+
+void Qwen4::on_state_saved(const uint8_t* state, size_t bytes, int64_t pos) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!df2_ || !state || bytes == 0 || pos < 32) return;
+    if (batch_df2_on_ || df2_owner_seq_ == bound_) {
+        if (df2_pending_n_ > 0) flush_df2_pending();
+        if (df2_ring_dirty_ && df2_ring_start_ >= 0 && df2_ring_end_ > df2_ring_start_)
+            upload_df2_ring(df2_ring_start_, df2_ring_end_ - df2_ring_start_);
+    }
+    int slot = 0;
+    int64_t synced = df2_synced_pos_;
+    int64_t warm = df2_warm_tokens_;
+    if (batch_df2_on_ && bound_ >= 0 && bound_ < df2_->num_slot_rings() &&
+        (size_t) bound_ < df2_slot_synced_pos_.size()) {
+        slot = bound_;
+        synced = df2_slot_synced_pos_[(size_t) bound_];
+        warm = df2_slot_warm_tokens_[(size_t) bound_];
+    } else if (df2_owner_seq_ != bound_ && df2_owner_seq_ >= 0) {
+        return;
+    }
+    if (synced != pos || warm < 32) return;
+    const size_t rbytes = df2_->slot_ring_bytes();
+    if (rbytes == 0) return;
+    const uint64_t key = df2_state_fingerprint(state, bytes, pos);
+    Df2RingSnap* target = nullptr;
+    for (auto& e : df2_ring_cache_) {
+        if (e.key == key && e.pos == pos) {
+            target = &e;
+            break;
+        }
+    }
+    if (!target) {
+        if (df2_ring_cache_.size() < kDf2RingCacheMax) {
+            df2_ring_cache_.emplace_back();
+            target = &df2_ring_cache_.back();
+        } else {
+            target = &df2_ring_cache_[0];
+            for (auto& e : df2_ring_cache_)
+                if (e.stamp < target->stamp) target = &e;
+        }
+    }
+    if (target->buf.size() != rbytes) target->buf.resize(rbytes);
+    int32_t epoch = 1;
+    std::string err;
+    if (!df2_->save_slot_ring_host(slot, target->buf.data(), epoch, err)) {
+        target->key = 0;
+        target->pos = -1;
+        return;
+    }
+    target->key = key;
+    target->pos = pos;
+    target->warm_tokens = warm;
+    target->epoch = epoch;
+    target->stamp = ++df2_ring_cache_clock_;
+#else
+    (void) state;
+    (void) bytes;
+    (void) pos;
+#endif
+}
+
+void Qwen4::on_state_loaded(const uint8_t* state, size_t bytes, int64_t pos) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!df2_ || !state || bytes == 0 || pos < 32 || df2_ring_cache_.empty()) return;
+    const size_t rbytes = df2_->slot_ring_bytes();
+    if (rbytes == 0) return;
+    const uint64_t key = df2_state_fingerprint(state, bytes, pos);
+    Df2RingSnap* hit = nullptr;
+    for (auto& e : df2_ring_cache_) {
+        if (e.key == key && e.pos == pos && e.buf.size() == rbytes) {
+            hit = &e;
+            break;
+        }
+    }
+    if (!hit) return;
+    const int slot = (batch_df2_on_ && bound_ >= 0 && bound_ < df2_->num_slot_rings()) ? bound_ : 0;
+    std::string err;
+    if (!df2_->load_slot_ring_host(slot, hit->buf.data(), hit->epoch, err)) return;
+    hit->stamp = ++df2_ring_cache_clock_;
+    if (batch_df2_on_ && bound_ >= 0 && (size_t) bound_ < df2_slot_synced_pos_.size()) {
+        df2_slot_synced_pos_[(size_t) bound_] = pos;
+        df2_slot_warm_tokens_[(size_t) bound_] = hit->warm_tokens;
+        if (df2_owner_seq_ == bound_ || bound_ == 0) {
+            df2_owner_seq_ = bound_;
+            df2_synced_pos_ = pos;
+            df2_warm_tokens_ = hit->warm_tokens;
+        }
+    } else {
+        df2_owner_seq_ = bound_;
+        df2_synced_pos_ = pos;
+        df2_warm_tokens_ = hit->warm_tokens;
+    }
+#else
+    (void) state;
+    (void) bytes;
+    (void) pos;
+#endif
 }
 
 void Qwen4::sync_hot_ring(int64_t pos) {

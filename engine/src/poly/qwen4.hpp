@@ -165,6 +165,8 @@ protected:
     void on_co_read_done() override;
     void on_co_read_abort() override;
     void on_end_read() override;
+    void on_state_saved(const uint8_t* state, size_t bytes, int64_t pos) override;
+    void on_state_loaded(const uint8_t* state, size_t bytes, int64_t pos) override;
 #if defined(STRATA_GPU_METAL)
     size_t metal_end_read_scratch_bytes() const noexcept override;
     void release_metal_end_read_scratch() override;
@@ -1421,6 +1423,19 @@ private:
     float* d_batch_df2_step_taps_ = nullptr;
     std::vector<int64_t> df2_slot_synced_pos_;
     std::vector<int64_t> df2_slot_warm_tokens_;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    struct Df2RingSnap {
+        uint64_t key = 0;
+        int64_t pos = -1;
+        int64_t warm_tokens = 0;
+        int32_t epoch = 1;
+        uint64_t stamp = 0;
+        std::vector<uint8_t> buf;
+    };
+    static constexpr size_t kDf2RingCacheMax = 4;
+    std::vector<Df2RingSnap> df2_ring_cache_;
+    uint64_t df2_ring_cache_clock_ = 0;
+#endif
 };
 
 }  // namespace strata::poly
