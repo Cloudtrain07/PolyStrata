@@ -2179,7 +2179,27 @@ int main(int argc, char** argv) {
                     ck(cudaStreamSynchronize(st), "q6k mul tail");
                     const Stats sm = cmp(d_dn(d_got, (size_t) rows * n_out_tail), h_ref);
                     if (sm.nans || sm.l2_rel > 1e-5) fail("hip_q6k_head_mul(tail) mismatch");
-                    std::printf("PASS hip_q6k_head tail [%dx%d] rows=%2d: wmma_l2=%.3e mul_l2=%.3e nans=%d\n",
+
+                    // Fused hip_q6k_head_likeliest exact parity vs hip_q6k_head_mul + likeliest_rows
+                    Likeliest* d_lref = d_alloc<Likeliest>((size_t) rows);
+                    Likeliest* d_lgot = d_alloc<Likeliest>((size_t) rows);
+                    const size_t sc_b = (size_t) rows * (size_t) ((n_out_tail + 15) / 16) * 16u;
+                    void* d_sc = d_alloc<uint8_t>(sc_b);
+                    likeliest_rows(d_got, n_out_tail, rows, d_lref, st);
+                    if (!hip_q6k_head_likeliest(d_wt, d_xq, K, n_out_tail, rows, d_sc, sc_b, d_lgot, st))
+                        fail("hip_q6k_head_likeliest(tail) returned false");
+                    ck(cudaStreamSynchronize(st), "q6k likeliest tail");
+                    auto h_lref = d_dn(d_lref, (size_t) rows);
+                    auto h_lgot = d_dn(d_lgot, (size_t) rows);
+                    for (int r = 0; r < rows; ++r) {
+                        if (h_lref[r].token != h_lgot[r].token || std::fabs(h_lref[r].prob - h_lgot[r].prob) > 1e-5f) {
+                            std::fprintf(stderr, "FAIL q6k likeliest row %d: ref=(%d,%.6f) got=(%d,%.6f)\n",
+                                         r, h_lref[r].token, h_lref[r].prob, h_lgot[r].token, h_lgot[r].prob);
+                            fail("hip_q6k_head_likeliest mismatch");
+                        }
+                    }
+                    (void) cudaFree(d_lref); (void) cudaFree(d_lgot); (void) cudaFree(d_sc);
+                    std::printf("PASS hip_q6k_head tail [%dx%d] rows=%2d: wmma_l2=%.3e mul_l2=%.3e likeliest=OK nans=%d\n",
                                 n_out_tail, K, rows, sw.l2_rel, sm.l2_rel, sw.nans + sm.nans);
                     (void) cudaFree(d_x); (void) cudaFree(d_xq); (void) cudaFree(d_ref); (void) cudaFree(d_got);
                 }

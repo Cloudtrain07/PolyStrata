@@ -1904,10 +1904,15 @@ void Qwen4::prepare_lm_head() {
     if (output_.n_in <= 0 || output_.n_out <= 0 || (output_.n_in & 255) != 0) return;
     const int t = (int) output_.type;
 #if defined(STRATA_USE_HIP)
-    // On AMD RDNA HIP, auto-mode only activates for Q6_K and Q8_0 where the 4-bit bit-plane is strictly smaller
-    // and 1.18x-2.71x faster than raw MMVQ (explicit STRATA_POLY_LM_HEAD_SM120=1 still allows Q4_K/Q5_K).
+    // On AMD RDNA HIP, Q6_K (type=14) uses hip_q6k_head_{gemv,wmma,likeliest} (faster than bit-plane and saves
+    // 277.6 MiB VRAM); auto-mode bit-plane only activates for Q8_0 (or Q6_K if hip_q6k_head is explicitly disabled).
+    // Explicit STRATA_POLY_LM_HEAD_SM120=1 still activates bit-plane for any supported type.
     const char* lm_env = std::getenv("STRATA_POLY_LM_HEAD_SM120");
-    if ((!lm_env || lm_env[0] != '1') && t != 14 && t != 8) return;
+    bool hip_auto_q6k = (t == 14);
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+    if (hip_q6k_head_enabled()) hip_auto_q6k = false;
+#endif
+    if ((!lm_env || lm_env[0] != '1') && t != 8 && !hip_auto_q6k) return;
 #endif
     const size_t est = q4_lm_head_sm120_estimate_bytes(t, output_.n_in, output_.n_out);
     if (est == 0) return;
@@ -1937,10 +1942,35 @@ void Qwen4::prepare_lm_head() {
 
 bool Qwen4::try_bitplane_picks(const float* h, int rows, Likeliest* out) {
 #if !defined(STRATA_GPU_SYCL)
-    if (!lm_head_sm120_ || !h || !out || rows < 1 || rows > 16 || opt_.dump || output_.scale != 1.0f)
-        return false;
-    kernels::native_quantize_q8_1(h, xq_, output_.n_in, rows, st_);
-    return q4_lm_head_sm120_pick_likeliest(lm_head_sm120_, xq_, rows, out, st_);
+    if (!h || !out || rows < 1 || opt_.dump || output_.scale != 1.0f) return false;
+#if defined(STRATA_USE_HIP) && defined(STRATA_POLY_HIP_F16_WMMA)
+    // On HIP gfx11: 2-stage bit-plane vhead is faster for rows<=2 (1.56 ms vs 2.05 ms, reading 4-bit stage 1),
+    // while 1-pass hip_q6k_head_likeliest (WMMA) dominates for rows>=3 (2.14 ms vs 5.5-11.1 ms at C=4..8).
+    const int bp_max_rows = (output_.p && (int) output_.type == 14 && hip_q6k_head_enabled()) ? 2 : 16;
+    if (lm_head_sm120_ && rows <= bp_max_rows) {
+#else
+    if (lm_head_sm120_ && rows <= 16) {
+#endif
+        kernels::native_quantize_q8_1(h, xq_, output_.n_in, rows, st_);
+        return q4_lm_head_sm120_pick_likeliest(lm_head_sm120_, xq_, rows, out, st_);
+    }
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+    if (output_.p && (int) output_.type == 14 && output_.n_out >= 32768 &&
+        (output_.n_in & 255) == 0 && rows <= 64 && hip_q6k_head_enabled()) {
+        float* sc = (rows > 1 && wlogits_ && rows <= wlogits_rows_) ? wlogits_ : logits_;
+        const size_t sc_bytes =
+            (sc == wlogits_) ? ((size_t) wlogits_rows_ * (size_t) n_vocab_ * sizeof(float))
+                             : ((size_t) n_vocab_ * sizeof(float));
+        if (sc) {
+            kernels::native_quantize_q8_1(h, xq_, output_.n_in, rows, st_);
+            if (hip_q6k_head_likeliest(output_.p, xq_, output_.n_in, output_.n_out, rows,
+                                       sc, sc_bytes, out, st_)) {
+                return true;
+            }
+        }
+    }
+#endif
+    return false;
 #else
     (void) h; (void) rows; (void) out;
     return false;
