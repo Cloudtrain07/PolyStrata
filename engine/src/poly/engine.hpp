@@ -1289,6 +1289,8 @@ public:
     virtual int64_t kv_cow_idx_block() const { return 0; }
     virtual int64_t kv_cow_min_len() const { return 0; }
     uint64_t capture_kv_cow_prefix(int64_t at, int64_t tail_end, uint8_t* tail_dst);
+    uint64_t capture_kv_cow_prefix_keep_live(int64_t at);
+    size_t kv_cow_capture_bytes() const noexcept;
     bool mount_kv_cow_prefix(uint64_t id, int64_t len);
     bool has_kv_cow_prefix(uint64_t id) const;
     size_t kv_cow_prefix_bytes(uint64_t id) const;
@@ -3056,6 +3058,8 @@ protected:
     void detach_bound_kv_cow_pfx() noexcept;
     bool attach_bound_kv_cow_pfx(const std::shared_ptr<PfxSlab>& slab, int64_t pfx_len, int64_t pfx_blocks) noexcept;
     void handle_kv_cow_pos_change(int64_t pos);
+    bool validate_kv_cow_bufs(int64_t tail_end, int64_t check_align_at) const noexcept;
+    std::shared_ptr<PfxSlab> init_kv_cow_slab(int64_t at, int64_t idx_blk, int64_t backing_rows);
 #endif
     size_t other_rows() const;
     size_t budget_ = 0;          ///< their VRAM and the expert cache's together, as the cache was filled
