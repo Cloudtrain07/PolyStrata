@@ -5690,6 +5690,33 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         const float* a_src = B.beta_alpha.p ? (beta_alpha_ + v_heads_) : alpha_;
         const float* b_src = B.beta_alpha.p ? beta_alpha_ : beta_;
         const int ab_str = B.beta_alpha.p ? (2 * v_heads_) : v_heads_;
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+        if (n >= ((int) B.wo.type == 8 && hip_q8_gemv_enabled() ? 17 : 12) &&
+            mmq_ && !prompt_lent_ && !work_lent_ && mqx_ != nullptr &&
+            ((reinterpret_cast<uintptr_t>(mqx_) & 7u) == 0u) &&
+            B.wo.p && B.wo.n_in == d_inner_ && B.wo.n_out == n_embd_ &&
+            ((B.wo.type != kTypeF32 && B.wo.type != kTypeBF16) ||
+             (reinterpret_cast<uintptr_t>(B.wo.p) & 15u) == 0u) &&
+            hip_f16_wmma_dense_takes((int) B.wo.type, B.wo.n_out, B.wo.n_in) &&
+            (size_t) n * (size_t) d_inner_ * sizeof(uint16_t) <= mqx_bytes_) {
+            // Pad row stride by +64 halves (4160 halves = 8320 B) when mqx_ fits to break 8 KiB cache aliasing in B.wo.
+            const int wo_stride_h =
+                ((size_t) n * (size_t) (d_inner_ + 64) * sizeof(uint16_t) <= mqx_bytes_)
+                    ? (d_inner_ + 64)
+                    : d_inner_;
+            invalidate_mqx();
+            if (q4_gdn_prompt_fused_f16(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
+                                        fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                                        mqx_, wo_stride_h, s_dim_, v_heads_, k_heads_, n, rms_eps_, true, st_)) {
+                if (!hip_f16_wmma_dense((int) B.wo.type, B.wo.p, B.wo.n_out, B.wo.n_in,
+                                        mqx_, n, ao_, B.wo.n_out, st_, wo_stride_h)) {
+                    throw std::logic_error("gdn: hip_f16_wmma_dense(B.wo) failed after q4_gdn_prompt_fused_f16");
+                }
+                if (B.wo.scale != 1.0f) axpy(ao_, B.wo.scale, ao_, n * B.wo.n_out, false, st_);
+                return;
+            }
+        }
+#endif
         if (q4_gdn_prompt_fused(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
                                 fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_,
                                 alpha_, beta_, qkv_, (size_t) buf_rows_ * (size_t) conv_dim_ * sizeof(float),

@@ -1157,6 +1157,16 @@ bool q4_gdn_prompt_fused(const float* qkv_in, int qkv_stride, const float* z_in,
                          float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
                          int s_dim, int v_heads, int k_heads, int rows, float eps,
                          bool sigmoid_gate, void* stream);
+
+/// Direct clamped FP16 output variant of q4_gdn_prompt_fused() on gfx11/gfx12: writes [rows, out_stride_h]
+/// FP16 directly into `out_f16` (for hip_f16_wmma_dense(B.wo)), eliminating f32_to_f16_vec4_kernel and
+/// halving GDN output DRAM writes. `out_stride_h == 0` uses contiguous `v_heads * s_dim` (must be multiple of 4).
+bool q4_gdn_prompt_fused_f16(const float* qkv_in, int qkv_stride, const float* z_in, int z_stride,
+                             const float* alpha_in, const float* beta_in, int ab_stride,
+                             const float* conv_w, float* hist, const float* dt, const float* ssm_a,
+                             float* state, const float* o_norm, void* out_f16, int out_stride_h,
+                             int s_dim, int v_heads, int k_heads, int rows, float eps,
+                             bool sigmoid_gate, void* stream);
 #endif
 
 #if !defined(STRATA_GPU_METAL)
