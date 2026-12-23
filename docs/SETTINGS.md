@@ -277,7 +277,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_QSA_SCORE_V3` | text | Mac | - |
 | `STRATA_METAL_QSA_SCORE_V4` | text | Mac | - |
 | `STRATA_METAL_QSA_SEQS_SPLIT_BOOST` | text | Mac | - |
-| `STRATA_METAL_QSA_TOPK_DECODE_PAR` | text | Mac | - |
+| `STRATA_METAL_QSA_TOPK_DECODE_PAR` | on / off | Mac | - |
 | `STRATA_METAL_QSA_TOPK_PART_RELEASE` | text | Mac | - |
 | `STRATA_METAL_RELEASE_KV_ON_IDLE` | on / off | Mac | - |
 | `STRATA_METAL_ROUTER_A10` | text | Mac | - |
@@ -372,7 +372,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PLE_DIRECT` | text | NVIDIA and AMD, Mac | [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md), [INTEL.md](INTEL.md), [MAC.md](MAC.md) |
 | `STRATA_PLE_PROMPT_HOT_MIB` | on / off | NVIDIA and AMD | - |
 | `STRATA_PLE_THREADS` | number | NVIDIA and AMD | - |
-| `STRATA_POLY_ALIGN_CACHE_EVERY` | text | NVIDIA and AMD | - |
+| `STRATA_POLY_ALIGN_CACHE_EVERY` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_AUTO_PLE_DIRECT` | text | NVIDIA and AMD | - |
 | `STRATA_POLY_BATCH_ADAPT_BUDGET` | text | NVIDIA and AMD | - |
 | `STRATA_POLY_BATCH_BUDGET_WATERFILL` | text | NVIDIA and AMD | - |
@@ -589,7 +589,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (300)
+## Switches that go back to earlier behaviour (303)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -704,6 +704,8 @@ version made it the default.
 | `STRATA_METAL_QSA_IDX_FP16` | text | Mac | - | - |
 | `STRATA_METAL_QSA_MERGE_GATE_Q8` | on / off | Mac | - | - |
 | `STRATA_METAL_QSA_MPP` | on / off | Mac | - | - |
+| `STRATA_METAL_QSA_NVFP4_FAST` | on / off | Mac | - | - |
+| `STRATA_METAL_QSA_SCORE_SIMT_R` | on / off | Mac | - | - |
 | `STRATA_METAL_QSA_TOPK_SMALL` | on / off | Mac | - | - |
 | `STRATA_METAL_QUANTIZE_ONCE` | on / off | Mac | - | - |
 | `STRATA_METAL_SERVE_WARMUP` | on / off | Mac | - | [MAC.md](MAC.md) |
@@ -770,7 +772,8 @@ version made it the default.
 | `STRATA_POLY_FDEC_XOR` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_FULL_GRAPH` | on / off | NVIDIA and AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
 | `STRATA_POLY_GDN_PROMPT` | on / off | NVIDIA and AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
-| `STRATA_POLY_GDN_RO_VERIFY` | text | NVIDIA and AMD | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
+| `STRATA_POLY_GDN_RO_VERIFY` | text | NVIDIA and AMD, Mac | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
+| `STRATA_POLY_GPU_RESIDENT_SLOTS` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_GRAMMAR` | on / off | NVIDIA and AMD | - | [DETAILS.md](DETAILS.md), [ENGINE_OPTIONS.md](ENGINE_OPTIONS.md) |
 | `STRATA_POLY_GR_FAST` | on / off | NVIDIA and AMD, Intel Arc | - | [AMD_IGPU_QWEN4_OPTIMIZATION.md](AMD_IGPU_QWEN4_OPTIMIZATION.md) |
 | `STRATA_POLY_GR_MMA` | on / off | NVIDIA and AMD | - | - |
@@ -802,7 +805,7 @@ version made it the default.
 | `STRATA_POLY_SPLIT_ELASTIC` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_STAGE_FIT` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_STAGE_UNCACHED` | on / off | NVIDIA and AMD | - | [MAC.md](MAC.md) |
-| `STRATA_POLY_TREE` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_POLY_TREE` | text | NVIDIA and AMD | - | - |
 | `STRATA_POLY_TRIM_STACK` | on / off | NVIDIA | - | [REPRODUCE.md](bench-results/2026-12-19-rtx2060-windows/REPRODUCE.md) |
 | `STRATA_POLY_WARMUP` | on / off | AMD | - | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_POLY_WIDE_MMA` | on / off | NVIDIA and AMD | - | - |
