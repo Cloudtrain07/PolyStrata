@@ -874,6 +874,53 @@ struct StageNextTestAccess {
         return true;
     }
 
+    static bool check_wddm_prefill_kick_policy(Engine& e) {
+        const bool saved_small = e.wddm_small_gpu_;
+        const int saved_cached = e.cached_;
+        const int saved_kick_env = e.wddm_prefill_kick_env_;
+        const int total_exp = e.n_moe_ * e.n_expert_;
+        bool ok = total_exp > 0;
+        if (ok) {
+            test::ScopedEnv kick_auto("STRATA_POLY_WDDM_PREFILL_KICK_MS", nullptr);
+            e.refresh_wddm_prefill_kick_env();
+            e.wddm_small_gpu_ = true;
+            e.cached_ = 0;
+            ok = ok && (e.wddm_prefill_kick_ms() == 4);
+            e.wddm_small_gpu_ = false;
+            ok = ok && (e.wddm_prefill_kick_ms() == 0);
+            e.wddm_small_gpu_ = true;
+            e.cached_ = total_exp;
+            ok = ok && (e.wddm_prefill_kick_ms() == 0);
+
+            {
+                test::ScopedEnv kick_off("STRATA_POLY_WDDM_PREFILL_KICK_MS", "0");
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+                e.refresh_wddm_prefill_kick_env();
+#else
+                e.wddm_prefill_kick_env_ = 0;
+#endif
+                e.wddm_small_gpu_ = true;
+                e.cached_ = 0;
+                ok = ok && (e.wddm_prefill_kick_ms() == 0);
+            }
+            {
+                test::ScopedEnv kick_12("STRATA_POLY_WDDM_PREFILL_KICK_MS", "12");
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+                e.refresh_wddm_prefill_kick_env();
+#else
+                e.wddm_prefill_kick_env_ = 12;
+#endif
+                e.wddm_small_gpu_ = false;
+                e.cached_ = total_exp;
+                ok = ok && (e.wddm_prefill_kick_ms() == 12);
+            }
+        }
+        e.wddm_small_gpu_ = saved_small;
+        e.cached_ = saved_cached;
+        e.wddm_prefill_kick_env_ = saved_kick_env;
+        return ok;
+    }
+
     static bool check_all_cached_resize_preserves_cache(Engine& e, int32_t tok) {
         if (!e.all_cached()) return false;
         e.reset();
@@ -6016,6 +6063,8 @@ int main() {
             auto eng_noswap = Engine::open(o_noswap);
             expect(StageNextTestAccess::check_negative_expert_swaps_no_throw(*eng_noswap),
                    "#816: start_swaps() with opt_.expert_swaps == -1 (auto) returns cleanly without bad_array_new_length");
+            expect(StageNextTestAccess::check_wddm_prefill_kick_policy(*eng),
+                   "#904: WDDM prefill kick auto-gates to small partial-cache GPUs and honors STRATA_POLY_WDDM_PREFILL_KICK_MS");
         }
         expect(StageNextTestAccess::check_should_load_embedded_draft(),
                "poly: --dflash2 disabled by --batch > 0 or --layer-split falls back to embedded MTP");

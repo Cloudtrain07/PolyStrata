@@ -451,7 +451,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 46;
+constexpr uint32_t kPolyEngineAbiRev = 47;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1627,6 +1627,8 @@ protected:
     void prefetch_layer_cold_experts(int il) const;
     std::vector<std::pair<const uint8_t*, size_t>> win_cold_expert_spans(int target_il) const;
     void win_release_cold_layer_pages(int il) const;
+    int wddm_prefill_kick_ms() const noexcept;
+    void refresh_wddm_prefill_kick_env() noexcept;
     void wddm_wait_with_kick(std::mutex& m, std::condition_variable& cv, const std::atomic<bool>& done,
                              const char* what) const;
     /// Whether two-pass batch-consensus routing is active for layer `il` and `n` decode rows (Contract S1: never in
@@ -2997,6 +2999,7 @@ protected:
     uint64_t wddm_cliff_cap_ = 0;  ///< proven highest DXGI local usage before WDDM budget snap-collapse (0 = unknown)
     uint64_t wddm_cliff_peak_b_ = 0;  ///< pre-collapse DXGI budget when wddm_cliff_cap_ was learned (0 = unknown)
     bool wddm_small_gpu_ = false;  ///< <= 10 GiB Windows WDDM GPU (tighter batch/runtime reserve accounting)
+    int wddm_prefill_kick_env_ = -1;  ///< parsed STRATA_POLY_WDDM_PREFILL_KICK_MS (-1 = auto, 0 = off, >0 = poll ms)
     size_t grain_ = 0;           ///< what the card maps VRAM in
     std::vector<Kv> kv_;         ///< the attention caches that grow with the sequence
     std::vector<Kv> kv_lazy_;    ///< kv_alloc_lazy()'s
