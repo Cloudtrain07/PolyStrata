@@ -358,7 +358,9 @@ void run_kv_and_attn_case(cudaStream_t st, int kv_mode, int n_slots, const std::
             q4_qsa_topk(d_scratch.ptr, mb, d_sel_ids_ref.ptr + (size_t) row_i * sel_cap, sel_cap,
                         d_sel_cnt_ref.ptr + row_i, top_blocks, idx_block, p0, m, st, ai);
             // Match ref precision to `use_tc`: exact FP32 (v3=0, nvfp4_tc=false) vs FP16 TC verify_attn (v3=1).
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
             q4_qsa_v3_override(use_tc ? 1 : 0);
+#endif
             q4_qsa_attend_nvfp4_tc(use_tc);
             if (kv_mode == kQsaSegNvfp4) {
                 q4_qsa_attend_nvfp4(qi, rp.k_nv4.ptr, rp.v_nv4.ptr,
@@ -370,7 +372,9 @@ void run_kv_and_attn_case(cudaStream_t st, int kv_mode, int n_slots, const std::
                               d_sel_ids_ref.ptr + (size_t) row_i * sel_cap, sel_cap, d_sel_cnt_ref.ptr + row_i,
                               oi, d_scratch.ptr, part_floats, hd, n_head, n_kv, m, scale, 0, st);
             }
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
             q4_qsa_v3_override(use_tc ? 1 : 2);
+#endif
         } else if (kv_mode == kQsaSegNvfp4) {
             q4_attend_nvfp4(qi, rp.k_nv4.ptr, rp.v_nv4.ptr, p0, m, oi, d_scratch.ptr, part_floats,
                             hd, n_head, n_kv, scale, st, false, ai, sized, 0, nullptr);
@@ -396,7 +400,9 @@ void run_kv_and_attn_case(cudaStream_t st, int kv_mode, int n_slots, const std::
                         top_blocks, idx_block, d_at.ptr, n_rows, st);
     }
     const int max_kv_cells = sparse_case ? sel_cap : (int) max_len;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     q4_qsa_v3_override(use_tc ? 1 : 2);
+#endif
     const bool ok1 = q4_seg_attend(d_q.ptr, d_slots.ptr, row_map, d_at.ptr,
                                    sparse_case ? d_sel_ids_seg.ptr : nullptr, sel_cap,
                                    sparse_case ? d_sel_cnt_seg.ptr : nullptr,
@@ -588,7 +594,9 @@ void run_kv_and_attn_case(cudaStream_t st, int kv_mode, int n_slots, const std::
                 kv_mode_name(kv_mode), n_slots, n_rows, (int) sparse_case, (int) use_tc, (int) test_graph,
                 diff_raw, diff_gated);
     q4_qsa_attend_nvfp4_tc(true);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     q4_qsa_v3_override(-1);
+#endif
 }
 
 void run_gdn_seqs_test(cudaStream_t st) {
@@ -720,7 +728,9 @@ int main() {
 
     // 1. All 4 KV formats across heterogeneous lengths {64, 512, 2048, 8192} + mixed 1..4 token windows + CUDA Graph.
     // Test FP32 attn_chunk_v2_seg path (<= 1e-5 parity vs exact FP32 stock reference) AND TC verify_attn_seg path!
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     q4_qsa_v3_override(2);
+#endif
     for (int mode : {kQsaSegFp16, kQsaSegQ8_0, kQsaSegQ4_0, kQsaSegNvfp4}) {
         // Dense single-slot & 4-slot heterogeneous (64, 512, 1024, 1920) with mixed 1..4 tokens/slot + Graph
         run_kv_and_attn_case(st, mode, 1, {64}, {1}, false, false, n_head, n_kv, hd, idx_heads, idx_dim, idx_block, top_blocks);
@@ -739,11 +749,13 @@ int main() {
                              true, false, n_head, n_kv, hd, idx_heads, idx_dim, idx_block, top_blocks);
     }
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     // 1b. Tensor Core verify_attn_seg (STRATA_QSA_V3=1, G == 8) + CUDA Graph bit-exactness across all 4 KV formats.
     for (int mode : {kQsaSegFp16, kQsaSegQ8_0, kQsaSegQ4_0, kQsaSegNvfp4}) {
         run_kv_and_attn_case(st, mode, 4, {64, 512, 2048, 8192}, {1, 2, 3, 4}, true, true,
                              n_head, n_kv, hd, idx_heads, idx_dim, idx_block, top_blocks, true);
     }
+#endif
 
     // 2. Non-256 head_dim generic fallback parity (hd=128, all 4 KV formats).
     for (int mode : {kQsaSegFp16, kQsaSegQ8_0, kQsaSegQ4_0, kQsaSegNvfp4}) {

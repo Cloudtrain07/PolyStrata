@@ -1885,6 +1885,9 @@ protected:
     /// own sequence after the experts (Inkling 2's convolution of the experts' sum).  step() then records a tail by
     /// its rows' sequences, as a head, and does not split the rows into halves.
     virtual bool tail_by_rows() const { return false; }
+    /// True: inside step()/step_batch() whole-pass recording, set whole_rec_ = true so fused layer-tail epilogues
+    /// (e.g. moe_sum_later() / q4_moe_combine_gr_write) fire across the recorded multi-sequence graph.
+    virtual bool whole_step_rec() const { return tail_by_rows(); }
     /// The architecture's step() rows leave the recurrent state after a row at Row::snap (step() with guesses).
     virtual bool rows_snaps() const { return false; }
     virtual bool step_ro_verify_supported() const { return false; }

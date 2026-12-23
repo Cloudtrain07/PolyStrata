@@ -119,6 +119,7 @@ bool hip_q8_mmvq_many_ahead(const HipQ8Many& many, const void* x_q8_1,
                             int n_in, int rows, void* stream);
 
 // ---- RDNA3 / RDNA3.5 (gfx11) Q6_K LM Head GEMV (n=1..2) & INT8 WMMA (n=3..64) (STRATA_POLY_HIP_Q6K_HEAD) ----
+struct Likeliest;
 bool hip_q6k_head_enabled();
 bool hip_q6k_head_gemv(const void* W_q6k, const void* x_q8_1, float* Y,
                        int n_in, int n_out, int rows, void* stream);
@@ -126,5 +127,9 @@ bool hip_q6k_head_wmma(const void* W_q6k, const void* x_q8_1, float* Y,
                        int n_in, int n_out, int rows, void* stream);
 bool hip_q6k_head_mul(const void* W_q6k, const void* x_q8_1, float* Y,
                       int n_in, int n_out, int rows, void* stream);
+/// Fused 1-pass Q6_K LM head + exact greedy argmax & softmax probability (eliminates writing/reading logits).
+/// `scratch` needs >= rows * ceil(n_out / (rows <= 2 && n_in == 2048 ? 16 : 32)) * 16 bytes.
+bool hip_q6k_head_likeliest(const void* W_q6k, const void* x_q8_1, int n_in, int n_out, int rows,
+                            void* scratch, size_t scratch_bytes, Likeliest* out, void* stream);
 
 }  // namespace strata::poly

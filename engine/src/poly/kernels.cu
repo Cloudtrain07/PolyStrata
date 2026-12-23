@@ -1881,8 +1881,8 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             }
 #pragma unroll
             for (int o = WARP / 2; o > 0; o >>= 1) {
-                const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
-                const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+                const float b = hip_xor_lane_f(best, o);
+                const int a = hip_xor_lane_i(at, o);
                 if (b > best || (b == best && a < at)) best = b, at = a;
             }
             if (at >= n_expert) at = j < n_expert ? j : 0;
@@ -1925,8 +1925,8 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
                 if (pick[k] > best) best = pick[k], at = lane + k * WARP;
 #pragma unroll
             for (int o = WARP / 2; o > 0; o >>= 1) {
-                const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
-                const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+                const float b = hip_xor_lane_f(best, o);
+                const int a = hip_xor_lane_i(at, o);
                 if (b > best || (b == best && a < at)) best = b, at = a;
             }
             if (at >= n_expert) at = j < n_expert ? j : 0;
@@ -1946,7 +1946,7 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
         const bool ok = lane < n_used && my_id >= 0 && my_id < n_expert && isfinite(mine);
         float mx_c = ok ? mine : -INFINITY;
 #pragma unroll
-        for (int o = WARP / 2; o > 0; o >>= 1) mx_c = fmaxf(mx_c, __shfl_xor_sync(0xffffffff, mx_c, o, WARP));
+        for (int o = WARP / 2; o > 0; o >>= 1) mx_c = fmaxf(mx_c, hip_xor_lane_f(mx_c, o));
         const float wc = (ok && isfinite(mx_c)) ? expf(mine - mx_c) : 0.0f;
         mine = wc;
         sum = warp_sum(wc);
@@ -1969,6 +1969,98 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
     ids[size_t(row) * n_used + lane] = my_id;
     w[size_t(row) * n_used + lane] = v;
 }
+
+#if (defined(__HIPCC__) || defined(STRATA_USE_HIP)) && !defined(STRATA_HIP_GFX906)
+// 256-thread (8-wave, 1 expert/thread) softmax router for n_expert == 256, gate == 0, no bias/escale,
+// bias_from_rank == 0, n_used <= 16. Computes 1 exact expf() per thread (8x less serial libm work than
+// single-wave route_kernel<8>) with 1 __syncthreads() per Top-K pick.
+__global__ void __launch_bounds__(256)
+route_256_softmax_hip_kernel(const float* __restrict__ logits, int n_used, int rows, float in_scale,
+                             bool norm, float w_scale, int32_t* __restrict__ ids, float* __restrict__ w) {
+    const int row = (int) blockIdx.x;
+    if (row >= rows) return;
+    const int tid = (int) threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float s_mx[8];
+    __shared__ float s_sm[8];
+    __shared__ float s_val[8];
+    __shared__ int s_id[8];
+
+    const float raw = logits[(size_t) row * 256u + (size_t) tid] * in_scale;
+    float mx = raw;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, hip_xor_lane_f(mx, o));
+    if (lane == 0) s_mx[wave] = mx;
+    __syncthreads();
+    mx = s_mx[0];
+#pragma unroll
+    for (int i = 1; i < 8; ++i) mx = fmaxf(mx, s_mx[i]);
+
+    const float e = expf(raw - mx);
+    float sm = warp_sum(e);
+    if (lane == 0) s_sm[wave] = sm;
+    __syncthreads();
+    float tot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) tot += s_sm[i];
+    const float inv = 1.0f / tot;
+    float p = e * inv;
+    float pick = p;
+    if (!(pick > -INFINITY)) {
+        pick = -FLT_MAX;
+        p = 0.0f;
+    }
+
+    float sum = 0.0f;
+    float my_w = 0.0f;
+    int my_id = 0;
+    for (int j = 0; j < n_used; ++j) {
+        float bv = pick;
+        int bi = tid;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = hip_xor_lane_f(bv, o);
+            const int oi = hip_xor_lane_i(bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+        }
+        if (lane == 0) {
+            s_val[wave] = bv;
+            s_id[wave] = bi;
+        }
+        __syncthreads();
+        float best = s_val[0];
+        int at = s_id[0];
+#pragma unroll
+        for (int i = 1; i < 8; ++i) {
+            const float ov = s_val[i];
+            const int oi = s_id[i];
+            if (ov > best || (ov == best && oi < at)) best = ov, at = oi;
+        }
+        if (at >= 256) at = j;
+        const float pw = (best >= 0.0f && isfinite(best)) ? best : 0.0f;
+        if (tid == at) pick = -INFINITY;
+        sum += pw;
+        if (tid == j) {
+            my_w = pw;
+            my_id = at;
+        }
+        if (j + 1 < n_used) __syncthreads();
+    }
+    if (tid >= n_used) return;
+    if (my_id < 0 || my_id >= 256) {
+        ids[(size_t) row * (size_t) n_used + (size_t) tid] = 0;
+        w[(size_t) row * (size_t) n_used + (size_t) tid] = 0.0f;
+        return;
+    }
+    float v = my_w;
+    if (norm) v /= fmaxf(sum, 6.103515625e-5f);
+    if (w_scale != 0.0f) v *= w_scale;
+    ids[(size_t) row * (size_t) n_used + (size_t) tid] = my_id;
+    w[(size_t) row * (size_t) n_used + (size_t) tid] = v;
+}
+#endif
 
 template<int PER>
 __global__ void route_consensus_kernel(const float* __restrict__ logits, const void* const* __restrict__ slots,
@@ -5238,9 +5330,19 @@ void route_rows(const float* logits, int n_expert, int n_used, int rows, int gat
     if (rows <= 0) return;
     if (n_expert > ROUTE_PER * WARP || n_used > WARP || bias_from_rank < 0 || bias_from_rank > n_used)
         throw std::invalid_argument("route_rows: more than 512 experts, more than 32 a token, or bad bias_from_rank");
+#if (defined(__HIPCC__) || defined(STRATA_USE_HIP)) && !defined(STRATA_HIP_GFX906)
+    if (WARP == 32 && n_expert == 256 && gate == 0 && !bias && !escale && bias_from_rank == 0 && n_used >= 1 &&
+        n_used <= 16) {
+        route_256_softmax_hip_kernel<<<(unsigned) rows, 256, 0, cs(stream)>>>(
+            logits, n_used, rows, in_scale, norm, w_scale, ids, w);
+        return;
+    }
+#endif
     const auto launch = [&](auto kernel) {
-        kernel<<<grid(rows * WARP, 256), 256, 0, cs(stream)>>>(logits, n_expert, n_used, rows, gate, in_scale, bias,
-                                                               escale, norm, w_scale, ids, w, bias_from_rank);
+        // Launch 1 warp per CTA for small batches (rows <= 32) so tokens spread across CUs/SMs in parallel.
+        const int bdim = (rows <= 32) ? WARP : 256;
+        kernel<<<grid(rows * WARP, bdim), bdim, 0, cs(stream)>>>(logits, n_expert, n_used, rows, gate, in_scale, bias,
+                                                                 escale, norm, w_scale, ids, w, bias_from_rank);
     };
     if (n_expert <= 2 * WARP) launch(route_kernel<2>);
     else if (n_expert <= 4 * WARP) launch(route_kernel<4>);

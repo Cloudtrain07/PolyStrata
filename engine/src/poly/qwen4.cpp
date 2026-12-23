@@ -1949,10 +1949,15 @@ void Qwen4::prepare_lm_head() {
     if (output_.n_in <= 0 || output_.n_out <= 0 || (output_.n_in & 255) != 0) return;
     const int t = (int) output_.type;
 #if defined(STRATA_USE_HIP)
-    // On AMD RDNA HIP, auto-mode only activates for Q6_K and Q8_0 where the 4-bit bit-plane is strictly smaller
-    // and 1.18x-2.71x faster than raw MMVQ (explicit STRATA_POLY_LM_HEAD_SM120=1 still allows Q4_K/Q5_K).
+    // On AMD RDNA HIP, Q6_K (type=14) uses hip_q6k_head_{gemv,wmma,likeliest} (faster than bit-plane and saves
+    // 277.6 MiB VRAM); auto-mode bit-plane only activates for Q8_0 (or Q6_K if hip_q6k_head is explicitly disabled).
+    // Explicit STRATA_POLY_LM_HEAD_SM120=1 still activates bit-plane for any supported type.
     const char* lm_env = std::getenv("STRATA_POLY_LM_HEAD_SM120");
-    if ((!lm_env || lm_env[0] != '1') && t != 14 && t != 8) return;
+    bool hip_auto_q6k = (t == 14);
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+    if (hip_q6k_head_enabled()) hip_auto_q6k = false;
+#endif
+    if ((!lm_env || lm_env[0] != '1') && t != 8 && !hip_auto_q6k) return;
 #endif
     const size_t est = q4_lm_head_sm120_estimate_bytes(t, output_.n_in, output_.n_out);
     if (est == 0) return;
@@ -1982,10 +1987,35 @@ void Qwen4::prepare_lm_head() {
 
 bool Qwen4::try_bitplane_picks(const float* h, int rows, Likeliest* out) {
 #if !defined(STRATA_GPU_SYCL)
-    if (!lm_head_sm120_ || !h || !out || rows < 1 || rows > 16 || opt_.dump || output_.scale != 1.0f)
-        return false;
-    kernels::native_quantize_q8_1(h, xq_, output_.n_in, rows, st_);
-    return q4_lm_head_sm120_pick_likeliest(lm_head_sm120_, xq_, rows, out, st_);
+    if (!h || !out || rows < 1 || opt_.dump || output_.scale != 1.0f) return false;
+#if defined(STRATA_USE_HIP) && defined(STRATA_POLY_HIP_F16_WMMA)
+    // On HIP gfx11: 2-stage bit-plane vhead is faster for rows<=2 (1.56 ms vs 2.05 ms, reading 4-bit stage 1),
+    // while 1-pass hip_q6k_head_likeliest (WMMA) dominates for rows>=3 (2.14 ms vs 5.5-11.1 ms at C=4..8).
+    const int bp_max_rows = (output_.p && (int) output_.type == 14 && hip_q6k_head_enabled()) ? 2 : 16;
+    if (lm_head_sm120_ && rows <= bp_max_rows) {
+#else
+    if (lm_head_sm120_ && rows <= 16) {
+#endif
+        kernels::native_quantize_q8_1(h, xq_, output_.n_in, rows, st_);
+        return q4_lm_head_sm120_pick_likeliest(lm_head_sm120_, xq_, rows, out, st_);
+    }
+#if defined(STRATA_POLY_HIP_F16_WMMA)
+    if (output_.p && (int) output_.type == 14 && output_.n_out >= 32768 &&
+        (output_.n_in & 255) == 0 && rows <= 64 && hip_q6k_head_enabled()) {
+        float* sc = (rows > 1 && wlogits_ && rows <= wlogits_rows_) ? wlogits_ : logits_;
+        const size_t sc_bytes =
+            (sc == wlogits_) ? ((size_t) wlogits_rows_ * (size_t) n_vocab_ * sizeof(float))
+                             : ((size_t) n_vocab_ * sizeof(float));
+        if (sc) {
+            kernels::native_quantize_q8_1(h, xq_, output_.n_in, rows, st_);
+            if (hip_q6k_head_likeliest(output_.p, xq_, output_.n_in, output_.n_out, rows,
+                                       sc, sc_bytes, out, st_)) {
+                return true;
+            }
+        }
+    }
+#endif
+    return false;
 #else
     (void) h; (void) rows; (void) out;
     return false;
@@ -3950,7 +3980,7 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
         return !(v != nullptr && v[0] == '0');
     }();
     const bool hip_up_f32 =
-        hip_gr_fast && n >= 1 && n <= 8 && hc_ == 4 && hc_lr_ == 256 && n_embd_ > 0 && (n_embd_ % 32 == 0) &&
+        hip_gr_fast && n >= 1 && n <= 31 && hc_ == 4 && hc_lr_ == 256 && n_embd_ > 0 && (n_embd_ % 32 == 0) &&
         w.up.p && w.up.scale == 1.0f && w.up.type == 8u;
     const bool q_up = !hip_up_f32 && needs_q8(w.up) && (hc_lr_ % 32 == 0);
 #else
@@ -4113,7 +4143,11 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
     (void) lo_f16_buf;
 
 #if !defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP)
+    if (!gr_f16_ready && n >= 1 && n <= (r_fused ? kStageRows - 1 : 31) && w.up.p && w.up.scale == 1.0f &&
+#else
     if (!gr_f16_ready && n >= 1 && n <= (r_fused ? kStageRows - 1 : 16) && w.up.p && w.up.scale == 1.0f &&
+#endif
         q4_gr_up_gate_mean_quant((int) w.up.type, w.up.p, lo_xq_buf, gr_lo_, gr_xn_, out_mixed, out_xq, gr_q8_cnt_,
                                  n_embd_, hc_, hc_lr_, n, st_)) {
         return;
@@ -9946,8 +9980,16 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
             q4_idx_store_pool_seg(idx_kraw_, fp(B.idx_k_norm), layer_slots, row_map, at,
                                   idx_dim_, B.idx_block, n_rot_, theta_scale_, sections_, n, rms_eps_, st_);
         }
-        if (!store_only) lin(B.wq, xn_, qg_, n, xq_);
-        lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+        if (!store_only) {
+            const Dev* ws3[3] = {&B.wq, &B.wk, &B.wv};
+            float* ys3[3] = {qg_, kraw_, v_};
+            if (!lin_mixed(ws3, ys3, 3, n)) {
+                lin(B.wq, xn_, qg_, n, xq_);
+                lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+            }
+        } else {
+            lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+        }
 
         if (!store_only) {
             head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_,

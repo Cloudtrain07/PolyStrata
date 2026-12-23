@@ -2179,7 +2179,27 @@ int main(int argc, char** argv) {
                     ck(cudaStreamSynchronize(st), "q6k mul tail");
                     const Stats sm = cmp(d_dn(d_got, (size_t) rows * n_out_tail), h_ref);
                     if (sm.nans || sm.l2_rel > 1e-5) fail("hip_q6k_head_mul(tail) mismatch");
-                    std::printf("PASS hip_q6k_head tail [%dx%d] rows=%2d: wmma_l2=%.3e mul_l2=%.3e nans=%d\n",
+
+                    // Fused hip_q6k_head_likeliest exact parity vs hip_q6k_head_mul + likeliest_rows
+                    Likeliest* d_lref = d_alloc<Likeliest>((size_t) rows);
+                    Likeliest* d_lgot = d_alloc<Likeliest>((size_t) rows);
+                    const size_t sc_b = (size_t) rows * (size_t) ((n_out_tail + 15) / 16) * 16u;
+                    void* d_sc = d_alloc<uint8_t>(sc_b);
+                    likeliest_rows(d_got, n_out_tail, rows, d_lref, st);
+                    if (!hip_q6k_head_likeliest(d_wt, d_xq, K, n_out_tail, rows, d_sc, sc_b, d_lgot, st))
+                        fail("hip_q6k_head_likeliest(tail) returned false");
+                    ck(cudaStreamSynchronize(st), "q6k likeliest tail");
+                    auto h_lref = d_dn(d_lref, (size_t) rows);
+                    auto h_lgot = d_dn(d_lgot, (size_t) rows);
+                    for (int r = 0; r < rows; ++r) {
+                        if (h_lref[r].token != h_lgot[r].token || std::fabs(h_lref[r].prob - h_lgot[r].prob) > 1e-5f) {
+                            std::fprintf(stderr, "FAIL q6k likeliest row %d: ref=(%d,%.6f) got=(%d,%.6f)\n",
+                                         r, h_lref[r].token, h_lref[r].prob, h_lgot[r].token, h_lgot[r].prob);
+                            fail("hip_q6k_head_likeliest mismatch");
+                        }
+                    }
+                    (void) cudaFree(d_lref); (void) cudaFree(d_lgot); (void) cudaFree(d_sc);
+                    std::printf("PASS hip_q6k_head tail [%dx%d] rows=%2d: wmma_l2=%.3e mul_l2=%.3e likeliest=OK nans=%d\n",
                                 n_out_tail, K, rows, sw.l2_rel, sm.l2_rel, sw.nans + sm.nans);
                     (void) cudaFree(d_x); (void) cudaFree(d_xq); (void) cudaFree(d_ref); (void) cudaFree(d_got);
                 }
@@ -2295,6 +2315,89 @@ int main(int argc, char** argv) {
         }
 
         // Note: GDN read-only verify (ro_verify / step_ro_verify) is tested in poly_regression_test.
+
+        // Step 5C/6B: Batched 2-bit draft head q4_head2_pick_batch (aligned & tail n_rows, m=1..10) vs q4_head2_pick
+        // Coalesced SoA-LDS Q8_0 GEMV (hip_q8_gemv_many) parity vs native_mmvq across K=512/2048/4096, rows=1..16
+        if (hip_q8_gemv_enabled()) {
+            bool any_q8_fail = false;
+            const struct { int K; int n0; int n1; } cases[] = {
+                {512, 2048, 0},
+                {2048, 512, 512},
+                {2048, 2048, 1024},
+                {4096, 2048, 0},
+            };
+            for (const auto& tc : cases) {
+                size_t rb = 0;
+                uint8_t* d_w0 = d_up(make_quant_mat(8, tc.n0, tc.K, rng, rb));
+                uint8_t* d_w1 = tc.n1 > 0 ? d_up(make_quant_mat(8, tc.n1, tc.K, rng, rb)) : nullptr;
+                auto h_x = make_randn((size_t) 16 * tc.K, rng, 0.5f);
+                float* d_x = d_up(h_x);
+                const size_t tok_b = strata::kernels::native_q8_1_bytes(tc.K);
+                void* d_xq = d_alloc<uint8_t>(16u * tok_b);
+                strata::kernels::native_quantize_q8_1(d_x, d_xq, tc.K, 16, st);
+                float* d_y0 = d_alloc<float>((size_t) 16 * tc.n0);
+                float* d_y1 = tc.n1 > 0 ? d_alloc<float>((size_t) 16 * tc.n1) : nullptr;
+                float* d_r0 = d_alloc<float>((size_t) 16 * tc.n0);
+                float* d_r1 = tc.n1 > 0 ? d_alloc<float>((size_t) 16 * tc.n1) : nullptr;
+                std::vector<float> ref_single0((size_t) 16 * tc.n0), ref_single1((size_t) 16 * tc.n1);
+                for (int r = 0; r < 16; ++r) {
+                    HipQ8Many hs{};
+                    hs.count = d_w1 ? 2 : 1;
+                    hs.w[0] = d_w0; hs.y[0] = d_y0 + (size_t) r * tc.n0; hs.n_out[0] = tc.n0;
+                    if (d_w1) { hs.w[1] = d_w1; hs.y[1] = d_y1 + (size_t) r * tc.n1; hs.n_out[1] = tc.n1; }
+                    if (!hip_q8_mmvq_many_ahead(hs, static_cast<const uint8_t*>(d_xq) + (size_t) r * tok_b, tc.K, 1, st))
+                        fail("hip_q8_mmvq_many_ahead(1) returned false");
+                }
+                ck(cudaStreamSynchronize(st), "q8 gemv single");
+                ref_single0 = d_dn(d_y0, (size_t) 16 * tc.n0);
+                if (d_w1) ref_single1 = d_dn(d_y1, (size_t) 16 * tc.n1);
+                for (int rows : {1, 2, 3, 4, 5, 8, 12, 16}) {
+                    for (int at = 0; at < rows; at += 8) {
+                        const int m = std::min(8, rows - at);
+                        strata::kernels::native_mmvq(8, d_w0, static_cast<const uint8_t*>(d_xq) + (size_t) at * tok_b,
+                                                     d_r0 + (size_t) at * tc.n0, tc.K, tc.n0, m, st);
+                        if (d_w1)
+                            strata::kernels::native_mmvq(8, d_w1, static_cast<const uint8_t*>(d_xq) + (size_t) at * tok_b,
+                                                         d_r1 + (size_t) at * tc.n1, tc.K, tc.n1, m, st);
+                    }
+                    HipQ8Many hm{};
+                    hm.count = d_w1 ? 2 : 1;
+                    hm.w[0] = d_w0; hm.y[0] = d_y0; hm.n_out[0] = tc.n0;
+                    if (d_w1) { hm.w[1] = d_w1; hm.y[1] = d_y1; hm.n_out[1] = tc.n1; }
+                    if (!hip_q8_mmvq_many_ahead(hm, d_xq, tc.K, rows, st))
+                        fail("hip_q8_mmvq_many_ahead returned false");
+                    ck(cudaStreamSynchronize(st), "q8 gemv many");
+                    auto got0 = d_dn(d_y0, (size_t) rows * tc.n0);
+                    auto ref0 = d_dn(d_r0, (size_t) rows * tc.n0);
+                    const Stats e0 = cmp(got0, ref0);
+                    const std::vector<float> rs0(ref_single0.begin(), ref_single0.begin() + (size_t) rows * tc.n0);
+                    const Stats b0 = cmp(got0, rs0);
+                    if (e0.nans > 0 || e0.l2_rel > 1e-5 || b0.max_abs > 0.0f) {
+                        std::fprintf(stderr, "FAIL hip_q8_mmvq_many_ahead K=%d n0=%d rows=%d: max=%.3e l2=%.3e vs_r1=%.3e\n",
+                                     tc.K, tc.n0, rows, e0.max_abs, e0.l2_rel, b0.max_abs);
+                        any_q8_fail = true;
+                    }
+                    if (d_w1) {
+                        auto got1 = d_dn(d_y1, (size_t) rows * tc.n1);
+                        auto ref1 = d_dn(d_r1, (size_t) rows * tc.n1);
+                        const Stats e1 = cmp(got1, ref1);
+                        const std::vector<float> rs1(ref_single1.begin(), ref_single1.begin() + (size_t) rows * tc.n1);
+                        const Stats b1 = cmp(got1, rs1);
+                        if (e1.nans > 0 || e1.l2_rel > 1e-5 || b1.max_abs > 0.0f) {
+                            std::fprintf(stderr, "FAIL hip_q8_mmvq_many_ahead(1) K=%d n1=%d rows=%d: max=%.3e l2=%.3e vs_r1=%.3e\n",
+                                         tc.K, tc.n1, rows, e1.max_abs, e1.l2_rel, b1.max_abs);
+                            any_q8_fail = true;
+                        }
+                    }
+                }
+                std::printf("PASS hip_q8_gemv_many K=%4d n_out=[%d,%d] rows=1..16\n", tc.K, tc.n0, tc.n1);
+                (void) cudaFree(d_w0); if (d_w1) (void) cudaFree(d_w1);
+                (void) cudaFree(d_x); (void) cudaFree(d_xq);
+                (void) cudaFree(d_y0); if (d_y1) (void) cudaFree(d_y1);
+                (void) cudaFree(d_r0); if (d_r1) (void) cudaFree(d_r1);
+            }
+            if (any_q8_fail) std::exit(1);
+        }
 
         // Step 5C/6B: Batched 2-bit draft head q4_head2_pick_batch (aligned & tail n_rows, m=1..10) vs q4_head2_pick
         for (int n_rows : {4096, 4103}) {
