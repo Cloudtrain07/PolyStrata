@@ -7106,6 +7106,8 @@ int serve(Session& ss) {
         resume = 0;
         Session::Result r;
         std::function<void()> capture_prefix;
+        std::function<void()> retry_prefix_at;
+        bool prefix_at_pinned = false;
         int32_t first = -1;   // the token BGEN's read picks
         std::vector<const CoReq*> co_used;
         std::vector<int64_t> co_reused_prefix;
@@ -7352,7 +7354,7 @@ int serve(Session& ss) {
                 pp_prev_at = 0;
                 if (!req_ephemeral && ss.flags.o.auto_prefix_mib > 0 && pictures.at.empty() &&
                     ((prefix_at > 0 && prefix_at < n) || ss.flags.o.radix_prefix)) {
-                    capture_prefix = [&]() {
+                    auto run_capture_prefix = [&](bool only_prefix_at) {
                       try {
                         ss.drain_completed_prefix_saves();
                         auto try_auto_pin = [&](int64_t at) -> bool {
@@ -7377,8 +7379,11 @@ int serve(Session& ss) {
                             return true;
                         };
                         int64_t pinned_deep = -1;
-                        if (prefix_at > 0 && prefix_at < n && try_auto_pin(prefix_at)) pinned_deep = prefix_at;
-                        if (ss.flags.o.radix_prefix) {
+                        if (prefix_at > 0 && prefix_at < n && try_auto_pin(prefix_at)) {
+                            prefix_at_pinned = true;
+                            pinned_deep = prefix_at;
+                        }
+                        if (!only_prefix_at && ss.flags.o.radix_prefix) {
                             const int64_t fork_pos = ss.kept.active_fork_pos();
                             if (fork_pos >= ss.flags.o.auto_prefix_min && fork_pos < n && fork_pos != prefix_at &&
                                 try_auto_pin(fork_pos)) {
@@ -7403,6 +7408,8 @@ int serve(Session& ss) {
                         }
                       }
                     };
+                    capture_prefix = [run_capture_prefix]() { run_capture_prefix(false); };
+                    retry_prefix_at = [run_capture_prefix]() { run_capture_prefix(true); };
                 }
                 // the answer's tokens: generate() flushes after each one it shows on its own and once after the
                 // tokens a verify step accepts, before the answer can end
@@ -7626,8 +7633,14 @@ int serve(Session& ss) {
                 ss.kept.mark_cur_ephemeral(req_ephemeral);
                 if (!req_ephemeral && ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 &&
                     std::strcmp(r.finish, "cancel") != 0 && pictures.at.empty() && prefix_at > 0 && prefix_at < n &&
-                    !r.deferred_on_prefill_done) {
-                    (void) ss.kept.pin_auto_prefix(prefix_at);
+                    !r.deferred_on_prefill_done && !prefix_at_pinned && retry_prefix_at) {
+                    try {
+                        retry_prefix_at();
+                    } catch (const std::exception& e) {
+                        if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                        std::fprintf(stderr, "strata-poly: shared prefix cache: retry capture skipped (%s)\n",
+                                     e.what());
+                    }
                 }
                 pictures.release_views();
             }
