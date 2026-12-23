@@ -16826,7 +16826,21 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
             sync_st("load state");
         }
     } else if (state_n_ > 0) {
+#if !defined(STRATA_GPU_METAL)
+        const size_t bytes = state_n_ * sizeof(float);
+        const size_t raw_bytes = card_raw_state_bytes();
+        if (h_state_bytes_ < raw_bytes) {
+            hfree(h_state_);
+            h_state_ = nullptr;
+            h_state_bytes_ = 0;
+            h_state_ = (uint8_t*) hmalloc(raw_bytes, "pinned memory");
+            h_state_bytes_ = raw_bytes;
+        }
+        copy_parallel(src, h_state_, bytes);
+        h2d(state_, h_state_, bytes);
+#else
         h2d(state_, src, state_n_ * sizeof(float));
+#endif
         sync_st("load state");
     }
 #if defined(STRATA_GPU_METAL)
@@ -31981,6 +31995,11 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
         const auto tail = [&] {
             if (raw_h) {
                 const size_t dh = (size_t) draft_h_floats();
+                if (in_pass_mark_row_ > 0 && in_pass_mark_row_ < n && in_pass_mark_dst_) {
+                    ck(cudaMemcpyAsync(in_pass_mark_dst_ + rec_n_ * sizeof(float),
+                                       r_ + (size_t) (in_pass_mark_row_ - 1) * dh, dh * sizeof(float),
+                                       cudaMemcpyDeviceToHost, cs(st_)), "in-pass save_last");
+                }
                 if (n < kStageRows) copy2(r_, hn_ + dh, n * (int) dh, nullptr, nullptr, 0, st_);
                 else ck(cudaMemcpyAsync(hn_ + dh, r_, (size_t) n * dh * sizeof(float), cudaMemcpyDeviceToDevice,
                                         cs(st_)),
@@ -31991,6 +32010,12 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             hip_xn_f16_rows_ = 0;
             if (want_logits && m == 1) out_xq = output_rows_q8(n - 1, 1, h, xq_);
             else output_rows(n - m, m, h);
+            if (draft_ && !raw_h && in_pass_mark_row_ > 0 && in_pass_mark_row_ < n && in_pass_mark_dst_) {
+                ck(cudaMemcpyAsync(in_pass_mark_dst_ + rec_n_ * sizeof(float),
+                                   h + (size_t) (in_pass_mark_row_ - 1) * (size_t) n_embd_,
+                                   (size_t) n_embd_ * sizeof(float),
+                                   cudaMemcpyDeviceToHost, cs(st_)), "in-pass save_last");
+            }
             dbg("out_norm", n_layer_, h, n_embd_);
             if (!want_logits) return;
             if (picks && !keep_logits && try_bitplane_picks(h + (size_t) (m - 1) * n_embd_, 1, d_picks_)) {
@@ -32163,7 +32188,8 @@ void Engine::layer_pack(int il, const Pack& p, float* rows) {
 // A checkpoint inside the read (a mark) is taken a layer at a time: when a layer has run the tokens before it,
 // the layer's state is what save_state() would find there, and it is copied before the next call changes it.
 bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
-                  const std::function<bool(int, int)>* turn, const CoRead* co, int n_co) {
+                  const std::function<bool(int, int)>* turn, const CoRead* co, int n_co,
+                  bool want_last_logits) {
     full_graph_synced_ = false;
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;
@@ -32201,14 +32227,24 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (marks[k].at <= (k ? marks[k - 1].at : 0) || marks[k].at >= n)
             throw std::logic_error("read: the marks rise, above 0 and below the tokens read");
 
-    // the calls: up to max_rows() tokens each, and none across a mark; then each co-read's, from its start_pos
+    // the calls: up to max_rows() tokens each, and none across a mark; then each co-read's, from its start_pos.
+    // When a trailing mark (such as a 5-token chat `turn_at` header) sits inside the final `max_rows()` chunk and
+    // the architecture supports in-pass recurrent-state snapshots, merge both pieces into a single call!
+    const bool allow_in_pass_merge = (n_co == 0 && !next_ && all_cached());
     calls_.clear();
     for (int at = 0, k = 0; at < n;) {
         const int m = std::min(rows_, (k < n_marks ? marks[k].at : n) - at);
         const bool ends = k < n_marks && at + m == marks[k].at;
-        calls_.push_back({at, m, ends ? k : -1, lead, pos_ + at, tokens + at});
-        at += m;
-        k += ends;
+        if (ends && allow_in_pass_merge && k + 1 == n_marks && (n - at) <= rows_ &&
+            supports_in_pass_mark(n - at, m)) {
+            calls_.push_back({at, n - at, -1, lead, pos_ + at, tokens + at, k, m});
+            at = n;
+            ++k;
+        } else {
+            calls_.push_back({at, m, ends ? k : -1, lead, pos_ + at, tokens + at, -1, 0});
+            at += m;
+            k += ends;
+        }
     }
     for (int j = 0, row = n; j < n_co; row += co[j].n, ++j)
         for (int at = 0; at < co[j].n;) {
@@ -32384,10 +32420,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #else
     constexpr bool allow_agg_all_cached = false;
 #endif
+    if (want_last_logits && (n_co > 0 || n <= 0 || next_)) {
+        throw std::logic_error("read(want_last_logits=true) requires single-card non-co-read with n > 0");
+    }
     // Co-reads always go through the layers in packs. When read_rows_ <= rows_, shared_scratch() allocates only
     // one r_ buffer (no ping-pong half(1)), so single-sequence reads with marks must route through eval().
     if (n_co == 0 &&
-        (n_calls == 1 || read_rows_ <= rows_ || !mmq_ || (all_cached() && !allow_agg_all_cached) ||
+        (want_last_logits || n_calls == 1 || read_rows_ <= rows_ || !mmq_ || (all_cached() && !allow_agg_all_cached) ||
          (!allow_agg_all_cached && all < opt_.stage_ahead) || !(reads_by_layer() || groups))) {
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
@@ -32402,7 +32441,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         const std::function<void()> state_copy = [&] {
             ck(cudaEventSynchronize((cudaEvent_t) ev_saved_), "read");
             if (compact_gdn_state_bf16()) unpack_saved_state(stage);
-            std::memcpy(stage_to, stage, card_raw_state_bytes());
+            state_out(stage, stage_to);
         };
         struct Settle {   // the copy is done before the checkpoint is anyone's, however the read ends
             Aside* a;
@@ -32445,11 +32484,50 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     };
                     eval_abort_ = &chunk_turn;
                 }
-                eval(tokens + call.at, call.m, false);
+                const bool call_logits = want_last_logits && (c + 1 == n_calls);
+                const bool do_in_pass = (call.in_pass_mark >= 0 && marks[call.in_pass_mark].state != nullptr);
+                if (do_in_pass) {
+                    settle.now();
+                    const size_t raw_bytes = card_raw_state_bytes();
+                    if (h_state_bytes_ < raw_bytes) {
+                        hfree(h_state_);
+                        h_state_ = nullptr;
+                        h_state_bytes_ = 0;
+                        h_state_ = (uint8_t*) hmalloc(raw_bytes, "pinned memory");
+                        h_state_bytes_ = raw_bytes;
+                    }
+                    stage = h_state_;
+                    in_pass_mark_row_ = call.in_pass_row;
+                    in_pass_mark_dst_ = h_state_;
+                }
+                struct InPassGuard {
+                    int& row;
+                    uint8_t*& dst;
+                    ~InPassGuard() { row = 0; dst = nullptr; }
+                } in_pass_guard{in_pass_mark_row_, in_pass_mark_dst_};
+                if (call_logits && call.m == 1) {
+                    // Single-token tail call: clear in_read_ so try_eval_full_graph() records/replays decode state cleanly.
+                    in_read_ = false;
+                }
+                eval(tokens + call.at, call.m, call_logits);
+                in_pass_mark_row_ = 0;
+                in_pass_mark_dst_ = nullptr;
                 if (eval_aborted_) {
                     behind.wait();
                     settle.now();
                     return false;
+                }
+                if (do_in_pass) {
+                    stage_to = marks[call.in_pass_mark].state;
+                    if (aside_ && ev_saved_ && h_state_bytes_ >= card_raw_state_bytes()) {
+                        ck(cudaEventRecord((cudaEvent_t) ev_saved_, cs(st_)), "in-pass read mark");
+                        aside_->start(state_copy);
+                        settle.on = true;
+                    } else {
+                        sync_st("in-pass read mark");
+                        if (compact_gdn_state_bf16()) unpack_saved_state(h_state_);
+                        state_out(h_state_, stage_to);
+                    }
                 }
             }
             if (call.mark >= 0 && marks[call.mark].state && behind_states) {

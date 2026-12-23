@@ -18780,6 +18780,123 @@ void multi_resident_kv_cow_seam_tests() {
           "multi-cow-6: destructor leaves 0 leaked CoW slabs");
 }
 
+void cached_logits_exact_resume_cases() {
+    constexpr size_t kVocab = 256;
+    auto make_logits = [](uint64_t seed) {
+        std::vector<float> v(kVocab);
+        for (size_t i = 0; i < kVocab; ++i) v[i] = std::sin((float) (seed + i * 17u)) * 3.5f + (float) (i & 7);
+        return v;
+    };
+    auto logits_eq = [](const float* got, const std::vector<float>& ref) {
+        if (!got) return false;
+        return std::memcmp(got, ref.data(), ref.size() * sizeof(float)) == 0;
+    };
+
+    // 1. Live-tip exact hit (no decode tokens appended yet) + checkpoints=0 and checkpoints=3
+    for (int ckpts : {0, 3}) {
+        CacheOptions o = options(/*park_mib=*/4, /*slots=*/4);
+        o.checkpoints = ckpts;
+        o.every = 0;
+        Fake e;
+        Conversations<Fake> kept(e, o);
+        const std::vector<int32_t> p = text(8101, 48);
+        const int64_t n = (int64_t) p.size();
+        check(kept.resume(p, false, false, /*allow_exact_logits=*/true) == 0, "logits live: fresh resume == 0");
+        check(kept.resumed_logits() == nullptr, "logits live: fresh resume has null logits");
+        e.eval(p.data(), n);
+        kept.read(p.data(), n);
+        const std::vector<float> ref = make_logits(e.h);
+        kept.after_prompt(n, ref.data(), kVocab);
+        kept.prompt_was(n);
+
+        // Exact-match resume with allow_exact_logits=true must hit n (0 tokens re-read) and return bit-exact logits!
+        const int64_t r_exact = kept.resume(p, false, false, /*allow_exact_logits=*/true);
+        check(r_exact == n, "logits live: exact hit returns n");
+        check(kept.resumed_logits_count() == kVocab && logits_eq(kept.resumed_logits(), ref),
+              "logits live: bit-exact FP32 logits returned");
+        check(e.holds(p), "logits live: engine state untouched at n");
+
+        // Legacy caller (allow_exact_logits=false) must NOT hit exact n!
+        const int64_t r_legacy = kept.resume(p, false, false, /*allow_exact_logits=*/false);
+        check(r_legacy < n && kept.resumed_logits() == nullptr,
+              "logits live: legacy allow_exact_logits=false stays < n with null logits");
+    }
+
+    // 2. Post-generation rewind exact hit & parked-slot exact hit & non-logits fallback
+    {
+        CacheOptions o = options(/*park_mib=*/4, /*slots=*/4);
+        o.checkpoints = 4;
+        o.every = 0;
+        o.park_min = 16;
+        Fake e;
+        Conversations<Fake> kept(e, o);
+        const std::vector<int32_t> pA = text(8201, 64);
+        const std::vector<int32_t> pB = text(8202, 50);
+        const int64_t nA = (int64_t) pA.size();
+        const int64_t nB = (int64_t) pB.size();
+
+        check(kept.resume(pA, false, false, true) == 0, "logits rewind: pA fresh");
+        e.eval(pA.data(), nA);
+        kept.read(pA.data(), nA);
+        const std::vector<float> refA = make_logits(e.h);
+        kept.after_prompt(nA, refA.data(), kVocab);
+        kept.prompt_was(nA);
+        // Simulate generating 12 output tokens past nA (clears tip_logits, preserves checkpoint[nA].logits)
+        const std::vector<int32_t> genA = text(8203, 12);
+        e.eval(genA.data(), (int64_t) genA.size());
+        kept.read(genA.data(), (int64_t) genA.size());
+
+        // Exact retry of pA rewinds from nA+12 back to mark[nA] and returns bit-exact refA logits!
+        const int64_t r_rewind = kept.resume(pA, false, false, /*allow_exact_logits=*/true);
+        check(r_rewind == nA, "logits rewind: exact retry rewinds to nA");
+        check(logits_eq(kept.resumed_logits(), refA), "logits rewind: bit-exact logits after rewind");
+        check(e.holds(pA), "logits rewind: engine state matches pA exactly");
+
+        // Switch to pB (parks pA with its checkpoint[nA].logits!)
+        check(kept.resume(pB, false, false, true) == 0, "logits park: pB fresh");
+        check(kept.parked() == 1, "logits park: pA parked");
+        e.eval(pB.data(), nB);
+        kept.read(pB.data(), nB);
+        const std::vector<float> refB = make_logits(e.h);
+        kept.after_prompt(nB, refB.data(), kVocab);
+        kept.prompt_was(nB);
+        kept.release();   // exercises Spill release() on parked logits blobs
+
+        // Resume parked pA with exact match -> restores state + rows + bit-exact refA logits!
+        const int64_t r_parked = kept.resume(pA, false, false, /*allow_exact_logits=*/true);
+        check(r_parked == nA, "logits park: parked pA exact hit returns nA");
+        check(logits_eq(kept.resumed_logits(), refA), "logits park: parked pA returns bit-exact logits after release()");
+        check(e.holds(pA), "logits park: engine state matches pA after parked restore");
+
+        // Multi-turn extension (pA + extra tokens) starts directly at nA with null resumed_logits!
+        std::vector<int32_t> pA_ext = pA;
+        pA_ext.push_back(9991);
+        pA_ext.push_back(9992);
+        const int64_t r_ext = kept.resume(pA_ext, false, false, /*allow_exact_logits=*/true);
+        check(r_ext == nA && kept.resumed_logits() == nullptr,
+              "logits ext: continuation starts at nA with null resumed_logits");
+    }
+
+    // 3. Backward-compat safety: checkpoint at n WITHOUT logits (e.g. prefill_only warmup) must NOT return n!
+    {
+        CacheOptions o = options(/*park_mib=*/4, /*slots=*/4);
+        o.checkpoints = 3;
+        o.every = 0;
+        Fake e;
+        Conversations<Fake> kept(e, o);
+        const std::vector<int32_t> p = text(8301, 40);
+        const int64_t n = (int64_t) p.size();
+        check(kept.resume(p, /*allow_exact=*/true, false, false) == 0, "no-logits mark: fresh");
+        e.eval(p.data(), n);
+        kept.read(p.data(), n);
+        kept.after_prompt(n, nullptr, 0);   // checkpoint saved at n, NO logits!
+        kept.prompt_was(n);
+        const int64_t r_need_logits = kept.resume(p, false, false, /*allow_exact_logits=*/true);
+        check(r_need_logits < n && kept.resumed_logits() == nullptr,
+              "no-logits mark: exact resume refused when mark at n lacks logits");
+    }
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -18858,6 +18975,7 @@ int main() {
     pin_auto_prefix_cow2_test();
     multi_resident_gpu_seq_pool_tests();
     multi_resident_kv_cow_seam_tests();
+    cached_logits_exact_resume_cases();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }
