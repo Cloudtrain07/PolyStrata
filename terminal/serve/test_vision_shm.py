@@ -101,6 +101,11 @@ class _FakeShmEntry:
         self.evicted = False
         self.closed = False
         self.alive = True
+        self.meta = None
+
+    def read_header(self) -> bytes:
+        assert not self.closed
+        return self._data[:20]
 
     def is_alive(self) -> bool:
         return self.alive and not self.closed and not self.evicted
@@ -531,7 +536,8 @@ class TestVisionLifecycleAndPrepare(unittest.TestCase):
                 with mock.patch("serve.server.shm_enabled", return_value=True), \
                      mock.patch("serve.server.shm_available", return_value=True), \
                      mock.patch("serve.server.VisionShmIn", return_value=fresh_in) as mock_in_cls, \
-                     mock.patch("serve.server.VisionShmEntry", _FakeShmEntryCtor):
+                     mock.patch("serve.server.VisionShmEntry", _FakeShmEntryCtor), \
+                     mock.patch("serve.server_parts.vision_shm.VisionShmEntry", _FakeShmEntryCtor):
                     dead3.__class__ = _FakeShmEntryCtor
                     obj, toks = v.encode(png)
 
