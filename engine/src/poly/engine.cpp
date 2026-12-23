@@ -6216,6 +6216,10 @@ void Engine::abandon_pending() {
     step_batch_pos0_.clear();
     step_batch_pad_.clear();
     win_ = 0;
+    win_ro_verify_ = false;
+    win_tree_verify_ = false;
+    win_tree16_verify_ = false;
+    tree16_request_allowed_ = true;
     on_abandon_step();
     if (next_) next_->abandon_pending();
 }
@@ -15635,8 +15639,10 @@ void Engine::alloc() {
         hn_ = state_ + rec_dev_n_;
         h_guess_ = (Likeliest*) hmalloc(sizeof(Likeliest), "pinned memory");   // likeliest() writes it
     }
-    if (block_guess_ || draft_)
-        h_block_ = (Likeliest*) hmalloc((size_t) opt_.window * sizeof(Likeliest), "pinned memory");
+    if (block_guess_ || draft_) {
+        const int block_rows = std::max(opt_.window, tree16_window_cap());
+        h_block_ = (Likeliest*) hmalloc((size_t) block_rows * sizeof(Likeliest), "pinned memory");
+    }
 #if defined(STRATA_GPU_METAL)
     d_tok_ids_ = (int32_t*) dmalloc((size_t) rows_ * sizeof(int32_t), "token ids");
     h_tok_ids_ = (int32_t*) hmalloc((size_t) rows_ * sizeof(int32_t), "token ids");
@@ -15734,8 +15740,8 @@ void Engine::alloc() {
     const int bdf2_rows = step_ro_verify_supported() ? batch_df2_max_rows() : 0;
     const int widem_rows = widem_verify_logit_rows(metal_widem_verify_on(), rows_);
     const size_t logit_rows =
-        (size_t) std::max({opt_.window, (use_batch_mtp ? 2 : 1) * (opt_.batch + 1), bw_cap, min_logit_rows,
-                           metal_multi_rows, bdf2_rows, widem_rows});
+        (size_t) std::max({opt_.window, tree16_window_cap(), (use_batch_mtp ? 2 : 1) * (opt_.batch + 1), bw_cap,
+                           min_logit_rows, metal_multi_rows, bdf2_rows, widem_rows});
     wlogits_rows_ = (int) logit_rows;
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
@@ -16273,6 +16279,9 @@ void Engine::reset() {
     win_ro_verify_ = false;
     tree_verify_ = false;
     win_tree_verify_ = false;
+    tree16_verify_ = false;
+    win_tree16_verify_ = false;
+    tree16_request_allowed_ = true;
     ro_step_verify_tree_ = false;
     if (step_seqs_.empty()) {
         step_win_ro_verify_tree_ = false;
@@ -27213,7 +27222,8 @@ void Engine::run(const int32_t* tokens, int n) {
     // (never with the scratch in a prompt batch's layout: the recordings hold the few tokens' buffers)
     const bool ro_burst_graph = ro_verify_ && burst_ro_verify_;
     const int ro_graph_cap = ro_burst_graph_cap(metal_widem_verify_on());
-    const int graph_max_n = ro_burst_graph ? std::max(opt_.window, ro_graph_cap) : opt_.window;
+    const int graph_max_n = tree16_verify_ ? std::max(opt_.window, 16)
+                                           : (ro_burst_graph ? std::max(opt_.window, ro_graph_cap) : opt_.window);
     bool replay = opt_.graphs && can_record(n) && n <= graph_max_n &&
                   (windowed_ || ro_burst_graph || block_pass_ || n == 1) &&
                   !opt_.dump && !prompt_scratch_;
@@ -27234,7 +27244,8 @@ void Engine::run(const int32_t* tokens, int n) {
             const long long t0_turn = turn(pos_);
             for (int t = 0; t < n; ++t) {
                 h_at_[2 * t] = pos_ + t;
-                h_at_[2 * t + 1] = t0_turn + cur_tree_.depth[t];
+                h_at_[2 * t + 1] =
+                    t0_turn + (tree16_verify_ ? (long long) cur_tree16_.depth[t] : (long long) cur_tree_.depth[t]);
             }
         } else {
             for (int t = 0; t < n; ++t) {
@@ -27249,7 +27260,7 @@ void Engine::run(const int32_t* tokens, int n) {
     // tail(): what the layer does with the experts' sum.  `rec` numbers the recording of m tokens' launches: a
     // call's tokens together are [0, window) by their number, and a half of a window comes after those, by the
     // window's tokens and which half it is.  Which tokens leave their state is the window's, so its halves' too.
-    const size_t wn = (size_t) std::max(opt_.window, ro_verify_supported() ? ro_graph_cap : 0);
+    const size_t wn = (size_t) std::max({opt_.window, ro_verify_supported() ? ro_graph_cap : 0, tree16_window_cap()});
     const size_t recs = 3 * wn + (size_t) opt_.batch + 1;   // step()'s rows after
     // A window's tokens together, where a token alone is routed on the card (the doorbell): moe() takes the card's
     // picks for them, as step() does for its rows, so each token gets the weights and experts it gets alone.
@@ -27454,7 +27465,7 @@ void Engine::run(const int32_t* tokens, int n) {
     if (block_pass_ && !whole) replay = false;
     if (whole) {
         std::vector<int> key{block_pass_ ? -n : n, bell_ ? (bell_defer_ ? 2 : (bell_chunk_rows_ > 0 ? 3 : 1)) : 0,
-                             tree_verify_ ? 2 : (ro_verify_ ? 1 : 0)};
+                             tree16_verify_ ? 3 : (tree_verify_ ? 2 : (ro_verify_ ? 1 : 0))};
 #if defined(STRATA_GPU_METAL)
         const int bell_chunk = bell_ ? metal_bell_chunk_size() : 0;
         if (bell_) key.push_back(bell_chunk);
@@ -29100,8 +29111,8 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     carry_in(0, R);
     copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
 
-    const size_t wn =
-        (size_t) std::max(opt_.window, ro_verify_supported() ? ro_burst_graph_cap(metal_widem_verify_on()) : 0);
+    const size_t wn = (size_t) std::max(
+        {opt_.window, ro_verify_supported() ? ro_burst_graph_cap(metal_widem_verify_on()) : 0, tree16_window_cap()});
     const size_t recs = 3 * wn + (size_t) opt_.batch + 1, rec = (size_t) R - 1;
     const bool replay = opt_.graphs && can_record(any_guess ? 2 : 1) && !opt_.dump && !prompt_scratch_;
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) -> bool {
@@ -31410,7 +31421,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
 }
 
 bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse,
-                                   const PolyTreeSpec* tree, bool keep_logits) {
+                                   const PolyTreeSpec* tree, bool keep_logits, const PolyTreeSpec16* tree16) {
 #if !defined(STRATA_GPU_METAL)
     (void) tokens;
     (void) t;
@@ -31418,6 +31429,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     (void) want_fuse;
     (void) tree;
     (void) keep_logits;
+    (void) tree16;
     return false;
 #else
     const bool was_synced = std::exchange(full_graph_synced_, false);
@@ -31425,9 +31437,14 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
         prompt_scratch_ || !all_cached() || bell_on(t) || !window_full_graph_ready()) {
         return false;
     }
-    if (tree != nullptr && !tree->is_linear && t >= 2 && t <= 8 && tree_verify_active(t)) {
+    const int t16_cap = tree16_window_cap();
+    const bool use_tree16 =
+        t16_cap >= 2 && t == t16_cap && tree16 != nullptr && !tree16->is_linear &&
+        t <= 16 && tree16_verify_active(t);
+    if (!use_tree16 && tree != nullptr && !tree->is_linear && t >= 2 && t <= 8 && tree_verify_active(t)) {
         return false;
     }
+    const bool eff_want_fuse = want_fuse && !use_tree16;
     for (int i = 0; i < t; ++i) {
         if (image_at(pos_ + i)) return false;
         if (tokens[i] < 0 || tokens[i] >= n_vocab_)
@@ -31437,7 +31454,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
     lock_idle_.store(false, std::memory_order_relaxed);
     mind_card_vram(/*allow_grow=*/false, /*mid_gen=*/true);
-    cover(want_fuse && block_guess_ ? std::min<int64_t>(opt_.max_context, pos_ + t + draft_block_cap()) : (pos_ + t));
+    cover(eff_want_fuse && block_guess_ ? std::min<int64_t>(opt_.max_context, pos_ + t + draft_block_cap()) : (pos_ + t));
     graph_room();
     if (!all_cached() || rec_off_ > 0 || rec_short_) return false;
     if (!was_synced) sync_st("window");
@@ -31460,19 +31477,29 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
         if (L.card != 1) return false;
     }
 
-    const bool use_ro = !next_ && !pass_ && !halves_ && t >= 2 && ro_verify_active(t);
+    const bool use_ro = use_tree16 || (!next_ && !pass_ && !halves_ && t >= 2 && ro_verify_active(t));
+    if (use_tree16) {
+        cur_tree16_ = *tree16;
+        prepare_tree16_verify(*tree16);
+    }
     struct WinFlags {
         bool& win;
         bool& ro;
+        bool& tr;
+        bool& tr16;
         unsigned& bits;
         ~WinFlags() {
             win = false;
             ro = false;
+            tr = false;
+            tr16 = false;
             bits = 0;
         }
-    } win_flags{windowed_, ro_verify_, snap_bits_};
+    } win_flags{windowed_, ro_verify_, tree_verify_, tree16_verify_, snap_bits_};
     windowed_ = true;
     ro_verify_ = use_ro;
+    tree_verify_ = use_tree16;
+    tree16_verify_ = use_tree16;
     snap_bits_ = use_ro ? 0u : snap_tokens(t);
     snap_at_ = use_ro ? nullptr : snap_;
 
@@ -31486,7 +31513,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     const size_t r_words = (size_t) t * (size_t) streams() * (size_t) n_embd_;
     const int at_words = t * 2 * (int) (sizeof(long long) / 4);
     const bool use_gpu_emb = d_tok_embd_ != nullptr && d_tok_ids_ != nullptr;
-    const bool stage_tok_ids = (use_gpu_emb || (want_fuse && picks)) && d_tok_ids_ != nullptr;
+    const bool stage_tok_ids = (use_gpu_emb || (eff_want_fuse && picks)) && d_tok_ids_ != nullptr;
     auto* at_hv = static_cast<long long*>(gpu::host_view(at_));
     auto* r_hv = static_cast<float*>(gpu::host_view(r_));
     auto* tid_hv = stage_tok_ids ? static_cast<int32_t*>(gpu::host_view(d_tok_ids_)) : nullptr;
@@ -31494,13 +31521,15 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     const bool direct_wlogits = !picks && wlogits_host_ != nullptr && wlogits_host_ != h_wlogits_;
     const bool logits_uma = !picks && !direct_wlogits && gpu::host_view(wlogits_) != nullptr;
 
+    const long long t0_turn = use_tree16 ? turn(pos_) : 0;
     for (int i = 0; i < t; ++i) {
+        const long long trn = use_tree16 ? (t0_turn + (long long) cur_tree16_.depth[i]) : turn(pos_ + i);
         if (at_hv) {
             at_hv[2 * i] = pos_ + i;
-            at_hv[2 * i + 1] = turn(pos_ + i);
+            at_hv[2 * i + 1] = trn;
         } else {
             h_at_[2 * i] = pos_ + i;
-            h_at_[2 * i + 1] = turn(pos_ + i);
+            h_at_[2 * i + 1] = trn;
         }
     }
     if (stage_tok_ids) {
@@ -31523,7 +31552,8 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
                          stage_tok_ids ? (tid_hv ? 1 : 0) : 2,
                          (!use_gpu_emb && r_hv) ? 1 : 0,
                          (int) snap_bits_,
-                         (int) snap_dtype_};
+                         (int) snap_dtype_,
+                         use_tree16 ? 1 : 0};
     for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, t));
 
     auto it = full_window_passes_.find(key);
@@ -31585,9 +31615,10 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     }
     std::copy(tokens, tokens + t, win_tok_);
     win_ro_verify_ = use_ro;
-    win_tree_verify_ = false;
+    win_tree_verify_ = use_tree16;
+    win_tree16_verify_ = use_tree16;
 #if defined(STRATA_GPU_METAL)
-    if (!(picks && want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
+    if (!(picks && eff_want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
 #else
     // CUDA and SYCL: Qwen4::fuse_draft_after_window() needs on_trunk_done() to set df2_early_n_/pos0_;
     // only Metal's fused draft commits taps itself.
@@ -31595,7 +31626,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
 #endif
     picks_ = picks;
     picks_has_logits_ = picks && keep_logits;
-    if (picks && want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
+    if (picks && eff_want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
     sync_st("window");
     if (fused_draft_ready_) on_fused_draft_synced();
     if (picks_uma) {
@@ -33179,7 +33210,7 @@ unsigned Engine::snap_tokens(int t) const {
 // The recurrent layers are the only ones a wrong guess would spoil: every other layer's row of a position is
 // written again when the position gets its real token.  So they leave the state as it was after tokens of the
 // window (snap_, snap_tokens()), and keep() puts back the one after the last token that was right.
-void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
+void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, const PolyTreeSpec16* tree16) {
     full_graph_synced_ = false;
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;
@@ -33188,26 +33219,39 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
     const bool keep_logits = !next_ && std::exchange(eval_picks_keep_logits_, false) && picks;
     const bool want_fuse = !next_ && std::exchange(fuse_draft_, false);
     fused_draft_ready_ = false;
-    if (t < 1 || t > opt_.window) {
+    auto clear_next_picks = [&] {
         for (Engine* e = next_.get(); e; e = e->next_.get()) {
             e->eval_picks_ = false;
             e->eval_picks_keep_logits_ = false;
         }
+    };
+    const int win_lim = (tree16 != nullptr) ? std::max(opt_.window, tree16_window_cap()) : opt_.window;
+    if (t < 1 || t > win_lim) {
+        clear_next_picks();
+        if (t > opt_.window)
+            throw std::invalid_argument("window: t > opt_.window requires active Tree16 verify");
         throw std::logic_error("a window takes 1 to max_window() tokens");
     }
     if (!step_seqs_.empty()) {
-        for (Engine* e = next_.get(); e; e = e->next_.get()) {
-            e->eval_picks_ = false;
-            e->eval_picks_keep_logits_ = false;
-        }
+        clear_next_picks();
         throw std::logic_error("window: a step's rows are not kept yet (keep_step())");
     }
     OnCard here(device_, split_);
     end_read();
-    if (try_window_full_graph(tokens, t, picks, want_fuse, tree, keep_logits)) return;
+    const bool want_tree16 = !next_ && !pass_ && tree16 != nullptr && !tree16->is_linear &&
+                             t >= 2 && t <= 16 && tree16_verify_active(t);
+    if (t > opt_.window && !want_tree16) {
+        clear_next_picks();
+        throw std::invalid_argument("window: t > opt_.window requires active Tree16 verify");
+    }
+    if (try_window_full_graph(tokens, t, picks, want_fuse, tree, keep_logits, tree16)) return;
     full_graph_synced_ = false;
+    const bool want_tree8 = !want_tree16 && !next_ && !pass_ && tree != nullptr && !tree->is_linear &&
+                            t >= 2 && t <= 8 && tree_verify_active(t);
+    if (want_tree16 || want_tree8) halves_ = false;
     // the two ways are a choice only with experts on the CPU; a call that records launches says nothing of them
-    const bool timed = t > 1 && !card_routes() && !bell_on(t);
+    const bool timed = !want_tree16 && !want_tree8 && t > 1 && t <= opt_.window && t <= 8 &&
+                       !card_routes() && !bell_on(t);
     const bool recorded = std::exchange(recorded_, false);
     // Under a freeze the way is the measured times', not the request's: a frozen answer's sums are the ones its
     // first token's way gives, whichever way that was.
@@ -33222,19 +33266,24 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
     // ran once a token in halves, and its answers lost words.
     if (timed && !freeze_experts_) halves_ = ahead_slots_ == 0 && reads_by_layer() && pick_way(t);
     const Clock::time_point t0 = Clock::now();
-    const bool use_tree = !next_ && !pass_ && !halves_ && tree != nullptr && !tree->is_linear && t >= 2 && t <= 8 &&
-                          tree_verify_active(t);
+    const bool use_tree16 = want_tree16 && !halves_;
+    const bool use_tree = use_tree16 || (want_tree8 && !halves_);
     const bool use_ro = use_tree || (!next_ && !pass_ && !halves_ && t >= 2 && ro_verify_active(t));
-    if (use_tree) {
+    const bool eff_want_fuse = want_fuse && !use_tree;
+    if (use_tree16) {
+        cur_tree16_ = *tree16;
+        prepare_tree16_verify(*tree16);
+    } else if (use_tree) {
         cur_tree_ = *tree;
         prepare_tree_verify(*tree);
     }
     windowed_ = true;
     ro_verify_ = use_ro;
     tree_verify_ = use_tree;
+    tree16_verify_ = use_tree16;
     snap_bits_ = use_ro ? 0u : snap_tokens(t);
     snap_at_ = use_ro ? nullptr : snap_;
-    if (want_fuse && block_guess_)
+    if (eff_want_fuse && block_guess_)
         cover(std::min<int64_t>(opt_.max_context, pos_ + t + draft_block_cap()));
     try {
         if (!pass_ && next_ && split_elastic_) cover_all(pos_ + t);
@@ -33247,6 +33296,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
         windowed_ = false;
         ro_verify_ = false;
         tree_verify_ = false;
+        tree16_verify_ = false;
         snap_bits_ = 0;
         recorded_ = recorded_ || recorded;
         throw;
@@ -33254,8 +33304,10 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
     windowed_ = false;
     ro_verify_ = false;
     tree_verify_ = false;
+    tree16_verify_ = false;
     win_ro_verify_ = use_ro;
     win_tree_verify_ = use_tree;
+    win_tree16_verify_ = use_tree16;
     snap_bits_ = 0;
     std::copy(tokens, tokens + t, win_tok_);
     if (next_) {   // a card's way is timed by its own layers
@@ -33268,7 +33320,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
         return;
     }
 #if defined(STRATA_GPU_METAL)
-    if (!(picks && want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
+    if (!(picks && eff_want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
 #else
     // CUDA and SYCL: Qwen4::fuse_draft_after_window() needs on_trunk_done() to set df2_early_n_/pos0_;
     // only Metal's fused draft commits taps itself.
@@ -33292,7 +33344,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
 #endif
             ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                "logits");
-        if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
+        if (eff_want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
     } else {
         lin(output_, h, wlogits_, t);
         finish_logits(wlogits_, t);
@@ -33303,7 +33355,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
 #endif
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                    "logits");
-            if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
+            if (eff_want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
         } else if (!wlogits_host_ || wlogits_host_ == h_wlogits_) {
             ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
                "logits");
@@ -33358,7 +33410,7 @@ void Engine::keep(int n, const PolyCommitPath* path) {
     OnCard here(device_, split_);
     // The next card reads the window's rows again for the tokens it puts through its layers again: a right token's
     // row is the same, whatever came after it.
-    int32_t kept_tok[8] = {};
+    int32_t kept_tok[16] = {};
     const int32_t* draft_tok_ptr = win_tok_;
     bool replayed_run = false;
     if (win_tree_verify_) {
@@ -33371,6 +33423,7 @@ void Engine::keep(int n, const PolyCommitPath* path) {
         for (int i = 0; i < n; ++i) kept_tok[i] = win_tok_[(int) p.idx[i]];
         draft_tok_ptr = kept_tok;
         win_tree_verify_ = false;
+        win_tree16_verify_ = false;
         win_ro_verify_ = false;
         commit_ro_verify_tree(n, p);
         if (n < win_) on_keep_truncate(pos_ + n, n, win_);

@@ -1659,6 +1659,7 @@ struct Session {
             bool prefetched_draft = false;
             int32_t prefetched_anchor = -1;
             int64_t prefetched_pos = -1;
+            bool tree16_oom_disabled = false;
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             while (show(t)) {
                 maybe_shrink_host_ram(false);
@@ -1891,9 +1892,12 @@ struct Session {
                 if (!use_prefetched && engine.fused_draft_ready()) engine.clear_fused_draft();
                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
                 const strata::poly::PolyTreeSpec* active_tree = nullptr;
+                const strata::poly::PolyTreeSpec16* active_tree16 = nullptr;
                 int dcut_sent = 0;
                 const int64_t cold0 = wide.active() ? engine.stats().cpu_experts : 0;   // --partial-window only
                 int drafts_called = 0;
+                engine.set_tree16_request_allowed(
+                    s.temperature <= 0.0f && !(grammar && grammar->active()) && !use_leviathan && !tree16_oom_disabled);
                 if (ask) {
                     const int max_d = std::min(wide.active() ? std::min(step_most, wide.cap()) : step_most, block_window) - 1;
                     int n_d = 0;
@@ -2007,93 +2011,112 @@ struct Session {
                     }
                     use = policy.choose(1 + n_d, k, match);
                     if (!use_leviathan && s.temperature <= 0.0f && engine.guesses_at_once() &&
-                        !(grammar && grammar->active()) && tb_max_win >= most) {
-                        const strata::poly::PolyTreeSpec* bt = engine.block_tree();
-                        if (bt && !bt->is_linear && bt->n >= 3 && bt->n <= most &&
-                            bt->n - 1 <= engine.block_drafts() && !use.lookup) {
-                            // Pillar 1: MoE-Coherent Dynamic Tree D-Cut pruning.
-                            // Select the connected best-first subtree K in [2..bt->n] maximizing expected accepted
-                            // tokens / (estimated verify latency * (1 + 0.08 * forks)). If optimal K has 0 forks,
-                            // collapse to pure linear (unlocking MEGA_GRAPH zero-host-sync).
-                            const int tn = (int) bt->n;
-                            int32_t bt_tok[8] = {};
-                            float bt_prob[8] = {};
-                            bt_tok[0] = t;
-                            bt_prob[0] = 1.0f;
+                        !(grammar && grammar->active()) && max_d > 0 && (drafts_called > 0 || use_prefetched)) {
+                        const int t16_cap = engine.tree16_window_cap();
+                        const strata::poly::PolyTreeSpec16* bt16 =
+                            (!tree16_oom_disabled && t16_cap >= 2) ? engine.block_tree16() : nullptr;
+                        if (bt16 && !bt16->is_linear && (int) bt16->n == t16_cap &&
+                            (int) bt16->n - 1 <= engine.block_drafts() && !use.lookup &&
+                            tb_max_win >= (int) bt16->n &&
+                            engine.pos() + (int) bt16->n <= engine.max_context()) {
+                            // Fixed ICB-friendly bucket verify (no unbucketed dynamic pruning).
+                            const int tn = (int) bt16->n;
                             for (int b = 1; b < tn; ++b) {
-                                bt_tok[b] = engine.block_token(b - 1);
-                                bt_prob[b] = engine.block_prob(b - 1);
+                                d[b - 1] = engine.block_token(b - 1);
+                                dp[b - 1] = engine.block_prob(b - 1);
                             }
-                            bool in_sub[8] = {};
-                            in_sub[0] = true;
-                            int sel_order[8] = {};
-                            sel_order[0] = 0;
-                            int nch_sub[8] = {};
-                            int forks_at[9] = {};
-                            double exp_at[9] = {};
-                            exp_at[1] = 1.0;
-                            int cur_forks = 0;
-                            for (int sz = 2; sz <= tn; ++sz) {
-                                int best_b = -1;
-                                double best_val = -1.0;
+                            use.lookup = false;
+                            use.t = tn;
+                            active_tree16 = bt16;
+                            dcut_sent = 0;
+                        } else if (tb_max_win >= most) {
+                            const strata::poly::PolyTreeSpec* bt = engine.block_tree();
+                            if (bt && !bt->is_linear && bt->n >= 3 && bt->n <= most &&
+                                bt->n - 1 <= engine.block_drafts() && !use.lookup) {
+                                // Pillar 1: MoE-Coherent Dynamic Tree D-Cut pruning.
+                                // Select the connected best-first subtree K in [2..bt->n] maximizing expected accepted
+                                // tokens / (estimated verify latency * (1 + 0.08 * forks)). If optimal K has 0 forks,
+                                // collapse to pure linear (unlocking MEGA_GRAPH zero-host-sync).
+                                const int tn = (int) bt->n;
+                                int32_t bt_tok[8] = {};
+                                float bt_prob[8] = {};
+                                bt_tok[0] = t;
+                                bt_prob[0] = 1.0f;
                                 for (int b = 1; b < tn; ++b) {
-                                    if (in_sub[b]) continue;
-                                    const int par = (int) bt->parent[b];
-                                    if (par < 0 || !in_sub[par]) continue;
+                                    bt_tok[b] = engine.block_token(b - 1);
+                                    bt_prob[b] = engine.block_prob(b - 1);
+                                }
+                                bool in_sub[8] = {};
+                                in_sub[0] = true;
+                                int sel_order[8] = {};
+                                sel_order[0] = 0;
+                                int nch_sub[8] = {};
+                                int forks_at[9] = {};
+                                double exp_at[9] = {};
+                                exp_at[1] = 1.0;
+                                int cur_forks = 0;
+                                for (int sz = 2; sz <= tn; ++sz) {
+                                    int best_b = -1;
+                                    double best_val = -1.0;
+                                    for (int b = 1; b < tn; ++b) {
+                                        if (in_sub[b]) continue;
+                                        const int par = (int) bt->parent[b];
+                                        if (par < 0 || !in_sub[par]) continue;
+                                        const double cal_p =
+                                            std::clamp((double) bt_prob[b] * guesses.depth_cal((int) bt->depth[b] - 1),
+                                                       0.0, 0.995);
+                                        const double v = (nch_sub[par] > 0) ? (cal_p * 0.85) : cal_p;
+                                        if (v > best_val) {
+                                            best_val = v;
+                                            best_b = b;
+                                        }
+                                    }
+                                    if (best_b < 0) break;
+                                    in_sub[best_b] = true;
+                                    sel_order[sz - 1] = best_b;
+                                    const int par = (int) bt->parent[best_b];
+                                    if (nch_sub[par] > 0) ++cur_forks;
+                                    ++nch_sub[par];
                                     const double cal_p =
-                                        std::clamp((double) bt_prob[b] * guesses.depth_cal((int) bt->depth[b] - 1),
+                                        std::clamp((double) bt_prob[best_b] * guesses.depth_cal((int) bt->depth[best_b] - 1),
                                                    0.0, 0.995);
-                                    const double v = (nch_sub[par] > 0) ? (cal_p * 0.85) : cal_p;
-                                    if (v > best_val) {
-                                        best_val = v;
-                                        best_b = b;
+                                    exp_at[sz] = exp_at[sz - 1] + cal_p;
+                                    forks_at[sz] = cur_forks;
+                                }
+                                int best_k = 1;
+                                double best_rate = 1.0 / std::max(1e-6, guesses.estimate_window_ms(1));
+                                for (int sz = 2; sz <= tn; ++sz) {
+                                    if (exp_at[sz] <= 0.0) break;
+                                    const double cost =
+                                        guesses.estimate_window_ms(sz) * (1.0 + 0.08 * (double) forks_at[sz]);
+                                    const double rate = exp_at[sz] / std::max(1e-6, cost);
+                                    if (rate > best_rate) {
+                                        best_rate = rate;
+                                        best_k = sz;
                                     }
                                 }
-                                if (best_b < 0) break;
-                                in_sub[best_b] = true;
-                                sel_order[sz - 1] = best_b;
-                                const int par = (int) bt->parent[best_b];
-                                if (nch_sub[par] > 0) ++cur_forks;
-                                ++nch_sub[par];
-                                const double cal_p =
-                                    std::clamp((double) bt_prob[best_b] * guesses.depth_cal((int) bt->depth[best_b] - 1),
-                                               0.0, 0.995);
-                                exp_at[sz] = exp_at[sz - 1] + cal_p;
-                                forks_at[sz] = cur_forks;
-                            }
-                            int best_k = 1;
-                            double best_rate = 1.0 / std::max(1e-6, guesses.estimate_window_ms(1));
-                            for (int sz = 2; sz <= tn; ++sz) {
-                                if (exp_at[sz] <= 0.0) break;
-                                const double cost =
-                                    guesses.estimate_window_ms(sz) * (1.0 + 0.08 * (double) forks_at[sz]);
-                                const double rate = exp_at[sz] / std::max(1e-6, cost);
-                                if (rate > best_rate) {
-                                    best_rate = rate;
-                                    best_k = sz;
-                                }
-                            }
-                            if (best_k >= 2) {
-                                int map_old_to_new[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
-                                int8_t r_par[8] = {};
-                                int32_t r_tok[8] = {};
-                                float r_prob[8] = {};
-                                for (int idx = 0; idx < best_k; ++idx) {
-                                    const int ob = sel_order[idx];
-                                    map_old_to_new[ob] = idx;
-                                    r_tok[idx] = bt_tok[ob];
-                                    r_prob[idx] = bt_prob[ob];
-                                    r_par[idx] = (idx == 0) ? (int8_t) -1 : (int8_t) map_old_to_new[(int) bt->parent[ob]];
-                                }
-                                strata::poly::rebuild_poly_tree_dfs(best_k, r_par, r_tok, r_prob, pruned_tree, d, dp);
-                                use.lookup = false;
-                                use.t = (int) pruned_tree.n;
-                                if (!pruned_tree.is_linear) {
-                                    active_tree = &pruned_tree;
-                                    dcut_sent = 0;
-                                } else {
-                                    active_tree = nullptr;
-                                    dcut_sent = use.t - 1;
+                                if (best_k >= 2) {
+                                    int map_old_to_new[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+                                    int8_t r_par[8] = {};
+                                    int32_t r_tok[8] = {};
+                                    float r_prob[8] = {};
+                                    for (int idx = 0; idx < best_k; ++idx) {
+                                        const int ob = sel_order[idx];
+                                        map_old_to_new[ob] = idx;
+                                        r_tok[idx] = bt_tok[ob];
+                                        r_prob[idx] = bt_prob[ob];
+                                        r_par[idx] = (idx == 0) ? (int8_t) -1 : (int8_t) map_old_to_new[(int) bt->parent[ob]];
+                                    }
+                                    strata::poly::rebuild_poly_tree_dfs(best_k, r_par, r_tok, r_prob, pruned_tree, d, dp);
+                                    use.lookup = false;
+                                    use.t = (int) pruned_tree.n;
+                                    if (!pruned_tree.is_linear) {
+                                        active_tree = &pruned_tree;
+                                        dcut_sent = 0;
+                                    } else {
+                                        active_tree = nullptr;
+                                        dcut_sent = use.t - 1;
+                                    }
                                 }
                             }
                         }
@@ -2107,7 +2130,8 @@ struct Session {
                     // so require a strong sam_match >= 5 before grafting a tree; partial-VRAM cards benefit from >= 3.
                     const int min_graft_match = engine.can_fuse_draft() ? 5 : 3;
                     if (omni_tree_on && (all_cached_now || cache_frac_now >= 0.22f) && step_most > 1 && !use_leviathan &&
-                        s.temperature <= 0.0f && !use.lookup && !(grammar && grammar->active()) && active_tree == nullptr &&
+                        s.temperature <= 0.0f && !use.lookup && !(grammar && grammar->active()) &&
+                        active_tree == nullptr && active_tree16 == nullptr &&
                         sam_match >= min_graft_match && sam_k >= 2 && use.t >= 2 && tb_max_win >= most) {
                         const int n_neu = use.t - 1;
                         int div = 0;
@@ -2178,6 +2202,7 @@ struct Session {
                 }
                 if (use.t > tb_max_win) {
                     active_tree = nullptr;
+                    active_tree16 = nullptr;
                     use.t = std::max(1, tb_max_win);
                 }
                 if (use.t > 1) {
@@ -2202,7 +2227,8 @@ struct Session {
                 // When Block 1 produced a full confident block (use.t == most == 8, greedy T=0, linear),
                 // extend up to M=15 and verify in ONE zero-replay RO burst_window() (captured CUDA Graph on full-VRAM,
                 // 1-pass bit-plane LM head + cold-expert amortization on 8 GB offload). 100% lossless T=0!
-                if (chain_cascade_on && ask && !use.lookup && active_tree == nullptr && !use_leviathan &&
+                if (chain_cascade_on && ask && !use.lookup && active_tree == nullptr && active_tree16 == nullptr &&
+                    !use_leviathan &&
                     s.temperature <= 0.0f && step_card_picks && tb_max_win > most && use.t == most && most >= 8 &&
                     engine.can_burst_window() && engine.max_burst_window() >= 15) {
                     const int64_t ctx_room = engine.max_context() - draft_pos;
@@ -2369,7 +2395,8 @@ struct Session {
                     engine.eval_picks(grammar != nullptr);
                     const bool can_fuse_grammar = !grammar || grammar->can_fuse_window(w, use.t);
                     const bool can_fuse_tb = !(think_budget && think_budget->restricts_speculation(use.t + 1));
-                    if (can_fuse_grammar && can_fuse_tb && engine.can_fuse_draft() && active_tree == nullptr && !use.lookup && match < 6 &&
+                    if (can_fuse_grammar && can_fuse_tb && engine.can_fuse_draft() && active_tree == nullptr &&
+                        active_tree16 == nullptr && !use.lookup && match < 6 &&
                         engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
                         r.produced + use.t < max_new)
                         engine.fuse_draft_next();
@@ -2377,7 +2404,7 @@ struct Session {
                 bool fell_back_to_eval = false;
                 while (true) {
                     try {
-                        engine.window(w, use.t, active_tree);
+                        engine.window(w, use.t, active_tree, active_tree16);
                         break;
                     } catch (const std::exception& e) {
                         const std::string msg = e.what();
@@ -2386,6 +2413,12 @@ struct Session {
                                             msg.find("no VRAM") != std::string::npos;
                         if (!engine.has_own_blocks() || !is_oom || use.t <= 1) throw;
                         active_tree = nullptr;
+                        if (active_tree16 != nullptr) {
+                            active_tree16 = nullptr;
+                            tree16_oom_disabled = true;
+                            engine.set_tree16_request_allowed(false);
+                            use.t = std::min(use.t, most);
+                        }
                         --use.t;
                         most = std::min(most, use.t);
                         if (!burst_allowed) {
@@ -2446,19 +2479,20 @@ struct Session {
                         }
                     }
                     if (accepted_all) t = pick(engine.logits_of(right));
-                } else if (active_tree != nullptr) {
+                } else if (active_tree16 != nullptr || active_tree != nullptr) {
+                    const int8_t* tree_parent = active_tree16 ? active_tree16->parent : active_tree->parent;
                     strata::poly::PolyCommitPath cpath{};
                     cpath.idx[0] = 0;
                     int cur = 0;
                     int n_acc = 1;
-                    int32_t acc_toks[8] = {};
+                    int32_t acc_toks[16] = {};
                     acc_toks[0] = w[0];
                     bool any_override = false;
                     t = step_card_picks ? pick_picked_row(0, any_override) : pick(engine.logits_of(0));
                     while (more) {
                         int matched = -1;
                         for (int b = cur + 1; b < use.t; ++b) {
-                            if ((int) active_tree->parent[b] == cur && w[b] == t) {
+                            if ((int) tree_parent[b] == cur && w[b] == t) {
                                 matched = b;
                                 break;
                             }
@@ -4226,12 +4260,17 @@ int serve(Session& ss) {
                     solo_df2.prefetched = false;
 
                     strata::spec::DraftPolicy::Pick use = solo_df2.policy.choose(1, 0, 0);
+                    const strata::poly::PolyTreeSpec16* active_tree16 = nullptr;
                     int dcut_sent = 0;
+                    engine.set_tree16_request_allowed(
+                        sl.s.temperature <= 0.0f && !(sl.grammar && sl.grammar->active()));
                     if (ask) {
                         const int max_d = most - 1;
                         int n_d = 0;
+                        bool did_draft = false;
                         if (engine.is_dmtp_active() && max_d > 0) {
                             d[0] = engine.draft(sl.next, 0, &dp[0]);
+                            did_draft = true;
                             const int avail = std::min(max_d, engine.block_drafts());
                             for (int i = 1; i < avail; ++i) {
                                 d[i] = engine.block_token(i);
@@ -4242,6 +4281,7 @@ int serve(Session& ss) {
                             double ask_ms = 0.0;
                             int avail = 0;
                             if (have_prefetched && solo_df2.guesses.has_ask_ms()) {
+                                did_draft = true;
                                 avail = std::min(max_d, engine.block_drafts());
                                 for (int i = 0; i < avail; ++i) {
                                     d[i] = engine.block_token(i);
@@ -4250,6 +4290,7 @@ int serve(Session& ss) {
                             } else {
                                 const Clock::time_point asked_at = Clock::now();
                                 d[0] = engine.draft(sl.next, 0, &dp[0]);
+                                did_draft = true;
                                 ask_ms = ms_since(asked_at);
                                 avail = std::min(max_d, engine.block_drafts());
                                 for (int i = 1; i < avail; ++i) {
@@ -4260,6 +4301,7 @@ int serve(Session& ss) {
                             n_d = solo_df2.guesses.choose_block(dp, avail, ask_ms, df2_conf_cut);
                             dcut_sent = n_d;
                         } else if (have_prefetched && solo_df2.guesses.has_ask_ms()) {
+                            did_draft = max_d > 0;
                             const int avail = std::min(max_d, engine.block_drafts());
                             double df2_chain = 1.0;
                             for (int i = 0; i < avail && solo_df2.guesses.wants(n_d); ++i) {
@@ -4279,6 +4321,7 @@ int serve(Session& ss) {
                                 float p = 0.f;
                                 const Clock::time_point asked_at = Clock::now();
                                 d[n_d] = engine.draft(from, n_d, &p);
+                                did_draft = true;
                                 if (!solo_df2.guesses.takes(n_d, p, ms_since(asked_at))) break;
                                 if (df2_conf_cut > 0.f) {
                                     if (!std::isfinite(p) || p <= 0.f) break;
@@ -4288,13 +4331,36 @@ int serve(Session& ss) {
                             }
                         }
                         use = solo_df2.policy.choose(1 + n_d, 0, 0);
+                        if (did_draft && max_d > 0 && sl.s.temperature <= 0.0f &&
+                            !(sl.grammar && sl.grammar->active())) {
+                            const int t16_cap = engine.tree16_window_cap();
+                            const strata::poly::PolyTreeSpec16* bt16 =
+                                (t16_cap >= 2) ? engine.block_tree16() : nullptr;
+                            if (bt16 && !bt16->is_linear && (int) bt16->n == t16_cap &&
+                                (int) bt16->n - 1 <= engine.block_drafts()) {
+                                const int tn = (int) bt16->n;
+                                const int64_t avail_ctx = engine.max_context() - (int64_t) sl.held.size() - 1;
+                                const int tb_lim = sl.think_budget ? sl.think_budget->max_spec_window(tn) : tn;
+                                if (tn <= (sl.max_new - sl.produced) && tn <= avail_ctx && tn <= tb_lim) {
+                                    for (int bi = 1; bi < tn; ++bi) {
+                                        d[bi - 1] = engine.block_token(bi - 1);
+                                        dp[bi - 1] = engine.block_prob(bi - 1);
+                                    }
+                                    use.t = tn;
+                                    active_tree16 = bt16;
+                                    dcut_sent = 0;
+                                }
+                            }
+                        }
                     }
                     const int max_t = (int) std::min<int64_t>(
                         {(int64_t) use.t, sl.max_new - sl.produced,
                          (int64_t) engine.max_context() - (int64_t) sl.held.size() - 1,
                          (int64_t) (sl.think_budget ? sl.think_budget->max_spec_window(use.t) : use.t)});
                     use.t = std::max(1, max_t);
+                    if (active_tree16 != nullptr && use.t != (int) active_tree16->n) active_tree16 = nullptr;
                     if (sl.grammar && sl.grammar->active() && use.t > 1) {
+                        active_tree16 = nullptr;
                         use.t = 1 + sl.grammar->prune_drafts(d, use.t - 1);
                     }
 
@@ -4325,31 +4391,64 @@ int serve(Session& ss) {
                         const bool can_fuse_grammar = !sl.grammar || sl.grammar->can_fuse_window(w, use.t);
                         const bool can_fuse_tb =
                             !sl.think_budget || !sl.think_budget->restricts_speculation(use.t + 1);
-                        if (can_fuse_grammar && can_fuse_tb && engine.can_fuse_draft() &&
+                        if (can_fuse_grammar && can_fuse_tb && active_tree16 == nullptr && engine.can_fuse_draft() &&
                             engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
                             sl.produced + use.t < sl.max_new) {
                             engine.fuse_draft_next();
                         }
                     }
-                    engine.window(w, use.t);
+                    engine.window(w, use.t, nullptr, active_tree16);
                     sl.held.push_back(w[0]);
                     int kept_n = 1;
                     int right = 0;
                     bool any_override = false;
                     int32_t t = pick_row(0, any_override);
                     bool more = emit_tok(t);
-                    while (more && kept_n < use.t && t == w[kept_n]) {
-                        sl.held.push_back(t);
-                        t = pick_row(kept_n, any_override);
-                        ++right;
-                        ++kept_n;
-                        more = emit_tok(t);
+                    int tree16_last_matched = 0;
+                    if (active_tree16 != nullptr) {
+                        strata::poly::PolyCommitPath cpath{};
+                        cpath.idx[0] = 0;
+                        int cur = 0;
+                        while (true) {
+                            int matched = -1;
+                            for (int bi = cur + 1; bi < use.t; ++bi) {
+                                if ((int) active_tree16->parent[bi] == cur && w[bi] == t) {
+                                    matched = bi;
+                                    break;
+                                }
+                            }
+                            if (matched < 0) break;
+                            if (!more) {
+                                tree16_last_matched = 1;
+                                break;
+                            }
+                            sl.held.push_back(t);
+                            cpath.idx[kept_n] = (int8_t) matched;
+                            ++right;
+                            ++kept_n;
+                            cur = matched;
+                            t = pick_row(cur, any_override);
+                            more = emit_tok(t);
+                        }
+                        sl.next = t;
+                        engine.keep(kept_n, &cpath);
+                    } else {
+                        while (more && kept_n < use.t && t == w[kept_n]) {
+                            sl.held.push_back(t);
+                            t = pick_row(kept_n, any_override);
+                            ++right;
+                            ++kept_n;
+                            more = emit_tok(t);
+                        }
+                        sl.next = t;
+                        engine.keep(kept_n);
                     }
-                    sl.next = t;
-                    engine.keep(kept_n);
                     if (any_override) engine.clear_fused_draft();
 
-                    const int acc_step = right + (more ? 0 : (kept_n < use.t && t == w[kept_n] ? 1 : 0));
+                    const int acc_step =
+                        right + (active_tree16 != nullptr
+                                     ? tree16_last_matched
+                                     : (more ? 0 : (kept_n < use.t && t == w[kept_n] ? 1 : 0)));
                     sl.drafts_off += use.t - 1;
                     sl.drafts_acc += acc_step;
                     if (use_dcut && dcut_sent > 0) solo_df2.guesses.observe_block(use.t - 1, right);

@@ -769,7 +769,8 @@ public:
     int max_window() const { return opt_.window; }
     /// --partial-window widened this start's window (wide_cap.hpp): the draft block's guesses then go through WideCap.
     bool partial_window_on() const { return partial_window_on_; }
-    void window(const int32_t* tokens, int t, const PolyTreeSpec* tree = nullptr);
+    void window(const int32_t* tokens, int t, const PolyTreeSpec* tree = nullptr,
+                const PolyTreeSpec16* tree16 = nullptr);
     const float* logits_of(int i) const {
         return next_ ? next_->logits_of(i) : (wlogits_host_ ? wlogits_host_ : h_wlogits_) + (size_t) i * n_vocab_;
     }
@@ -897,6 +898,15 @@ public:
     virtual float tree_depth_decay() const { return 0.96f; }
     /// Non-null when the last guess_block() produced a B<=8 tree topology eligible for tree verify.
     virtual const PolyTreeSpec* block_tree() const { return nullptr; }
+    /// True when the engine supports B<=16 Metal Apple10 solo speculative tree verify (STRATA_METAL_TREE_VERIFY=1).
+    virtual bool tree16_verify_supported() const { return false; }
+    /// Target verify bucket size (0 when OFF/Apple9, else 8/12/16) for sizing h_block_/wlogits_rows_.
+    virtual int tree16_window_cap() const { return 0; }
+    bool can_tree16_verify(int t) const { return tree16_verify_active(t); }
+    /// Non-null when the last guess_block() produced a B<=16 tree topology eligible for Metal Apple10 solo tree verify.
+    virtual const PolyTreeSpec16* block_tree16() const { return nullptr; }
+    /// Request-level gate updated before draft() so T>0 / XGrammar / Leviathan / OOM-fallback requests stay linear.
+    void set_tree16_request_allowed(bool allow) { tree16_request_allowed_ = allow; }
     int block_drafts() const { return block_n_; }
     int32_t block_token(int i) const { return h_block_[i].token; }
     float block_prob(int i) const { return h_block_[i].prob; }
@@ -2025,6 +2035,11 @@ protected:
         return false;
     }
     virtual void prepare_tree_verify(const PolyTreeSpec& tree) { (void) tree; }
+    virtual bool tree16_verify_active(int t) const {
+        (void) t;
+        return false;
+    }
+    virtual void prepare_tree16_verify(const PolyTreeSpec16& tree) { (void) tree; }
     virtual void commit_ro_verify_tree(int n, const PolyCommitPath& path) {
         (void) n;
         (void) path;
@@ -2168,7 +2183,7 @@ protected:
     void run(const int32_t* tokens, int n);
     bool try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_logits);
     bool try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree,
-                               bool keep_logits);
+                               bool keep_logits, const PolyTreeSpec16* tree16 = nullptr);
     bool pick_way(int t);
     void took_way(int t, double ms);
     void layer(int il, int n);
@@ -3079,7 +3094,7 @@ protected:
     // the last token of the sequence, and the outputs of the tokens of the call under way follow it.
     float* hn_ = nullptr;
     Likeliest* h_guess_ = nullptr;   ///< a guess and its probability, pinned
-    int32_t win_tok_[8] = {};           ///< the window's tokens, for keep()
+    int32_t win_tok_[16] = {};          ///< the window's tokens, for keep()
     int64_t ahead_pos_ = -1;            ///< draft() has left the block's row of this position as its token leaves it,
     int32_t ahead_tok_ = 0;             ///< which is this one
     float* snap_ = nullptr;      ///< window(): the recurrent state after tokens of it (snap_tokens()), snap_stride_ apart
@@ -3111,9 +3126,13 @@ protected:
     std::vector<int32_t> step_batch_tok_;
     std::vector<int64_t> step_batch_pos0_;
     std::vector<uint8_t> step_batch_pad_;
-    bool tree_verify_ = false;   ///< the call under way is a B<=8 tree verify window (implies ro_verify_)
+    bool tree_verify_ = false;   ///< the call under way is a tree verify window (implies ro_verify_)
     bool win_tree_verify_ = false; ///< pending window() used tree_verify_ and awaits commit_ro_verify_tree() in keep()
-    PolyTreeSpec cur_tree_{};    ///< host copy of active tree topology during window()
+    bool tree16_verify_ = false; ///< the call under way is a B<=16 Metal Apple10 solo tree verify window
+    bool win_tree16_verify_ = false; ///< pending window() used tree16_verify_
+    bool tree16_request_allowed_ = true; ///< per-request gate: false for T>0, active grammar, Leviathan, or OOM fallback
+    PolyTreeSpec cur_tree_{};    ///< host copy of active B<=8 tree topology during window()
+    PolyTreeSpec16 cur_tree16_{}; ///< host copy of active B<=16 tree topology during window()
     // step() with guesses: shared rollback buffer (aliased with snap_ when both are present)
     float* step_snap_ = nullptr;
     float* step_h_ = nullptr;           ///< draft_many() and keep_step(): the rows' model outputs, gathered
