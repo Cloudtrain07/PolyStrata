@@ -261,8 +261,9 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       src/platform/memory.cpp
       src/platform/io_priority.cpp)
     if(STRATA_ENABLE_HIP)
-      set_source_files_properties(src/poly/pdl_minimal.cu PROPERTIES LANGUAGE HIP)
+      set_source_files_properties(src/poly/pdl_minimal.cu src/core/device.cu PROPERTIES LANGUAGE HIP)
       target_sources(strata_poly_upstream_min PRIVATE
+        src/core/device.cu
         src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
         src/kernels/hip/hip_unsloth_wmma.cu
         src/kernels/hip/hip_unsloth_dp4a.cu)
