@@ -527,9 +527,24 @@ void test_basinkv_batch_gt_1(const fs::path& model_path) {
     e->reset();
     e->load_rows(rows_buf.data(), 0, pos0, 0, pos0);
     e->load_state(state_buf.data(), pos0);
+    // Re-exporting right after import must be 100% bit-identical to the saved packed buffer.
+    std::vector<uint8_t> rows_buf2((size_t) pos0 * rbytes, 0);
+    e->save_rows(0, pos0, rows_buf2.data());
+    CHECK(rows_buf == rows_buf2, "basinkv packed export->import->export is bit-identical");
+
     e->eval(&probe, 1, true);
-    const float d = max_abs_diff(ref_after.data(), e->logits(), kVocab);
-    CHECK(d < 1e-4f, "basinkv packed save/load round-trip matches");
+    std::vector<float> restored1(e->logits(), e->logits() + kVocab);
+    const float d_q = max_abs_diff(ref_after.data(), restored1.data(), kVocab);
+    // Packed wht_int4 snapshot quantizes the hot FP16 tail to 4-bit WHT on export; allow 4-bit quant noise.
+    CHECK(d_q < 0.05f, "basinkv packed wht_int4 save/load round-trip within quant tolerance");
+
+    // A second restore from the same packed snapshot must be bit-exact to the first restore.
+    e->reset();
+    e->load_rows(rows_buf.data(), 0, pos0, 0, pos0);
+    e->load_state(state_buf.data(), pos0);
+    e->eval(&probe, 1, true);
+    const float d_det = max_abs_diff(restored1.data(), e->logits(), kVocab);
+    CHECK(d_det == 0.0f, "basinkv packed restore is deterministic (bit-exact across restores)");
 
     // Verify seq 1 survived seq 0's reset + restore.
     e->bind(1);
