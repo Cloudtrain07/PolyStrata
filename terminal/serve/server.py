@@ -10670,25 +10670,21 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
     # A directly launched engine package (for example an unpacked release zip whose config names exe but not
     # lib_dirs) still keeps its ROCm/CUDA libraries beside the binary; put those folders first on the search
     # path so the bundled rocm/bin DLLs are found without the user editing PATH (#972).
-    # Only merge when BUILD.json declares extra bundled library subdirectories (len(pkg_dirs) > 1); a bare
-    # engine folder without bundled subdirs must leave PATH/LD_LIBRARY_PATH untouched.
     exe = cfg.get("exe")
     if isinstance(exe, str) and exe and not engine_component.is_reference(exe):
         folder = Path(exe).parent
         if folder.is_dir():
-            pkg_dirs = engine_component.package_lib_dirs(folder)
-            if len(pkg_dirs) > 1:
-                seen: set[str] = set()
-                merged: list[str] = []
-                for d in (*pkg_dirs, *dirs):
-                    try:
-                        key = os.path.normcase(str(Path(d).resolve()))
-                    except OSError:
-                        key = os.path.normcase(d)
-                    if key not in seen:
-                        seen.add(key)
-                        merged.append(d)
-                dirs = merged
+            seen: set[str] = set()
+            merged: list[str] = []
+            for d in (*engine_component.package_lib_dirs(folder), *dirs):
+                try:
+                    key = os.path.normcase(str(Path(d).resolve()))
+                except OSError:
+                    key = os.path.normcase(d)
+                if key not in seen:
+                    seen.add(key)
+                    merged.append(d)
+            dirs = merged
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
