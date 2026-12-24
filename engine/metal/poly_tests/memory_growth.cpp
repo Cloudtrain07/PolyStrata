@@ -118,6 +118,7 @@ public:
         expert_cap_ = expert_cap;
         Layer& L = layers_[0];
         L.moe = true;
+        L.moe_cache = true;
         L.gu_type = L.u_type = L.d_type = kTestQ8_0;
         L.gu_bytes = L.u_bytes = L.d_bytes = mat_bytes;
         L.gu_stride = L.u_stride = mat_bytes;
@@ -158,6 +159,7 @@ public:
         n_expert_ = 4;
         cached_ = all_cached ? 4 : 1;
         layers_[0].moe = true;
+        layers_[0].moe_cache = true;
         layers_[0].mmq = enable_mmq;
         in_step_ = in_step;
         windowed_ = windowed;
@@ -170,6 +172,7 @@ public:
         layers_.resize(1);
         Layer& L = layers_[0];
         L.moe = true;
+        L.moe_cache = true;
         L.exp_gate = L.exp_up = L.exp_down = nullptr;
         L.gu_bytes = L.u_bytes = L.d_bytes = 0;
         L.gu_stride = L.u_stride = 0;
@@ -223,6 +226,7 @@ public:
         n_expert_ = 4;
         layers_.resize(1);
         layers_[0].moe = true;
+        layers_[0].moe_cache = true;
         layers_[0].slot.assign(4, nullptr);
         prompt_use_.assign(4, 10.f);
         pool_uncached_ = true;
@@ -356,6 +360,7 @@ public:
         }
         Layer& L = layers_[0];
         L.moe = true;
+        L.moe_cache = true;
         L.gu_type = L.u_type = L.d_type = kTestQ8_0;
         L.gu_bytes = L.u_bytes = L.d_bytes = mat_bytes;
         L.gu_stride = L.u_stride = mat_bytes;
@@ -457,6 +462,7 @@ public:
         dummy_exp_backing.assign((size_t) n_exp * mat_bytes, 0);
         Layer& L = layers_[0];
         L.moe = true;
+        L.moe_cache = true;
         L.gu_type = L.u_type = L.d_type = kTestQ8_0;
         L.gu_bytes = L.u_bytes = L.d_bytes = mat_bytes;
         L.gu_stride = L.u_stride = mat_bytes;
@@ -713,6 +719,7 @@ public:
         layers_.resize(kLayers);
         for (int il = 0; il < kLayers; ++il) {
             layers_[il].moe = true;
+            layers_[il].moe_cache = true;
             layers_[il].slot.assign(kExperts, nullptr);
         }
         dummy_slot_ = static_cast<uint8_t*>(dmalloc(64, "test dummy slot"));
@@ -895,6 +902,7 @@ public:
         layers_.resize(1);
         Layer& L = layers_[0];
         L.moe = true;
+        L.moe_cache = true;
         L.gu_type = L.u_type = L.d_type = kTestQ8_0;
         L.gu_bytes = L.u_bytes = L.d_bytes = kMatBytes;
         L.gu_stride = L.u_stride = kMatBytes;
@@ -1085,9 +1093,11 @@ public:
 
             if (il == 0 || il == kLayers - 1) {
                 L.moe = false;
+                L.moe_cache = false;
                 continue;
             }
             L.moe = true;
+            L.moe_cache = true;
             L.gu_type = L.u_type = L.d_type = kTestQ8_0;
             L.gu_bytes = L.u_bytes = L.d_bytes = kMatBytes;
             L.gu_stride = L.u_stride = kMatBytes;
@@ -1436,9 +1446,11 @@ public:
 
             if (il == 0 || il == kLayers - 1) {
                 L.moe = false;
+                L.moe_cache = false;
                 continue;
             }
             L.moe = true;
+            L.moe_cache = true;
             L.gu_type = L.u_type = L.d_type = kTestQ8_0;
             L.gu_bytes = L.u_bytes = L.d_bytes = kMatBytes;
             L.gu_stride = L.u_stride = kMatBytes;
@@ -2101,6 +2113,7 @@ public:
             Layer& L = layers_[(size_t) il];
             L.fixed = true;
             L.moe = true;
+            L.moe_cache = true;
             L.gu_type = L.u_type = L.d_type = kTestQ8_0;
             L.gu_bytes = L.u_bytes = L.d_bytes = kMatBytes;
             L.gu_stride = L.u_stride = kMatBytes;
