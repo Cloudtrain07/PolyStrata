@@ -10678,9 +10678,11 @@ class Service:
         # A template that writes the marker alone (MiniCPM-V 4.7's, like Gemma 4's) has no token before it to tell
         # an image's marker from the same text in a message: the first ones are the images (prepare()).
         # Inkling 2's template writes <|content_image|><|unused_200054|> in a block of its own: the rows take the second's place
+        src_template = getattr(self.template, "source", "")
         self.image_marks = ("<|image|>", None, ("<|image>", "<image|>")) if self.call_format == "gemma" else \
             ("<|unused_200054|>", "<|content_image|>", None) if self.call_format == "inkling" else \
-            (IMAGE_PAD, VISION_START if VISION_START in getattr(self.template, "source", VISION_START) else None, None)
+            ("[IMG]", None, (None, "[IMG_END]")) if self.call_format == "mistral" and "[IMG]" in src_template else \
+            (IMAGE_PAD, VISION_START if VISION_START in src_template else None, None)
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
@@ -14587,7 +14589,7 @@ class Service:
             if images:                                      # (pad and start are the model's own marks, from image_marks above)
                 vision_t0 = time.perf_counter()
                 literal = self.tok.encode(mark, parse_special=False)
-                begin, end = ([one(around[0])], [one(around[1])]) if around else ([], [])
+                begin, end = ([one(around[0])] if around[0] else [], [one(around[1])] if around[1] else []) if around else ([], [])
 
                 def expand_pads(token_counts: list[int]) -> tuple[list[int], list[tuple[int, int]]]:
                     out_ids: list[int] = []
