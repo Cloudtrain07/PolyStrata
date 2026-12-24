@@ -254,13 +254,16 @@ float max_abs_diff(const float* a, const float* b, int n) {
 }
 
 void test_forward_splits_and_cache_lifecycle(const fs::path& model_path, const fs::path& draft_path) {
-    // 1. All-GPU vs All-CPU vs Mixed expert splits: prompt (n=12, crosses idx_top_k=8) + 1-by-1 decode + n=68 prompt.
+    // 1. All-GPU vs All-CPU vs Mixed expert splits: prompt (n=12, crosses idx_top_k=8) + n=45 (32<n<64 window path)
+    // + 1-by-1 decode + n=68 prompt (n>=64 grouped path).
     const std::vector<int32_t> prompt12 = {1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45};
+    std::vector<int32_t> prompt45(45);
+    for (int i = 0; i < 45; ++i) prompt45[(size_t) i] = (i * 5 + 1) % (int) kVocab;
     std::vector<int32_t> prompt68(68);
     for (int i = 0; i < 68; ++i) prompt68[(size_t) i] = (i * 7 + 3) % (int) kVocab;
 
-    std::vector<float> ref_seq(kVocab), ref_batch12(kVocab), ref_p68(kVocab);
-    int32_t ref_tok_seq = -1, ref_tok_p68 = -1;
+    std::vector<float> ref_seq(kVocab), ref_batch12(kVocab), ref_seq45(kVocab), ref_p45(kVocab), ref_p68(kVocab);
+    int32_t ref_tok_seq = -1, ref_tok_p45 = -1, ref_tok_p68 = -1;
 
     // Reference: all experts cached in VRAM, 1-token-at-a-time decode.
     {
@@ -283,6 +286,23 @@ void test_forward_splits_and_cache_lifecycle(const fs::path& model_path, const f
         const float d12 = max_abs_diff(ref_seq.data(), ref_batch12.data(), kVocab);
         CHECK(d12 < 1e-3f && most_likely(ref_batch12.data(), kVocab) == ref_tok_seq,
               "n=12 batched eval matches 1-by-1 decode (all-GPU)");
+
+        // Prompt of 45 tokens (32 < n < 64: exercises multi-chunk win_moe_combine and flat q8_1 quantization).
+        e->reset();
+        for (size_t i = 0; i < prompt45.size(); ++i)
+            e->eval(&prompt45[i], 1, i + 1 == prompt45.size());
+        std::memcpy(ref_seq45.data(), e->logits(), kVocab * sizeof(float));
+        ref_tok_p45 = most_likely(ref_seq45.data(), kVocab);
+
+        e->reset();
+        e->eval(prompt45.data(), (int) prompt45.size(), true);
+        std::memcpy(ref_p45.data(), e->logits(), kVocab * sizeof(float));
+        // n=45 (>= kStageRows=32) routes dense lin() through MMQ/cuBLAS rather than decode native_mmvq, so allow
+        // modest prefill-vs-decode numerical drift while requiring exact greedy argmax parity; exact GPU-vs-CPU
+        // MoE window parity (<2e-3) is checked below against ref_p45.
+        const float d45 = max_abs_diff(ref_seq45.data(), ref_p45.data(), kVocab);
+        CHECK(d45 < 0.1f && most_likely(ref_p45.data(), kVocab) == ref_tok_p45,
+              "n=45 batched eval (32<n<64) matches 1-by-1 decode argmax (all-GPU)");
 
         // Prompt of 68 tokens (n>=64, tests grouped GPU path + STRATA_NEMO_ROUTE_GPU=1 + STRATA_NEMO_ROUTES=1).
         e->reset();
@@ -312,6 +332,12 @@ void test_forward_splits_and_cache_lifecycle(const fs::path& model_path, const f
               "all-CPU n=12 matches all-GPU reference");
 
         e->reset();
+        e->eval(prompt45.data(), (int) prompt45.size(), true);
+        const float d_cpu45 = max_abs_diff(ref_p45.data(), e->logits(), kVocab);
+        CHECK(d_cpu45 < 2e-3f && most_likely(e->logits(), kVocab) == ref_tok_p45,
+              "all-CPU n=45 (32<n<64) matches all-GPU n=45 reference");
+
+        e->reset();
         e->eval(prompt68.data(), (int) prompt68.size(), true);
         const float d_cpu68 = max_abs_diff(ref_p68.data(), e->logits(), kVocab);
         CHECK(d_cpu68 < 2e-3f && most_likely(e->logits(), kVocab) == ref_tok_p68,
@@ -333,6 +359,12 @@ void test_forward_splits_and_cache_lifecycle(const fs::path& model_path, const f
               "mixed GPU+CPU n=12 matches all-GPU reference");
         CHECK(e->stats().gpu_experts > 0 && e->stats().cpu_experts > 0,
               "mixed split exercises both GPU and CPU experts");
+
+        e->reset();
+        e->eval(prompt45.data(), (int) prompt45.size(), true);
+        const float d_mix45 = max_abs_diff(ref_p45.data(), e->logits(), kVocab);
+        CHECK(d_mix45 < 2e-3f && most_likely(e->logits(), kVocab) == ref_tok_p45,
+              "mixed GPU+CPU n=45 (32<n<64) matches all-GPU n=45 reference");
     }
     std::printf("PASS: forward splits, streaming copy thread, route_gpu+routes, L.moe_cache lifecycle\n");
 }

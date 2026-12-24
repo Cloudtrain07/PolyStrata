@@ -1227,7 +1227,9 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
                                cudaMemcpyDeviceToHost, cs(st_)),
                "win latent");
             ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "win moe ready");
-            kernels::native_quantize_q8_1(latent_in_, xq_lat_win_, latent_, n, st_);
+            // Rows are contiguous and latent_ is a multiple of 32, so quantize as one flat vector
+            // (native_quantize_q8_1 caps ncols at 32 while 1 < n < 64 reaches up to 63).
+            kernels::native_quantize_q8_1(latent_in_, xq_lat_win_, latent_ * n, 1, st_);
         } else {
             // The picks are made on the card (moe_route()); only the ids and weights come back, 40x less than the
             // logits, and the CPU only groups the routes.
