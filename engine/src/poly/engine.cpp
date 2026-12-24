@@ -8019,6 +8019,51 @@ void Engine::settle_swaps() {
     follow(0);
 }
 
+bool Engine::st_is_capturing() const {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    return false;
+#else
+    if (recording_ && !direct_) return true;
+    if (!st_) return false;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const cudaError_t e = cudaStreamIsCapturing(cs(st_), &cap);
+    if (e != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return cap != cudaStreamCaptureStatusNone;
+#endif
+}
+
+// #1066: drain any in-flight follow_loop() / swap_st_ work (including cudaStreamWaitEvent(swap_st_, s->freed))
+// before beginning CUDA/HIP graph capture on st_, without claiming arrivals into layers_[il].slot mid-pass.
+void Engine::quiesce_swaps_for_capture() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    return;
+#else
+    if (n_swap_ == 0 || !swap_st_ || !follower_.joinable()) return;
+    OnCard here(device_, split_);
+    std::string err;
+    {
+        std::unique_lock<std::mutex> lk(swap_m_);
+        swap_cv_.wait(lk, [&] {
+            if (swap_quit_ || !swap_error_.empty()) return true;
+            if (swap_busy_) return false;
+            for (int j = 0; j < n_swap_; ++j)
+                if (swap_[(size_t) j].at.load() == Swap::kAsked) return false;
+            return true;
+        });
+        err = swap_error_;
+    }
+    if (!err.empty()) {
+        const std::string msg = "expert upload: " + err;
+        if (is_fatal_gpu_error_text(err.c_str())) throw FatalGpuError(msg);
+        throw std::runtime_error(msg);
+    }
+    ck(cudaStreamSynchronize(cs(swap_st_)), "expert upload");
+#endif
+}
+
 void Engine::invalidate_card_moe_graphs() {
     std::set<void*> gone;
     for (Layer& L : layers_) {
@@ -8048,6 +8093,8 @@ void Engine::shrink_cache(size_t bytes) {
     // another program takes VRAM), which is exactly the change the freeze is there to keep out.  A frozen
     // answer's cache is the one its first token saw; the request after it may size it again.
     if (freeze_experts_) return;
+    // #1066: never touch st_ syncs, mirror_give(), or cross-stream swap_st_/s->freed events while st_ is capturing.
+    if (st_is_capturing()) return;
 #if defined(STRATA_GPU_METAL)
     for (size_t il = 0; il < layers_.size(); ++il) {
         if (layers_[il].planar_q6_n8) {
@@ -14602,12 +14649,15 @@ void Engine::follow_loop() {
     std::unique_lock<std::mutex> lk(swap_m_);
     for (int b = 0;; b = (b + 1) % kSwapPins) {
         Swap* s = nullptr;
+        swap_busy_ = false;
+        swap_cv_.notify_all();
         swap_cv_.wait(lk, [&] {
             for (int j = 0; j < n_swap_ && !s; ++j)
                 if (swap_[(size_t) j].at.load() == Swap::kAsked) s = &swap_[(size_t) j];
             return swap_quit_ || s;
         });
         if (swap_quit_) return;
+        swap_busy_ = true;
         // Under the RAM budget an expert comes from its pool_ slot, or else from the files: through the mapping its
         // pages stayed in the working set.  A copy from RAM is many times faster than a read: with every one read,
         // Qwen3.6's cache kept up with an answer after a 32K prompt so much more slowly that the CPU computed 14%
@@ -14692,6 +14742,8 @@ void Engine::follow_loop() {
         lk.lock();
         if (err != cudaSuccess) {
             swap_error_ = cudaGetErrorString(err);
+            swap_busy_ = false;
+            swap_cv_.notify_all();
             return;
         }
         s->at.store(Swap::kSent);
@@ -14848,6 +14900,8 @@ void Engine::follow(int written) {
     // uploads themselves go on: the followers fill their slots, and unfreeze_experts() lets the next request's
     // first token claim them.
     if (freeze_experts_) return;
+    // #1066: never touch st_ syncs, mirror_give(), or cross-stream swap_st_/s->freed events while st_ is capturing.
+    if (st_is_capturing()) return;
 #if defined(STRATA_GPU_METAL)
     for (size_t il = 0; il < layers_.size(); ++il) {
         if (layers_[il].planar_q6_n8) {
@@ -15031,11 +15085,23 @@ void Engine::follow(int written) {
             s->spare = nullptr;
             s->out = -1;
         }
-        // #573: unconditionally fence swap_st_ behind any in-flight st_ kernels still reading the evicted s->slot
+        // #573 & #1066: fence swap_st_ behind any in-flight st_ kernels still reading the evicted s->slot
         // (regardless of card_far_ or mirror spares) before follow_loop overwrites s->slot via H2D.
+        // Skip the cross-stream event when st_ is already idle (e.g. immediately after sync_st()); when st_ is
+        // busy, quiesce_swaps_for_capture() drains swap_st_ before any graph capture begins on st_.
         if (s->freed) {
-            ck(cudaEventRecord(s->freed, cs(st_)), "expert upload");
-            s->wait_freed = true;
+            bool st_busy = true;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            const cudaError_t q = cudaStreamQuery(cs(st_));
+            if (q == cudaSuccess) st_busy = false;
+            else if (q != cudaErrorNotReady) ck(q, "expert upload");
+#endif
+            if (st_busy) {
+                ck(cudaEventRecord(s->freed, cs(st_)), "expert upload");
+                s->wait_freed = true;
+            } else {
+                s->wait_freed = false;
+            }
         }
         // Under the RAM budget the expert the cache gives up is the CPU's from now on.  The one that comes in leaves
         // kept_, and the one that goes out takes its place there, of the same size: the follower drops the first
@@ -24737,6 +24803,8 @@ void Engine::lock_settle() {
 }
 
 void Engine::mirror_give(int il, int e) {
+    // #1066: never call cudaStreamSynchronize(st_) or recycle a pinned mirror buffer while st_ is capturing.
+    if (st_is_capturing()) return;
     uint8_t*& m = mirror_of_[(size_t) il * (size_t) n_expert_ + (size_t) e];
     const int c = layers_[(size_t) il].trade;
     if (m && c >= 0) {
@@ -28434,6 +28502,7 @@ void* Engine::record(F&& work, bool run_if_not) {
     const auto rec_t0 = std::chrono::steady_clock::now();
     cudaGraph_t g = nullptr;
     hip_xn_f16_rows_ = 0;
+    quiesce_swaps_for_capture();
     on_before_capture();
     ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
     recording_ = recorded_ = true;
@@ -28713,6 +28782,7 @@ void* Engine::record_step(const std::function<void()>& work) {
     const auto rec_t0 = std::chrono::steady_clock::now();
     cudaGraph_t g = nullptr;
     hip_xn_f16_rows_ = 0;
+    quiesce_swaps_for_capture();
     on_before_capture();
     ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
     recording_ = recorded_ = true;

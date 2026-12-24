@@ -2660,6 +2660,8 @@ protected:
     int64_t kv_ahead() const;   ///< and the rows it maps past the call's
     void held_is_budget();
     void settle_swaps();
+    bool st_is_capturing() const;
+    void quiesce_swaps_for_capture();
     virtual void clear_arch_graphs() {}
     /// Additional external reserve requested above the startup reserve via VRAM <mib>.
     /// Propagated into balanced Metal's small_cap (process-local) and > 24 GiB pre-launch host_reserve
@@ -3901,6 +3903,7 @@ protected:
     std::mutex swap_m_;
     std::condition_variable swap_cv_;
     bool swap_quit_ = false;
+    bool swap_busy_ = false;
     std::string swap_error_;         ///< why the thread stopped; follow() throws it
     std::vector<float> recent_;      ///< per (layer, expert): its uses by written tokens, halved every swap_half()
     std::vector<uint8_t> coming_;    ///< per (layer, expert): on its way into the cache
