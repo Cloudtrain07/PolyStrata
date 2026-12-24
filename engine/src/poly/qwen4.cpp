@@ -20217,10 +20217,13 @@ int Qwen4::clear_stale_kv_at_restore(int64_t pos) {
     int64_t v0 = 0, v1 = 0;
     strata::core::kv_restore_device_row_span(pos, cap_rows, ring, pfx_len, v0, v1);
     cudaError_t rc = cudaSuccess;
-    auto zero = [&](const void* p, size_t row_bytes, const char* what) {
+    auto zero_span = [&](const void* p, size_t row_bytes, int64_t r0, int64_t r1, const char* what) {
         if (rc == cudaSuccess && p) {
-            rc = (cudaError_t) kv_zero_rows(p, row_bytes, v0, v1, what);
+            rc = (cudaError_t) kv_zero_rows(p, row_bytes, r0, r1, what);
         }
+    };
+    auto zero = [&](const void* p, size_t row_bytes, const char* what) {
+        zero_span(p, row_bytes, v0, v1, what);
     };
     auto zero_host = [&](const void* p, size_t row_bytes) {
         strata::core::kv_restore_zero_host_rows(const_cast<void*>(p), row_bytes, pos, max_rows);
@@ -20238,38 +20241,47 @@ int Qwen4::clear_stale_kv_at_restore(int64_t pos) {
     const size_t q4_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
     const size_t nvfp4_row = nvfp4_kv() ? nvfp4_row_bytes() : 0;
     for (const CacheSlot& S : slots_) {
+        const Block& B = blocks_[(size_t) S.il];
+        // Under batch_hostkv_on(), QSA layers share one contiguous VRAM buffer laid out as
+        // [seq0_ring | ... | seqK_ring | shared_cache | bypass]. Offset into bound_'s own ring slice
+        // so restoring a non-zero sequence never wipes sequence 0's live KV ring.
+        const int64_t ring_base =
+            (batch_hostkv_on() && B.idx_block > 0 && bound_ > 0) ? (int64_t) bound_ * (int64_t) ring : 0;
+        const int64_t sv0 = v0 + ring_base, sv1 = v1 + ring_base;
+        auto zero_slot = [&](const void* p, size_t row_bytes, const char* what) {
+            zero_span(p, row_bytes, sv0, sv1, what);
+        };
         if (nvfp4_kv()) {
-            zero(S.k_nvfp4, nvfp4_row, "nvfp4 k");
-            zero(S.v_nvfp4, nvfp4_row, "nvfp4 v");
+            zero_slot(S.k_nvfp4, nvfp4_row, "nvfp4 k");
+            zero_slot(S.v_nvfp4, nvfp4_row, "nvfp4 v");
             zero_host(S.h_k_nvfp4, nvfp4_row);
             zero_host(S.h_v_nvfp4, nvfp4_row);
         } else if (opt_.kv_format == KvFmt::kQ4_0) {
-            zero(S.k_q4, q4_row, "q4_0 k_q4");
-            zero(S.v_q4, q4_row, "q4_0 v_q4");
-            zero(S.k_codes, codes_row, "q4_0 k_codes");
-            zero(S.v_codes, codes_row, "q4_0 v_codes");
-            zero(S.k_scales, scales_row, "q4_0 k_scales");
-            zero(S.v_scales, scales_row, "q4_0 v_scales");
+            zero_slot(S.k_q4, q4_row, "q4_0 k_q4");
+            zero_slot(S.v_q4, q4_row, "q4_0 v_q4");
+            zero_slot(S.k_codes, codes_row, "q4_0 k_codes");
+            zero_slot(S.v_codes, codes_row, "q4_0 v_codes");
+            zero_slot(S.k_scales, scales_row, "q4_0 k_scales");
+            zero_slot(S.v_scales, scales_row, "q4_0 v_scales");
             zero_host(S.h_k_q4, q4_row);
             zero_host(S.h_v_q4, q4_row);
         } else if (opt_.kv_format == KvFmt::kQ8_0) {
             if (!slab_q8) {
-                zero(S.k_codes, codes_row, "q8_0 k_codes");
-                zero(S.v_codes, codes_row, "q8_0 v_codes");
-                zero(S.k_scales, scales_row, "q8_0 k_scales");
-                zero(S.v_scales, scales_row, "q8_0 v_scales");
+                zero_slot(S.k_codes, codes_row, "q8_0 k_codes");
+                zero_slot(S.v_codes, codes_row, "q8_0 v_codes");
+                zero_slot(S.k_scales, scales_row, "q8_0 k_scales");
+                zero_slot(S.v_scales, scales_row, "q8_0 v_scales");
             }
             zero_host(S.h_k_codes, codes_row);
             zero_host(S.h_v_codes, codes_row);
             zero_host(S.h_k_scales, scales_row);
             zero_host(S.h_v_scales, scales_row);
         } else {
-            zero(S.keys, row, "fp16 keys");
-            zero(S.vals, row, "fp16 vals");
+            zero_slot(S.keys, row, "fp16 keys");
+            zero_slot(S.vals, row, "fp16 vals");
             zero_host(S.h_keys, row);
             zero_host(S.h_vals, row);
         }
-        const Block& B = blocks_[(size_t) S.il];
         void* idx_p = idx_pool_ptr(S);
         if (idx_p && B.idx_block > 0) {
             // The restore reloaded the index blocks ending at or before pos; the block holding row pos was
