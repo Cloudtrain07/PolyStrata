@@ -81,7 +81,7 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   sets the prompt grouped-expert route chunk (default 512; 2,048 measured about 2% faster at 15K, with about 10
   fewer VRAM experts).
 - Routed experts live in the shared expert cache. Experts resident in VRAM run through `native_mmvq` /
-  `native_mmvq_slots`; uncached experts run on the CPU with Strata's quant kernels (`cpu_experts`) for each layer's
+  `native_mmvq_slots`; uncached experts run on the CPU with PolyStrata's quant kernels (`cpu_experts`) for each layer's
   tensor type. On AVX-512 CPUs, `cpu_mxfp4_avx512.cpp` adds two-weight-row MXFP4 kernels with prepared Q8_0 activations
   for prompt batching. Dense layers use the engine's normal `lin` path for Q8_0, BF16, F32 and the quant types its
   kernels cover.
