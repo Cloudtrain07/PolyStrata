@@ -95,7 +95,7 @@ public:
     }
     bool test_ensure_vram_for_kv(size_t more, bool allow_reclaim = true,
                                  strata::poly::MetalPendingFreeSnapshot* persist = nullptr) {
-        return ensure_vram_for_kv(more, allow_reclaim, persist);
+        return ensure_vram_for_kv(more, allow_reclaim, /*protect_seq=*/-2, persist);
     }
     int64_t ahead_pos_for_test() const { return ahead_pos_; }
     void set_ahead_pos_for_test(int64_t p) { ahead_pos_ = p; }
@@ -6517,8 +6517,8 @@ int main() {
                         require(cow_rel.kv_cow_bound_id() == sid && cow_rel.kv_cow_bound_len() == 64,
                                 "11c: seq 0 still holds shared PfxSlab");
                         cow_rel.release_kv_cow_prefix(sid);
-                        require(!cow_rel.has_kv_cow_prefix(sid) && cow_rel.kv_cow_total_prefix_bytes() == 0,
-                                "11c: cache_refs dropped -> slab removed from kv_cow_slabs_");
+                        require(!cow_rel.has_kv_cow_prefix(sid) && cow_rel.kv_cow_total_prefix_bytes() == slab_b,
+                                "11c: cache_refs dropped -> slab removed from kv_cow_slabs_ while live bytes stay accounted until final seq_ref drops");
                         require(cow_rel.test_kv_cow_pfx_ptr(0) != nullptr,
                                 "11c: PfxSlab GPU buffer stays alive while seq 0 still mounts it");
                         // Clear pos_ directly (without reset(), which detaches kv_cow_pfx_) so release_card_kv()
@@ -6526,6 +6526,7 @@ int main() {
                         cow_rel.set_position(0);
                         const size_t rel0 = cow_rel.test_release_card_kv();
                         require(rel0 == slab_b && cow_rel.kv_cow_bound_id() == 0 && cow_rel.covered() == 0 &&
+                                    cow_rel.kv_cow_total_prefix_bytes() == 0 &&
                                     cow_rel.test_kv_cow_pfx_ptr(0) == nullptr,
                                 "11c: releasing final seq ref must free PfxSlab bytes completely");
                     }
