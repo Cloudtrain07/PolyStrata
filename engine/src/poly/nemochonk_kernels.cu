@@ -235,7 +235,8 @@ __global__ void __launch_bounds__(256)
     const int j0 = ((int) blockIdx.x % cols_per_head) * cols_per_block + (int) (threadIdx.x / kWarp) * 2;
     const int j1 = j0 + 1;
     const int lane = (int) threadIdx.x & (kWarp - 1);
-    if (h >= heads || j0 >= v_dim) return;
+    if (h >= heads) return;
+    const bool has0 = j0 < v_dim;
     const bool has1 = j1 < v_dim;
     extern __shared__ float sh[];
     float* qs = sh;                  // dim
@@ -243,12 +244,12 @@ __global__ void __launch_bounds__(256)
 
     const size_t k_row = (size_t) heads * dim;
     const size_t v_row = (size_t) heads * v_dim;
-    float* col0 = s + ((size_t) h * v_dim + (size_t) j0) * (size_t) dim;
-    float* col1 = col0 + dim;
+    float* col0 = has0 ? (s + ((size_t) h * v_dim + (size_t) j0) * (size_t) dim) : nullptr;
+    float* col1 = has1 ? (col0 + dim) : nullptr;
     float c0[PER], c1[PER];
 #pragma unroll
     for (int k = 0; k < PER; ++k) {
-        c0[k] = col0[lane + k * kWarp];
+        c0[k] = has0 ? col0[lane + k * kWarp] : 0.0f;
         c1[k] = has1 ? col1[lane + k * kWarp] : 0.0f;
     }
 
@@ -258,7 +259,7 @@ __global__ void __launch_bounds__(256)
         __syncthreads();
         float g0 = 0.0f;
         if (lane == 0) g0 = expf(softplusf(alpha[(size_t) t * heads + h] + dt[h]) * ssm_a[h]);
-        g0 = __shfl_sync(0xffffffffu, g0, 0);
+        g0 = __shfl_sync(0xffffffffu, g0, 0, kWarp);
         for (int u = 0; u < r; ++u) {
             for (int i = (int) threadIdx.x; i < dim; i += (int) blockDim.x)
                 ks[i] = kn[((size_t) t * r + (size_t) u) * k_row + (size_t) h * dim + i];
@@ -267,7 +268,7 @@ __global__ void __launch_bounds__(256)
             float bt = 0.0f;
             if (lane == 0)
                 bt = 1.0f / (1.0f + expf(-beta[((size_t) t * r + (size_t) u) * heads + h]));
-            bt = __shfl_sync(0xffffffffu, bt, 0);
+            bt = __shfl_sync(0xffffffffu, bt, 0, kWarp);
             float sk0 = 0.0f, sk1 = 0.0f;
 #pragma unroll
             for (int k = 0; k < PER; ++k) {
@@ -278,7 +279,7 @@ __global__ void __launch_bounds__(256)
             sk0 = warp_sum(sk0);
             sk1 = warp_sum(sk1);
             const size_t vat = ((size_t) t * r + (size_t) u) * v_row + (size_t) h * v_dim + (size_t) j0;
-            const float v0 = vv[vat];
+            const float v0 = has0 ? vv[vat] : 0.0f;
             const float v1 = has1 ? vv[vat + 1] : 0.0f;
             const float d0 = (v0 - sk0) * bt;
             const float d1 = (v1 - sk1) * bt;
@@ -296,12 +297,12 @@ __global__ void __launch_bounds__(256)
             if (u == r - 1) {
                 o0 = warp_sum(o0);
                 o1 = warp_sum(o1);
-                if (lane == 0) {
+                if (lane == 0 && has0) {
                     const size_t oat = (size_t) t * v_row + (size_t) h * v_dim + (size_t) j0;
                     out[oat] = o0;
                     if (has1) out[oat + 1] = o1;
                 }
-                if (snap && ((snaps >> t) & 1u)) {
+                if (has0 && snap && ((snaps >> t) & 1u)) {
                     // The state after token t, for a rejected draft to put back: a slot a token, snap_stride apart.
                     const int slot = __popc(snaps & ((1u << t) - 1u));
                     float* sd0 = snap + (size_t) slot * snap_stride + ((size_t) h * v_dim + (size_t) j0) * (size_t) dim;
@@ -316,10 +317,12 @@ __global__ void __launch_bounds__(256)
             __syncthreads();
         }
     }
+    if (has0) {
 #pragma unroll
-    for (int k = 0; k < PER; ++k) {
-        col0[lane + k * kWarp] = c0[k];
-        if (has1) col1[lane + k * kWarp] = c1[k];
+        for (int k = 0; k < PER; ++k) {
+            col0[lane + k * kWarp] = c0[k];
+            if (has1) col1[lane + k * kWarp] = c1[k];
+        }
     }
 }
 
@@ -546,8 +549,13 @@ __global__ void attend_kernel_generic(const float* __restrict__ q, const uint16_
 // Split-K attention for a single decode row: one warp per (head, split), then combine partial softmax statistics
 // per head.  head_dim is 256 (8 contiguous values a lane).
 constexpr int kAttSplits = 32;
+#if defined(__HIPCC__) && defined(__AMDGCN_WAVEFRONT_SIZE__) && __AMDGCN_WAVEFRONT_SIZE__ == 64
+constexpr int kAttSplitLaunchBounds = 64;
+#else
+constexpr int kAttSplitLaunchBounds = kWarp;
+#endif
 
-__global__ void __launch_bounds__(kWarp)
+__global__ void __launch_bounds__(kAttSplitLaunchBounds)
 attend_split_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
                     const int32_t* __restrict__ sel, int n_keys, int dense, long long pos, int n_head, float scale,
                     int n_splits, int per_split, float* __restrict__ pm, float* __restrict__ pl,
@@ -1033,8 +1041,8 @@ __global__ void moe_route_kernel(const float* __restrict__ logits, const float* 
                 besti = lane + j * 32;
             }
         for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, best, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, besti, o);
+            const float ov = __shfl_xor_sync(0xffffffffu, best, o, kWarp);
+            const int oi = __shfl_xor_sync(0xffffffffu, besti, o, kWarp);
             if (ov > best || (ov == best && oi < besti)) {
                 best = ov;
                 besti = oi;
@@ -1043,7 +1051,7 @@ __global__ void moe_route_kernel(const float* __restrict__ logits, const float* 
         float mine = 0.0f;
         for (int j = 0; j < per; ++j)
             if (lane + j * 32 == besti) mine = p[j];
-        const float pw = __shfl_sync(0xffffffffu, mine, besti & 31);
+        const float pw = __shfl_sync(0xffffffffu, mine, besti & 31, kWarp);
         if (lane == (besti & 31))
             for (int j = 0; j < per; ++j)
                 if (lane + j * 32 == besti) pick[j] = -INFINITY;
@@ -1079,11 +1087,11 @@ __device__ __forceinline__ float idx4_key_dot(const float* __restrict__ q, float
     d += __shfl_xor_sync(0xffffffffu, d, 2, 8);
     d += __shfl_xor_sync(0xffffffffu, d, 1, 8);
     float v = sub == 0 ? fmaxf(d, 0.0f) * wh : 0.0f;
-    v += __shfl_xor_sync(0xffffffffu, v, 16);
-    v += __shfl_xor_sync(0xffffffffu, v, 8);
-    v += __shfl_xor_sync(0xffffffffu, v, 4);
-    v += __shfl_xor_sync(0xffffffffu, v, 2);
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    v += __shfl_xor_sync(0xffffffffu, v, 16, kWarp);
+    v += __shfl_xor_sync(0xffffffffu, v, 8, kWarp);
+    v += __shfl_xor_sync(0xffffffffu, v, 4, kWarp);
+    v += __shfl_xor_sync(0xffffffffu, v, 2, kWarp);
+    v += __shfl_xor_sync(0xffffffffu, v, 1, kWarp);
     return v;
 }
 
@@ -1303,7 +1311,7 @@ __global__ void i8_quantize_q8_kernel(const float* __restrict__ x, const int32_t
         const float v = src[(size_t) b * 32 + (size_t) lane];
         float amax = fabsf(v);
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, kWarp));
         const float scale = amax / 127.0f;
         const float dhalf = __half2float(__float2half(scale));
         float code = 0.0f;
@@ -1330,7 +1338,7 @@ __global__ void sqrelu_i8_quantize_q8_kernel(const float* __restrict__ x, long l
         const float v = z * z;
         float amax = fabsf(v);
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, kWarp));
         const float scale = amax / 127.0f;
         const float dhalf = __half2float(__float2half(scale));
         float code = 0.0f;
@@ -1354,6 +1362,22 @@ __global__ void gqa_reduce_kernel(const float* __restrict__ delta, const int32_t
         float s = 0.0f;
         for (int i = b; i < e; ++i) s += w[i] * delta[(size_t) idx[i] * (size_t) latent + (size_t) d];
         out[(size_t) t * (size_t) latent + (size_t) d] += s;
+    }
+}
+
+__global__ void win_moe_combine_kernel(const float* __restrict__ gpu_out, const int32_t* __restrict__ tok_off,
+                                       const float* __restrict__ w, int t_first, int n_chunk_tokens, int slot_base,
+                                       int latent, float* __restrict__ out) {
+    const int lt = (int) blockIdx.x;
+    if (lt >= n_chunk_tokens) return;
+    const int gt = t_first + lt;
+    const int b = tok_off[gt], e = tok_off[gt + 1];
+    float* dst = out + (size_t) gt * (size_t) latent;
+    for (int d = (int) threadIdx.x; d < latent; d += (int) blockDim.x) {
+        float acc = 0.0f;
+        for (int i = b; i < e; ++i)
+            acc += w[i] * gpu_out[(size_t) (i - slot_base) * (size_t) latent + (size_t) d];
+        dst[d] = acc;
     }
 }
 
@@ -1817,7 +1841,22 @@ void store_f16_3_decode(const float* k, const float* v, const float* idx_k, uint
 void layer_norm_q8_decode(const float* x, const float* w, const float* b, float* y, void* y_q8, int n, float eps,
                           void* stream) {
     if (n <= 0) return;
-    layer_norm_q8_decode_kernel<<<1, 128, (size_t) n * sizeof(float), (cudaStream_t) stream>>>(x, w, b, y, y_q8, n, eps);
+    const size_t smem = (size_t) n * sizeof(float);
+    if (smem > 32768u) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+        static std::atomic<size_t> configured_smem[64] = {};
+        if (smem > configured_smem[dev].load(std::memory_order_acquire)) {
+            const cudaError_t e =
+                cudaFuncSetAttribute(layer_norm_q8_decode_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+            if (e != cudaSuccess)
+                throw std::runtime_error(std::string("nemochonk layer_norm_q8_decode: shared memory: ") +
+                                         cudaGetErrorString(e));
+            size_t prev = configured_smem[dev].load(std::memory_order_relaxed);
+            while (prev < smem && !configured_smem[dev].compare_exchange_weak(prev, smem, std::memory_order_release)) {}
+        }
+    }
+    layer_norm_q8_decode_kernel<<<1, 128, smem, (cudaStream_t) stream>>>(x, w, b, y, y_q8, n, eps);
     check_launch("layer_norm_q8_decode");
 }
 
@@ -1982,6 +2021,14 @@ void gqa_reduce(const float* delta, const int32_t* tok_off, const int32_t* idx, 
     gqa_reduce_kernel<<<(unsigned) n_tokens, 256, 0, (cudaStream_t) stream>>>(delta, tok_off, idx, w, n_tokens,
                                                                              latent, out);
     check_launch("gqa_reduce");
+}
+
+void win_moe_combine(const float* gpu_out, const int32_t* tok_off, const float* w, int t_first, int n_chunk_tokens,
+                     int slot_base, int latent, float* out, void* stream) {
+    if (n_chunk_tokens <= 0) return;
+    win_moe_combine_kernel<<<(unsigned) n_chunk_tokens, 256, 0, (cudaStream_t) stream>>>(
+        gpu_out, tok_off, w, t_first, n_chunk_tokens, slot_base, latent, out);
+    check_launch("win_moe_combine");
 }
 
 void gdp_gate_norm(const float* o, const float* gate, const float* ssm_norm, float* y, int rows, int heads,

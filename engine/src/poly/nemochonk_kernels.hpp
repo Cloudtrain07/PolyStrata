@@ -132,6 +132,12 @@ void sqrelu_i8_quantize_q8(const float* x, int rows, int K, void* xq, float limi
 void gqa_reduce(const float* delta, const int32_t* tok_off, const int32_t* idx, const float* w, int n_tokens,
                 int latent, float* out, void* stream);
 
+/// Multi-row verify/window MoE combine (1 < n < 64): for each token t in [t_first, t_first + n_chunk_tokens),
+/// writes out[t] = sum_{i = tok_off[t] .. tok_off[t+1]-1} w[i] * gpu_out[i - slot_base] in exact route order
+/// (bit-identical accumulation to decode_moe_combine_norm).
+void win_moe_combine(const float* gpu_out, const int32_t* tok_off, const float* w, int t_first, int n_chunk_tokens,
+                     int slot_base, int latent, float* out, void* stream);
+
 /// Sparse/dense MQA attention for NemoChonk.  K and V caches are fp16 rows of head_dim floats.
 /// For query row t: if t < dense_rows, attends keys 0..pos+t (causal); otherwise attends the top_k indices in
 /// sel[t * sel_stride ...].  out is [rows, n_head * head_dim].  `partial` is scratch of at least

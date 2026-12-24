@@ -8556,9 +8556,10 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
 #endif
     // Inkling 2: the inkling2_loop files llama.cpp runs, or Unsloth's own layout of the same weights ("inkling2")
     const bool inkling = name == "inkling2_loop" || name == "inkling2";
+    const bool nemochonk = name == "nemochonk";
     if (o.basinkv) {
-        if (!qwen35 && !qwen4 && !inkling)
-            throw std::runtime_error("--basinkv is supported for qwen35moe / clover_moe / qwen4exp / inkling2 models in v1; this is a '" +
+        if (!qwen35 && !qwen4 && !inkling && !nemochonk)
+            throw std::runtime_error("--basinkv is supported for qwen35moe / clover_moe / qwen4exp / inkling2 / nemochonk models in v1; this is a '" +
                                      name + "' model");
         if (!basinkv_gpu_available())
             throw std::runtime_error("--basinkv is not supported on this backend (requires CUDA, HIP, or Metal)");
@@ -8578,8 +8579,8 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         (void) basinkv_parse_index_mode(o.basinkv_index);
         (void) basinkv_parse_host_quant(o.basinkv_kv_quant);
         const BasinHotQuant hot_q = basinkv_parse_hot_quant(o.basinkv_hot_quant);
-        if (inkling && hot_q == BasinHotQuant::kQ8_0)
-            throw std::runtime_error("--basinkv-hot-quant q8_0 is not yet supported on Inkling 2");
+        if ((inkling || nemochonk) && hot_q == BasinHotQuant::kQ8_0)
+            throw std::runtime_error("--basinkv-hot-quant q8_0 is not yet supported on " + name);
         if (!std::isfinite(o.basinkv_alpha) || (o.basinkv_alpha >= 0.f && o.basinkv_alpha > 1.f))
             throw std::runtime_error("--basinkv-alpha must be < 0 (auto) or in [0, 1]");
         if (!std::isfinite(o.basinkv_beta) || o.basinkv_beta < 0.f)
@@ -9093,7 +9094,7 @@ void Engine::drop_uma_uploaded_pages(bool include_cached_experts) {
     spans.swap(uma_uploaded_);
     if (include_cached_experts) {
         for (const Layer& L : layers_) {
-            if (!L.moe) continue;
+            if (!L.moe_cache) continue;
             for (int e = 0; e < n_expert_; ++e) {
                 if (!L.slot[(size_t) e]) continue;
                 if (L.exp_gate && L.gu_bytes) spans.emplace_back(L.exp_gate + (size_t) e * L.gu_stride, L.gu_bytes);
@@ -9293,7 +9294,7 @@ void Engine::free_shared_exp_slabs(bool sync) {
     // Clear any L.slot pointers pointing into shared host slabs before freeing them.
     for (int il = 0; il < (int) layers_.size(); ++il) {
         Layer& L = layers_[(size_t) il];
-        if (!L.moe) continue;
+        if (!L.moe_cache) continue;
         for (int e = 0; e < n_expert_; ++e) {
             uint8_t* p = L.slot[(size_t) e];
             if (!p) continue;
@@ -9652,7 +9653,7 @@ void Engine::slab_shrink_to(size_t target_bytes) {
         bool evicted_any = false;
         for (int il = 0; il < (int) layers_.size(); ++il) {
             Layer& L = layers_[(size_t) il];
-            if (!L.moe) continue;
+            if (!L.moe_cache) continue;
             for (int e = 0; e < n_expert_; ++e) {
                 uint8_t*& s = L.slot[(size_t) e];
                 if (!s || in_shared(s)) continue;  // shared UMA slots stay intact (consistent with keep_n > 0)
@@ -10229,7 +10230,7 @@ void Engine::fill_expert_cache() {
             size_t est_all = 0;
             for (int il = 0; il < (int) layers_.size(); ++il) {
                 const Layer& L = layers_[(size_t) il];
-                if (!L.moe || !kernels::native_mmvq_supported((int) L.gu_type) ||
+                if (!L.moe_cache || !kernels::native_mmvq_supported((int) L.gu_type) ||
                     !kernels::native_mmvq_supported((int) L.u_type) || !kernels::native_mmvq_supported((int) L.d_type))
                     continue;
                 const size_t unit = std::lcm(std::lcm(std::lcm(type_block_bytes(L.gu_type),
@@ -12799,13 +12800,15 @@ size_t Engine::layout_prompt_buffers(int cap_rows, bool assign) {
         if (!assign && prev_scratch != nullptr) use_scratch(was_batch);
     }
     const size_t rr = (size_t) cap_rows * (size_t) n_used_;
+    const bool custom_moe = custom_moe_in_head();
+    const size_t rr_buf = custom_moe ? 0 : rr;
     const size_t sizes[] = {
-        rr * 2 * (size_t) n_ff_exp_ * sizeof(float),
-        rr * (size_t) n_ff_exp_ * sizeof(float),
-        rr * (size_t) n_embd_ * sizeof(float),
+        rr_buf * 2 * (size_t) n_ff_exp_ * sizeof(float),
+        rr_buf * (size_t) n_ff_exp_ * sizeof(float),
+        rr_buf * (size_t) n_embd_ * sizeof(float),
         rr * sizeof(float),
-        Mmq::q8_bytes((int64_t) rr, n_embd_),
-        Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
+        custom_moe ? 0 : Mmq::q8_bytes((int64_t) rr, n_embd_),
+        custom_moe ? 0 : Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
         prompt_mixed_tiles_ ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0,
         Mmq::q8_bytes(cap_rows, prompt_q_max_),
         two_scratch_ ? cap_batch_floats * sizeof(float) : 0,
@@ -17031,7 +17034,7 @@ void Engine::alloc() {
     size_t one_expert = 0;
     for (int il = 0; il < n_layer_; ++il) {
         Layer& L = layers_[(size_t) il];
-        if (!L.moe) continue;
+        if (!L.moe_cache) continue;
         if (custom_moe_in_head()) {   // the architecture runs its experts; only lin()'s prompt products take mmq_
             if (opt_.gpu_experts && rows_ >= kStageRows) tiles = true;
             continue;
@@ -32832,7 +32835,8 @@ float* Engine::pass_rows_for(int n, bool mtp_window) {
 }
 
 bool Engine::draft_has_moe() const noexcept {
-    return draft_ && (size_t) n_layer_ < layers_.size() && layers_[(size_t) n_layer_].moe;
+    return draft_ && (size_t) n_layer_ < layers_.size() &&
+           (layers_[(size_t) n_layer_].moe || layers_[(size_t) n_layer_].moe_cache);
 }
 
 bool Engine::needs_fold_use() const noexcept {

@@ -121,10 +121,16 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
 - MTP drafting (`--window N` with the MTP block, `--mtp-window` for its depth): the block after the model's own
   (`blk.40`) is a full-attention MoE block without hyper-connections. It reads the model's output for the token
   before it and the token's embedding through `nextn.eh_proj`, and its guess goes through the model's own head. A
-  window's verify pass writes the GDP convolution and delta state after each token into the rollback snapshot, so a
-  rejected guess puts the state back and only the accepted tokens are replayed. The MTP weights are not in the
-  AtomicChat MXFP4_MOE file: Unsloth ships them as `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`, which is passed
-  with `--draft-model`.
+  window's verify pass batches cached GPU experts through `native_mmvq_slots` with deterministic route-order
+  combination while overlapping uncached experts on the CPU, and writes the GDP convolution and delta state after
+  each token into the rollback snapshot, so a rejected guess puts the state back and only the accepted tokens are
+  replayed. The MTP weights are not in the AtomicChat MXFP4_MOE file: Unsloth ships them as
+  `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`, which is passed with `--draft-model`.
+- BasinKV, multi-sequence batching, SSD snapshots, and multi-GPU `--layer-split`: `--basinkv` (with Quest or Sphere
+  index and `int8` / `wht_int4` host compression, plus optional `--basinkv-pool-mib` paged shared cold pool on CUDA)
+  replaces flat attention KV caches with a fixed-budget hot VRAM slab and compressed host tier, including per-sequence
+  pools for `--batch > 0`, conversation snapshot save/load (`row_format_tag()`), and `--layer-split` across multiple
+  GPUs. `--basinkv-hot-quant q8_0` is not implemented on NemoChonk yet.
 - Pictures: `tools/vision/own` reads the mmproj geometry (`vit_geometry.cpp`, projector `pixtral`), prepares the
   picture exactly as mtmd's dynamic-size preprocessor (bicubic with padding, 8 to 1,024 merged tokens), and runs the
   tower on the GPU (`vit_gpu.cu`, CUDA and HIP) or on the CPU (`vit_cpu.cpp`). The reader returns merged patch rows and

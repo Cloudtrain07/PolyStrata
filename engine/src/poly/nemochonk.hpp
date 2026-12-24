@@ -7,6 +7,7 @@
 //   * DSA-style top-2048 token-position indexer for the attention layers.
 #pragma once
 
+#include "basinkv.hpp"
 #include "cpu_experts.hpp"
 #include "engine.hpp"
 
@@ -21,15 +22,19 @@ public:
     ~Nemochonk() override;
     bool sees() const override { return true; }
     size_t card_row_bytes() const override;
+    std::string row_format_tag() const override;
+    bool prepare_save_rows(int64_t end) override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
+    std::vector<int32_t> take_lost_blocks() override;
 
 protected:
     void load_geometry() override;
     void load_layer(int il) override;
     void begin_pass() override;
     void on_loaded() override;
-    size_t recurrent_floats() const override { return rec_n_calc_; }
+    size_t recurrent_floats() const override;
+    bool snaps_spread() const override { return true; }
     void alloc_caches() override;
     void assign_scratch() override;
     int widest() const override;
@@ -41,16 +46,28 @@ protected:
     bool route_card(int il, int n, int32_t* ids, float* w) override { (void) il, (void) n, (void) ids, (void) w; return false; }
     void moe_shared(const Layer& L, int il, int n) override { (void) L, (void) il, (void) n; }
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
-    void load_extra(const uint8_t* src, int64_t pos) override { (void) src, (void) pos; }
+    void save_extra_only(uint8_t* dst) override;
+    bool burst_needs_extra(int t) const override;
+    void load_extra(const uint8_t* src, int64_t pos) override;
+    void on_reset() override;
+    void on_copy_seq(int from, int to) override;
+    void on_keep_truncate(int64_t new_pos, int kept, int win) override;
+    void on_after_keep(int64_t new_pos) override;
+    bool can_record(int n) const override { (void) n; return false; }
+    void on_before_capture() override;
+    void on_end_capture() override;
+    void on_graph_launch() override;
+    void reserve_cold(const int* seqs, const int* tokens, int n) override;
     void check_draft_block() override;
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
     void draft_step(int32_t token, int i) override;
     void on_zero_draft_gap(int64_t from, int64_t to) override;
-    std::string row_format_tag() const override { return kv_q8_ ? "nemochonk-q8" : std::string{}; }
     bool custom_moe_in_head() const override { return true; }
 
 private:
+    friend struct SaveExtraOnlyTestAccess;
+    friend struct NemochonkTestAccess;
     enum class Mixer { kNone = 0, kGdp, kAttn };
     enum class Ffn { kNone = 0, kDense, kMoe };
 
@@ -72,6 +89,7 @@ private:
         // Full attention + indexer
         Dev wq_a, wk_a, wv_a, wo_a;
         Dev idx_k, idx_q_norm, idx_q_norm_b, idx_q_b, idx_k_norm, idx_k_norm_b, idx_proj;
+        int basin_layer = -1;
         uint16_t* k_cache = nullptr;   ///< [max_context, 256] fp16 (--kv fp16)
         uint16_t* v_cache = nullptr;   ///< [max_context, 256] fp16
         int8_t* k_codes = nullptr;     ///< [max_context, 256] Q8_0 codes (--kv q8_0)
@@ -90,7 +108,14 @@ private:
 
     void gdp_layer(Block& B, int il, int n);
     void attn_layer(Block& B, int il, int n, int64_t pos);
+    void attn_basinkv(Block& B, int il, int n, int64_t pos);
+    void attn_basinkv_exact(int basin_layer, int64_t pos, int n, const float* q, float* out);
     void attn_store_only(Block& B, int n, int64_t pos);
+    bool basinkv_on() const { return opt_.basinkv; }
+    BasinKvPool* basinkv_of(int seq) const noexcept {
+        return (seq >= 0 && (size_t) seq < basinkvs_.size()) ? basinkvs_[(size_t) seq].get() : nullptr;
+    }
+    BasinKvPool* basinkv_cur() const noexcept { return basinkv_of(bound()); }
     void dense_ffn(const Block& B, int il, int n);
     void moe_ffn(const Block& B, int il, int n);
     int latent_dim() const { return latent_; }
@@ -150,6 +175,17 @@ private:
     std::vector<float> dec_w_, dec_tmp_;
     std::vector<CpuExpert> dec_cpu_;
 
+    // Multi-row verify/window MoE (1 < n < 64): pre-allocated scratch and pinned descriptors for batched
+    // native_mmvq_slots + overlapped CPU experts with zero per-layer stream syncs.
+    static constexpr int kWinMaxRows = 63;
+    void* xq_lat_win_ = nullptr;
+    float *win_hid_ = nullptr, *win_out_ = nullptr, *win_cpu_dev_ = nullptr;
+    void* win_hid_q8_ = nullptr;
+    int32_t *h_win_tok_off_ = nullptr, *d_win_tok_off_ = nullptr;
+    float *h_win_w_ = nullptr, *d_win_w_ = nullptr;
+    std::vector<int32_t> win_ids_, win_cid_, win_crow_;
+    std::vector<float> win_w_;
+
     // Prompt MoE: VRAM-resident experts run through gemm_iq_i8_grouped in chunks while the CPU runs the rest.
     int gqa_route_chunk_ = 512;
     struct PromptGroup {
@@ -197,6 +233,14 @@ private:
     std::vector<float> s_all_wf_, s_grouped_w_;
     std::vector<PromptGroup> s_groups_;
     bool caches_ready_ = false;
+
+    // BasinKV (opt_.basinkv): replaces flat FP16/Q8 K/V/idx caches with hot VRAM slab + compressed host pool.
+    std::shared_ptr<BasinKvBlockStore> basin_store_;
+    std::vector<std::unique_ptr<BasinKvPool>> basinkvs_;
+    uint16_t *basin_stage_k_ = nullptr, *basin_stage_v_ = nullptr;
+    float *part_out_ = nullptr, *part_ml_ = nullptr, *awork_ = nullptr, *basin_score_ = nullptr;
+    size_t basin_score_floats_ = 0;
+    int basin_stage_rows_ = 2048, basin_chunk_ = 256;
 };
 
 }  // namespace strata::poly

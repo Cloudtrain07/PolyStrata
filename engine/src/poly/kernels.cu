@@ -22,6 +22,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <climits>
 #include <cmath>
@@ -4909,17 +4910,22 @@ void idx_score(const float* q, const float* w, const float* pool, float* score, 
 
 void idx_select(const float* score, int score_stride, int32_t* sel, int sel_stride, int n_top, int kpool,
                 int64_t pos, int rows, void* stream) {
-    // The block's static shared memory (hist, part, pick) plus two n_top rows: over the 48 KB a launch takes
-    // without an opt-in at a top_k of 2048, so the room is asked for as attend_batch asks for its flash kernels.
+    // The block's static shared memory (hist, part, pick) plus dynamic chosen[] exceeds 48 KiB at n_top = 2048.
+    // Configure per-device so multi-GPU (--layer-split) configures every card, and support rows == 0 as a
+    // pre-capture opt-in call so Blackwell sm_120 never calls cudaFuncSetAttribute inside CUDA Graph capture.
     int npow = 1;
     while (npow < n_top) npow <<= 1;
     const size_t smem = (size_t) npow * sizeof(uint64_t);
-    static size_t configured_smem = 0;
-    if (smem > configured_smem) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+    static std::atomic<size_t> configured_smem[64] = {};
+    if (smem > configured_smem[dev].load(std::memory_order_acquire)) {
         const cudaError_t e = cudaFuncSetAttribute(idx_select_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
         if (e != cudaSuccess) throw std::runtime_error(std::string("idx_select: shared memory: ") + cudaGetErrorString(e));
-        configured_smem = smem;
+        size_t prev = configured_smem[dev].load(std::memory_order_relaxed);
+        while (prev < smem && !configured_smem[dev].compare_exchange_weak(prev, smem, std::memory_order_release)) {}
     }
+    if (rows <= 0) return;
     idx_select_kernel<<<rows, IDX_SELECT, smem, cs(stream)>>>(
         score, score_stride, sel, sel_stride, n_top, kpool, (long long) pos);
 }
