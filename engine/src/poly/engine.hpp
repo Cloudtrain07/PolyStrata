@@ -862,6 +862,8 @@ public:
 #else
     virtual bool can_burst_window() const { return !next_ && !split_; }
 #endif
+    /// Optional architecture burst-verify row cap above the default 15 (e.g. 31 for NemoChonk LOOK-32 RO verify).
+    virtual int custom_burst_cap() const { return 0; }
     void burst_window(const int32_t* tokens, int t, bool picks,
                       const std::function<bool(int off, int count)>& on_slice, bool keep_logits = false);
     void burst_keep(int n);
@@ -2064,6 +2066,16 @@ protected:
     virtual void draft_rows(const int32_t* tokens, int first, int n);
     void zero_draft_gap(int64_t from, int64_t to);
     void heal_draft_gap();
+    /// Optional extra prompt-only VRAM reservation placed inside prompt_map_ (lent to expert cache during decode).
+    virtual size_t prompt_extra_bytes(bool lends) const {
+        (void) lends;
+        return 0;
+    }
+    virtual void set_prompt_extra(void* p, size_t bytes) {
+        (void) p;
+        (void) bytes;
+    }
+    virtual void on_prompt_mapped() {}
     /// Optional architecture override that handles the full draft-gap zeroing (ring + cold store + auxiliary buffers).
     /// Returning true skips `Engine::zero_draft_gap()`'s linear buffer loop and `on_zero_draft_gap()`.
     virtual bool on_zero_draft_gap_custom(int64_t from, int64_t to) {
@@ -2099,6 +2111,8 @@ protected:
     /// True: recurrent layers support read-only verify (zero snapshot writes during window() + single-launch commit
     /// in keep()), so alloc() only needs 1 snapshot slot for burst_window() and keep() never replays the model.
     virtual bool ro_verify_supported() const { return false; }
+    /// Optional VRAM expert slot cap for the MTP draft layer (blk.n_layer): < 0 = unlimited, >= 0 = max slots.
+    virtual int max_draft_vram_experts() const { return -1; }
     virtual bool ro_verify_active(int t) const {
         (void) t;
         return false;

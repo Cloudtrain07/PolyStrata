@@ -1625,7 +1625,8 @@ struct Session {
             // Cap SAM burst verify at 15 (the captured RO-verify CUDA Graph horizon): M=15 verifies in ~6 ms inside
             // a captured CUDA Graph with zero GDN snapshots, whereas M=31/63 falls off RO-verify into uncaptured
             // mmvq_slots_kernel + cuLibraryLoadData (~100-188 ms).
-            const int sam_burst_cap = (omni_tree_on && most > 1 && burst_allowed) ? std::min(15, burst_max) : most;
+            const int sam_burst_hi = std::max(15, engine.custom_burst_cap());
+            const int sam_burst_cap = (omni_tree_on && most > 1 && burst_allowed) ? std::min(sam_burst_hi, burst_max) : most;
             int aimd_cap = (lookup_aimd && look && burst_allowed) ? std::min(64, burst_max) : sam_burst_cap;
             int aimd_win = most;
             int sam_streak = 0;
@@ -1828,7 +1829,9 @@ struct Session {
 #if defined(STRATA_GPU_METAL)
                         const int raw_bt = allowed >= 63 ? 63 : (allowed >= 31 ? 31 : (allowed >= 15 ? 15 : (allowed >= 12 ? 12 : 0)));
 #else
-                        const int raw_bt = allowed >= 15 ? 15 : (allowed >= 12 ? 12 : 0);
+                        const int raw_bt = (engine.max_burst_window() >= 31 && allowed >= 31)
+                                               ? 31
+                                               : (allowed >= 15 ? 15 : (allowed >= 12 ? 12 : 0));
 #endif
                         const int bt = std::min(raw_bt, engine.max_burst_window());
                         if (bt > most) {

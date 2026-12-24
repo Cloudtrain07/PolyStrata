@@ -37,7 +37,9 @@ bool fill(Q::Type t, std::vector<uint8_t>& w, int blocks, std::mt19937& rng) {
         auto put = [&](size_t at) { const uint16_t h = scale_half(rng); std::memcpy(b + at, &h, 2); };
         switch (t) {
             case Q::Type::Q4_0: case Q::Type::Q8_0: case Q::Type::IQ4_XS: case Q::Type::IQ3_XXS:
-            case Q::Type::IQ3_S: case Q::Type::IQ2_XXS: case Q::Type::IQ2_XS: case Q::Type::IQ2_S: put(0); break;
+            case Q::Type::IQ3_S: case Q::Type::IQ2_XXS: case Q::Type::IQ2_XS: case Q::Type::IQ2_S:
+            case Q::Type::IQ1_S: put(0); break;
+            case Q::Type::Q2_K: put(80); put(82); break;
             case Q::Type::Q4_K: case Q::Type::Q5_K: put(0); put(2); break;
             case Q::Type::Q6_K: put(208); break;
             case Q::Type::MXFP4: b[0] = (uint8_t) (118 + rng() % 18); break;
@@ -116,7 +118,7 @@ int main() {
     const Q::Type types[] = {Q::Type::Q4_0, Q::Type::Q8_0, Q::Type::MXFP4, Q::Type::Q4_K, Q::Type::Q5_K,
                              Q::Type::Q6_K, Q::Type::IQ4_XS, Q::Type::IQ3_XXS, Q::Type::IQ2_XXS, Q::Type::IQ2_XS,
                              Q::Type::IQ4_NL, Q::Type::Q3_K, Q::Type::Q2_K, Q::Type::IQ2_S, Q::Type::IQ3_S,
-                             Q::Type::NVFP4};
+                             Q::Type::IQ1_S, Q::Type::NVFP4};
     int failed = 0, checked = 0;
     for (const Q::Type t : types) {
         const strata::poly::CpuDotX4 k = strata::poly::cpu_dot_x4((int) t);

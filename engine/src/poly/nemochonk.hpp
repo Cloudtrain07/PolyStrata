@@ -27,6 +27,7 @@ public:
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     std::vector<int32_t> take_lost_blocks() override;
+    int custom_burst_cap() const override;
 
 protected:
     void load_geometry() override;
@@ -37,6 +38,12 @@ protected:
     bool snaps_spread() const override { return true; }
     void alloc_caches() override;
     void assign_scratch() override;
+    bool scratch_layouts() const override { return true; }
+    size_t prompt_extra_bytes(bool lends) const override;
+    void set_prompt_extra(void* p, size_t bytes) override;
+    void on_prompt_mapped() override;
+    void prepare_lm_head() override;
+    bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
     int widest() const override;
     int streams() const override { return 3; }
     void layer_head(Layer& L, int il, int n) override;
@@ -64,6 +71,11 @@ protected:
     void draft_step(int32_t token, int i) override;
     void on_zero_draft_gap(int64_t from, int64_t to) override;
     bool custom_moe_in_head() const override { return true; }
+    bool ro_verify_supported() const override;
+    bool ro_verify_active(int t) const override;
+    void alloc_ro_verify() override;
+    void commit_ro_verify(int n) override;
+    int max_draft_vram_experts() const override;
 
 private:
     friend struct SaveExtraOnlyTestAccess;
@@ -85,6 +97,7 @@ private:
         float* gdp_state = nullptr;    ///< heads * v_dim * dim in state_
         size_t state_off = 0;          ///< floats from state_
         size_t state_len = 0;          ///< conv_state + gdp_state floats
+        int ro_idx = -1;               ///< index in ro_buf_ for zero-replay read-only verify
 
         // Full attention + indexer
         Dev wq_a, wk_a, wv_a, wo_a;
@@ -118,6 +131,7 @@ private:
     BasinKvPool* basinkv_cur() const noexcept { return basinkv_of(bound()); }
     void dense_ffn(const Block& B, int il, int n);
     void moe_ffn(const Block& B, int il, int n);
+    void destroy_decode_graphs();
     int latent_dim() const { return latent_; }
     bool gqa_layer_ok(const Layer& L) const;
 
@@ -166,6 +180,12 @@ private:
     float* dec_rl_lat_ = nullptr;   ///< decode: router logits | latent input, contiguous for one D2H copy
     void *xq_lat_ = nullptr, *xq_hid_ = nullptr, *xq_short_ = nullptr;
     bool decode_wrote_hc3_ = false;
+    bool decode_shared_done_ = false;
+    // Per-layer CUDA Graph decode cache (32 GDP layers, n == 1, bound_ == 0): cuts ~324 WDDM launches/token.
+    std::vector<void*> dec_g_;
+    const void* dec_g_scratch_ = nullptr;
+    const void* dec_g_state_ = nullptr;
+    bool dec_g_failed_ = false;
     // Decode's batched cached experts and CPU output staging (n == 1).
     float *dec_hid_ = nullptr, *dec_out_ = nullptr, *lat_cpu_dev_ = nullptr;
     void* dec_hid_q8_ = nullptr;
@@ -220,6 +240,7 @@ private:
     // Streamed cold experts: a device ring of expert slots filled asynchronously from host RAM while the CPU
     // computes the low-use experts; the card runs the streamed experts through the same grouped int8 GEMM.
     void* gqa_stage_ = nullptr;
+    size_t gqa_stage_lent_bytes_ = 0, gqa_stage_static_bytes_ = 0;
     void* gqa_copy_st_ = nullptr;
     void* gqa_copy_bounce_ = nullptr;   ///< two pinned slots for staging heap-source streamed experts
     void* gqa_copy_ev_[2] = {nullptr, nullptr};
@@ -227,12 +248,21 @@ private:
     int stage_layer_ = -1, stage_epoch_ = 0;
     std::vector<int> stage_slot_exp_, stage_slot_epoch_;
     bool stream_on_ = true;
-    int stream_min_uses_ = 12;
+    int stream_min_uses_ = 16;
     std::vector<int> s_counts_, s_off_, s_cursor_, s_slot_, s_cpu_counts_;
     std::vector<int32_t> s_all_exp_, s_all_tok_, s_grouped_tok_;
     std::vector<float> s_all_wf_, s_grouped_w_;
     std::vector<PromptGroup> s_groups_;
     bool caches_ready_ = false;
+
+    // Opt-in SM120 / SM80+ 4-bit bit-plane LM head (STRATA_POLY_LM_HEAD_SM120=1)
+    struct Q4BitplaneHead* lm_head_sm120_ = nullptr;
+
+    // Zero-replay read-only GDP verify stash: per-GDP-layer raw (q, k, v, alpha, beta) for up to ro_max_rows_ tokens.
+    float* ro_buf_ = nullptr;
+    size_t ro_layer_floats_ = 0;
+    int ro_max_rows_ = 0;
+    int ro_layers_ = 0;
 
     // BasinKV (opt_.basinkv): replaces flat FP16/Q8 K/V/idx caches with hot VRAM slab + compressed host pool.
     std::shared_ptr<BasinKvBlockStore> basin_store_;
