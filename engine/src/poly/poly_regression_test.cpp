@@ -1485,6 +1485,7 @@ struct StageNextTestAccess {
             if (cudaMalloc((void**) &d_verify, sb) != cudaSuccess) break;
             if (cudaMalloc((void**) &d_busy_a, kBusyBytes) != cudaSuccess) break;
             if (cudaMalloc((void**) &d_busy_b, kBusyBytes) != cudaSuccess) break;
+            if (cudaMemset(d_busy_a, 0x11, kBusyBytes) != cudaSuccess) break;
 
             // Fill evicted slot with 0x5A before queuing work on st_.
             if (cudaMemsetAsync(orig_slot, 0x5A, sb, (cudaStream_t) e.st_) != cudaSuccess) break;
@@ -1536,6 +1537,11 @@ struct StageNextTestAccess {
         (void) e;
         return true;
 #else
+        // Unfreeze STRATA_GPU_EXPERTS cap (which sets freeze_experts_=true and opt_.expert_swaps=0 at load)
+        // so swap_st_, follow_loop(), follow(), and quiesce_swaps_for_capture() are active.
+        e.freeze_experts_ = false;
+        if (e.opt_.expert_swaps <= 0) e.opt_.expert_swaps = 2;
+        if (!e.swap_) e.start_swaps();
         if (!e.swap_ || e.n_swap_ <= 0 || !e.st_ || !e.swap_st_ || e.all_cached()) return false;
         int il = -1, out_e = -1, in_e = -1;
         for (int l = e.lo_; l < e.hi_ && il < 0; ++l) {
@@ -1557,8 +1563,6 @@ struct StageNextTestAccess {
         e.settle_swaps();
         e.card_far_ = false;
         e.async_swap_ = false;
-        e.swap_every_ = 1;
-        e.swap_wait_ = 0;
 
         // 1) follow() and mirror_give() while st_ is actively capturing must not record s->freed, sync st_,
         //    evict slots, recycle mirrors, or invalidate graph capture.
@@ -1577,6 +1581,7 @@ struct StageNextTestAccess {
             if (cudaMalloc((void**) &d_verify, sb) != cudaSuccess) break;
             if (cudaMalloc((void**) &d_busy_a, kBusyBytes) != cudaSuccess) break;
             if (cudaMalloc((void**) &d_busy_b, kBusyBytes) != cudaSuccess) break;
+            if (cudaMemset(d_busy_a, 0x11, kBusyBytes) != cudaSuccess) break;
 
             e.mirror_of_.assign(e.layers_.size() * ne, nullptr);
             if (e.mirror_spare_.size() <= (size_t) c) e.mirror_spare_.resize((size_t) c + 1);
@@ -1584,9 +1589,17 @@ struct StageNextTestAccess {
             e.mirror_of_[(size_t) il * ne + (size_t) out_e] = h_mir;
 
             e.recent_.assign(e.layers_.size() * ne, 0.f);
-            e.use_.assign(e.layers_.size() * ne, 0.f);
+            e.use_.assign(e.layers_.size() * ne, 0);
+            if (!e.prior_.empty()) e.prior_.assign(e.layers_.size() * ne, 0);
+            e.coming_.assign(e.layers_.size() * ne, 0);
+            for (size_t l = 0; l < e.layers_.size(); ++l) {
+                const Layer& LL = e.layers_[l];
+                if (LL.trade < 0) continue;
+                for (size_t ex = 0; ex < ne; ++ex)
+                    if (LL.slot[ex]) e.recent_[l * ne + ex] = 50.f;
+            }
             e.recent_[(size_t) il * ne + (size_t) in_e] = 1000.f;
-            e.recent_[(size_t) il * ne + (size_t) out_e] = 0.001f;
+            e.recent_[(size_t) il * ne + (size_t) out_e] = 0.f;
             uint8_t* const slot_before = L.slot[(size_t) out_e];
 
             if (cudaStreamBeginCapture((cudaStream_t) e.st_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) break;
@@ -1651,22 +1664,41 @@ struct StageNextTestAccess {
             }
 
             e.recent_.assign(e.layers_.size() * ne, 0.f);
-            e.use_.assign(e.layers_.size() * ne, 0.f);
+            e.use_.assign(e.layers_.size() * ne, 0);
+            if (!e.prior_.empty()) e.prior_.assign(e.layers_.size() * ne, 0);
+            e.coming_.assign(e.layers_.size() * ne, 0);
+            for (size_t l = 0; l < e.layers_.size(); ++l) {
+                const Layer& LL = e.layers_[l];
+                if (LL.trade < 0) continue;
+                for (size_t ex = 0; ex < ne; ++ex)
+                    if (LL.slot[ex]) e.recent_[l * ne + ex] = 50.f;
+            }
             e.recent_[(size_t) il * ne + (size_t) cur_in] = 1000.f;
-            e.recent_[(size_t) il * ne + (size_t) cur_out] = 0.001f;
+            e.recent_[(size_t) il * ne + (size_t) cur_out] = 0.f;
 
-            void* exec = nullptr;
+            cudaGraphExec_t exec = nullptr;
             try {
                 e.follow(1);
                 if (L.slot[(size_t) cur_out] != nullptr) {
                     record_race_ok = false;
                     break;
                 }
-                // Immediately capture a graph on st_ while follow_loop() is racing to process s->freed.
-                exec = e.record([&] {
-                    e.ck(cudaMemsetAsync(d_cap, pat_cap, 4096, (cudaStream_t) e.st_), "cap memset");
-                }, /*run_if_not=*/false);
+                // Immediately quiesce swaps and capture a graph on st_ while follow_loop() is racing to process s->freed.
+                e.quiesce_swaps_for_capture();
+                if (cudaStreamBeginCapture((cudaStream_t) e.st_, cudaStreamCaptureModeThreadLocal) != cudaSuccess)
+                    throw std::runtime_error("begin capture");
+                const cudaError_t m_rc = cudaMemsetAsync(d_cap, pat_cap, 4096, (cudaStream_t) e.st_);
+                cudaGraph_t g = nullptr;
+                const cudaError_t end_rc = cudaStreamEndCapture((cudaStream_t) e.st_, &g);
+                if (m_rc != cudaSuccess || end_rc != cudaSuccess || !g) {
+                    if (g) cudaGraphDestroy(g);
+                    throw std::runtime_error("end capture");
+                }
+                const cudaError_t inst_rc = cudaGraphInstantiateWithFlags(&exec, g, 0);
+                cudaGraphDestroy(g);
+                if (inst_rc != cudaSuccess || !exec) throw std::runtime_error("instantiate");
             } catch (const std::exception& ex) {
+                if (exec) cudaGraphExecDestroy(exec);
                 std::fprintf(stderr, "  #1066 iter %d threw: %s\n", iter, ex.what());
                 record_race_ok = false;
                 break;
@@ -1674,11 +1706,14 @@ struct StageNextTestAccess {
 
             // quiesce_swaps_for_capture() must NOT mutate L.slot[cur_in] mid-pass before settle_swaps().
             if (!exec || L.slot[(size_t) cur_in] != nullptr) {
+                if (exec) cudaGraphExecDestroy(exec);
                 record_race_ok = false;
                 break;
             }
-            if (cudaGraphLaunch((cudaGraphExec_t) exec, (cudaStream_t) e.st_) != cudaSuccess ||
-                cudaStreamSynchronize((cudaStream_t) e.st_) != cudaSuccess) {
+            const cudaError_t launch_rc = cudaGraphLaunch(exec, (cudaStream_t) e.st_);
+            const cudaError_t sync_rc = cudaStreamSynchronize((cudaStream_t) e.st_);
+            cudaGraphExecDestroy(exec);
+            if (launch_rc != cudaSuccess || sync_rc != cudaSuccess) {
                 record_race_ok = false;
                 break;
             }
@@ -1702,6 +1737,26 @@ struct StageNextTestAccess {
             for (size_t i = 0; bytes_ok && i < sb; i += 256)
                 if (got_verify[i] != pat_slot) bytes_ok = false;
             if (!bytes_ok || cudaGetLastError() != cudaSuccess) record_race_ok = false;
+        }
+
+        // 3) End-to-end eval() with graphs=true and partial expert cache exercises Engine::run() -> follow() -> record().
+        if (record_race_ok) {
+            try {
+                const int32_t prompt[4] = {1, 2, 3, 4};
+                e.eval(prompt, 4, true);
+                for (int step = 0; step < 6; ++step) {
+                    const int32_t tok = (int32_t) (5 + step);
+                    e.eval(&tok, 1, true);
+                    if (!std::isfinite(e.logits()[0])) {
+                        record_race_ok = false;
+                        break;
+                    }
+                }
+                if (cudaGetLastError() != cudaSuccess) record_race_ok = false;
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "  #1066 end-to-end eval threw: %s\n", ex.what());
+                record_race_ok = false;
+            }
         }
 
         e.drop_recordings();
@@ -1750,7 +1805,12 @@ struct Qwen4RaceTestAccess {
 };
 }  // namespace strata::poly
 
-int main() {
+int main(int argc, char** argv) {
+    bool only_26 = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--only-26") only_26 = true;
+    TempDir tmp;
+    if (!only_26) {
     // 1. Cross-TU ABI layout parity & mismatch detection (#439, #448, #492).
     {
         Options o;
@@ -1879,7 +1939,6 @@ int main() {
         return failed ? 1 : 77;
     }
 
-    TempDir tmp;
     const fs::path gemma_path = tmp.path / "gemma4.gguf";
     const fs::path gemma_draft_path = tmp.path / "gemma4_assistant.gguf";
     const fs::path inkling_path = tmp.path / "inkling2.gguf";
@@ -9179,6 +9238,7 @@ int main() {
         expect(batch_ok, "#869: all_cached() host-routed Qwen4 draft_many() matches GPU card-routed draft()");
         expect(trunk_ok, "#869: trunk decode logits match bit-exact across STRATA_POLY_MEGA_GRAPH=0 and 1");
     }
+    }  // !only_26
 
     // 26. #573: Cross-stream synchronization regressions (mirror_give WAR sync, Qwen4 PLE async WAR event,
     //     follow() dispatch_pair unconditional s->freed fence when card_far_ == false).
