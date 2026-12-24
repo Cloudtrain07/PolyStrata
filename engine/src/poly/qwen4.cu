@@ -8172,6 +8172,10 @@ void q4_gr_fast_override(int mode) {
     g_gr_fast_override.store(mode, std::memory_order_relaxed);
 }
 
+bool q4_gr_fast_enabled() noexcept {
+    return q4_gr_fast_active();
+}
+
 bool q4_gr_down_q8_mma(const void* w, const void* xn_xq,
                        float* lo, void* lo_xq, float* inject, float* splitk_scratch, size_t scratch_floats,
                        int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream) {
@@ -8373,8 +8377,8 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
                 finish_fast_mixed_q8();
                 return true;
             }
-            if (rows > 8) return false;
 #endif
+            if (rows > 8) return false;
             if (wide_sm) {
                 if (rows == 1) launch_gr_up_q6k<1>(w_up, lo_xq, xn, mixed, nullptr, nullptr, blocks4, n_embd, hc, hc_lr, rows, stream);
                 else if (rows <= 2) launch_gr_up_q6k<2>(w_up, lo_xq, xn, mixed, nullptr, nullptr, blocks4, n_embd, hc, hc_lr, rows, stream);

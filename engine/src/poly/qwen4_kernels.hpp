@@ -1069,8 +1069,9 @@ void q4_qsa_mpp_reset_capture_pin_for_test() noexcept;
 }  // namespace metal_detail
 #else
 /// Test override for STRATA_POLY_GR_FAST (opt-in float4 MoE combine + fence-free GR + Q4_K/Q5_K GR):
-/// -1 = read STRATA_POLY_GR_FAST env (default OFF), 0 = force OFF, 1 = force ON.
+/// -1 = read STRATA_POLY_GR_FAST env / backend default (ON on HIP and low-SM CUDA), 0 = force OFF, 1 = force ON.
 void q4_gr_fast_override(int mode);
+bool q4_gr_fast_enabled() noexcept;
 
 /// CUDA sm_80+ Split-K INT8 Tensor Core (m16n8k32) Q8_0 GR down(+inject) + deterministic reduce + SiLU(/hc) +
 /// inline Q8_1 quantization (rows in 1..16, eliminates separate q4_gr_quant_lo_pdl launch).
