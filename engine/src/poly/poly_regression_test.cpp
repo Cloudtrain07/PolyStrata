@@ -9945,8 +9945,8 @@ int main(int argc, char** argv) {
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    // 26. Opt-in CUDA double-buffered pinned staging ring for save_rows() / load_rows() (STRATA_POLY_PINNED_ROW_RING).
-    {
+    // 27. Opt-in CUDA double-buffered pinned staging ring for save_rows() / load_rows() (STRATA_POLY_PINNED_ROW_RING).
+    if (!only_26) {
         const fs::path q4_ring_path = tmp.path / "qwen4_pinned_ring.gguf";
         write_synthetic_qwen4_s128(q4_ring_path);
         test_cuda_pinned_row_ring_parity(q4_ring_path);

@@ -23810,6 +23810,12 @@
    ],
    "reads": [
     {
+     "file": "engine/metal/src/poly/nemochonk_engine_metal.cpp",
+     "line": 595,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/metal/src/poly/quantized.cpp",
      "line": 957,
      "backend": "metal",
@@ -28858,6 +28864,12 @@
      "line": 477,
      "backend": "metal",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/nemochonk_engine_metal.cpp",
+     "line": 74,
+     "backend": "metal",
+     "fn": "getenv"
     }
    ],
    "parse": "int",
@@ -29068,6 +29080,171 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Group cached experts across non-contiguous slots by byte offset. Enabled with Metal optimization and autotune.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_NEMO_DRAFT_SCREEN",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/nemochonk_engine_metal.cpp",
+     "line": 80,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Disable the 2-bit shortlist + exact top-64 TileQ8_0_K8/Q8_0 rescore draft LM head on Metal NemoChonk when set to 0.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_NEMO_MPP_UP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/nemochonk_engine_metal.cpp",
+     "line": 54,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Disable Apple10 Metal 4 NAX MPP MXFP4 MoE up/down kernels on Metal NemoChonk prefill when set to 0.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_NEMO_MTP_CHAIN",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/nemochonk_engine_metal.cpp",
+     "line": 69,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Disable single-graph GPU-chained MTP drafting on Metal NemoChonk when set to 0.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_NEMO_RO_VERIFY",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/nemochonk_engine_metal.cpp",
+     "line": 62,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Disable read-only GDP verification + single-dispatch commit_ro_verify on Metal NemoChonk when set to 0.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_NEMO_SPARSE_DOWN",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/nemochonk_engine_metal.cpp",
+     "line": 46,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Disable exact zero-skipping MXFP4 tile32 MoE down projection on Metal NemoChonk when set to 0.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29617,13 +29794,19 @@
    ],
    "reads": [
     {
+     "file": "engine/metal/src/poly/nemochonk_engine_metal.cpp",
+     "line": 594,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/metal/src/poly/quantized.cpp",
      "line": 926,
      "backend": "metal",
      "fn": "parse_optional_bool_env"
     }
    ],
-   "parse": "string",
+   "parse": "flag",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -32741,7 +32924,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 35509,
+     "line": 35521,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -35391,7 +35574,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 2266,
+     "line": 2293,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35421,7 +35604,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 1596,
+     "line": 1619,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35449,7 +35632,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 1232,
+     "line": 1244,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35533,13 +35716,13 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 475,
+     "line": 483,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 482,
+     "line": 490,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35569,13 +35752,13 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 349,
+     "line": 351,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 706,
+     "line": 714,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35612,7 +35795,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 2140,
+     "line": 2167,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35677,13 +35860,13 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 2276,
+     "line": 2303,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 2485,
+     "line": 2512,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -35739,7 +35922,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 291,
+     "line": 293,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35825,7 +36008,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 954,
+     "line": 964,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35855,7 +36038,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 2862,
+     "line": 2889,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35883,7 +36066,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 2390,
+     "line": 2417,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35911,7 +36094,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 958,
+     "line": 968,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35947,7 +36130,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 340,
+     "line": 342,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35978,7 +36161,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 1158,
+     "line": 1170,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36006,7 +36189,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 1301,
+     "line": 1315,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36042,7 +36225,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 998,
+     "line": 1008,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36072,7 +36255,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 994,
+     "line": 1004,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36102,7 +36285,7 @@
    "reads": [
     {
      "file": "engine/src/poly/nemochonk.cpp",
-     "line": 996,
+     "line": 1006,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

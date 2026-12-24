@@ -886,7 +886,12 @@ public:
     /// saved (Clover on an 8 GB laptop wrote 57.7 tokens/s after a 32K prompt with its guesses, 61.6 without).
     bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && (own_blocks() || all_cached())); }
     /// The guesses of a window come out of draft(token, 0, &p) together: asking for one more costs nothing.
+#if defined(STRATA_GPU_METAL)
+    virtual bool mtp_chain_at_once() const { return false; }
+    bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : (block_guess_ || mtp_chain_at_once()); }
+#else
     bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
+#endif
     /// True when the active model family supplies its own block drafter (e.g. DFlash2), independent of all_cached().
     bool has_own_blocks() const { return next_ ? next_->has_own_blocks() : own_blocks(); }
     /// True when an active bit-plane LM head fast path is ready for exact greedy argmax picks.
