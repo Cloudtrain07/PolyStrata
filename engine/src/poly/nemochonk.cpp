@@ -905,9 +905,10 @@ void Nemochonk::alloc_caches() {
                 }
                 B.idx_keys = (uint16_t*) kv_alloc(idx_row, 1);
             }
-            // Pre-configure idx_select_kernel dynamic shared memory on this device before any capture (sm_120).
+            // Pre-configure idx_select_kernel and SM80+ TC attention dynamic SMEM before any capture (sm_120).
             if (any_attn && idx_top_k_ > 0)
                 idx_select(nullptr, 0, nullptr, 0, idx_top_k_, 1, 0, 0, st_);
+            if (any_attn) nemochonk::attend_configure();
         }
     }
     if (!moe_ev_)
@@ -1002,7 +1003,7 @@ void Nemochonk::alloc_caches() {
                 if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
                     if (total_b <= (size_t(10) << 30)) {
                         static_stage_mb = 64;
-                        lent_stage_mb = 384;
+                        lent_stage_mb = 512;
                     } else if (total_b <= (size_t(18) << 30)) {
                         static_stage_mb = 128;
                         lent_stage_mb = 512;
@@ -1030,6 +1031,12 @@ void Nemochonk::alloc_caches() {
                     cudaStream_t copy = nullptr;
                     try {
                         ck(cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking), "nemochonk copy stream");
+                        gqa_copy_bounce_ = hmalloc(2 * stride, "nemochonk copy bounce");
+                        std::memset(gqa_copy_bounce_, 0, 2 * stride);
+                        ck(cudaEventCreateWithFlags((cudaEvent_t*) &gqa_copy_ev_[0], cudaEventDisableTiming),
+                           "nemochonk copy ev0");
+                        ck(cudaEventCreateWithFlags((cudaEvent_t*) &gqa_copy_ev_[1], cudaEventDisableTiming),
+                           "nemochonk copy ev1");
                         gqa_slot_stride_ = stride;
                         gqa_copy_st_ = (void*) copy;
                         gqa_stage_static_bytes_ = slots_static * stride;
@@ -1037,6 +1044,9 @@ void Nemochonk::alloc_caches() {
                         // Actual backing lives inside Engine::prompt_map_ (lent back to the expert cache during
                         // decode on VMM CUDA GPUs; statically allocated inside Engine::alloc() otherwise).
                     } catch (const std::exception& e) {
+                        if (gqa_copy_ev_[0]) { (void) cudaEventDestroy((cudaEvent_t) gqa_copy_ev_[0]); gqa_copy_ev_[0] = nullptr; }
+                        if (gqa_copy_ev_[1]) { (void) cudaEventDestroy((cudaEvent_t) gqa_copy_ev_[1]); gqa_copy_ev_[1] = nullptr; }
+                        if (gqa_copy_bounce_) { hfree(gqa_copy_bounce_); gqa_copy_bounce_ = nullptr; }
                         if (copy) (void) cudaStreamDestroy(copy);
                         gqa_stage_ = nullptr;
                         gqa_stage_slots_ = 0;
@@ -1090,6 +1100,7 @@ Nemochonk::~Nemochonk() {
     if (h_win_tok_off_) hfree(h_win_tok_off_);
     if (h_win_w_) hfree(h_win_w_);
     if (gqa_desc_h_) hfree(gqa_desc_h_);
+    if (gqa_copy_bounce_) hfree(gqa_copy_bounce_);
     if (gqa_copy_st_) cudaStreamDestroy(cs(gqa_copy_st_));
 #endif
 }
@@ -1733,9 +1744,10 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
             // (native_quantize_q8_1 caps ncols at 32 while 1 < n < 64 reaches up to 63).
             kernels::native_quantize_q8_1(latent_in_, xq_lat_win_, latent_ * n, 1, st_);
         } else {
-            // The picks are made on the card (moe_route()); only the ids and weights come back, 40x less than the
-            // logits, and the CPU only groups the routes.
+            // Queue router AND latent_down + pinned D2H before the mixer behind moe_ev_, so moe_ffn() never stalls
+            // the GPU stream waiting for mixer + shared expert to finish before launching CPU experts and PCIe copies.
             lin(Lm.gate_inp, shortcut_, rl_, n);
+            lin(B.latent_down, shortcut_, latent_in_, n);
             if (route_gpu_) {
                 nemochonk::moe_route(rl_, fp(B.probs_b_dev), d_route_ids_, d_route_w_, n, n_expert_, n_used_,
                                      kMinWeightSum, w_scale_, w_norm_ ? 1 : 0, st_);
@@ -1750,6 +1762,9 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
                                    cudaMemcpyDeviceToHost, cs(st_)),
                    "router");
             }
+            ck(cudaMemcpyAsync(h_prompt_in_, latent_in_, (size_t) n * (size_t) latent_ * sizeof(float),
+                               cudaMemcpyDeviceToHost, cs(st_)),
+               "latent input");
             ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "router");
         }
     }
@@ -2550,19 +2565,13 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         nemo_prof_add(27, nemo_now_ms() - rh0);
     }
 
-    lin(B.latent_down, shortcut_, latent_in_, n);
-
     if (n >= 64) {
-        // Prompt batch: uncached experts run grouped on the CPU; VRAM-resident experts and a streamed subset of
-        // the hot uncached experts run on the card through the int8/WMMA grouped GEMM (gemm_iq_i8_grouped),
-        // in route chunks.  The streamed experts are copied from host RAM on a copy thread into a device staging
-        // ring while the CPU computes the remaining low-use experts, overlapping PCIe with the CPU work.
+        // Prompt batch: layer_head() already queued latent_down + h_prompt_in_ D2H behind moe_ev_ (synced above),
+        // so h_prompt_in_ is ready on host while the GPU mixer and shared expert still execute asynchronously on st_.
         const size_t nl = (size_t) n * (size_t) latent_;
         const double ex0 = pmode ? nemo_now_ms() : 0.0;
         float* lin_h = h_prompt_in_;
         float* lat_h = h_prompt_out_;
-        ck(cudaMemcpyAsync(lin_h, latent_in_, nl * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "latent input");
-        ck(cudaStreamSynchronize(cs(st_)), "latent input");
         const double cp0 = pmode ? nemo_now_ms() : 0.0;
         const bool use_gpu = gqa_on_ && gqa_layer_ok(L) && gqa_desc_ != nullptr &&
                              (size_t) n <= gqa_max_prompt_rows_ && (L.gu2() % 16) == 0 &&
@@ -2866,14 +2875,32 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                     return;
                 }
                 const cudaStream_t cst = cs(gqa_copy_st_);
-                for (const auto& cp : copy_list) {
+                const bool use_bounce = gqa_copy_bounce_ && gqa_copy_ev_[0] && gqa_copy_ev_[1];
+                for (size_t ci = 0; ci < copy_list.size(); ++ci) {
+                    const auto& cp = copy_list[ci];
                     const int e = cp.second;
                     const uint8_t* src_up = L.exp_gate + (size_t) e * L.gu_stride;
                     const uint8_t* src_dn = L.exp_down + (size_t) e * L.d_bytes;
                     uint8_t* dst = (uint8_t*) gqa_stage_ + (size_t) cp.first * gqa_slot_stride_;
-                    err = cudaMemcpyAsync(dst, src_up, L.gu_bytes, cudaMemcpyHostToDevice, cst);
-                    if (err == cudaSuccess)
-                        err = cudaMemcpyAsync(dst + L.gu2(), src_dn, L.d_bytes, cudaMemcpyHostToDevice, cst);
+                    if (use_bounce) {
+                        const int buf = (int) (ci & 1u);
+                        if (ci >= 2) {
+                            err = cudaEventSynchronize((cudaEvent_t) gqa_copy_ev_[buf]);
+                            if (err != cudaSuccess) {
+                                copy_err = err;
+                                return;
+                            }
+                        }
+                        uint8_t* bdst = (uint8_t*) gqa_copy_bounce_ + (size_t) buf * gqa_slot_stride_;
+                        std::memcpy(bdst, src_up, L.gu_bytes);
+                        std::memcpy(bdst + L.gu2(), src_dn, L.d_bytes);
+                        err = cudaMemcpyAsync(dst, bdst, L.gu2() + L.d_bytes, cudaMemcpyHostToDevice, cst);
+                        if (err == cudaSuccess) err = cudaEventRecord((cudaEvent_t) gqa_copy_ev_[buf], cst);
+                    } else {
+                        err = cudaMemcpyAsync(dst, src_up, L.gu_bytes, cudaMemcpyHostToDevice, cst);
+                        if (err == cudaSuccess)
+                            err = cudaMemcpyAsync(dst + L.gu2(), src_dn, L.d_bytes, cudaMemcpyHostToDevice, cst);
+                    }
                     if (err != cudaSuccess) {
                         copy_err = err;
                         return;

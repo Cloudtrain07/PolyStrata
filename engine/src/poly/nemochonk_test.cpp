@@ -750,6 +750,110 @@ void test_ro_verify_and_look32_burst(const fs::path& model_path) {
     std::printf("PASS: RO verify (0-replay commit) + LOOK-32 burst + dim=128 gdp_recurrence f4 0-ULP parity\n");
 }
 
+void test_tc_prompt_attention() {
+    // Verify SM80+ Tensor Core prompt attention (G=16, HD=256) against scalar path for:
+    //   - FP16 KV (mixed dense + sparse with -1 and out-of-range future keys)
+    //   - Q8_0 KV (mixed dense + sparse with -1 and out-of-range future keys)
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess || major < 8) {
+        std::printf("PASS: SM80+ TC prompt attention (skipped on pre-SM80)\n");
+        return;
+    }
+    cudaStream_t st = nullptr;
+    CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "tc attn stream");
+    nemochonk::attend_configure();
+
+    constexpr int kRows = 68;
+    constexpr int kH = 16;
+    constexpr int kHD = 256;
+    constexpr int kPos = 24;
+    constexpr int kTotal = kPos + kRows;   // 92 KV rows
+    constexpr int kTopK = 36;
+    constexpr int kDenseRows = 12;         // 0..11 dense, 12..67 sparse
+    const float scale = 1.0f / std::sqrt((float) kHD);
+
+    auto h_q = make_f32((size_t) kRows * kH * kHD, 9101, 0.4f);
+    auto h_kf = make_f32((size_t) kTotal * kHD, 9102, 0.4f);
+    auto h_vf = make_f32((size_t) kTotal * kHD, 9103, 0.4f);
+
+    // Build sparse selection table containing valid keys, -1 sentinels, and future (> pos+qi) keys.
+    std::vector<int32_t> h_sel((size_t) kRows * kTopK, -1);
+    uint32_t rng = 9104;
+    for (int qi = kDenseRows; qi < kRows; ++qi) {
+        const int max_k = kPos + qi;
+        for (int c = 0; c < kTopK; ++c) {
+            rng = rng * 1664525u + 1013904223u;
+            if (c % 11 == 5) h_sel[(size_t) qi * kTopK + c] = -1;
+            else if (c % 13 == 7) h_sel[(size_t) qi * kTopK + c] = max_k + 3;  // future key -> must be masked
+            else h_sel[(size_t) qi * kTopK + c] = (int32_t) ((rng >> 8) % (uint32_t) (max_k + 1));
+        }
+    }
+
+    float *dq = nullptr, *dkf = nullptr, *dvf = nullptr, *dout_tc = nullptr, *dout_ref = nullptr;
+    uint16_t *dk16 = nullptr, *dv16 = nullptr, *dks8 = nullptr, *dvs8 = nullptr;
+    int8_t *dkc8 = nullptr, *dvc8 = nullptr;
+    int32_t* dsel = nullptr;
+    CHECK(cudaMalloc(&dq, h_q.size() * sizeof(float)) == cudaSuccess, "malloc dq");
+    CHECK(cudaMalloc(&dkf, h_kf.size() * sizeof(float)) == cudaSuccess, "malloc dkf");
+    CHECK(cudaMalloc(&dvf, h_vf.size() * sizeof(float)) == cudaSuccess, "malloc dvf");
+    CHECK(cudaMalloc(&dk16, (size_t) kTotal * kHD * sizeof(uint16_t)) == cudaSuccess, "malloc dk16");
+    CHECK(cudaMalloc(&dv16, (size_t) kTotal * kHD * sizeof(uint16_t)) == cudaSuccess, "malloc dv16");
+    CHECK(cudaMalloc(&dkc8, (size_t) kTotal * kHD * sizeof(int8_t)) == cudaSuccess, "malloc dkc8");
+    CHECK(cudaMalloc(&dvc8, (size_t) kTotal * kHD * sizeof(int8_t)) == cudaSuccess, "malloc dvc8");
+    CHECK(cudaMalloc(&dks8, (size_t) kTotal * (kHD / 32) * sizeof(uint16_t)) == cudaSuccess, "malloc dks8");
+    CHECK(cudaMalloc(&dvs8, (size_t) kTotal * (kHD / 32) * sizeof(uint16_t)) == cudaSuccess, "malloc dvs8");
+    CHECK(cudaMalloc(&dsel, h_sel.size() * sizeof(int32_t)) == cudaSuccess, "malloc dsel");
+    CHECK(cudaMalloc(&dout_tc, h_q.size() * sizeof(float)) == cudaSuccess, "malloc dout_tc");
+    CHECK(cudaMalloc(&dout_ref, h_q.size() * sizeof(float)) == cudaSuccess, "malloc dout_ref");
+
+    CHECK(cudaMemcpy(dq, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "H2D q");
+    CHECK(cudaMemcpy(dkf, h_kf.data(), h_kf.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "H2D k");
+    CHECK(cudaMemcpy(dvf, h_vf.data(), h_vf.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "H2D v");
+    CHECK(cudaMemcpy(dsel, h_sel.data(), h_sel.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "H2D sel");
+
+    store_f16(dkf, dk16, kHD, 0, kTotal, st);
+    store_f16(dvf, dv16, kHD, 0, kTotal, st);
+    store_q8(dkf, dkc8, dks8, kHD, 0, kTotal, st);
+    store_q8(dvf, dvc8, dvs8, kHD, 0, kTotal, st);
+
+    // 1. FP16 KV: TC (rows=68 >= 64) vs 1-row-at-a-time scalar attend (rows=1 < 64)
+    nemochonk::attend(dq, dk16, dv16, dsel, kTopK, kTopK, kDenseRows, kPos, kRows, kH, kHD, scale, dout_tc, nullptr, st);
+    for (int qi = 0; qi < kRows; ++qi) {
+        const size_t qoff = (size_t) qi * kH * kHD;
+        nemochonk::attend(dq + qoff, dk16, dv16, dsel + (size_t) qi * kTopK, kTopK, kTopK,
+                          qi < kDenseRows ? 1 : 0, kPos + qi, 1, kH, kHD, scale, dout_ref + qoff, nullptr, st);
+    }
+    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "sync fp16 tc");
+    std::vector<float> o_tc(h_q.size()), o_ref(h_q.size());
+    CHECK(cudaMemcpy(o_tc.data(), dout_tc, o_tc.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "D2H fp16 tc");
+    CHECK(cudaMemcpy(o_ref.data(), dout_ref, o_ref.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "D2H fp16 ref");
+    for (float v : o_tc) CHECK(std::isfinite(v), "tc fp16 output finite");
+    const float d_fp16 = max_abs_diff(o_tc.data(), o_ref.data(), (int) o_tc.size());
+    CHECK(d_fp16 < 2e-3f, "SM80+ TC FP16 prompt attention (dense+sparse+sentinel) matches scalar");
+
+    // 2. Q8_0 KV: TC (rows=68 >= 64) vs 1-row-at-a-time scalar attend (rows=1 < 64)
+    nemochonk::attend(dq, nullptr, nullptr, dsel, kTopK, kTopK, kDenseRows, kPos, kRows, kH, kHD, scale, dout_tc,
+                      nullptr, st, dkc8, dks8, dvc8, dvs8);
+    for (int qi = 0; qi < kRows; ++qi) {
+        const size_t qoff = (size_t) qi * kH * kHD;
+        nemochonk::attend(dq + qoff, nullptr, nullptr, dsel + (size_t) qi * kTopK, kTopK, kTopK,
+                          qi < kDenseRows ? 1 : 0, kPos + qi, 1, kH, kHD, scale, dout_ref + qoff, nullptr, st,
+                          dkc8, dks8, dvc8, dvs8);
+    }
+    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "sync q8 tc");
+    CHECK(cudaMemcpy(o_tc.data(), dout_tc, o_tc.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "D2H q8 tc");
+    CHECK(cudaMemcpy(o_ref.data(), dout_ref, o_ref.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "D2H q8 ref");
+    for (float v : o_tc) CHECK(std::isfinite(v), "tc q8 output finite");
+    const float d_q8 = max_abs_diff(o_tc.data(), o_ref.data(), (int) o_tc.size());
+    CHECK(d_q8 < 2e-3f, "SM80+ TC Q8_0 prompt attention (dense+sparse+sentinel) matches scalar");
+
+    for (void* p : {(void*) dq, (void*) dkf, (void*) dvf, (void*) dk16, (void*) dv16, (void*) dkc8, (void*) dvc8,
+                    (void*) dks8, (void*) dvs8, (void*) dsel, (void*) dout_tc, (void*) dout_ref})
+        cudaFree(p);
+    cudaStreamDestroy(st);
+    std::printf("PASS: SM80+ TC prompt attention (FP16 max_diff=%.2e, Q8_0 max_diff=%.2e)\n", d_fp16, d_q8);
+}
+
 }  // namespace
 
 int main() {
@@ -770,6 +874,7 @@ int main() {
     test_basinkv_batch_gt_1(model_path);
     test_idx_select_smem_and_layer_split(model_path);
     test_ro_verify_and_look32_burst(model_path);
+    test_tc_prompt_attention();
 
     std::printf("poly_nemochonk_test: %d checks passed\n", g_checks);
     return 0;

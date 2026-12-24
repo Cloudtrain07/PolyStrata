@@ -248,7 +248,7 @@ private:
     int stage_layer_ = -1, stage_epoch_ = 0;
     std::vector<int> stage_slot_exp_, stage_slot_epoch_;
     bool stream_on_ = true;
-    int stream_min_uses_ = 12;
+    int stream_min_uses_ = 16;
     std::vector<int> s_counts_, s_off_, s_cursor_, s_slot_, s_cpu_counts_;
     std::vector<int32_t> s_all_exp_, s_all_tok_, s_grouped_tok_;
     std::vector<float> s_all_wf_, s_grouped_w_;

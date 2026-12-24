@@ -150,6 +150,9 @@ void win_moe_combine(const float* gpu_out, const int32_t* tok_off, const float* 
 /// n_head * 32 * (head_dim + 2) floats for the split-K decode path (may be null only when rows > 1).
 /// k_codes/v_codes (with their scales, one fp16 scale a 32-value block) read the cache as Q8_0 instead of fp16:
 /// a row is `kv_heads * dim` int8 codes and as many scales / 32.  The fp16 path is unchanged where they are null.
+/// Pre-configure dynamic shared memory for SM80+ Tensor Core prompt attention before any CUDA Graph capture.
+void attend_configure();
+
 void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, const int32_t* sel, int sel_stride,
             int top_k, int dense_rows, int64_t pos, int rows, int n_head, int head_dim, float scale, float* out,
             float* partial, void* stream, const int8_t* k_codes = nullptr, const uint16_t* k_scales = nullptr,
