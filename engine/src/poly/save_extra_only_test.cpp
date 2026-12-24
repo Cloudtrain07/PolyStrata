@@ -829,7 +829,7 @@ struct SaveExtraOnlyTestAccess {
         cfg.block_size = 16;
         basinkv_partition_window(256, cfg.block_size, cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks);
         cfg.max_seq_len = 512;
-        cfg.index_mode = BasinIndexMode::kSphere;
+        cfg.index_mode = BasinIndexMode::kSphereInt4;
         cfg.host_quant = BasinHostQuant::kWhtInt4;
         cfg.hot_quant = BasinHotQuant::kF16;
         nc.basinkvs_.resize(2);
