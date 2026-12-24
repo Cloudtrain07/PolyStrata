@@ -8099,6 +8099,10 @@ void q4_gr_fast_override(int mode) {
     g_gr_fast_override.store(mode, std::memory_order_relaxed);
 }
 
+bool q4_gr_fast_enabled() noexcept {
+    return q4_gr_fast_active();
+}
+
 bool q4_gr_down_q8_mma(const void* w, const void* xn_xq,
                        float* lo, void* lo_xq, float* inject, float* splitk_scratch, size_t scratch_floats,
                        int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream) {

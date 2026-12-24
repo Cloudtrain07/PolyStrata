@@ -2115,6 +2115,29 @@ int main(int argc, char** argv) {
             (void) cudaFree(d_mix_ref); (void) cudaFree(d_mix_got); (void) cudaFree(d_mxq_ref); (void) cudaFree(d_mxq_got);
         }
 
+        // #1069 regression: q4_gr_fast_active() must default to true on AMD HIP when STRATA_POLY_GR_FAST is unset,
+        // and honor explicit override toggles (0 -> false, 1 -> true, -1 -> default).
+        {
+            struct ResetGrFast {
+                ~ResetGrFast() { q4_gr_fast_override(-1); }
+            } reset_gr_fast;
+            q4_gr_fast_override(-1);
+            const char* env_gr_fast = std::getenv("STRATA_POLY_GR_FAST");
+            const bool env_unset = (env_gr_fast == nullptr || env_gr_fast[0] == '\0');
+            if (env_unset && !q4_gr_fast_enabled())
+                fail("q4_gr_fast_enabled() defaulted to false on HIP (#1069)");
+            q4_gr_fast_override(0);
+            if (q4_gr_fast_enabled())
+                fail("q4_gr_fast_enabled() ignored override=0 (#1069)");
+            q4_gr_fast_override(1);
+            if (!q4_gr_fast_enabled())
+                fail("q4_gr_fast_enabled() ignored override=1 (#1069)");
+            q4_gr_fast_override(-1);
+            if (env_unset && !q4_gr_fast_enabled())
+                fail("q4_gr_fast_enabled() did not restore true default on HIP (#1069)");
+            std::printf("PASS q4_gr_fast_enabled HIP default=true & override toggles (#1069)\n");
+        }
+
         // #1042 regression: Q6_K (type 14) fused GR-up kernel only instantiates up to MAX_T=8 on HIP;
         // rows > 8 (9..31) must return false cleanly so the caller takes the general path instead of writing OOB.
         {
