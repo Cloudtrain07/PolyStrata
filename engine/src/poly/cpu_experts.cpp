@@ -1,10 +1,19 @@
 // src/poly/cpu_experts.cpp - see the header.
 #include "cpu_experts.hpp"
 #include "cpu_iq_avx2_8row.hpp"
+#include "cpu_nemo_avx2.hpp"
 
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 #include "strata/platform/cpu_relax.hpp"
@@ -54,6 +63,10 @@ quant::DotRowsFn cpu_dot_rows(quant::Type type, quant::Arith arith) noexcept {
 #ifdef STRATA_POLY_HAVE_IQ2XS_AVX2
     if (type == quant::Type::IQ2_XS && arith == quant::Arith::Avx2 && quant::isa_ok(quant::Isa::Avx2))
         return detail::cpu_iq2xs_avx2_dot_rows;
+#endif
+#ifdef STRATA_POLY_HAVE_CPU_NEMO_X4
+    if (type == quant::Type::IQ1_S && arith == quant::Arith::Avx2 && quant::isa_ok(quant::Isa::Avx2))
+        return cpu_nemo_dot_iq1_s_rows;
 #endif
     return quant::dot_rows_kernel(type, arith);
 }
@@ -210,6 +223,17 @@ Rows rows_of(int type) {
     // table keeps) need not give dot's bits.  cpu_x4_test checks that each one taken here does.
     const Q::DotX4Kernel* x4 = Q::dot_x4_kernel(t->type, arith, dot->isa);
     if (x4 != nullptr && x4->isa == dot->isa) r.x4 = x4->fn;
+    if (r.x4 == nullptr && arith == Q::Arith::Avx2 && dot->isa == Q::Isa::Avx2 && cpu_nemo_x4_supported(type)) {
+        switch (type) {
+            case 10: r.x4 = [](int n, float* o, const void* w, size_t rb, const void* a) { cpu_nemo_dot_x4(10, n, o, w, rb, a, nullptr); }; break;
+            case 16: r.x4 = [](int n, float* o, const void* w, size_t rb, const void* a) { cpu_nemo_dot_x4(16, n, o, w, rb, a, nullptr); }; break;
+            case 17: r.x4 = [](int n, float* o, const void* w, size_t rb, const void* a) { cpu_nemo_dot_x4(17, n, o, w, rb, a, nullptr); }; break;
+            case 19: r.x4 = [](int n, float* o, const void* w, size_t rb, const void* a) { cpu_nemo_dot_x4(19, n, o, w, rb, a, nullptr); }; break;
+            case 22: r.x4 = [](int n, float* o, const void* w, size_t rb, const void* a) { cpu_nemo_dot_x4(22, n, o, w, rb, a, nullptr); }; break;
+            case 39: r.x4 = [](int n, float* o, const void* w, size_t rb, const void* a) { cpu_nemo_dot_x4(39, n, o, w, rb, a, nullptr); }; break;
+            default: break;
+        }
+    }
     r.act = act->fn;
     r.blck = t->blck;
     r.act_blck = a->blck;
@@ -368,6 +392,172 @@ void cpu_iq8_dot_rows(int type, int n, int m, float* out, const uint8_t* w_row, 
 #endif
 }
 
+void build_act_sparse_mask_q8_k(const void* q8_k_row, int n, ActSparseMask& out) noexcept {
+    out.valid = false;
+    out.is_q8_0 = false;
+    const int nb = n / 256;
+    if (!q8_k_row || (n & 255) != 0 || nb <= 0 || nb > ActSparseMask::kMaxQ8KBlocks) return;
+    out.nb_total = nb;
+    int nz = 0, nz32_cnt = 0;
+    const auto* base = static_cast<const uint8_t*>(q8_k_row);
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk = base + static_cast<size_t>(i) * 292u;
+        float d = 0.0f;
+        std::memcpy(&d, blk, sizeof(float));
+        if (d == 0.0f) {
+            out.nz32[i] = 0;
+            out.nz8[i] = 0;
+            continue;
+        }
+        const uint8_t* qs = blk + 4;
+        uint32_t m8 = 0;
+        uint8_t m32 = 0;
+        for (int g = 0; g < 8; ++g) {
+            uint64_t w0, w1, w2, w3;
+            std::memcpy(&w0, qs + 32 * g + 0, 8);
+            std::memcpy(&w1, qs + 32 * g + 8, 8);
+            std::memcpy(&w2, qs + 32 * g + 16, 8);
+            std::memcpy(&w3, qs + 32 * g + 24, 8);
+            if ((w0 | w1 | w2 | w3) != 0ull) {
+                m32 |= static_cast<uint8_t>(1u << g);
+                ++nz32_cnt;
+                uint32_t sub = 0;
+                if (w0) sub |= 1u;
+                if (w1) sub |= 2u;
+                if (w2) sub |= 4u;
+                if (w3) sub |= 8u;
+                m8 |= (sub << (4 * g));
+            }
+        }
+        out.nz32[i] = m32;
+        out.nz8[i] = m8;
+        if (m32 != 0) out.nz_blk[nz++] = static_cast<uint16_t>(i);
+    }
+    out.nb_nz = nz;
+    out.nz32_count = nz32_cnt;
+    out.valid = true;
+}
+
+void build_act_sparse_mask_q8_0(const void* q8_0_row, int n, ActSparseMask& out) noexcept {
+    out.valid = false;
+    out.is_q8_0 = true;
+    const int nb = n / 32;
+    if (!q8_0_row || (n & 31) != 0 || nb <= 0 || nb > ActSparseMask::kMaxQ80Blocks) return;
+    out.nb_total = nb;
+    int nz = 0;
+    const auto* base = static_cast<const uint8_t*>(q8_0_row);
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk = base + static_cast<size_t>(i) * 34u;
+        uint16_t dh = 0;
+        std::memcpy(&dh, blk, 2);
+        if ((dh & 0x7FFFu) == 0) continue;
+        uint64_t w0, w1, w2, w3;
+        std::memcpy(&w0, blk + 2, 8);
+        std::memcpy(&w1, blk + 10, 8);
+        std::memcpy(&w2, blk + 18, 8);
+        std::memcpy(&w3, blk + 26, 8);
+        if ((w0 | w1 | w2 | w3) != 0ull) out.nz_blk[nz++] = static_cast<uint16_t>(i);
+    }
+    out.nb_nz = nz;
+    out.valid = true;
+}
+
+bool cpu_nemo_x4_supported(int type) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_NEMO_X4
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_POLY_CPU_NEMO_X4");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    if (!env_on) return false;
+    if (!Q::isa_ok(Q::Isa::Avx2)) return false;
+    switch (type) {
+        case 10:  // Q2_K
+        case 16:  // IQ2_XXS
+        case 17:  // IQ2_XS
+        case 19:  // IQ1_S
+        case 22:  // IQ2_S
+        case 39:  // MXFP4
+            return true;
+        default:
+            return false;
+    }
+#else
+    (void) type;
+    return false;
+#endif
+}
+
+bool cpu_nemo_sparse_down_enabled() noexcept {
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_POLY_CPU_SPARSE_DOWN");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return env_on;
+}
+
+void cpu_nemo_dot_x4(int type, int n, float* out4, const void* w_base, size_t row_bytes,
+                     const void* act, const ActSparseMask* mask) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_NEMO_X4
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+    if (Q::isa_ok(Q::Isa::AvxVnni)) {
+        detail::cpu_nemo_dot_x4_avxvnni(type, n, out4, w_base, row_bytes, act, mask);
+        return;
+    }
+#endif
+    detail::cpu_nemo_dot_x4_avx2(type, n, out4, w_base, row_bytes, act, mask);
+#else
+    (void) type; (void) n; (void) out4; (void) w_base; (void) row_bytes; (void) act; (void) mask;
+#endif
+}
+
+void cpu_nemo_dot_1_sparse(int type, int n, float* out1, const void* w_row,
+                           const void* act, const ActSparseMask& mask) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_NEMO_X4
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+    if (Q::isa_ok(Q::Isa::AvxVnni)) {
+        detail::cpu_nemo_dot_1_sparse_avxvnni(type, n, out1, w_row, act, mask);
+        return;
+    }
+#endif
+    detail::cpu_nemo_dot_1_sparse_avx2(type, n, out1, w_row, act, mask);
+#else
+    (void) type; (void) n; (void) out1; (void) w_row; (void) act; (void) mask;
+#endif
+}
+
+void cpu_nemo_dot_iq1_s_rows(int n, int rows, float* s, const void* w, const void* const* a) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_NEMO_X4
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+    if (Q::isa_ok(Q::Isa::AvxVnni)) {
+        detail::cpu_nemo_dot_iq1_s_rows_avxvnni(n, rows, s, w, a);
+        return;
+    }
+#endif
+    detail::cpu_nemo_dot_iq1_s_rows_avx2(n, rows, s, w, a);
+#else
+    (void) n; (void) rows; (void) s; (void) w; (void) a;
+#endif
+}
+
+void cpu_nemo_sqrelu(int span, const float* us, float up_scale, float limit, float* dst) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_NEMO_X4
+    if (Q::isa_ok(Q::Isa::Avx2)) {
+        detail::cpu_nemo_sqrelu_avx2(span, us, up_scale, limit, dst);
+        return;
+    }
+#endif
+    for (int q = 0; q < span; ++q) {
+        const float s = us[q] * up_scale;
+        if (s <= 0.f) {
+            dst[q] = 0.f;
+        } else {
+            const float t = std::tanh(s / limit);
+            const float z = t * limit;
+            dst[q] = z * z;
+        }
+    }
+}
+
 CpuDotX4 cpu_dot_x4(int type) {
     const Rows r = rows_of(type);
     CpuDotX4 out;
@@ -390,6 +580,26 @@ int Workers::pin(const std::vector<int>& cpus) {
         CPU_ZERO(&set);
         CPU_SET(c, &set);
         if (pthread_setaffinity_np(th_[i].native_handle(), sizeof set, &set) == 0) ++done;
+    }
+    return done;
+#elif defined(_WIN32)
+    int done = 0;
+    const WORD n_groups = GetActiveProcessorGroupCount();
+    std::vector<int> group_off(static_cast<size_t>(n_groups) + 1, 0);
+    for (WORD g = 0; g < n_groups; ++g)
+        group_off[static_cast<size_t>(g) + 1] = group_off[g] + static_cast<int>(GetActiveProcessorCount(g));
+    const int total_cpus = group_off.empty() ? 0 : group_off.back();
+    for (size_t i = 0; i < th_.size(); ++i) {
+        const int c = cpus[i % cpus.size()];
+        if (c < 0 || c >= total_cpus) continue;
+        WORD grp = 0;
+        while (grp + 1 < n_groups && c >= group_off[static_cast<size_t>(grp) + 1]) ++grp;
+        const int bit = c - group_off[grp];
+        if (bit < 0 || bit >= 64) continue;
+        GROUP_AFFINITY aff{};
+        aff.Mask = static_cast<KAFFINITY>(1ull) << bit;
+        aff.Group = grp;
+        if (SetThreadGroupAffinity(static_cast<HANDLE>(th_[i].native_handle()), &aff, nullptr) != 0) ++done;
     }
     return done;
 #else
@@ -485,6 +695,53 @@ std::vector<CpuSlot> cpu_slots() {
         read_int(dir + "core_id", core);
         read_int(dir + "physical_package_id", pkg);
         out.push_back({c, pkg * 65536 + core, std::find(atom.begin(), atom.end(), c) != atom.end()});
+    }
+#elif defined(_WIN32)
+    DWORD bytes = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
+    if (bytes > 0) {
+        std::vector<uint8_t> buf(bytes);
+        if (GetLogicalProcessorInformationEx(
+                RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
+                &bytes)) {
+            const WORD n_groups = GetActiveProcessorGroupCount();
+            std::vector<int> group_off(static_cast<size_t>(n_groups) + 1, 0);
+            for (WORD g = 0; g < n_groups; ++g)
+                group_off[static_cast<size_t>(g) + 1] = group_off[g] + static_cast<int>(GetActiveProcessorCount(g));
+            DWORD_PTR proc_mask = 0, sys_mask = 0;
+            const bool have_proc_mask = (n_groups == 1) && GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask);
+            BYTE min_eff = 255, max_eff = 0;
+            for (DWORD off = 0; off < bytes;) {
+                const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+                if (info->Relationship == RelationProcessorCore) {
+                    const BYTE ec = info->Processor.EfficiencyClass;
+                    if (ec < min_eff) min_eff = ec;
+                    if (ec > max_eff) max_eff = ec;
+                }
+                off += info->Size;
+            }
+            const bool hybrid = max_eff > min_eff;
+            int core_idx = 0;
+            for (DWORD off = 0; off < bytes;) {
+                const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+                if (info->Relationship == RelationProcessorCore) {
+                    const bool is_eff = hybrid && (info->Processor.EfficiencyClass < max_eff);
+                    for (WORD gi = 0; gi < info->Processor.GroupCount; ++gi) {
+                        const GROUP_AFFINITY& ga = info->Processor.GroupMask[gi];
+                        if (ga.Group >= n_groups) continue;
+                        const int base = group_off[ga.Group];
+                        const KAFFINITY m = ga.Mask;
+                        for (int bit = 0; bit < 64; ++bit) {
+                            if ((m & (static_cast<KAFFINITY>(1ull) << bit)) == 0) continue;
+                            if (have_proc_mask && ((proc_mask & (static_cast<DWORD_PTR>(1ull) << bit)) == 0)) continue;
+                            out.push_back({base + bit, core_idx, is_eff});
+                        }
+                    }
+                    ++core_idx;
+                }
+                off += info->Size;
+            }
+        }
     }
 #endif
     return out;
@@ -747,6 +1004,15 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     static thread_local std::vector<float> dy_lat, dy_hid;
     static thread_local std::vector<uint8_t> qp_lat, qp_hid, sd_lat;
     static thread_local std::vector<int> by, run;
+    static thread_local std::vector<ActSparseMask> h_masks;
+    const bool use_sparse_down = ungated_sqrelu && !any_lut_d && cpu_nemo_sparse_down_enabled() &&
+                                 cpu_nemo_x4_supported(d_type) &&
+                                 ((td.act_type == (int) Q::Type::Q8_K && (n_ff & 255) == 0 &&
+                                   n_ff <= ActSparseMask::kMaxQ8KBlocks * 256) ||
+                                  (td.act_type == (int) Q::Type::Q8_0 && (n_ff & 31) == 0 &&
+                                   n_ff <= ActSparseMask::kMaxQ80Blocks * 32));
+    if (use_sparse_down) h_masks.resize((size_t) n);
+    ActSparseMask* const hmaskp = use_sparse_down ? h_masks.data() : nullptr;
     if (any_raw_gu) {
         act.resize((size_t) rows * a_bytes);
         if (own_act) act_u.resize((size_t) rows * au_bytes);
@@ -876,8 +1142,9 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     if (any_lut_gu) {
         per = Q::kTmacTileM;
     } else {
+        const int max_per = (ungated_sqrelu && n_embd <= 1024) ? 128 : kRowsPerTask;
         per = (n_run * n_ff) / (4 * threads);
-        per = std::clamp(per - per % kRowsStep, kRowsStep, kRowsPerTask);
+        per = std::clamp(per - per % kRowsStep, kRowsStep, max_per);
     }
     const int gu_tasks = (n_ff + per - 1) / per;
     // The task that finishes an expert's run quantizes its uses' rows (or builds down LUTs) for the down products:
@@ -952,71 +1219,70 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             // Stream each task's contiguous gate rows first and then its contiguous up rows (instead of ping-ponging
             // between gate and up ~1 MB apart every 4 rows), keeping each matrix on a sequential prefetcher stream and
             // hoisting the activation mode branch outside the inner row loop.
-            const int span = r1 - r0;
-            for (int i = i0; i < i1;) {
-                const int m = std::min(kUses, i1 - i);
-                float gs_tile[kRowsPerTask][kUses], us_tile[kRowsPerTask][kUses];
-                const void *as[kUses], *aus[kUses];
-                const float* dys[kUses];
-                const void* qps[kUses];
-                const void* sds[kUses];
-                for (int k = 0; k < m; ++k) {
-                    const int row = experts[byp[i + k]].row;
-                    as[k] = actp + (size_t) row * a_bytes;
-                    aus[k] = actup + (size_t) row * au_step;
-                    dys[k] = use_scales ? dylp + (size_t) row * nb_lat : nullptr;
-                    qps[k] = use_x2_up ? qplp + (size_t) row * (size_t) nb_lat * 32 : nullptr;
-                    sds[k] = use_x2_up ? sdlp + (size_t) row * (size_t) nb_lat * 32 : nullptr;
-                }
-                if (!ungated_sqrelu) {
+            for (int rb = r0; rb < r1; rb += kRowsPerTask) {
+                const int span = std::min(kRowsPerTask, r1 - rb);
+                for (int i = i0; i < i1;) {
+                    const int m = std::min(kUses, i1 - i);
+                    float gs_tile[kRowsPerTask][kUses], us_tile[kRowsPerTask][kUses];
+                    const void *as[kUses], *aus[kUses];
+                    const float* dys[kUses];
+                    const void* qps[kUses];
+                    const void* sds[kUses];
+                    for (int k = 0; k < m; ++k) {
+                        const int row = experts[byp[i + k]].row;
+                        as[k] = actp + (size_t) row * a_bytes;
+                        aus[k] = actup + (size_t) row * au_step;
+                        dys[k] = use_scales ? dylp + (size_t) row * nb_lat : nullptr;
+                        qps[k] = use_x2_up ? qplp + (size_t) row * (size_t) nb_lat * 32 : nullptr;
+                        sds[k] = use_x2_up ? sdlp + (size_t) row * (size_t) nb_lat * 32 : nullptr;
+                    }
+                    if (!ungated_sqrelu) {
+                        for (int q = 0; q < span;) {
+                            const int nr = q + 4 <= span ? 4 : 1;
+                            products(tg, n_embd, nr, m, gs_tile + q, e.gate + (size_t) (rb + q) * gu_row, gu_row, as,
+                                     use_scales ? dys : nullptr, use_x2_up ? qps : nullptr, use_x2_up ? sds : nullptr);
+                            q += nr;
+                        }
+                    }
                     for (int q = 0; q < span;) {
                         const int nr = q + 4 <= span ? 4 : 1;
-                        products(tg, n_embd, nr, m, gs_tile + q, e.gate + (size_t) (r0 + q) * gu_row, gu_row, as,
+                        products(tu, n_embd, nr, m, us_tile + q, e.up + (size_t) (rb + q) * u_row, u_row, aus,
                                  use_scales ? dys : nullptr, use_x2_up ? qps : nullptr, use_x2_up ? sds : nullptr);
                         q += nr;
                     }
-                }
-                for (int q = 0; q < span;) {
-                    const int nr = q + 4 <= span ? 4 : 1;
-                    products(tu, n_embd, nr, m, us_tile + q, e.up + (size_t) (r0 + q) * u_row, u_row, aus,
-                             use_scales ? dys : nullptr, use_x2_up ? qps : nullptr, use_x2_up ? sds : nullptr);
-                    q += nr;
-                }
-                for (int k = 0; k < m; ++k, ++i) {
-                    const int j = byp[i];
-                    float* dst = hp + (size_t) j * n_ff + r0;
-                    if (ungated_sqrelu) {
-                        for (int q = 0; q < span; ++q) {
-                            const float s = us_tile[q][k] * e.up_scale;
-                            const float t = std::tanh(s / limit);
-                            const float z = t > 0.f ? t * limit : 0.f;
-                            dst[q] = z * z;
-                        }
-                    } else if (situ_beta > 0.f) {
-                        if (situ_lb > 0.f) {
-                            for (int q = 0; q < span; ++q) {
-                                const float g = gs_tile[q][k] * e.gate_scale;
-                                const float uv = situ_lb * std::tanh((us_tile[q][k] * e.up_scale) / situ_lb);
-                                dst[q] = situ_beta * std::tanh(g / situ_beta) / (1.f + std::exp(-g)) * uv;
+                    for (int k = 0; k < m; ++k, ++i) {
+                        const int j = byp[i];
+                        float* dst = hp + (size_t) j * n_ff + rb;
+                        if (ungated_sqrelu) {
+                            alignas(32) float us_col[kRowsPerTask];
+                            for (int q = 0; q < span; ++q) us_col[q] = us_tile[q][k];
+                            cpu_nemo_sqrelu(span, us_col, e.up_scale, limit, dst);
+                        } else if (situ_beta > 0.f) {
+                            if (situ_lb > 0.f) {
+                                for (int q = 0; q < span; ++q) {
+                                    const float g = gs_tile[q][k] * e.gate_scale;
+                                    const float uv = situ_lb * std::tanh((us_tile[q][k] * e.up_scale) / situ_lb);
+                                    dst[q] = situ_beta * std::tanh(g / situ_beta) / (1.f + std::exp(-g)) * uv;
+                                }
+                            } else {
+                                for (int q = 0; q < span; ++q) {
+                                    const float g = gs_tile[q][k] * e.gate_scale;
+                                    const float uv = us_tile[q][k] * e.up_scale;
+                                    dst[q] = situ_beta * std::tanh(g / situ_beta) / (1.f + std::exp(-g)) * uv;
+                                }
                             }
-                        } else {
+                        } else if (gelu) {
                             for (int q = 0; q < span; ++q) {
                                 const float g = gs_tile[q][k] * e.gate_scale;
                                 const float uv = us_tile[q][k] * e.up_scale;
-                                dst[q] = situ_beta * std::tanh(g / situ_beta) / (1.f + std::exp(-g)) * uv;
+                                dst[q] = 0.5f * g * (1.f + std::tanh(0.7978845608f * g * (1.f + 0.044715f * g * g))) * uv;
                             }
-                        }
-                    } else if (gelu) {
-                        for (int q = 0; q < span; ++q) {
-                            const float g = gs_tile[q][k] * e.gate_scale;
-                            const float uv = us_tile[q][k] * e.up_scale;
-                            dst[q] = 0.5f * g * (1.f + std::tanh(0.7978845608f * g * (1.f + 0.044715f * g * g))) * uv;
-                        }
-                    } else {
-                        for (int q = 0; q < span; ++q) {
-                            const float g = std::min(gs_tile[q][k] * e.gate_scale, limit);
-                            const float uv = std::clamp(us_tile[q][k] * e.up_scale, -limit, limit);
-                            dst[q] = g / (1.f + std::exp(-g)) * uv;
+                        } else {
+                            for (int q = 0; q < span; ++q) {
+                                const float g = std::min(gs_tile[q][k] * e.gate_scale, limit);
+                                const float uv = std::clamp(us_tile[q][k] * e.up_scale, -limit, limit);
+                                dst[q] = g / (1.f + std::exp(-g)) * uv;
+                            }
                         }
                     }
                 }
@@ -1031,13 +1297,24 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                                       hlutp + (size_t) j * h_lut_b, hlscp + (size_t) j * h_blk_d,
                                       hlxsp + (size_t) j * h_blk_d, tmac_isa);
                 } else {
-                    hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff);
+                    uint8_t* hq_dst = hqp + (size_t) j * h_bytes;
+                    hq_from(hp + (size_t) j * n_ff, hq_dst, n_ff);
+                    if (hmaskp) {
+                        if (i1 - i0 == 1) {
+                            if (td.act_type == (int) Q::Type::Q8_K)
+                                build_act_sparse_mask_q8_k(hq_dst, n_ff, hmaskp[j]);
+                            else
+                                build_act_sparse_mask_q8_0(hq_dst, n_ff, hmaskp[j]);
+                        } else {
+                            hmaskp[j].valid = false;
+                        }
+                    }
                     if (use_x2_down)
-                        prep_one_sign(hqp + (size_t) j * h_bytes, nb_hid,
+                        prep_one_sign(hq_dst, nb_hid,
                                       qphp + (size_t) j * (size_t) nb_hid * 32,
                                       dyhp + (size_t) j * (size_t) nb_hid);
                     else if (use_scales)
-                        fill_dy(hqp + (size_t) j * h_bytes, nb_hid, dyhp + (size_t) j * (size_t) nb_hid);
+                        fill_dy(hq_dst, nb_hid, dyhp + (size_t) j * (size_t) nb_hid);
                 }
             }
     });
@@ -1208,7 +1485,26 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 for (int i = i0; i < i1; ++i) {
                     const int j = byp[i];
                     const uint8_t* hj = hqp + (size_t) j * h_bytes;
-                    if (nr == 4) {
+                    bool do_sparse = false;
+                    if (hmaskp && hmaskp[j].valid) {
+                        const ActSparseMask& mk = hmaskp[j];
+                        if (mk.is_q8_0) {
+                            do_sparse = mk.nb_nz < mk.nb_total;
+                        } else {
+                            // Q8_K: only take sparse 32-val loop when whole 256-val super-blocks are zero
+                            // or >=37.5% of 32-val groups are zero (avoids bit-loop overhead when 90%+ active).
+                            do_sparse = (mk.nb_nz < mk.nb_total) || (mk.nz32_count <= mk.nb_total * 5);
+                        }
+                    }
+                    if (do_sparse) {
+                        if (nr == 4) {
+                            float o[4];
+                            cpu_nemo_dot_x4(d_type, n_ff, o, down, d_row, hj, &hmaskp[j]);
+                            for (int q = 0; q < 4; ++q) one[(size_t) (q0 + q) * n + j] = o[q];
+                        } else {
+                            cpu_nemo_dot_1_sparse(d_type, n_ff, one.data() + (size_t) q0 * n + j, down, hj, hmaskp[j]);
+                        }
+                    } else if (nr == 4) {
                         float o[4];
                         td.x4(n_ff, o, down, d_row, hj);
                         for (int q = 0; q < 4; ++q) one[(size_t) (q0 + q) * n + j] = o[q];
@@ -1230,6 +1526,50 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             }
         }
     });
+    if (cpu_prof_enabled() && rows == 1 && use_sparse_down) {
+        const double prof_t3 = nemo_now_ms_local();
+        static std::atomic<int64_t> sp_calls{0}, sp_tot_s8{0}, sp_nz_s8{0}, sp_tot_b{0}, sp_nz_b{0};
+        static std::atomic<int64_t> sp_up_us{0}, sp_dn_us{0};
+        int64_t tot_s8 = 0, nz_s8 = 0, tot_b = 0, nz_b = 0;
+        for (int j = 0; j < n; ++j) {
+            const ActSparseMask& mk = hmaskp[j];
+            if (!mk.valid) continue;
+            if (mk.is_q8_0) {
+                tot_b += mk.nb_total;
+                nz_b += mk.nb_nz;
+                tot_s8 += mk.nb_total;
+                nz_s8 += mk.nb_nz;
+            } else {
+                tot_b += mk.nb_total * 8;
+                tot_s8 += mk.nb_total * 32;
+                for (int bi = 0; bi < mk.nb_nz; ++bi) {
+                    const int b = mk.nz_blk[bi];
+                    uint32_t m32 = mk.nz32[b], m8 = mk.nz8[b];
+                    while (m32) { ++nz_b; m32 &= m32 - 1u; }
+                    while (m8) { ++nz_s8; m8 &= m8 - 1u; }
+                }
+            }
+        }
+        sp_tot_s8.fetch_add(tot_s8, std::memory_order_relaxed);
+        sp_nz_s8.fetch_add(nz_s8, std::memory_order_relaxed);
+        sp_tot_b.fetch_add(tot_b, std::memory_order_relaxed);
+        sp_nz_b.fetch_add(nz_b, std::memory_order_relaxed);
+        sp_up_us.fetch_add((int64_t) ((prof_t2 - prof_t1) * 1000.0), std::memory_order_relaxed);
+        sp_dn_us.fetch_add((int64_t) ((prof_t3 - prof_t2) * 1000.0), std::memory_order_relaxed);
+        const int64_t c = sp_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((c & 255) == 0) {
+            const int64_t tb = sp_tot_b.exchange(0), nb_z = sp_nz_b.exchange(0);
+            const int64_t t8 = sp_tot_s8.exchange(0), n8 = sp_nz_s8.exchange(0);
+            const int64_t uu = sp_up_us.exchange(0), du = sp_dn_us.exchange(0);
+            std::fprintf(stderr,
+                         "cpu_sparse_prof[n=1 calls=256] up=%.3fms/call down=%.3fms/call | "
+                         "nz32=%.1f%% nz8=%.1f%% (skip8=%.1f%%)\n",
+                         uu / 256000.0, du / 256000.0,
+                         tb ? 100.0 * (double) nb_z / (double) tb : 0.0,
+                         t8 ? 100.0 * (double) n8 / (double) t8 : 0.0,
+                         t8 ? 100.0 * (1.0 - (double) n8 / (double) t8) : 0.0);
+        }
+    }
     if (cpu_prof_enabled() && rows > 1) {
         const double prof_t3 = nemo_now_ms_local();
         int total_uses = 0, max_uses = 0;

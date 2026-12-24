@@ -334,7 +334,12 @@ void test_forward_splits_and_cache_lifecycle(const fs::path& model_path, const f
         e->reset();
         e->eval(prompt45.data(), (int) prompt45.size(), true);
         const float d_cpu45 = max_abs_diff(ref_p45.data(), e->logits(), kVocab);
-        CHECK(d_cpu45 < 2e-3f && most_likely(e->logits(), kVocab) == ref_tok_p45,
+        const int got_tok_p45 = most_likely(e->logits(), kVocab);
+        if (!(d_cpu45 < 2e-3f && got_tok_p45 == ref_tok_p45)) {
+            std::fprintf(stderr, "diag all-CPU n=45: d_cpu12=%g d_cpu45=%g ref_tok=%d got_tok=%d\n",
+                         d_cpu12, d_cpu45, ref_tok_p45, got_tok_p45);
+        }
+        CHECK(d_cpu45 < 2e-3f && got_tok_p45 == ref_tok_p45,
               "all-CPU n=45 (32<n<64) matches all-GPU n=45 reference");
 
         e->reset();

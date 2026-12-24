@@ -427,40 +427,45 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   target_link_libraries(strata_poly_moe_grouped PUBLIC ${_strata_poly_upstream_lib} ${_strata_gpu_runtime_target})
   target_link_libraries(strata_poly_mmq PUBLIC strata_poly_moe_grouped)
 
-  # Poly-owned IQ CPU expert dots: 2-4 activation rows for IQ2_XS, and 8-token AVX2 / AVX-VNNI / AVX-512 VNNI+VBMI kernels.
+  # Poly-owned IQ CPU expert dots: 2-4 activation rows for IQ2_XS, 8-token AVX2 / AVX-VNNI / AVX-512 VNNI+VBMI,
+  # and 4-weight-row + exact zero-skipping sparse-down AVX2 / AVX-VNNI kernels for NemoChonk / MoE.
   if(STRATA_CPU_X86)
     add_library(strata_poly_cpu_iq8 STATIC src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp
-                                       src/poly/cpu_mxfp4_avx512.cpp)
+                                       src/poly/cpu_mxfp4_avx512.cpp src/poly/cpu_nemo_avx2.cpp)
     target_include_directories(strata_poly_cpu_iq8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8=1
-                                                           STRATA_POLY_HAVE_CPU_MXFP4_AVX512=1)
+                                                           STRATA_POLY_HAVE_CPU_MXFP4_AVX512=1
+                                                           STRATA_POLY_HAVE_CPU_NEMO_X4=1)
     set_property(SOURCE src/poly/cpu_experts.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_POLY_HAVE_IQ2XS_AVX2=1)
     include(CheckCXXCompilerFlag)
     if(MSVC)
-      set_source_files_properties(src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      set_source_files_properties(src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp
+                                  src/poly/cpu_nemo_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
       if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         set_source_files_properties(src/poly/cpu_mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni")
       else()
         set_source_files_properties(src/poly/cpu_mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
       endif()
-      target_sources(strata_poly_cpu_iq8 PRIVATE src/poly/cpu_iq_avxvnni_8row.cpp src/poly/cpu_iq_avx512vnni_8row.cpp)
+      target_sources(strata_poly_cpu_iq8 PRIVATE src/poly/cpu_iq_avxvnni_8row.cpp src/poly/cpu_nemo_avxvnni.cpp
+                                                 src/poly/cpu_iq_avx512vnni_8row.cpp)
       target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8_VNNI=1 STRATA_POLY_HAVE_CPU_IQ8_AVX512VNNI=1)
       if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-        set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/clang:-mavxvnni")
+        set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp src/poly/cpu_nemo_avxvnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/clang:-mavxvnni")
         set_source_files_properties(src/poly/cpu_iq_avx512vnni_8row.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi")
       else()
-        set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+        set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp src/poly/cpu_nemo_avxvnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
         set_source_files_properties(src/poly/cpu_iq_avx512vnni_8row.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
       endif()
     else()
-      set_source_files_properties(src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+      set_source_files_properties(src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp
+                                  src/poly/cpu_nemo_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
       set_source_files_properties(src/poly/cpu_mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                   "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=fast")
       check_cxx_compiler_flag(-mavxvnni STRATA_POLY_HAS_MAVXVNNI)
       if(STRATA_POLY_HAS_MAVXVNNI)
-        target_sources(strata_poly_cpu_iq8 PRIVATE src/poly/cpu_iq_avxvnni_8row.cpp)
+        target_sources(strata_poly_cpu_iq8 PRIVATE src/poly/cpu_iq_avxvnni_8row.cpp src/poly/cpu_nemo_avxvnni.cpp)
         target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8_VNNI=1)
-        set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni")
+        set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp src/poly/cpu_nemo_avxvnni.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni")
       endif()
       check_cxx_compiler_flag(-mavx512f STRATA_POLY_HAS_MAVX512F)
       check_cxx_compiler_flag(-mavx512dq STRATA_POLY_HAS_MAVX512DQ)
@@ -1014,6 +1019,10 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   set_tests_properties(poly_cpu_iq8_test PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME poly_cpu_iq8_test_avx2 COMMAND poly_cpu_iq8_test)
   set_tests_properties(poly_cpu_iq8_test_avx2 PROPERTIES ENVIRONMENT "STRATA_FORCE_ISA=avx2" SKIP_RETURN_CODE 77)
+  # Poly-owned NemoChonk CPU x4, exact zero-skipping sparse-down, AVX2 sqrelu, and Win32/Linux hybrid topology test
+  add_executable(poly_cpu_nemo_test src/poly/cpu_nemo_test.cpp src/poly/cpu_experts.cpp)
+  target_link_libraries(poly_cpu_nemo_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
+  add_test(NAME poly_cpu_nemo_test COMMAND poly_cpu_nemo_test)
   # T-MAC CPU cold-expert microbenchmark (native cpu_experts vs Path A vs Path B across ISAs and thread counts)
   add_executable(tmac_bench tests/quant/tmac_bench.cpp src/poly/cpu_experts.cpp)
   target_include_directories(tmac_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)

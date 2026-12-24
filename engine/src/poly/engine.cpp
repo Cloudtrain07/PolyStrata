@@ -12802,6 +12802,7 @@ size_t Engine::layout_prompt_buffers(int cap_rows, bool assign) {
     const size_t rr = (size_t) cap_rows * (size_t) n_used_;
     const bool custom_moe = custom_moe_in_head();
     const size_t rr_buf = custom_moe ? 0 : rr;
+    const size_t extra_b = prompt_extra_bytes(true);
     const size_t sizes[] = {
         rr_buf * 2 * (size_t) n_ff_exp_ * sizeof(float),
         rr_buf * (size_t) n_ff_exp_ * sizeof(float),
@@ -12812,9 +12813,10 @@ size_t Engine::layout_prompt_buffers(int cap_rows, bool assign) {
         prompt_mixed_tiles_ ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0,
         Mmq::q8_bytes(cap_rows, prompt_q_max_),
         two_scratch_ ? cap_batch_floats * sizeof(float) : 0,
+        extra_b,
     };
-    size_t at[9], total = 0;
-    for (int i = 0; i < 9; ++i) {
+    size_t at[10], total = 0;
+    for (int i = 0; i < 10; ++i) {
         at[i] = total;
         total += (sizes[i] + 255) / 256 * 256;
     }
@@ -12834,6 +12836,7 @@ size_t Engine::layout_prompt_buffers(int cap_rows, bool assign) {
             scratch_batch_ = (float*) (base + at[8]);
             use_scratch(prompt_scratch_);
         }
+        if (extra_b > 0) set_prompt_extra(base + at[9], extra_b);
     }
     return total;
 }
@@ -12929,6 +12932,7 @@ void Engine::take_prompt(int need_rows) {
     if (need_prompt) {
         vmm_map(prompt_map_, want_bytes, SIZE_MAX, "a prompt's buffers");
         prompt_lent_ = false;
+        on_prompt_mapped();
     }
     if (prompt_lends_ && prompt_cap_rows_ != want_rows) layout_prompt_buffers(want_rows, true);
     if (work_lent_) {
@@ -15758,7 +15762,7 @@ void Engine::load(const Options& o) {
         // STRATA_POLY_DENSE_TC_KEEP=0 restores lazy per-read allocation.
         const MetaValue* ga = gg_->get("general.architecture");
         const char* keep = std::getenv("STRATA_POLY_DENSE_TC_KEEP");
-        const bool keep_q4 = (ga && ga->s == "qwen4exp") && !(keep && keep[0] == '0');
+        const bool keep_q4 = (ga && (ga->s == "qwen4exp" || ga->s == "nemochonk")) && !(keep && keep[0] == '0');
         dense_tc_ = std::make_unique<DenseTc>(keep_q4);
     }
     if (prefill_fast_enabled() && !opt_.dump && opt_.prompt_batch == 1024 && opt_.max_context >= 2048) {
@@ -16433,7 +16437,7 @@ void Engine::load(const Options& o) {
                 std::fprintf(stderr, "strata-poly: %d CPU threads pinned to CPUs %s (--pin-workers %s; the first "
                                      "thread is not)\n", pinned, used.c_str(), opt_.pin_workers.c_str());
             else
-                std::fprintf(stderr, "strata-poly: --pin-workers %s: the CPU threads are not pinned (Linux only, or "
+                std::fprintf(stderr, "strata-poly: --pin-workers %s: the CPU threads are not pinned (unsupported OS or "
                                      "no CPU to give them)\n", opt_.pin_workers.c_str());
         }
     }
@@ -17212,14 +17216,15 @@ void Engine::alloc() {
         prompt_q_max_ = q_max;
         const bool custom_moe = custom_moe_in_head();
         const size_t rr_buf = custom_moe ? 0 : rr;   // the base MoE prompt buffers are unused by custom_moe_in_head()
+        const size_t extra_b = prompt_extra_bytes(prompt_lends_);
         const size_t sizes[] = {rr_buf * 2 * n_ff_exp_ * sizeof(float), rr_buf * n_ff_exp_ * sizeof(float),
                                 rr_buf * n_embd_ * sizeof(float), rr * sizeof(float),
                                 custom_moe ? 0 : Mmq::q8_bytes((int64_t) rr, n_embd_),
                                 custom_moe ? 0 : Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
                                 mixed_tiles ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0, Mmq::q8_bytes(rows_, q_max),
-                                two_scratch_ ? batch_floats * sizeof(float) : 0, prompt_lends_ ? 0 : work};
-        size_t at[10], total = 0;
-        for (int i = 0; i < 10; ++i) {
+                                two_scratch_ ? batch_floats * sizeof(float) : 0, extra_b, prompt_lends_ ? 0 : work};
+        size_t at[11], total = 0;
+        for (int i = 0; i < 11; ++i) {
             at[i] = total;
             total += (sizes[i] + 255) / 256 * 256;
         }
@@ -17299,9 +17304,10 @@ void Engine::alloc() {
                 scratch_batch_ = (float*) (base + at[8]);
                 use_scratch(false);
             }
+            if (extra_b > 0) set_prompt_extra(base + at[9], extra_b);
         }
 #if !defined(STRATA_GPU_METAL)
-        uint8_t* w = base + at[9];
+        uint8_t* w = base + at[10];
         if (prompt_lends_ && work > 0) {
             work_bytes_ = up_to(work, grain_);
             vmm_reserve(work_map_, work_bytes_);

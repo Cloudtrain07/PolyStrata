@@ -2061,6 +2061,16 @@ protected:
     virtual void draft_rows(const int32_t* tokens, int first, int n);
     void zero_draft_gap(int64_t from, int64_t to);
     void heal_draft_gap();
+    /// Optional extra prompt-only VRAM reservation placed inside prompt_map_ (lent to expert cache during decode).
+    virtual size_t prompt_extra_bytes(bool lends) const {
+        (void) lends;
+        return 0;
+    }
+    virtual void set_prompt_extra(void* p, size_t bytes) {
+        (void) p;
+        (void) bytes;
+    }
+    virtual void on_prompt_mapped() {}
     /// Optional architecture override that handles the full draft-gap zeroing (ring + cold store + auxiliary buffers).
     /// Returning true skips `Engine::zero_draft_gap()`'s linear buffer loop and `on_zero_draft_gap()`.
     virtual bool on_zero_draft_gap_custom(int64_t from, int64_t to) {

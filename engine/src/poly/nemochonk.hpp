@@ -37,6 +37,12 @@ protected:
     bool snaps_spread() const override { return true; }
     void alloc_caches() override;
     void assign_scratch() override;
+    bool scratch_layouts() const override { return true; }
+    size_t prompt_extra_bytes(bool lends) const override;
+    void set_prompt_extra(void* p, size_t bytes) override;
+    void on_prompt_mapped() override;
+    void prepare_lm_head() override;
+    bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
     int widest() const override;
     int streams() const override { return 3; }
     void layer_head(Layer& L, int il, int n) override;
@@ -118,6 +124,7 @@ private:
     BasinKvPool* basinkv_cur() const noexcept { return basinkv_of(bound()); }
     void dense_ffn(const Block& B, int il, int n);
     void moe_ffn(const Block& B, int il, int n);
+    void destroy_decode_graphs();
     int latent_dim() const { return latent_; }
     bool gqa_layer_ok(const Layer& L) const;
 
@@ -166,6 +173,12 @@ private:
     float* dec_rl_lat_ = nullptr;   ///< decode: router logits | latent input, contiguous for one D2H copy
     void *xq_lat_ = nullptr, *xq_hid_ = nullptr, *xq_short_ = nullptr;
     bool decode_wrote_hc3_ = false;
+    bool decode_shared_done_ = false;
+    // Per-layer CUDA Graph decode cache (32 GDP layers, n == 1, bound_ == 0): cuts ~324 WDDM launches/token.
+    std::vector<void*> dec_g_;
+    const void* dec_g_scratch_ = nullptr;
+    const void* dec_g_state_ = nullptr;
+    bool dec_g_failed_ = false;
     // Decode's batched cached experts and CPU output staging (n == 1).
     float *dec_hid_ = nullptr, *dec_out_ = nullptr, *lat_cpu_dev_ = nullptr;
     void* dec_hid_q8_ = nullptr;
@@ -220,6 +233,7 @@ private:
     // Streamed cold experts: a device ring of expert slots filled asynchronously from host RAM while the CPU
     // computes the low-use experts; the card runs the streamed experts through the same grouped int8 GEMM.
     void* gqa_stage_ = nullptr;
+    size_t gqa_stage_lent_bytes_ = 0, gqa_stage_static_bytes_ = 0;
     void* gqa_copy_st_ = nullptr;
     void* gqa_copy_bounce_ = nullptr;   ///< two pinned slots for staging heap-source streamed experts
     void* gqa_copy_ev_[2] = {nullptr, nullptr};
@@ -233,6 +247,9 @@ private:
     std::vector<float> s_all_wf_, s_grouped_w_;
     std::vector<PromptGroup> s_groups_;
     bool caches_ready_ = false;
+
+    // Opt-in SM120 / SM80+ 4-bit bit-plane LM head (STRATA_POLY_LM_HEAD_SM120=1)
+    struct Q4BitplaneHead* lm_head_sm120_ = nullptr;
 
     // BasinKV (opt_.basinkv): replaces flat FP16/Q8 K/V/idx caches with hot VRAM slab + compressed host pool.
     std::shared_ptr<BasinKvBlockStore> basin_store_;
