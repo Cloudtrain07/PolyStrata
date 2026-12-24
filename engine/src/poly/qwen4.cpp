@@ -3891,6 +3891,7 @@ void Qwen4::reset_call() {
 #if defined(STRATA_POLY_HIP_F16_WMMA)
     q4_hip_res16_reset(static_cast<const Engine*>(this));
 #endif
+    if (hip_sh_side_pending_) side_join_nothrow();
     ple_prepared_rows_ = 0;
     ple_wait_needed_ = false;
     gr_deferred_write_ = false;
@@ -15625,6 +15626,7 @@ void Qwen4::restore_whole_from_host(int64_t pos) {
 }
 
 void Qwen4::on_eval_abort() {
+    if (hip_sh_side_pending_) side_join_nothrow();
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "abort kv_stream");
     prefetched_il_ = -1;
     ple_global_reset(/*emit_stats=*/false);
@@ -18751,7 +18753,9 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
             poly_moe_fused_enabled() &&
             poly_moe_fused_supported((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_);
         if (can_overlap) {
+            SideJoinGuard sh_guard{*this, false};
             side_fork();
+            sh_guard.active = true;
             bool side_ok = hip_q8_shexp_gu_swiglu_q8((int) L.sh_gate.type, L.sh_gate.p,
                                                      (int) L.sh_up.type, L.sh_up.p,
                                                      xq_, h_, n_embd_, n_ff_shexp_, n, clamp_shexp_[(size_t) il], side_st_);
@@ -18769,9 +18773,11 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
                 }
             }
             if (side_ok) {
+                sh_guard.active = false;
                 hip_sh_side_pending_ = true;
                 return;
             }
+            sh_guard.active = false;
             side_join();
         }
         if (n <= 64 && q_down &&
