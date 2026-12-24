@@ -1139,6 +1139,25 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_test(NAME poly_save_extra_only_test COMMAND poly_save_extra_only_test)
     set_tests_properties(poly_save_extra_only_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
+    # End-to-end deterministic NemoChonk test: forward parity (all-GPU/all-CPU/mixed), L.moe_cache lifecycle,
+    # batched MTP verify + rollback + draft_step, --kv q8_0 snapshot, BasinKV + batch>1, and idx_select SMEM.
+    add_executable(poly_nemochonk_test src/poly/nemochonk_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp
+                                       src/poly/nemochonk.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp
+                                       src/poly/qwen35.cpp src/poly/qwen3next.cpp src/poly/gemma4.cpp
+                                       src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
+                                       src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp
+                                       src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
+                                       src/core/conversation_memory.cpp)
+    target_include_directories(poly_nemochonk_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                           ${_strata_gpu_include_directories})
+    target_link_libraries(poly_nemochonk_test PRIVATE strata_poly_kernels strata_poly_mmq ${_strata_poly_upstream_lib}
+                                                      strata_spec strata_quant ${_strata_gpu_blas_target}
+                                                      ${_strata_gpu_runtime_target} ${_strata_poly_driver}
+                                                      Threads::Threads)
+    _strata_poly_attach_stack(poly_nemochonk_test)
+    add_test(NAME poly_nemochonk_test COMMAND poly_nemochonk_test)
+    set_tests_properties(poly_nemochonk_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
     # GPU likeliest()/likeliest_rows() + Engine::picked() non-finite logits guardrail test.
     add_executable(poly_likeliest_guard_test src/poly/likeliest_guard_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/nemochonk.cpp
                                              src/poly/expert_card.cpp src/poly/glm5next.cpp
