@@ -373,7 +373,15 @@ struct Dev {
 /// What a layer has in every architecture.  Its attention's weights, and a dense FFN's, are the architecture's.
 struct Layer {
     bool moe = false;
-    bool mmq = false;     ///< the card has MMQ tiles for its routed experts' types (Engine::batched())
+    /// It has routed experts in the expert cache (slot): also where an architecture runs them in layer_head()
+    /// and clears moe so the base dispatcher does not run them a second time (NemoChonk).
+    bool moe_cache = false;
+    bool mmq = false;
+    /// NemoChonk-style ungated routed experts: ffn_up_exps + ffn_down_exps only, squared-ReLU activation.
+    bool ungated = false;
+    bool sqrelu = false;
+    /// Expert input/output width when it differs from the model width (0: n_embd_).
+    int exp_embd = 0;
     bool fixed = false;   ///< one token's launches can be recorded and replayed for the next ones (eval()): they
                           ///< are the same for every token, or read the position on the card (Engine::at_)
     Dev attn_norm, ffn_norm;   ///< the norms ahead of the attention and of the FFN
@@ -470,7 +478,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 57;
+constexpr uint32_t kPolyEngineAbiRev = 58;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1600,6 +1608,12 @@ protected:
     virtual void on_whole_window_graph_launch() { on_graph_launch(); }
     /// Optional hook called after load() finishes sizing expert caches, RAM expert budgets, cold LUTs and mirrors.
     virtual void on_loaded() {}
+    /// An architecture with its own host expert cache fills it at on_loaded(); the engine's background touch of the
+    /// mapped cold experts would only put the same bytes in the page cache twice.
+    virtual bool skips_cold_mapper() const { return false; }
+    /// An architecture that keeps the cold experts in its own RAM tier skips the engine's page-cache read-ahead
+    /// of the mapped expert weights: those pages are not the ones its forward pass reads.
+    virtual bool skips_engine_prefetch() const { return false; }
     /// Available physical host RAM in bytes (cgroup-aware on Linux; 0 if unavailable).
     size_t host_ram_available() const;
     /// Total physical host RAM in bytes (0 if unavailable).
@@ -1678,6 +1692,9 @@ protected:
     virtual int swap_half() const;
     /// Options::expert_swaps when it is not given (-1): the uploads on their way into the cache at a time.
     virtual int default_swaps() const { return 64; }
+    /// True when the architecture runs routed experts inside layer_head()/layer_tail() itself and does not use the
+    /// base MoE dispatcher (NemoChonk's latent/shortcut/ungated experts).
+    virtual bool custom_moe_in_head() const { return false; }
     /// What save_layer() writes of layer il that its run under way changes: all of it where a layer runs once a token.
     virtual void save_run(int il, int64_t pos, uint8_t* dst) { save_layer(il, pos, dst); }
     /// Optional host hook called before layer_head (including when layer_head is graph-replayed).
