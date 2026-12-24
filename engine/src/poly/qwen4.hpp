@@ -52,6 +52,7 @@ class Qwen4 final : public Engine {
 #if defined(STRATA_GPU_METAL)
     friend struct BatchMtpChainTestAccess;
 #endif
+    friend struct PinnedRowRingTestAccess;
 public:
     ~Qwen4() override;
     void prompt_begins(const int32_t* tokens, int64_t pos0, int64_t total_n) override;
@@ -400,6 +401,8 @@ protected:
     void on_zero_draft_gap(int64_t from, int64_t to) override;
     int head_key(int il, int n) const override;
     int tail_key(int il, int n) const override;
+    bool step_wkey_uses_max_room(int R) const override;
+    int step_wkey_gdn_mode_key() const override;
     bool batch_heads() const override { return true; }
     bool rows_snaps() const override { return true; }
     int64_t turn(int64_t row) const override;
@@ -695,6 +698,7 @@ private:
     bool gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, void* out_xq, int n,
                      const float* rs = nullptr, const float* w_norm = nullptr);
     bool gr_up_fusable(const GrWeights& w, int n) const;
+    bool gr_planes_mma_pair_ok(const GrWeights& w) const noexcept;
     bool try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                       float* out_mixed, void* out_xq, float* out_inj, int n,
                       const Q4GrMoeCombine* moe_combine = nullptr);
@@ -983,6 +987,7 @@ private:
     int hip_routed_layer_ = -1;
     int hip_routed_rows_ = 0;
     void* gr_lo_q8_ = nullptr;
+    int gr_lo_q8_cap_ = 0;
     float *gr_fused_part_ = nullptr, *gr_fused_ssg_ = nullptr;
     float* hc_fp8_part_ = nullptr;
     unsigned* hc_fp8_cnt_ = nullptr;
@@ -1146,6 +1151,7 @@ private:
     float* h_df2_ring_ = nullptr;
     float* d_df2_ring_ = nullptr;   ///< Metal UMA device pointer aliasing h_df2_ring_ (0 extra RAM)
     static bool compact_idx_save_enabled() noexcept;
+    bool compact_idx_save_ = compact_idx_save_enabled();
     bool compact_idx_slot(const Block& B) const noexcept;
     bool any_compact_idx_slot() const noexcept;
     float* d_df2_stage_ = nullptr;
