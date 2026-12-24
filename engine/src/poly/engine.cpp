@@ -1087,6 +1087,33 @@ void free_pieces(std::vector<MirrorPiece>& pieces) {
     pieces.clear();
 }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+void free_bulk_pin_slab(BulkPinSlab& s) noexcept {
+    if (!s.base) return;
+    if (s.registered) {
+        if (cudaHostUnregister(s.base) != cudaSuccess) (void) cudaGetLastError();
+        s.registered = false;
+    }
+#ifdef _WIN32
+    if (s.win_valloc) {
+        VirtualFree(s.base, 0, MEM_RELEASE);
+    } else {
+        std::free(s.base);
+    }
+#else
+    std::free(s.base);
+#endif
+    s.base = nullptr;
+    s.bytes = 0;
+    s.win_valloc = false;
+}
+
+void free_bulk_pin_slabs(std::vector<BulkPinSlab>& slabs) noexcept {
+    for (BulkPinSlab& s : slabs) free_bulk_pin_slab(s);
+    slabs.clear();
+}
+#endif
+
 // cuBLAS's libraries: loaded at start, they stayed in the working set after that (135 MiB on the laptop, 68 MiB
 // under Linux), though a request runs little of them.  Their pages leave it as drop_pages()'s do, and what a
 // request runs comes back from the file cache.  Not the engine's own image: under Linux its code went to the disk
@@ -1800,6 +1827,10 @@ Engine::~Engine() {
 #endif
     free_pieces(mirror_blocks_);
     free_pieces(lock_blocks_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    free_bulk_pin_slabs(bulk_pin_.slabs);
+    bulk_pin_.clear_metadata();
+#endif
     for (const auto& r : pinned_host_ranges_)
         strata::platform::unlock_resident(r.first, r.second);
     pinned_host_ranges_.clear();
@@ -13668,6 +13699,9 @@ int Engine::grow_cache(size_t bytes, bool later) {
         if (const uint8_t* m = mirror(c.il, c.e)) {
             h2d(s, m, L.gu2() + L.d_bytes);
             if (!refills_mirror()) to_give.emplace_back(c.il, c.e);
+        } else if (const uint8_t* bg = bulk_pin_gu(c.il, c.e)) {
+            h2d(s, bg, L.gu2());
+            h2d(s + L.gu2(), bulk_pin_d(c.il, c.e), L.d_bytes);
         } else {
             h2d(s, L.exp_gate + e * L.gu_stride, L.gu_bytes);
             h2d(s + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
@@ -13708,6 +13742,9 @@ void Engine::fill_now() {
         if (const uint8_t* m = mirror(r.il, r.e)) {
             h2d(r.slot, m, L.gu2() + L.d_bytes);
             if (!refills_mirror()) to_give.emplace_back(r.il, r.e);
+        } else if (const uint8_t* bg = bulk_pin_gu(r.il, r.e)) {
+            h2d(r.slot, bg, L.gu2());
+            h2d(r.slot + L.gu2(), bulk_pin_d(r.il, r.e), L.d_bytes);
         } else {
             h2d(r.slot, L.exp_gate + e * L.gu_stride, L.gu_bytes);
             h2d(r.slot + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
@@ -13749,6 +13786,9 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
                 const size_t e = (size_t) le.e;
                 if (le.mirror) {
                     h2d(le.slot, le.mirror, L.gu2() + L.d_bytes);
+                } else if (const uint8_t* bg = bulk_pin_gu(le.il, le.e)) {
+                    h2d(le.slot, bg, L.gu2());
+                    h2d(le.slot + L.gu2(), bulk_pin_d(le.il, le.e), L.d_bytes);
                 } else {
                     h2d(le.slot, L.exp_gate + e * L.gu_stride, L.gu_bytes);
                     h2d(le.slot + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
@@ -13770,7 +13810,7 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
     }
     bool need_pin = false;
     for (const LoanEntry& le : entries)
-        if (!le.mirror) {
+        if (!le.mirror && !bulk_pin_has(le.il, le.e)) {
             need_pin = true;
             break;
         }
@@ -13806,6 +13846,9 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
             const size_t e = (size_t) le.e;
             if (le.mirror) {
                 h2d(le.slot, le.mirror, L.gu2() + L.d_bytes);
+            } else if (const uint8_t* bg = bulk_pin_gu(le.il, le.e)) {
+                h2d(le.slot, bg, L.gu2());
+                h2d(le.slot + L.gu2(), bulk_pin_d(le.il, le.e), L.d_bytes);
             } else {
                 h2d(le.slot, L.exp_gate + e * L.gu_stride, L.gu_bytes);
                 h2d(le.slot + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
@@ -13844,8 +13887,15 @@ void Engine::copy_loan_batches() {
             const size_t e = (size_t) le.e;
             const size_t bytes = L.gu2() + L.d_bytes;
             cudaError_t err = cudaSuccess;
+            int64_t htod_ops = 1;
             if (le.mirror) {
                 err = cudaMemcpyAsync(le.slot, le.mirror, bytes, cudaMemcpyHostToDevice, cs(up_));
+            } else if (const uint8_t* bg = bulk_pin_gu(le.il, le.e)) {
+                err = cudaMemcpyAsync(le.slot, bg, L.gu2(), cudaMemcpyHostToDevice, cs(up_));
+                if (err == cudaSuccess)
+                    err = cudaMemcpyAsync(le.slot + L.gu2(), bulk_pin_d(le.il, le.e), L.d_bytes,
+                                          cudaMemcpyHostToDevice, cs(up_));
+                htod_ops = 2;
             } else {
                 err = cudaEventSynchronize((cudaEvent_t) loan_pin_ev_[pin_b]);
                 if (err == cudaSuccess) {
@@ -13868,7 +13918,7 @@ void Engine::copy_loan_batches() {
                 break;
             }
             swap_htod_bytes_.fetch_add((int64_t) bytes, std::memory_order_relaxed);
-            swap_htod_count_.fetch_add(1, std::memory_order_relaxed);
+            swap_htod_count_.fetch_add(htod_ops, std::memory_order_relaxed);
         }
         if (!loan_ret_.copy_error.empty()) break;
         const cudaEvent_t ev = (cudaEvent_t) loan_ret_.events[batch];
@@ -14045,15 +14095,17 @@ void Engine::plan_ahead(Layer& L, int il) {
     L.ahead.clear();
     for (int e = 0; e < n_expert_; ++e)
         if (!L.slot[(size_t) e]) L.ahead.push_back(e);
-    if (!prior_.empty()) {
-        const int64_t* used = prior_.data() + (size_t) il * n_expert_;
-        std::stable_sort(L.ahead.begin(), L.ahead.end(), [used](int32_t a, int32_t b) { return used[a] > used[b]; });
-    }
     size_t cap = stage_bytes_ / (L.gu_step + L.d_bytes);
     int half = 0;
     const bool ring_ok = stage_ring_enabled() && ring_plan_for(L, &half);
     if (ring_ok)
         cap = std::min(cap, (size_t) 2 * (size_t) half);   // two rounds, a half each
+    const bool bulk_pin_on = !bulk_pin_empty();
+    const bool bulk_prioritized = bulk_pin_on && !prior_.empty() && L.ahead.size() > cap;
+    if (!prior_.empty() && (!bulk_pin_on || L.ahead.size() > cap)) {
+        const int64_t* used = prior_.data() + (size_t) il * n_expert_;
+        std::stable_sort(L.ahead.begin(), L.ahead.end(), [used](int32_t a, int32_t b) { return used[a] > used[b]; });
+    }
     L.ahead.resize(std::min(L.ahead.size(), cap));
 #if defined(STRATA_GPU_METAL)
     // Preserve which experts are prioritized into Half 0 vs Half 1, while sorting each staged chunk
@@ -14065,6 +14117,19 @@ void Engine::plan_ahead(Layer& L, int il) {
         if (n > split) std::sort(L.ahead.begin() + (ptrdiff_t) split, L.ahead.end());
     } else {
         std::sort(L.ahead.begin(), L.ahead.end());
+    }
+#else
+    if (bulk_pin_on && !L.ahead.empty()) {
+        // Sort each staged chunk by ascending bulk_pin_ [gu] address (pinned first, unpinned last) so cold
+        // experts stay in one contiguous DMA run and any evicted lent experts coalesce right after them.
+        if (bulk_prioritized && ring_ok && half > 0) {
+            const size_t n = L.ahead.size();
+            const size_t split = std::min(n, (size_t) half);
+            sort_bulk_pin_experts(il, L.ahead.data(), L.ahead.data() + split);
+            if (n > split) sort_bulk_pin_experts(il, L.ahead.data() + split, L.ahead.data() + n);
+        } else {
+            sort_bulk_pin_experts(il, L.ahead.data(), L.ahead.data() + L.ahead.size());
+        }
     }
 #endif
 }
@@ -14743,6 +14808,15 @@ void Engine::follow_loop() {
                 swap_htod_bytes_.fetch_add((int64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
                 swap_htod_count_.fetch_add(1, std::memory_order_relaxed);
                 if (from_warm) warm_pin_swaps_.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else if (err == cudaSuccess && bulk_pin_has(s->il, s->e)) {
+            err = cudaMemcpyAsync(s->slot, bulk_pin_gu(s->il, s->e), gu2, cudaMemcpyHostToDevice, cs(swap_st_));
+            if (err == cudaSuccess)
+                err = cudaMemcpyAsync(s->slot + gu2, bulk_pin_d(s->il, s->e), L.d_bytes, cudaMemcpyHostToDevice,
+                                      cs(swap_st_));
+            if (err == cudaSuccess) {
+                swap_htod_bytes_.fetch_add((int64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
+                swap_htod_count_.fetch_add(2, std::memory_order_relaxed);
             }
         } else if (err == cudaSuccess && (err = cudaEventSynchronize((cudaEvent_t) swap_pin_ev_[b])) == cudaSuccess) {
             // h's last upload has left it
@@ -16277,7 +16351,12 @@ void Engine::load(const Options& o) {
         // counts as available: the budget would take for the CPU's experts the RAM the load just saved.  They are
         // counted as used, as they were before they went.  On the laptop Qwen3.6 UD-Q3_K_M saw 11.0 GiB free with
         // its 3.6 GiB of cached experts let go, and 7.3 GiB held.  Linux counts file pages as available either way.
-        const size_t held = (fast_ram || win_direct) ? 0 : cached_file_bytes();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        const bool bulk_pin_asked = bulk_pin_mirror_enabled();
+#else
+        const bool bulk_pin_asked = false;
+#endif
+        const size_t held = (fast_ram || win_direct || bulk_pin_asked) ? 0 : cached_file_bytes();
         if (avail) avail = avail > held ? avail - held : 1;   // 0 is "cannot tell"
 #endif
         opt_.ram_experts_mib = -1;
@@ -16370,11 +16449,12 @@ void Engine::load(const Options& o) {
 #if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
             {
                 const char* asked = std::getenv("STRATA_POLY_MIRROR");
+                const bool bulk_asked = bulk_pin_mirror_enabled();
                 const size_t kHeadroom = prefill_fast_enabled() ? (size_t(2) << 30) : (size_t(4) << 30);
                 const size_t avail = ram_available();
-                if (!(asked && asked[0] == '0') && opt_.ram_experts_mib == -1 && !pool_ && mmq_ && stage_ &&
-                    !all_cached() && !split_ && n_trade_ >= 1 && !opt_.cold_lut && !opt_.cold_q2_lut &&
-                    avail > kHeadroom && outside_bytes_ <= avail - kHeadroom) {
+                if ((bulk_asked || !(asked && asked[0] == '0')) && opt_.ram_experts_mib == -1 && !pool_ && mmq_ &&
+                    stage_ && !all_cached() && !split_ && n_trade_ >= 1 && !opt_.cold_lut && !opt_.cold_q2_lut &&
+                    (bulk_asked || (avail > kHeadroom && outside_bytes_ <= avail - kHeadroom))) {
                     int unified = 0;
                     if (cudaDeviceGetAttribute(&unified, cudaDevAttrUnifiedAddressing, device_) == cudaSuccess) {
                         will_mirror = (unified != 0);
@@ -16566,20 +16646,27 @@ void Engine::load(const Options& o) {
         const Layer& L = layers_[il];
         if (!L.moe) continue;
         const uint8_t* k = keep.data() + il * (size_t) n_expert_;
-        expert_runs(L, n_expert_, [&](int e) { return !L.slot[(size_t) e] && k[e] && !has_cold_lut((int) il, e); }, to(cpu));
+        expert_runs(
+            L, n_expert_,
+            [&](int e) {
+                return !L.slot[(size_t) e] && k[e] && !has_cold_lut((int) il, e) && !bulk_pin_has((int) il, e);
+            },
+            to(cpu));
     }
     std::vector<std::pair<int, int>> outside;
     if (opt_.lock_experts && !bounded_pinned_ && mirror_of_.empty()) {   // the mirror's pages are pinned already
         locked_.assign(layers_.size() * (size_t) n_expert_, 0);
         for (size_t il = 0; il < layers_.size(); ++il)
             for (int e = 0; layers_[il].moe && e < n_expert_; ++e)
-                if (!layers_[il].slot[(size_t) e] && !has_cold_lut((int) il, e)) outside.emplace_back((int) il, e);
+                if (!layers_[il].slot[(size_t) e] && !has_cold_lut((int) il, e) && !bulk_pin_has((int) il, e))
+                    outside.emplace_back((int) il, e);
     }
     // nothing is read from the files when every expert is in VRAM, nor through the mapping for the mirror,
     // bounded pinned, cold LUT, an opt-in/cgroup uncached pool (whose cold misses bypass the OS file cache),
     // or uncached cold-expert staging (unless --lock-experts asked to lock outside experts)
     if (!all_cached() && mirror_of_.empty() && !bounded_pinned_ && !(pool_uncached_ && pool_) &&
-        !(stage_uncached_ && outside.empty()) && (!cold_lut_active() || !outside.empty())) {
+        !(stage_uncached_ && outside.empty()) && (!cold_lut_active() || !outside.empty()) &&
+        (bulk_pin_empty() || !cpu.empty() || !outside.empty())) {
         // Until the mapper finishes it may fault pages back in after trim() drops them.
         const auto start_mapper = [this](auto work) {
             mapper_done_.store(false, std::memory_order_release);
@@ -18670,7 +18757,7 @@ void Engine::relock() {
             if (!L.moe) continue;
             for (int e = 0; e < n_expert_; ++e) {
                 uint8_t& k = locked_[il * (size_t) n_expert_ + e];
-                const bool outside = !L.slot[(size_t) e] && !has_cold_lut((int) il, e);
+                const bool outside = !L.slot[(size_t) e] && !has_cold_lut((int) il, e) && !bulk_pin_has((int) il, e);
                 if (pass == 0 && k && !outside) {
                     expert_bytes(L, e, e + 1, [](const uint8_t* p, size_t n) { lock_pages(p, n, false); });
                     k = 0;
@@ -18746,7 +18833,7 @@ size_t Engine::pending_cold_expert_ram_bytes() const {
                 if (!L.moe) continue;
                 const uint8_t* k = kept_.empty() ? nullptr : kept_.data() + il * (size_t) n_expert_;
                 for (int e = 0; e < n_expert_; ++e) {
-                    if (L.slot[(size_t) e] || has_cold_lut((int) il, e)) continue;
+                    if (L.slot[(size_t) e] || has_cold_lut((int) il, e) || bulk_pin_has((int) il, e)) continue;
                     if (opt_.ram_experts_mib < 0 || (k && k[e])) {
                         pending = saturating_add_sz(pending, L.gu2() + L.d_bytes);
                     }
@@ -19127,7 +19214,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     for (int e = 0; e < n_expert_; ++e) {
                         const size_t x = il * ne + (size_t) e;
                         if (L.slot[(size_t) e] || !kept_[x]) continue;
-                        if (mirror((int) il, e)) continue;
+                        if (mirror((int) il, e) || bulk_pin_has((int) il, e)) continue;
                         if (locks_ready && !locked_.empty() && locked_[x]) continue;
                         if (has_cold_lut((int) il, e)) continue;
                         // Emergency shrink re-drops already-dropped experts too
@@ -19152,7 +19239,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     for (int e = 0; e < n_expert_; ++e) {
                         const size_t x = il * ne + (size_t) e;
                         if (L.slot[(size_t) e] || !kept_[x]) continue;
-                        if (mirror((int) il, e)) continue;
+                        if (mirror((int) il, e) || bulk_pin_has((int) il, e)) continue;
                         if (!pool_ && x < host_dropped_.size() && host_dropped_[x]) continue;
                         if (locks_ready && !locked_.empty() && locked_[x]) continue;
                         if (has_cold_lut((int) il, e)) continue;
@@ -19183,7 +19270,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     for (int e = 0; e < n_expert_; ++e) {
                         const size_t x = il * ne + (size_t) e;
                         if (L.slot[(size_t) e]) continue;
-                        if (mirror((int) il, e)) continue;
+                        if (mirror((int) il, e) || bulk_pin_has((int) il, e)) continue;
                         if (locks_ready && !locked_.empty() && locked_[x]) continue;
                         if (has_cold_lut((int) il, e)) continue;
                         // As in the kept_ emergency branch: re-drop covers
@@ -19209,7 +19296,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
                     for (int e = 0; e < n_expert_; ++e) {
                         const size_t x = il * ne + (size_t) e;
                         if (L.slot[(size_t) e] || host_dropped_[x]) continue;
-                        if (mirror((int) il, e)) continue;
+                        if (mirror((int) il, e) || bulk_pin_has((int) il, e)) continue;
                         if (locks_ready && !locked_.empty() && locked_[x]) continue;
                         if (has_cold_lut((int) il, e)) continue;
                         cands.push_back({hotness(x), il, e});
@@ -21572,6 +21659,8 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 const float gs = L.h_s_gate.empty() ? 1.f : L.h_s_gate[e], us = L.h_s_up.empty() ? 1.f : L.h_s_up[e];
                 if (const uint8_t* m = mirror(il, (int) e))
                     host[n_host++] = {m, m + L.gu_bytes, m + L.gu2(), we, t, gs, us};
+                else if (const uint8_t* bg = bulk_pin_gu(il, (int) e))
+                    host[n_host++] = {bg, bg + L.gu_bytes, bulk_pin_d(il, (int) e), we, t, gs, us};
                 else
                     host[n_host++] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes,
                                       we, t, gs, us};
@@ -22063,6 +22152,8 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
             const float gs = L.h_s_gate.empty() ? 1.f : L.h_s_gate[e], us = L.h_s_up.empty() ? 1.f : L.h_s_up[e];
             if (const uint8_t* m = mirror(il, (int) e))
                 host.push_back({m, m + L.gu_bytes, m + L.gu2(), we, t, gs, us});
+            else if (const uint8_t* bg = bulk_pin_gu(il, (int) e))
+                host.push_back({bg, bg + L.gu_bytes, bulk_pin_d(il, (int) e), we, t, gs, us});
             else
                 host.push_back({L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes,
                                 we, t, gs, us});
@@ -23658,6 +23749,8 @@ void Engine::bell_job_defer(uint32_t seq) {
         const float gs = L.h_s_gate.empty() ? 1.f : L.h_s_gate[e], us = L.h_s_up.empty() ? 1.f : L.h_s_up[e];
         if (const uint8_t* m = mirror(il, (int) e))
             out = {m, m + L.gu_bytes, m + L.gu2(), w, row, gs, us};
+        else if (const uint8_t* bg = bulk_pin_gu(il, (int) e))
+            out = {bg, bg + L.gu_bytes, bulk_pin_d(il, (int) e), w, row, gs, us};
         else
             out = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes, w, row, gs, us};
         if (cold_lut_active() && attach_cold_lut(il, (int) e, out)) ++stats_.tmac_cpu_experts;
@@ -23746,6 +23839,8 @@ bool Engine::bell_job_one(ExpertBell* bell, uint32_t seq, const float* hx, float
         const float gs = L.h_s_gate.empty() ? 1.f : L.h_s_gate[e], us = L.h_s_up.empty() ? 1.f : L.h_s_up[e];
         if (const uint8_t* m = mirror(il, (int) e))
             host[n_host++] = {m, m + L.gu_bytes, m + L.gu2(), w, row, gs, us};
+        else if (const uint8_t* bg = bulk_pin_gu(il, (int) e))
+            host[n_host++] = {bg, bg + L.gu_bytes, bulk_pin_d(il, (int) e), w, row, gs, us};
         else
             host[n_host++] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes, w,
                               row, gs, us};
@@ -23972,7 +24067,7 @@ void Engine::prefetch_expert_pages(const Layer& L, const int32_t* experts, int m
         const int32_t e = experts[i];
         if (e < 0 || e >= n_expert_) continue;
         if (L.slot[(size_t) e]) continue;
-        if (il >= 0 && (pool_has(il, e) || mirror(il, e))) continue;
+        if (il >= 0 && (pool_has(il, e) || mirror(il, e) || bulk_pin_has(il, e))) continue;
         const size_t ue = (size_t) e;
         advise(L.exp_gate + ue * L.gu_stride, L.gu_bytes);
         advise(L.exp_up + ue * L.u_stride, L.u_bytes);
@@ -23991,7 +24086,7 @@ void Engine::prefetch_layer_cold_experts(int il) const {
     cold.reserve((size_t) n_exp);
     for (int e = 0; e < n_exp; ++e) {
         if (L.slot[(size_t) e]) continue;
-        if (pool_has(il, e) || mirror(il, e)) continue;
+        if (pool_has(il, e) || mirror(il, e) || bulk_pin_has(il, e)) continue;
         cold.push_back(e);
     }
     if (cold.empty()) return;
@@ -24013,7 +24108,8 @@ std::vector<std::pair<const uint8_t*, size_t>> Engine::win_cold_expert_spans(int
     expert_runs(
         TL, n_expert_,
         [&](int e) {
-            return !TL.slot[(size_t) e] && !pool_has(target_il, e) && !mirror(target_il, e);
+            return !TL.slot[(size_t) e] && !pool_has(target_il, e) && !mirror(target_il, e) &&
+                   !bulk_pin_has(target_il, e);
         },
         [&](const uint8_t* p, size_t bytes) { runs.emplace_back(p, bytes); });
     std::sort(runs.begin(), runs.end());
@@ -24376,6 +24472,35 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         return;
     }
 #else
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (!bulk_pin_.empty()) {
+        const int il = (int) (&L - layers_.data());
+        coalesce_bulk_pin_runs(experts, m, step, bulk_pin_.gu_layer(il), n_expert_, bulk_pin_gu_runs_, &stage_rest_);
+        if (!bulk_pin_gu_runs_.empty()) {
+            coalesce_bulk_pin_runs(experts, m, L.d_bytes, bulk_pin_.d_layer(il), n_expert_, bulk_pin_d_runs_, nullptr);
+            for (const BulkPinDmaRun& r : bulk_pin_gu_runs_) {
+                const size_t bytes = (size_t) r.count * step;
+                ck(cudaMemcpyAsync(sb + (size_t) r.j0 * step, r.src, bytes, cudaMemcpyHostToDevice, cs(stream)),
+                   "expert staging");
+                stats_.htod_bytes += (int64_t) bytes;
+                ++stats_.htod_count;
+            }
+            for (const BulkPinDmaRun& r : bulk_pin_d_runs_) {
+                const size_t bytes = (size_t) r.count * L.d_bytes;
+                ck(cudaMemcpyAsync(sb + down_at + (size_t) r.j0 * L.d_bytes, r.src, bytes, cudaMemcpyHostToDevice,
+                                   cs(stream)),
+                   "expert staging");
+                stats_.htod_bytes += (int64_t) bytes;
+                ++stats_.htod_count;
+            }
+            if (!stage_rest_.empty()) stage_rest(L, experts, stage_rest_, m, stream, alone, at);
+            ck(cudaMemsetAsync(sb + down_at + (size_t) m * L.d_bytes, 0, kTail, cs(stream)), "expert staging");
+            return;
+        }
+        stage_rest_.clear();
+        bulk_pin_d_runs_.clear();
+    }
+#endif
     if (!mirror_of_.empty()) {
         const int il = (int) (&L - layers_.data());
         // The copy ahead of the routing runs beside the layer's work, where the gather's blocks, waiting on the bus,
@@ -24803,6 +24928,253 @@ void Engine::build_mirror() {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
     return;
 #else
+#if !defined(STRATA_GPU_SYCL)
+    if (bulk_pin_mirror_enabled()) {
+        int unified = 0;
+        cudaDeviceGetAttribute(&unified, cudaDevAttrUnifiedAddressing, device_);
+        if (!unified || opt_.ram_experts_mib != -1 || pool_ || !mmq_ || !stage_ || all_cached() || split_ ||
+            n_trade_ < 1 || cold_lut_active()) {
+            const char* why = !unified                     ? "no unified addressing"
+                              : opt_.ram_experts_mib != -1 ? "bounded --ram-experts-mib"
+                              : pool_                      ? "RAM pool active"
+                              : !mmq_                      ? "no MMQ"
+                              : !stage_                    ? "no staging buffer"
+                              : all_cached()               ? "all experts cached in VRAM"
+                              : split_                     ? "layer-split active"
+                              : n_trade_ < 1               ? "no trade classes"
+                                                           : "cold LUT active";
+            std::fprintf(stderr, "strata-poly: bulk pinned mirror skipped (%s)\n", why);
+            if (opt_.lock_experts && !all_cached() && !bounded_pinned_ && !cold_lut_active())
+                std::fprintf(stderr, "strata-poly: --lock-experts: no pinned copy of the experts outside VRAM in this "
+                                     "setup, so their pages in the model file are locked\n");
+            return;
+        }
+        const size_t ne = (size_t) n_expert_;
+        std::vector<BulkPinLayerInput> inputs;
+        std::vector<int> layer_to_input(layers_.size(), -1);
+        for (int il = 0; il < (int) layers_.size(); ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (L.trade < 0 || L.mxfp8_slots || !L.exp_gate || !L.exp_up || !L.exp_down ||
+                L.gu_step < L.gu2() || L.d_bytes == 0)
+                continue;
+            BulkPinLayerInput in{};
+            in.il = il;
+            in.gu_step = L.gu_step;
+            in.d_bytes = L.d_bytes;
+            for (int e = 0; e < n_expert_; ++e)
+                if (!L.slot[(size_t) e]) in.cold_experts.push_back(e);
+            layer_to_input[(size_t) il] = (int) inputs.size();
+            inputs.push_back(std::move(in));
+        }
+        {
+            const char* off = std::getenv("STRATA_POLY_MIRROR_LENT");
+            const size_t lent =
+                !(off && off[0] == '0')
+                    ? (prompt_lends_ ? prompt_bytes_ + work_bytes_ : 0) +
+                          (stage_wide_ > stage_narrow_ ? stage_wide_ - stage_narrow_ : 0)
+                    : 0;
+            if (lent > 0) {
+                struct Low {
+                    float recent;
+                    int64_t prior;
+                    int il, e;
+                };
+                std::vector<Low> low;
+                for (int il = 0; il < (int) layers_.size(); ++il) {
+                    if (layer_to_input[(size_t) il] < 0) continue;
+                    const Layer& L = layers_[(size_t) il];
+                    for (int e = 0; e < n_expert_; ++e) {
+                        if (!L.slot[(size_t) e]) continue;
+                        const size_t i = (size_t) il * ne + (size_t) e;
+                        low.push_back({recent_.empty() ? 0.f : recent_[i],
+                                       (prior_.empty() ? 0 : prior_[i]) + use_[i], il, e});
+                    }
+                }
+                std::sort(low.begin(), low.end(), [](const Low& a, const Low& b) {
+                    return a.recent != b.recent ? a.recent < b.recent : a.prior < b.prior;
+                });
+                const size_t need = lent + lent / 4;
+                size_t bytes = 0;
+                for (const Low& x : low) {
+                    if (bytes >= need) break;
+                    const Layer& L = layers_[(size_t) x.il];
+                    inputs[(size_t) layer_to_input[(size_t) x.il]].lent_experts.push_back(x.e);
+                    bytes += L.slot_bytes;
+                }
+            }
+        }
+        uint64_t total_ram = 0;
+        const uint64_t avail_ram = (uint64_t) ram_available();
+#ifdef _WIN32
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) total_ram = (uint64_t) ms.ullTotalPhys;
+#else
+        total_ram = strata::platform::total_physical_memory();
+#endif
+        const size_t cap_bytes = bulk_pin_mirror_cap_bytes(total_ram, avail_ram, opt_.ple_direct != 0);
+        const size_t slab_align = std::max<size_t>(4096, page_bytes());
+        const BulkPinPlan plan = plan_bulk_pin_mirror(inputs, cap_bytes, 8, slab_align);
+        if (plan.total_bytes == 0 || plan.slabs.empty()) {
+            std::fprintf(stderr, "strata-poly: bulk pinned mirror skipped (cap %.2f GiB, 0 experts fit)\n",
+                         (double) cap_bytes / (double) (size_t(1) << 30));
+            return;
+        }
+        const Clock::time_point t0 = Clock::now();
+        std::vector<BulkPinSlab> slabs(plan.slabs.size());
+        struct SlabGuard {
+            std::vector<BulkPinSlab>& s;
+            ~SlabGuard() { free_bulk_pin_slabs(s); }
+        } slab_guard{slabs};
+        bool alloc_ok = true;
+        for (size_t s = 0; s < plan.slabs.size(); ++s) {
+            const size_t sz = plan.slabs[s].bytes;
+#ifdef _WIN32
+            void* p = VirtualAlloc(nullptr, sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (!p) {
+                alloc_ok = false;
+                break;
+            }
+            slabs[s] = {static_cast<uint8_t*>(p), sz, false, true};
+#else
+            void* p = nullptr;
+            const size_t aligned_sz = detail::bulk_pin_align_up(sz, slab_align);
+            if (posix_memalign(&p, slab_align, aligned_sz) != 0 || !p) {
+                alloc_ok = false;
+                break;
+            }
+#if defined(__linux__) && defined(MADV_NOHUGEPAGE)
+            (void) madvise(p, aligned_sz, MADV_NOHUGEPAGE);
+#endif
+            slabs[s] = {static_cast<uint8_t*>(p), aligned_sz, false, false};
+#endif
+        }
+        if (!alloc_ok) {
+            free_bulk_pin_slabs(slabs);
+            std::fprintf(stderr,
+                         "strata-poly: bulk pinned mirror: host allocation failed for %.2f GiB across %zu slab(s); "
+                         "falling back to staged copy\n",
+                         (double) plan.total_bytes / (double) (size_t(1) << 30), plan.slabs.size());
+            return;
+        }
+        struct FillTask {
+            size_t lp_idx;
+            size_t pos;
+        };
+        std::vector<FillTask> tasks;
+        tasks.reserve(plan.n_cold_included + plan.n_lent_included);
+        for (size_t lp_idx = 0; lp_idx < plan.layers.size(); ++lp_idx) {
+            const size_t cnt = plan.layers[lp_idx].experts.size();
+            for (size_t pos = 0; pos < cnt; ++pos) tasks.push_back({lp_idx, pos});
+        }
+        const auto copy_one = [&](int idx) {
+            const FillTask& t = tasks[(size_t) idx];
+            const BulkPinLayerPlan& lp = plan.layers[t.lp_idx];
+            const Layer& L = layers_[(size_t) lp.il];
+            const size_t e = (size_t) lp.experts[t.pos];
+            uint8_t* gu_dst = slabs[(size_t) lp.gu_slab].base + lp.gu_off + t.pos * lp.gu_step;
+            uint8_t* d_dst = slabs[(size_t) lp.d_slab].base + lp.d_off + t.pos * lp.d_bytes;
+            std::memcpy(gu_dst, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+            std::memcpy(gu_dst + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+            if (lp.gu_step > L.gu2()) std::memset(gu_dst + L.gu2(), 0, lp.gu_step - L.gu2());
+            std::memcpy(d_dst, L.exp_down + e * L.d_bytes, L.d_bytes);
+        };
+        if (workers_) workers_->run((int) tasks.size(), copy_one);
+        else
+            for (int i = 0; i < (int) tasks.size(); ++i) copy_one(i);
+        const double fill_ms = ms_since(t0);
+        const Clock::time_point t_pin = Clock::now();
+        const size_t planned_slabs = slabs.size();
+        size_t n_registered = 0;
+        const char* fail_msg = nullptr;
+        size_t fail_slab = 0;
+        size_t fail_bytes = 0;
+        for (size_t s = 0; s < slabs.size(); ++s) {
+            const cudaError_t err = cudaHostRegister(slabs[s].base, slabs[s].bytes, cudaHostRegisterPortable);
+            if (err != cudaSuccess) {
+                fail_msg = cudaGetErrorString(err);
+                (void) cudaGetLastError();
+                fail_slab = s;
+                fail_bytes = slabs[s].bytes;
+                if (s == 0) {
+                    free_bulk_pin_slabs(slabs);
+                    std::fprintf(stderr,
+                                 "strata-poly: bulk pinned mirror: cudaHostRegister failed on slab %zu (%.2f GiB): %s; "
+                                 "falling back to staged copy\n",
+                                 s, (double) fail_bytes / (double) (size_t(1) << 30),
+                                 fail_msg ? fail_msg : "unknown error");
+                    return;
+                }
+                for (size_t j = s; j < slabs.size(); ++j) free_bulk_pin_slab(slabs[j]);
+                slabs.resize(s);
+                break;
+            }
+            slabs[s].registered = true;
+            ++n_registered;
+        }
+        const double pin_ms = ms_since(t_pin);
+
+        size_t kept_cold = 0;
+        size_t kept_lent = 0;
+        size_t used_slabs = 0;
+        const size_t plan_kept_bytes =
+            plan_bulk_pin_keep_prefix(plan, n_registered, kept_cold, kept_lent, &used_slabs);
+        if (plan_kept_bytes == 0 || (kept_cold + kept_lent) == 0 || used_slabs == 0) {
+            free_bulk_pin_slabs(slabs);
+            bulk_pin_.clear_metadata();
+            std::fprintf(stderr,
+                         "strata-poly: bulk pinned mirror: slab %zu (%.2f GiB) cudaHostRegister failed (%s); "
+                         "0 layers complete in %zu/%zu slabs; falling back to staged copy\n",
+                         fail_slab, (double) fail_bytes / (double) (size_t(1) << 30),
+                         fail_msg ? fail_msg : "unknown error", n_registered, planned_slabs);
+            return;
+        }
+        if (used_slabs < slabs.size()) {
+            for (size_t j = used_slabs; j < slabs.size(); ++j) free_bulk_pin_slab(slabs[j]);
+            slabs.resize(used_slabs);
+        }
+
+        size_t kept_bytes = 0;
+        for (const BulkPinSlab& sb : slabs) kept_bytes += sb.bytes;
+
+        if (n_registered < planned_slabs) {
+            std::fprintf(stderr,
+                         "strata-poly: bulk pinned mirror: slab %zu (%.2f GiB) cudaHostRegister failed (%s); "
+                         "keeping %zu/%zu slabs (%.2f GiB, %zu experts)\n",
+                         fail_slab, (double) fail_bytes / (double) (size_t(1) << 30),
+                         fail_msg ? fail_msg : "unknown error", slabs.size(), planned_slabs,
+                         (double) kept_bytes / (double) (size_t(1) << 30), kept_cold + kept_lent);
+        }
+
+        bulk_pin_.n_layer = (int) layers_.size();
+        bulk_pin_.n_expert = n_expert_;
+        bulk_pin_.gu_of.assign(layers_.size() * ne, nullptr);
+        bulk_pin_.d_of.assign(layers_.size() * ne, nullptr);
+        for (const BulkPinLayerPlan& lp : plan.layers) {
+            if (!bulk_pin_layer_registered(lp, used_slabs)) continue;
+            for (size_t pos = 0; pos < lp.experts.size(); ++pos) {
+                const size_t idx = (size_t) lp.il * ne + (size_t) lp.experts[pos];
+                bulk_pin_.gu_of[idx] = slabs[(size_t) lp.gu_slab].base + lp.gu_off + pos * lp.gu_step;
+                bulk_pin_.d_of[idx] = slabs[(size_t) lp.d_slab].base + lp.d_off + pos * lp.d_bytes;
+            }
+        }
+        bulk_pin_.slabs = std::move(slabs);
+        bulk_pin_.total_bytes = kept_bytes;
+        for (const BulkPinLayerPlan& lp : plan.layers) {
+            if (!bulk_pin_layer_registered(lp, used_slabs)) continue;
+            const Layer& L = layers_[(size_t) lp.il];
+            expert_runs(L, n_expert_, [&](int e) { return bulk_pin_.has(lp.il, e); }, drop_pages);
+        }
+        const size_t n_total = kept_cold + kept_lent;
+        std::fprintf(stderr,
+                     "strata-poly: bulk pinned mirror: %zu experts (%zu cold + %zu lent) in %.2f GiB across %zu "
+                     "slab(s) in %.0f ms (fill %.0f ms, pin %.0f ms)\n",
+                     n_total, kept_cold, kept_lent,
+                     (double) bulk_pin_.total_bytes / (double) (size_t(1) << 30), bulk_pin_.slabs.size(), ms_since(t0),
+                     fill_ms, pin_ms);
+        return;
+    }
+#endif
     const char* asked = std::getenv("STRATA_POLY_MIRROR");
     int unified = 0;   // the card reads host memory at the host's addresses (the gather)
     cudaDeviceGetAttribute(&unified, cudaDevAttrUnifiedAddressing, device_);
@@ -25731,7 +26103,7 @@ void Engine::next_copy(int il, int j) {
     Layer& LJ = layers_[(size_t) j];
     const int b = j & 1;
     std::vector<int32_t> ex;
-    if (mirror_of_.empty()) {
+    if (mirror_of_.empty() && bulk_pin_empty()) {
         if (next_il_[b] != j) return;   // (not gathered: j's call copies them as before)
         next_join(b);
         if (!next_ok_[b] || next_ex_[b].empty() || !next_pin_[b]) {
@@ -26082,7 +26454,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         while (j < hi_ && !layers_[(size_t) j].moe) ++j;
         if (j < hi_) next_j = j;
         const int b = j & 1;
-        if (next_j >= 0 && mirror_of_.empty() && next_il_[b] != j) {
+        if (next_j >= 0 && mirror_of_.empty() && bulk_pin_empty() && next_il_[b] != j) {
             Layer& LJ = layers_[(size_t) j];
             plan_ahead(LJ, j);
             if (!LJ.ahead.empty()) {
@@ -26240,7 +26612,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         for (int e = 0; e < n_expert_; ++e)
             if (count_[(size_t) e] > 0 && !L.slot[(size_t) e] &&
                 ((!stage_uncached_ && !pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_) || (kept && kept[e]) ||
-                 pool_has(il, e) || has_cold_lut(il, e)))
+                 pool_has(il, e) || has_cold_lut(il, e) || bulk_pin_has(il, e)))
                 spare_.push_back(e);
         std::stable_sort(spare_.begin(), spare_.end(),
                          [&](int32_t a, int32_t b) { return count_[(size_t) a] < count_[(size_t) b]; });
@@ -26296,6 +26668,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     group_.insert(group_.end(), L.ahead.begin(), L.ahead.begin() + n_ahead);
     sent_.assign((size_t) n_expert_, 0);
     for (int j = 0; j < n_ahead; ++j) sent_[(size_t) L.ahead[(size_t) j]] = 1;
+    const size_t post_ahead_off = group_.size();
     for (int e = 0; e < n_expert_; ++e)
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
         if (gpu_count(e) > 0 && !L.slot[(size_t) e] && !sent_[(size_t) e] && !on_cpu_[(size_t) e])
@@ -26303,6 +26676,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         if (count_[(size_t) e] > 0 && !L.slot[(size_t) e] && !sent_[(size_t) e] && !on_cpu_[(size_t) e])
 #endif
             group_.push_back(e);
+    if (!bulk_pin_empty() && group_.size() > post_ahead_off)
+        sort_bulk_pin_experts(il, group_.data() + post_ahead_off, group_.data() + group_.size());
     const int n_group = (int) group_.size();
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
     auto rows_of = [&](int g) { return gpu_count(group_[(size_t) g]); };
@@ -26400,6 +26775,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 host_.push_back({p, p + L.gu_bytes, p + L.gu2(), w[i], i / n_used_, gs, us});
             else if (const uint8_t* m = mirror(il, (int) e))
                 host_.push_back({m, m + L.gu_bytes, m + L.gu2(), w[i], i / n_used_, gs, us});
+            else if (const uint8_t* bg = bulk_pin_gu(il, (int) e))
+                host_.push_back({bg, bg + L.gu_bytes, bulk_pin_d(il, (int) e), w[i], i / n_used_, gs, us});
             else {
                 host_.push_back({L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes,
                                  w[i], i / n_used_, gs, us});
