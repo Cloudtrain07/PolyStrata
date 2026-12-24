@@ -3620,6 +3620,7 @@ protected:
     friend struct ColdLutTestAccess;
     friend struct MetalElasticReserveTestAccess;
     friend struct SaveExtraOnlyTestAccess;
+    friend struct NemochonkTestAccess;
     friend struct BatchMtpChainTestAccess;
     friend struct MultiSeqBindTestAccess;
     bool next_read_ = false;                      ///< a read whose layers' last calls may copy the next one's experts

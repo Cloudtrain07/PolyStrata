@@ -578,9 +578,9 @@ int main() {
         return 77;
     }
 
-    TempDir tmp("poly_nemochonk_test");
-    const fs::path model_path = tmp.path() / "nemochonk_tiny.gguf";
-    const fs::path draft_path = tmp.path() / "nemochonk_mtp.gguf";
+    TempDir tmp;
+    const fs::path model_path = tmp.path / "nemochonk_tiny.gguf";
+    const fs::path draft_path = tmp.path / "nemochonk_mtp.gguf";
     write_synthetic_nemochonk(model_path, draft_path);
 
     test_forward_splits_and_cache_lifecycle(model_path, draft_path);
