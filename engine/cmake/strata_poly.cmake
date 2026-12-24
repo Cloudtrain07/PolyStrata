@@ -266,6 +266,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
         src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
         src/kernels/hip/hip_unsloth_wmma.cu
         src/kernels/hip/hip_unsloth_dp4a.cu)
+      if(WIN32)
+        # On Windows HIP, hip_compat/cuda_runtime.h forwards cudaMemGetInfo to strata::hip_compat::mem_get_info in device.cu.
+        set_source_files_properties(src/core/device.cu PROPERTIES LANGUAGE HIP)
+        target_sources(strata_poly_upstream_min PRIVATE src/core/device.cu)
+      endif()
     else()
       set(_strata_poly_nvfp4_archs)
       if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
