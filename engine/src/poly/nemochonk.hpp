@@ -42,6 +42,11 @@ protected:
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     void output_rows(int first, int rows, float* h) override;
+#if defined(STRATA_GPU_METAL)
+    const void* output_rows_q8(int first, int rows, float* h, void* xq_out) override {
+        return metal_output_rows_q8(first, rows, h, xq_out);
+    }
+#endif
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override { (void) il, (void) n, (void) ids, (void) w; return false; }
     void moe_shared(const Layer& L, int il, int n) override { (void) L, (void) il, (void) n; }
@@ -53,7 +58,33 @@ protected:
     void on_copy_seq(int from, int to) override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
+#if defined(STRATA_GPU_METAL)
+    bool can_record(int n) const override { return metal_can_record(n); }
+    int head_key(int il, int n) const override { return metal_head_key(il, n); }
+    bool prepare_step_host_only(const int32_t*, int, const void** h_extra, void** d_extra, int* extra_words) override {
+        if (h_extra) *h_extra = nullptr;
+        if (d_extra) *d_extra = nullptr;
+        if (extra_words) *extra_words = 0;
+        return true;
+    }
+    bool bitplane_picks_ready() const override { return metal_bitplane_picks_ready(); }
+    bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override {
+        return metal_try_bitplane_picks(h, rows, out);
+    }
+    bool mtp_chain_at_once() const override { return metal_mtp_chain_at_once(); }
+    bool ro_verify_supported() const override { return metal_ro_verify_supported(); }
+    bool ro_verify_active(int t) const override { return metal_ro_verify_active(t); }
+    void alloc_ro_verify() override { metal_alloc_ro_verify(); }
+    void commit_ro_verify(int n) override { metal_commit_ro_verify(n); }
+    void on_keep_replay(bool active) override { metal_on_keep_replay(active); }
+    void on_drop_recordings() override { metal_drop_recordings(); }
+    bool try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_tok) override {
+        return metal_try_mtp_chain_draft(token, i, prob, out_tok);
+    }
+    bool pick_guess(Likeliest* out) override { return metal_pick_guess(out); }
+#else
     bool can_record(int n) const override { (void) n; return false; }
+#endif
     void on_before_capture() override;
     void on_end_capture() override;
     void on_graph_launch() override;
@@ -241,6 +272,46 @@ private:
     float *part_out_ = nullptr, *part_ml_ = nullptr, *awork_ = nullptr, *basin_score_ = nullptr;
     size_t basin_score_floats_ = 0;
     int basin_stage_rows_ = 2048, basin_chunk_ = 256;
+#if defined(STRATA_GPU_METAL)
+    struct MetalState;
+    MetalState* ms_ = nullptr;
+    void metal_destroy();
+    void metal_load_geometry();
+    void metal_load_layer(int il);
+    void metal_on_loaded();
+    void metal_sync_layer_slots(int il);
+    void metal_alloc_caches();
+    void metal_assign_scratch();
+    void metal_save_card_rows(int64_t first, int64_t n, uint8_t* dst);
+    void metal_load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n);
+    void metal_save_layer(int il, int64_t pos, uint8_t* dst);
+    void metal_on_zero_draft_gap(int64_t from, int64_t to);
+    bool metal_can_record(int n) const;
+    int metal_head_key(int il, int n) const;
+    bool metal_ro_verify_supported() const;
+    bool metal_ro_verify_active(int t) const;
+    void metal_alloc_ro_verify();
+    void metal_commit_ro_verify(int n);
+    void metal_on_keep_replay(bool active);
+    void metal_drop_recordings();
+    bool metal_bitplane_picks_ready() const noexcept;
+    bool metal_try_bitplane_picks(const float* h, int rows, Likeliest* out);
+    bool metal_mtp_chain_at_once() const noexcept;
+    bool metal_try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_tok);
+    bool metal_pick_guess(Likeliest* out);
+    bool metal_group_needs_q8(const void* mats_ptr, int count, int ni, int n) const noexcept;
+    void metal_lin_group(const void* mats_ptr, int count, int ni,
+                         const float* x, const void* x_h, const void* xq, int n);
+    void metal_gdp_layer(Block& B, int il, int n);
+    void metal_attn_layer(Block& B, int il, int n, int64_t pos);
+    void metal_attn_store_only(Block& B, int n, int64_t pos);
+    void metal_dense_ffn(const Block& B, int il, int n);
+    void metal_moe_ffn(const Block& B, int il, int n);
+    void metal_layer_head(Layer& L, int il, int n);
+    void metal_output_rows(int first, int rows, float* h);
+    const void* metal_output_rows_q8(int first, int rows, float* h, void* xq_out);
+    void metal_draft_step(int32_t token, int i);
+#endif
 };
 
 }  // namespace strata::poly

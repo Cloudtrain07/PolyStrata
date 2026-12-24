@@ -20,7 +20,7 @@
 
 #include "deepseek4.hpp"
 #include "gemma4.hpp"
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_SYCL)
 #include "nemochonk.hpp"
 #endif
 #include "glm5next.hpp"
@@ -8777,7 +8777,7 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         if (name == "glm5-next" || name == "glm5next") return std::make_unique<Glm5Next>();   // Unsloth: no hyphen
         if (qwen35) return std::make_unique<Qwen35>();
         if (name == "gemma4") return std::make_unique<Gemma4>();
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_SYCL)
         if (name == "nemochonk") return std::make_unique<Nemochonk>();
 #endif
         if (name == "deepseek4") return std::make_unique<DeepSeek4>();
@@ -33167,7 +33167,11 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
     moe_left_scale_ = nullptr;
     reset_call_state();
     lock_settle();
+#if defined(STRATA_GPU_METAL)
+    if (!custom_moe_in_head() && !card_moe(1)) return false;
+#else
     if (!card_moe(1)) return false;
+#endif
 
     for (int il = lo_; il < hi_; ++il) {
         Layer& L = layers_[(size_t) il];
@@ -33405,7 +33409,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     moe_left_scale_ = nullptr;
     reset_call();
     lock_settle();
-    if (!card_moe(t)) return false;
+    if (!custom_moe_in_head() && !card_moe(t)) return false;
 
     for (int il = lo_; il < hi_; ++il) {
         Layer& L = layers_[(size_t) il];
@@ -33534,19 +33538,27 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
             float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
             hip_xn_f16_rows_ = 0;
             output_rows(0, t, h);
-            lin(output_, h, wlogits_, t);
-            finish_logits(wlogits_, t);
-            if (picks) {
-                likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
+            if (picks && !keep_logits && try_bitplane_picks(h, t, d_picks_)) {
                 if (!picks_uma) {
                     ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost,
                                        cs(st_)),
                        "logits");
                 }
-            } else if (!direct_wlogits && !logits_uma) {
-                ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
-                                   cs(st_)),
-                   "logits");
+            } else {
+                lin(output_, h, wlogits_, t);
+                finish_logits(wlogits_, t);
+                if (picks) {
+                    likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
+                    if (!picks_uma) {
+                        ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost,
+                                           cs(st_)),
+                           "logits");
+                    }
+                } else if (!direct_wlogits && !logits_uma) {
+                    ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
+                                       cs(st_)),
+                       "logits");
+                }
             }
         };
         g = record(work);

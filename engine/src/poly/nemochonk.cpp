@@ -144,8 +144,10 @@ int64_t arr_at(const MetaValue* v, int il, const char* what) {
 
 void Nemochonk::load_geometry() {
     check_tu_abi("nemochonk");
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
-    throw std::runtime_error("nemochonk is built for CUDA and HIP in this version");
+#if defined(STRATA_GPU_METAL)
+    metal_load_geometry();
+#elif defined(STRATA_GPU_SYCL)
+    throw std::runtime_error("nemochonk is built for CUDA, HIP, and Metal in this version");
 #else
     load_shape();
 
@@ -288,7 +290,9 @@ size_t Nemochonk::recurrent_floats() const {
 void Nemochonk::begin_pass() { blocks_.assign(layers_.size(), Block{}); }
 
 void Nemochonk::load_layer(int il) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
+    metal_load_layer(il);
+#elif defined(STRATA_GPU_SYCL)
     (void) il;
 #else
     Layer& L = layers_[(size_t) il];
@@ -380,9 +384,13 @@ void Nemochonk::load_layer(int il) {
 }
 
 void Nemochonk::on_loaded() {
+#if defined(STRATA_GPU_METAL)
+    metal_on_loaded();
+#else
     // The whole layer has already run inside layer_head(); the base MoE dispatcher must not run a second time.
     for (Layer& L : layers_) L.moe = false;
     init_host_cache();
+#endif
 }
 
 // Host expert cache, adapted from PolyStrata PR #909's NC_HOST_CACHE_MIB host tier: when the GGUF is larger than
@@ -612,8 +620,10 @@ int Nemochonk::widest() const {
 // ---------------------------------------------------------------- caches / state
 
 void Nemochonk::alloc_caches() {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
-    throw std::runtime_error("nemochonk is built for CUDA and HIP in this version");
+#if defined(STRATA_GPU_METAL)
+    metal_alloc_caches();
+#elif defined(STRATA_GPU_SYCL)
+    throw std::runtime_error("nemochonk is built for CUDA, HIP, and Metal in this version");
 #else
     // GDP state slices in state_ (base allocates and zeroes state_ before calling alloc_caches()).
     size_t off = 0;
@@ -827,7 +837,9 @@ void Nemochonk::alloc_caches() {
 }
 
 Nemochonk::~Nemochonk() {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
+    metal_destroy();
+#elif !defined(STRATA_GPU_SYCL)
     if (split_) (void) cudaSetDevice(device_);
     basinkvs_.clear();
     basin_store_.reset();
@@ -849,7 +861,9 @@ Nemochonk::~Nemochonk() {
 }
 
 void Nemochonk::assign_scratch() {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
+    metal_assign_scratch();
+#elif defined(STRATA_GPU_SYCL)
 #else
     const size_t n = (size_t) buf_rows_;
     const size_t e = (size_t) n_embd_;
@@ -960,7 +974,9 @@ std::vector<int32_t> Nemochonk::take_lost_blocks() {
 }
 
 void Nemochonk::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
+    metal_save_card_rows(first, n, dst);
+#elif defined(STRATA_GPU_SYCL)
     (void) first; (void) n; (void) dst;
 #else
     if (first < 0 || n < 0 || first + n > opt_.max_context)
@@ -1009,7 +1025,9 @@ void Nemochonk::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
 }
 
 void Nemochonk::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
+    metal_load_card_rows(src, from, count, first, n);
+#elif defined(STRATA_GPU_SYCL)
     (void) src; (void) from; (void) count; (void) first; (void) n;
 #else
     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
@@ -1084,10 +1102,13 @@ void Nemochonk::load_card_rows(const uint8_t* src, int64_t from, int64_t count, 
 #endif
 }
 
-void Nemochonk::save_layer(int il, int64_t, uint8_t* dst) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
-    (void) il; (void) dst;
+void Nemochonk::save_layer(int il, int64_t pos, uint8_t* dst) {
+#if defined(STRATA_GPU_METAL)
+    metal_save_layer(il, pos, dst);
+#elif defined(STRATA_GPU_SYCL)
+    (void) il; (void) pos; (void) dst;
 #else
+    (void) pos;
     const Block& B = blocks_[(size_t) il];
     if (B.state_len == 0 || !state_) return;
     ck(cudaMemcpyAsync(dst + B.state_off * sizeof(float), state_ + B.state_off, B.state_len * sizeof(float),
@@ -1167,7 +1188,9 @@ void Nemochonk::on_graph_launch() {
 // ---------------------------------------------------------------- forward
 
 void Nemochonk::layer_head(Layer& L, int il, int n) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
+    metal_layer_head(L, il, n);
+#elif defined(STRATA_GPU_SYCL)
     (void) L; (void) il; (void) n;
 #else
     if (n <= 0) return;
@@ -1290,7 +1313,9 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
 void Nemochonk::layer_tail(Layer&, int, int) {}
 
 void Nemochonk::output_rows(int first, int rows, float* h) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
+    metal_output_rows(first, rows, h);
+#elif defined(STRATA_GPU_SYCL)
     (void) first; (void) rows; (void) h;
 #else
     const bool prof = nprof().mode != 0;
@@ -1514,7 +1539,9 @@ void Nemochonk::attn_basinkv(Block& B, int il, int n, int64_t pos) {
 }
 
 void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
+    metal_attn_layer(B, il, n, pos);
+#elif defined(STRATA_GPU_SYCL)
     (void) B; (void) il; (void) n; (void) pos;
 #else
     if (basinkv_on()) {
@@ -2388,7 +2415,9 @@ void Nemochonk::check_draft_block() {
 
 // The draft block's rows of the model's tokens: its attention keeps them for the guesses, but computes no output.
 void Nemochonk::attn_store_only(Block& B, int n, int64_t pos) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
+    metal_attn_store_only(B, n, pos);
+#elif defined(STRATA_GPU_SYCL)
     (void) B; (void) n; (void) pos;
 #else
     if (n <= 0) return;
@@ -2438,7 +2467,9 @@ void Nemochonk::block_rows(int64_t pos, int n) {
 
 // keep() puts the recurrent state back to a token of the window; the rows after it are the block's again.
 void Nemochonk::on_zero_draft_gap(int64_t from, int64_t to) {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
+    metal_on_zero_draft_gap(from, to);
+#elif !defined(STRATA_GPU_SYCL)
     if (!draft_ || (int) blocks_.size() <= n_layer_) return;
     Block& B = blocks_[(size_t) n_layer_];
     if (basinkv_on()) {
@@ -2475,7 +2506,9 @@ void Nemochonk::on_zero_draft_gap(int64_t from, int64_t to) {
 // hyper-connection streams, so its mixer and FFN write to the ordinary buffers and its output goes through the
 // model's own head.
 void Nemochonk::draft_step(int32_t token, int i) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL)
+    metal_draft_step(token, i);
+#elif defined(STRATA_GPU_SYCL)
     (void) token; (void) i;
 #else
     Layer& L = layers_[(size_t) n_layer_];
