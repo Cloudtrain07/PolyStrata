@@ -10461,13 +10461,27 @@ void Engine::fill_expert_cache() {
                 draft_unprofiled = draft_seed_value > 0.0;
             }
         }
+        const int draft_cap = (draft_ && il == n_layer_ && expert_cap_ < 0 && !opt_.draft_cache_boost_explicit)
+                                  ? max_draft_vram_experts()
+                                  : -1;
+        if (draft_cap == 0) continue;
+        std::vector<Cand> layer_cands;
+        layer_cands.reserve((size_t) n_expert_);
         for (int e = 0; e < n_expert_; ++e) {
             const size_t i = (size_t) il * n_expert_ + e;
             const double used = (double) ((has_prior ? prior_[i] : 0) + use_[i]);
             const double val = compute_draft_candidate_value(used, bytes, e, draft_boost, explicit_boost, has_prior,
                                                              draft_unprofiled, draft_seed_value);
-            cands.push_back({il, e, bytes, val});
-            all += bytes;
+            layer_cands.push_back({il, e, bytes, val});
+        }
+        if (draft_cap > 0 && draft_cap < (int) layer_cands.size()) {
+            std::stable_sort(layer_cands.begin(), layer_cands.end(),
+                             [](const Cand& a, const Cand& b) { return a.value != b.value ? a.value > b.value : a.e < b.e; });
+            layer_cands.resize((size_t) draft_cap);
+        }
+        for (const Cand& c : layer_cands) {
+            cands.push_back(c);
+            all += c.bytes;
         }
     }
     std::stable_sort(cands.begin(), cands.end(),
@@ -16998,7 +17012,8 @@ void Engine::alloc() {
     }
     const size_t pick_rows = std::max<size_t>(logit_rows, ro_verify_supported() ? (size_t) std::min(rows_, 64) : 0u);
 #else
-    const size_t pick_rows = std::max<size_t>(logit_rows, ro_verify_supported() ? 16u : 0u);
+    const size_t ro_pick = ro_verify_supported() ? (size_t) std::max(16, custom_burst_cap()) : 0u;
+    const size_t pick_rows = std::max<size_t>(logit_rows, ro_pick);
 #endif
     d_picks_rows_ = (int) pick_rows;
     d_picks_ = (Likeliest*) dmalloc(pick_rows * sizeof(Likeliest), "scratch");   // step_picks(), eval_picks(), burst_window()
@@ -17139,8 +17154,9 @@ void Engine::alloc() {
                                               (bell_multi_ && bells()) ? kBellMaxRows : 1,
                                               ro_verify_supported() ? std::min(rows_, 64) : 1});
 #else
+    const int ro_at = ro_verify_supported() ? std::max(16, custom_burst_cap()) : 1;
     const size_t at_rows = (size_t) std::max({opt_.window, most_step, (bell_multi_ && bells()) ? kBellMaxRows : 1,
-                                              ro_verify_supported() ? 16 : 1, bdf2_rows});
+                                              ro_at, bdf2_rows});
 #endif
     at_ = (long long*) dmalloc(at_rows * 2 * sizeof(long long), "scratch");
     h_at_stride_ = at_rows * 2;
@@ -35366,6 +35382,9 @@ void Engine::keep(int n, const PolyCommitPath* path) {
 int Engine::max_burst_window() const {
     if (next_ || split_ || opt_.dump || !h_wlogits_ || wlogits_rows_ < 1 || !can_burst_window())
         return opt_.window;
+    const int custom_cap = std::min({custom_burst_cap(), rows_, kStageRows - 1});
+    if (custom_cap >= 2 && !draft_ && ro_verify_active(custom_cap))
+        return std::max(opt_.window, custom_cap);
     const bool snap_available = snap_ != nullptr && snap_places_ >= 1;
     const bool snap_fits_f32 =
         rec_dev_n_ == 0 ||

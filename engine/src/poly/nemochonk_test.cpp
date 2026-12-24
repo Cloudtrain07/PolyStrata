@@ -13,6 +13,7 @@
 // Exit 0: all checks passed; 77: no GPU device available.
 #include "engine.hpp"
 #include "nemochonk.hpp"
+#include "nemochonk_kernels.hpp"
 #include "regression_fixture.hpp"
 #include "strata/poly/kernels.hpp"
 
@@ -621,6 +622,134 @@ void test_idx_select_smem_and_layer_split(const fs::path& model_path) {
     }
 }
 
+void test_ro_verify_and_look32_burst(const fs::path& model_path) {
+    // 1. End-to-end RO verify & LOOK-32 burst_window (4, 15, 31 rows) + partial/full/1-token burst_keep
+    //    must match plain 1-by-1 eval() on logits and top-1 picks, with zero replay.
+    Options o = base_opts(model_path);
+    o.window = 4;
+    o.max_context = 128;
+    o.prompt_batch = 64;
+    auto e_ref = Engine::open(o);
+    auto e_ro = Engine::open(o);
+    CHECK(e_ro->custom_burst_cap() >= 31, "nemochonk custom_burst_cap >= 31");
+    CHECK(e_ro->max_burst_window() >= 31, "nemochonk max_burst_window >= 31");
+
+    const std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6};
+    e_ref->eval(prompt.data(), (int) prompt.size(), true);
+    e_ro->eval(prompt.data(), (int) prompt.size(), true);
+
+    auto check_burst = [&](int win_n, int keep_n, int seed_off) {
+        std::vector<int32_t> cand((size_t) win_n);
+        for (int i = 0; i < win_n; ++i) cand[(size_t) i] = (seed_off + i * 7) % (int) kVocab;
+
+        std::vector<std::vector<float>> ref_lg((size_t) win_n);
+        for (int i = 0; i < keep_n; ++i) {
+            e_ref->eval(&cand[(size_t) i], 1, true);
+            ref_lg[(size_t) i].assign(e_ref->logits(), e_ref->logits() + kVocab);
+        }
+
+        std::vector<std::vector<float>> ro_lg((size_t) win_n);
+        e_ro->burst_window(cand.data(), win_n, false, [&](int off, int m) {
+            for (int j = 0; j < m; ++j)
+                ro_lg[(size_t) (off + j)].assign(e_ro->logits_of(j), e_ro->logits_of(j) + kVocab);
+            return true;
+        });
+        const float tol = win_n > 8 ? 1.5e-2f : 2e-3f;
+        for (int i = 0; i < keep_n; ++i) {
+            const float d = max_abs_diff(ref_lg[(size_t) i].data(), ro_lg[(size_t) i].data(), kVocab);
+            const int t_ref = most_likely(ref_lg[(size_t) i].data(), kVocab);
+            const int t_ro = most_likely(ro_lg[(size_t) i].data(), kVocab);
+            if (!(d < tol && t_ref == t_ro)) {
+                std::fprintf(stderr, "RO BURST MISMATCH win_n=%d keep_n=%d i=%d d=%g t_ref=%d t_ro=%d ref0=%g ro0=%g\n",
+                             win_n, keep_n, i, d, t_ref, t_ro, ref_lg[(size_t) i][0], ro_lg[(size_t) i][0]);
+            }
+            CHECK(d < tol && t_ref == t_ro, "ro burst_window logits match 1-by-1 eval");
+        }
+        e_ro->burst_keep(keep_n);
+        CHECK(e_ro->pos() == e_ref->pos(), "ro burst_keep pos matches ref");
+
+        // Follow-up 1-token eval verifies committed GDP conv_state + gdp_state match 1-by-1 exactly.
+        const int32_t next_tok = (seed_off + 19) % (int) kVocab;
+        e_ref->eval(&next_tok, 1, true);
+        e_ro->eval(&next_tok, 1, true);
+        const float d_after = max_abs_diff(e_ref->logits(), e_ro->logits(), kVocab);
+        const int a_ref = most_likely(e_ref->logits(), kVocab);
+        const int a_ro = most_likely(e_ro->logits(), kVocab);
+        if (!(d_after < tol && a_ref == a_ro)) {
+            std::fprintf(stderr, "RO COMMIT MISMATCH win_n=%d keep_n=%d d_after=%g a_ref=%d a_ro=%d\n",
+                         win_n, keep_n, d_after, a_ref, a_ro);
+        }
+        CHECK(d_after < tol && a_ref == a_ro,
+              "ro burst_keep committed state matches 1-by-1 eval on next token");
+    };
+
+    check_burst(4, 1, 3);    // 0 draft accepted (keep 1)
+    check_burst(15, 7, 11);  // partial accept (keep 7 of 15)
+    check_burst(31, 19, 23); // LOOK-32 partial accept (keep 19 of 31)
+    check_burst(31, 31, 37); // LOOK-32 full accept (keep 31 of 31)
+
+    // 2. Direct kernel parity for dim=128 r=3 gdp_recurrence: f4 (rows=1 vs rows=9 RO + commit) is 0-ULP bit-exact.
+    cudaStream_t st = nullptr;
+    CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "create stream for gdp f4 test");
+    constexpr int kR = 9, kH = 2, kD = 128, kV = 16, kRep = 3;
+    auto fill_vec = [](size_t n, uint32_t s) {
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            v[i] = ((float) (s >> 8) / 16777216.0f - 0.5f) * 0.5f;
+        }
+        return v;
+    };
+    const auto h_q = fill_vec((size_t) kR * kH * kD, 101);
+    const auto h_k = fill_vec((size_t) kR * kRep * kH * kD, 202);
+    const auto h_v = fill_vec((size_t) kR * kRep * kH * kV, 303);
+    const auto h_a = fill_vec((size_t) kR * kH, 404);
+    const auto h_b = fill_vec((size_t) kR * kRep * kH, 505);
+    const auto h_dt = fill_vec((size_t) kH, 606);
+    std::vector<float> h_sa(kH, -0.5f);
+    const auto h_s0 = fill_vec((size_t) kH * kV * kD, 707);
+
+    auto alloc_up = [&](const std::vector<float>& src) {
+        float* p = nullptr;
+        CHECK(cudaMalloc(&p, src.size() * sizeof(float)) == cudaSuccess, "cudaMalloc gdp test");
+        CHECK(cudaMemcpy(p, src.data(), src.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "H2D gdp test");
+        return p;
+    };
+    float *dq = alloc_up(h_q), *dk = alloc_up(h_k), *dv = alloc_up(h_v), *da = alloc_up(h_a), *db = alloc_up(h_b);
+    float *ddt = alloc_up(h_dt), *dsa = alloc_up(h_sa), *ds1 = alloc_up(h_s0), *ds_ro = alloc_up(h_s0);
+    float *do1 = nullptr, *do_ro = nullptr;
+    CHECK(cudaMalloc(&do1, (size_t) kR * kH * kV * sizeof(float)) == cudaSuccess, "malloc do1");
+    CHECK(cudaMalloc(&do_ro, (size_t) kR * kH * kV * sizeof(float)) == cudaSuccess, "malloc do_ro");
+
+    for (int t = 0; t < 5; ++t) {
+        nemochonk::gdp_recurrence(dq + (size_t) t * kH * kD, dk + (size_t) t * kRep * kH * kD,
+                                  dv + (size_t) t * kRep * kH * kV, da + (size_t) t * kH, db + (size_t) t * kRep * kH,
+                                  ddt, dsa, ds1, do1 + (size_t) t * kH * kV, 1, kH, kD, kV, kRep, 1e-6f, st, nullptr,
+                                  0, 0, false);
+    }
+    nemochonk::gdp_recurrence(dq, dk, dv, da, db, ddt, dsa, ds_ro, do_ro, kR, kH, kD, kV, kRep, 1e-6f, st, nullptr, 0,
+                              0, true);
+    std::vector<float> s_after_ro(h_s0.size());
+    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "sync gdp ro");
+    CHECK(cudaMemcpy(s_after_ro.data(), ds_ro, s_after_ro.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "D2H ro state");
+    CHECK(max_abs_diff(h_s0.data(), s_after_ro.data(), (int) h_s0.size()) == 0.0f, "ro_mode=true leaves gdp_state bit-unchanged");
+
+    nemochonk::gdp_recurrence(nullptr, dk, dv, da, db, ddt, dsa, ds_ro, nullptr, 5, kH, kD, kV, kRep, 1e-6f, st,
+                              nullptr, 0, 0, false);
+    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "sync gdp commit");
+    std::vector<float> o1((size_t) 5 * kH * kV), oro((size_t) 5 * kH * kV), s1(h_s0.size()), sro(h_s0.size());
+    CHECK(cudaMemcpy(o1.data(), do1, o1.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "D2H o1");
+    CHECK(cudaMemcpy(oro.data(), do_ro, oro.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "D2H oro");
+    CHECK(cudaMemcpy(s1.data(), ds1, s1.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "D2H s1");
+    CHECK(cudaMemcpy(sro.data(), ds_ro, sro.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "D2H sro");
+    CHECK(max_abs_diff(o1.data(), oro.data(), (int) o1.size()) == 0.0f, "gdp_recurrence f4 9-row RO matches 1-by-1 bit-exact (0 ULP)");
+    CHECK(max_abs_diff(s1.data(), sro.data(), (int) s1.size()) == 0.0f, "gdp_recurrence f4 commit(5) matches 1-by-1 bit-exact (0 ULP)");
+
+    for (float* p : {dq, dk, dv, da, db, ddt, dsa, ds1, ds_ro, do1, do_ro}) cudaFree(p);
+    cudaStreamDestroy(st);
+    std::printf("PASS: RO verify (0-replay commit) + LOOK-32 burst + dim=128 gdp_recurrence f4 0-ULP parity\n");
+}
+
 }  // namespace
 
 int main() {
@@ -640,6 +769,7 @@ int main() {
     test_kv_q8_and_snapshot_roundtrip(model_path, draft_path);
     test_basinkv_batch_gt_1(model_path);
     test_idx_select_smem_and_layer_split(model_path);
+    test_ro_verify_and_look32_burst(model_path);
 
     std::printf("poly_nemochonk_test: %d checks passed\n", g_checks);
     return 0;

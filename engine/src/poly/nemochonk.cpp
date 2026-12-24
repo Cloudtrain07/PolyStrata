@@ -287,6 +287,25 @@ void Nemochonk::load_geometry() {
     }
     need(n_gdp_ > 0, "no GDP layers");
     need(n_layer_ == (int) mixer_of_.size(), "bad layer count");
+    if (draft_ && n_layer_ >= 20 && n_expert_ >= 64) {
+        const char* mf = std::getenv("STRATA_NEMO_MTP_FORCE");
+        const bool force_mtp = mf && mf[0] == '1';
+        if (!force_mtp) {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b <= (size_t(10) << 30)) {
+                std::fprintf(stderr,
+                             "strata-poly: nemochonk: disabling MTP on %.1f GiB GPU (<35%% expert VRAM coverage "
+                             "regresses plain decode; set STRATA_NEMO_MTP_FORCE=1 to override)\n",
+                             (double) total_b / (1 << 30));
+                draft_ = false;
+                block_layer_ = false;
+                block_ = nullptr;
+                dg_.reset();
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
     if (draft_) {
         // The block that guesses ahead is one more block after the model's: a full-attention MoE block.
         mixer_of_.push_back(Mixer::kAttn);
@@ -1120,6 +1139,99 @@ void Nemochonk::on_prompt_mapped() {
     stage_layer_ = -1;
 }
 
+bool Nemochonk::ro_verify_supported() const {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    return false;
+#else
+    static const bool ro_en = [] {
+        const char* v = std::getenv("STRATA_NEMO_RO_VERIFY");
+        return !(v && v[0] == '0');
+    }();
+    if (!ro_en || n_gdp_ <= 0 || opt_.window <= 1) return false;
+    if (split_ || next_ || pass_) return false;
+    return true;
+#endif
+}
+
+int Nemochonk::custom_burst_cap() const {
+    if (!ro_verify_supported() || opt_.dump || opt_.batch > 0) return 0;
+    return std::min({31, rows_, kStageRows - 1});
+}
+
+bool Nemochonk::ro_verify_active(int t) const {
+    if (bound_ != 0) return false;
+    return ro_verify_supported() && ro_buf_ != nullptr && t >= 2 && t <= ro_max_rows_ && !rows_of_ && !in_read_;
+}
+
+void Nemochonk::alloc_ro_verify() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!ro_verify_supported() || ro_buf_ != nullptr) return;
+    ro_layers_ = 0;
+    for (int il = 0; il < n_layer_; ++il) {
+        Block& B = blocks_[(size_t) il];
+        if (runs(il) && B.mixer == Mixer::kGdp) B.ro_idx = ro_layers_++;
+        else B.ro_idx = -1;
+    }
+    if (ro_layers_ <= 0) return;
+    const int cap = std::max(opt_.window, custom_burst_cap());
+    ro_max_rows_ = std::min({cap, rows_, kStageRows - 1});
+    if (ro_max_rows_ < 2) {
+        ro_layers_ = 0;
+        return;
+    }
+    const size_t h = (size_t) gdp_heads_, d = (size_t) gdp_dim_, v = (size_t) gdp_v_dim_, r = (size_t) gdp_r_;
+    const size_t row_floats = h * d + r * h * d + r * h * v + h + r * h;
+    ro_layer_floats_ = (size_t) ro_max_rows_ * row_floats;
+    ro_buf_ = (float*) dmalloc((size_t) ro_layers_ * ro_layer_floats_ * sizeof(float), "nemochonk ro verify");
+#endif
+}
+
+void Nemochonk::commit_ro_verify(int n) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    (void) n;
+#else
+    if (n <= 0 || n > ro_max_rows_ || !ro_buf_) throw std::logic_error("nemochonk: invalid commit_ro_verify");
+    const size_t h = (size_t) gdp_heads_, d = (size_t) gdp_dim_, v = (size_t) gdp_v_dim_, r = (size_t) gdp_r_;
+    const size_t q_channels = h * d, k_channels = r * h * d, v_channels = r * h * v;
+    const size_t mr = (size_t) ro_max_rows_;
+    float* kc = gdp_conv_;
+    float* vc = kc + (size_t) n * k_channels;
+    for (int il = 0; il < n_layer_; ++il) {
+        Block& B = blocks_[(size_t) il];
+        if (B.ro_idx < 0) continue;
+        const float* base = ro_buf_ + (size_t) B.ro_idx * ro_layer_floats_;
+        const float* rq = base;
+        const float* rk = rq + mr * q_channels;
+        const float* rv = rk + mr * k_channels;
+        const float* ra = rv + mr * v_channels;
+        const float* rb = ra + mr * h;
+        const float* conv_w = fp(B.conv1d);
+        nemochonk::gdp_conv3_silu_rows(
+            rq, rk, rv, B.conv_state, B.conv_state + 3 * q_channels, B.conv_state + 3 * (q_channels + k_channels),
+            conv_w, conv_w + 4 * q_channels, conv_w + 4 * (q_channels + k_channels), nullptr, kc, vc, (int) q_channels,
+            (int) k_channels, (int) v_channels, n, false, st_);
+        nemochonk::l2_norm_rows(kc, n * (int) (r * h), (int) d, 1e-6f, 1.0f, st_);
+        nemochonk::gdp_recurrence(nullptr, kc, vc, ra, rb, fp(B.ssm_dt), fp(B.ssm_a), B.gdp_state, nullptr, n,
+                                  (int) h, (int) d, (int) v, (int) r, 1e-6f, st_, nullptr, 0, 0, false);
+    }
+#endif
+}
+
+int Nemochonk::max_draft_vram_experts() const {
+    if (const char* v = std::getenv("STRATA_NEMO_DRAFT_EXPERTS")) {
+        if (*v) return std::max(0, std::atoi(v));
+    }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!draft_ || (int) layers_.size() <= n_layer_) return -1;
+    const Layer& Ld = layers_[(size_t) n_layer_];
+    if (Ld.slot_bytes <= (size_t(3) << 20)) return -1;
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b <= (size_t(12) << 30)) return 16;
+    (void) cudaGetLastError();
+#endif
+    return -1;
+}
+
 size_t Nemochonk::prompt_extra_bytes(bool lends) const {
     return lends ? gqa_stage_lent_bytes_ : gqa_stage_static_bytes_;
 }
@@ -1758,7 +1870,32 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
     // A window of guessed tokens snapshots the state after each token, which the fused decode kernels do not
     // write: one row of a window takes the general path.
     const bool decode_fast = n == 1 && !snap_bits_;
-    if (decode_fast) {
+    const bool ro_this = ro_verify_ && B.ro_idx >= 0 && ro_buf_ && n >= 2 && n <= ro_max_rows_;
+    if (ro_this) {
+        float* dst = ro_buf_ + (size_t) B.ro_idx * ro_layer_floats_;
+        const size_t mr = (size_t) ro_max_rows_;
+        float* rq = dst;
+        float* rk = rq + mr * q_channels;
+        float* rv = rk + mr * k_channels;
+        float* ra = rv + mr * v_channels;
+        float* rb = ra + mr * h;
+        ck(cudaMemcpyAsync(rq, gdp_q_, (size_t) n * q_channels * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+           "ro q");
+        ck(cudaMemcpyAsync(rk, gdp_k_, (size_t) n * k_channels * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+           "ro k");
+        ck(cudaMemcpyAsync(rv, gdp_v_, (size_t) n * v_channels * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+           "ro v");
+        ck(cudaMemcpyAsync(ra, gdp_alpha_, (size_t) n * h * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "ro a");
+        ck(cudaMemcpyAsync(rb, gdp_beta_, (size_t) n * r * h * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+           "ro b");
+        nemochonk::gdp_conv3_silu_rows(
+            gdp_q_, gdp_k_, gdp_v_, B.conv_state, B.conv_state + 3 * q_channels,
+            B.conv_state + 3 * (q_channels + k_channels), conv_w, conv_w + 4 * q_channels,
+            conv_w + 4 * (q_channels + k_channels), qc, kc, vc, (int) q_channels, (int) k_channels, (int) v_channels,
+            n, true, st_);
+        nemochonk::l2_norm_qk_decode(qc, kc, n * (int) h, n * (int) (r * h), (int) d, 1e-6f, 1.0f / sqrtf((float) d),
+                                     1.0f, st_);
+    } else if (decode_fast) {
         nemochonk::gdp_conv3_silu_decode(
             gdp_q_, gdp_k_, gdp_v_, B.conv_state, B.conv_state + 3 * q_channels,
             B.conv_state + 3 * (q_channels + k_channels), conv_w, conv_w + 4 * q_channels,
@@ -1766,6 +1903,14 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
             st_);
         nemochonk::l2_norm_qk_decode(qc, kc, (int) h, (int) (r * h), (int) d, 1e-6f, 1.0f / sqrtf((float) d), 1.0f,
                                      st_);
+    } else if (!snap_bits_) {
+        nemochonk::gdp_conv3_silu_rows(
+            gdp_q_, gdp_k_, gdp_v_, B.conv_state, B.conv_state + 3 * q_channels,
+            B.conv_state + 3 * (q_channels + k_channels), conv_w, conv_w + 4 * q_channels,
+            conv_w + 4 * (q_channels + k_channels), qc, kc, vc, (int) q_channels, (int) k_channels, (int) v_channels,
+            n, false, st_);
+        nemochonk::l2_norm_qk_decode(qc, kc, n * (int) h, n * (int) (r * h), (int) d, 1e-6f, 1.0f / sqrtf((float) d),
+                                     1.0f, st_);
     } else {
         // A window of guessed tokens: the conv and delta state after the tokens that leave it go to snap_, for a
         // rejected guess to put back (the same convention as qwen35's gdn_mma_step).
@@ -1782,7 +1927,8 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
     mark(6);
     nemochonk::gdp_recurrence(qc, kc, vc, gdp_alpha_, gdp_beta_, fp(B.ssm_dt), fp(B.ssm_a), B.gdp_state,
                               gdp_o_, n, (int) h, (int) d, (int) v, (int) r, 1e-6f, st_,
-                              snap_bits_ ? snap_at_ + (B.gdp_state - state_) : nullptr, snap_stride_, snap_bits_);
+                              snap_bits_ ? snap_at_ + (B.gdp_state - state_) : nullptr, snap_stride_, snap_bits_,
+                              ro_this);
     mark(7);
     if (decode_fast) {
         nemochonk::gdp_gate_norm_q8(gdp_o_, gdp_gate_, fp(B.ssm_norm), gdp_out_, xq_hid_, 1, (int) h, (int) v,
@@ -1869,7 +2015,7 @@ void Nemochonk::attn_basinkv(Block& B, int il, int n, int64_t pos) {
     if (il == n_layer_) pool->pad_zeros_to(B.basin_layer, (int32_t) pos, st_);
     if (n == 1) {
         pool->append_decode_token_f32(B.basin_layer, k_, v_, (int32_t) pos, st_);
-    } else if (n <= 16) {
+    } else if (n < kStageRows) {
         pool->sync_host_state(st_);
         if ((int32_t) pos < pool->seq_len(B.basin_layer)) pool->truncate_layer(B.basin_layer, (int32_t) pos, st_);
         const size_t kv_s = (size_t) n_kv_attn_ * (size_t) head_dim_;

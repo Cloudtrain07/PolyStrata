@@ -41,6 +41,12 @@ void l2_norm_rows(float* x, int rows, int width, float eps, float extra_scale, v
 void gdp_conv3_silu_decode(const float* q_in, const float* k_in, const float* v_in, float* q_state, float* k_state,
                            float* v_state, const float* q_w, const float* k_w, const float* v_w, float* q_out,
                            float* k_out, float* v_out, int q_channels, int k_channels, int v_channels, void* stream);
+/// Multi-row causal conv4+SiLU over q, k and v in one launch. When ro_mode is true, conv_state is read without
+/// mutation (for zero-replay read-only verify); when false, conv_state is advanced by `rows` tokens.
+void gdp_conv3_silu_rows(const float* q_in, const float* k_in, const float* v_in, float* q_state, float* k_state,
+                         float* v_state, const float* q_w, const float* k_w, const float* v_w, float* q_out,
+                         float* k_out, float* v_out, int q_channels, int k_channels, int v_channels, int rows,
+                         bool ro_mode, void* stream);
 void l2_norm_qk_decode(float* q, float* k, int q_rows, int k_rows, int width, float eps, float q_scale,
                        float k_scale, void* stream);
 
@@ -93,7 +99,7 @@ void layer_norm_q8_decode(const float* x, const float* w, const float* b, float*
 void gdp_recurrence(const float* q_norm, const float* k_norm, const float* v_conv, const float* alpha,
                     const float* beta, const float* dt_bias, const float* ssm_a, float* state, float* out,
                     int rows, int heads, int dim, int v_dim, int r, float eps, void* stream,
-                    float* snap = nullptr, size_t snap_stride = 0, unsigned snaps = 0);
+                    float* snap = nullptr, size_t snap_stride = 0, unsigned snaps = 0, bool ro_mode = false);
 
 /// Top-k routing of a prompt chunk's rows as Nemochonk::route() does it on the CPU: one warp a row, a pick is the
 /// largest sigmoid(logits) + bias (the smaller expert id on ties), its weight the sigmoid of that expert,

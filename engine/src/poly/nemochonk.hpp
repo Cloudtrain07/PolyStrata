@@ -27,6 +27,7 @@ public:
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     std::vector<int32_t> take_lost_blocks() override;
+    int custom_burst_cap() const override;
 
 protected:
     void load_geometry() override;
@@ -70,6 +71,11 @@ protected:
     void draft_step(int32_t token, int i) override;
     void on_zero_draft_gap(int64_t from, int64_t to) override;
     bool custom_moe_in_head() const override { return true; }
+    bool ro_verify_supported() const override;
+    bool ro_verify_active(int t) const override;
+    void alloc_ro_verify() override;
+    void commit_ro_verify(int n) override;
+    int max_draft_vram_experts() const override;
 
 private:
     friend struct SaveExtraOnlyTestAccess;
@@ -91,6 +97,7 @@ private:
         float* gdp_state = nullptr;    ///< heads * v_dim * dim in state_
         size_t state_off = 0;          ///< floats from state_
         size_t state_len = 0;          ///< conv_state + gdp_state floats
+        int ro_idx = -1;               ///< index in ro_buf_ for zero-replay read-only verify
 
         // Full attention + indexer
         Dev wq_a, wk_a, wv_a, wo_a;
@@ -250,6 +257,12 @@ private:
 
     // Opt-in SM120 / SM80+ 4-bit bit-plane LM head (STRATA_POLY_LM_HEAD_SM120=1)
     struct Q4BitplaneHead* lm_head_sm120_ = nullptr;
+
+    // Zero-replay read-only GDP verify stash: per-GDP-layer raw (q, k, v, alpha, beta) for up to ro_max_rows_ tokens.
+    float* ro_buf_ = nullptr;
+    size_t ro_layer_floats_ = 0;
+    int ro_max_rows_ = 0;
+    int ro_layers_ = 0;
 
     // BasinKV (opt_.basinkv): replaces flat FP16/Q8 K/V/idx caches with hot VRAM slab + compressed host pool.
     std::shared_ptr<BasinKvBlockStore> basin_store_;

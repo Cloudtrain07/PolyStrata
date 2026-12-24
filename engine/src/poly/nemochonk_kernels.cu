@@ -227,7 +227,7 @@ __global__ void __launch_bounds__(256)
                           const float* __restrict__ alpha, const float* __restrict__ beta, const float* __restrict__ dt,
                           const float* __restrict__ ssm_a, float* __restrict__ s, float* __restrict__ out, int rows,
                           int heads, int dim, int v_dim, int r, float* __restrict__ snap, size_t snap_stride,
-                          unsigned snaps) {
+                          unsigned snaps, bool ro_mode) {
     const int nw = (int) (blockDim.x / kWarp);
     const int cols_per_block = nw * 2;
     const int cols_per_head = (v_dim + cols_per_block - 1) / cols_per_block;
@@ -254,8 +254,10 @@ __global__ void __launch_bounds__(256)
     }
 
     for (int t = 0; t < rows; ++t) {
-        for (int i = (int) threadIdx.x; i < dim; i += (int) blockDim.x)
-            qs[i] = qn[(size_t) t * k_row + (size_t) h * dim + i];
+        if (out && qn) {
+            for (int i = (int) threadIdx.x; i < dim; i += (int) blockDim.x)
+                qs[i] = qn[(size_t) t * k_row + (size_t) h * dim + i];
+        }
         __syncthreads();
         float g0 = 0.0f;
         if (lane == 0) g0 = expf(softplusf(alpha[(size_t) t * heads + h] + dt[h]) * ssm_a[h]);
@@ -289,18 +291,20 @@ __global__ void __launch_bounds__(256)
                 const int i = lane + k * kWarp;
                 c0[k] = c0[k] * decay + ks[i] * d0;
                 c1[k] = c1[k] * decay + ks[i] * d1;
-                if (u == r - 1) {
+                if (out && qn && u == r - 1) {
                     o0 += c0[k] * qs[i];
                     o1 += c1[k] * qs[i];
                 }
             }
             if (u == r - 1) {
-                o0 = warp_sum(o0);
-                o1 = warp_sum(o1);
-                if (lane == 0 && has0) {
-                    const size_t oat = (size_t) t * v_row + (size_t) h * v_dim + (size_t) j0;
-                    out[oat] = o0;
-                    if (has1) out[oat + 1] = o1;
+                if (out && qn) {
+                    o0 = warp_sum(o0);
+                    o1 = warp_sum(o1);
+                    if (lane == 0 && has0) {
+                        const size_t oat = (size_t) t * v_row + (size_t) h * v_dim + (size_t) j0;
+                        out[oat] = o0;
+                        if (has1) out[oat + 1] = o1;
+                    }
                 }
                 if (has0 && snap && ((snaps >> t) & 1u)) {
                     // The state after token t, for a rejected draft to put back: a slot a token, snap_stride apart.
@@ -317,7 +321,7 @@ __global__ void __launch_bounds__(256)
             __syncthreads();
         }
     }
-    if (has0) {
+    if (!ro_mode && has0) {
 #pragma unroll
         for (int k = 0; k < PER; ++k) {
             col0[lane + k * kWarp] = c0[k];
@@ -326,16 +330,17 @@ __global__ void __launch_bounds__(256)
     }
 }
 
-// Zero-barrier 128-bit float4 decode specialization for dim == 128, r == 3, rows == 1, no snapshots:
-// each lane holds 4 contiguous state elements (32 * 4 = 128), eliminating all shared memory and __syncthreads()
-// while coalescing state reads/writes into 128-bit transactions.
+// Zero-barrier 128-bit float4 specialization for dim == 128, r == 3, no snapshots (any rows >= 1):
+// handles decode (rows=1), read-only verify (RO_MODE=true), commit_ro_verify (WRITE_OUT=false), and prompt prefill
+// with 0 shared memory, 0 __syncthreads(), and identical accumulation order across all row counts.
 #if !defined(__HIPCC__)
+template <bool RO_MODE, bool WRITE_OUT>
 __global__ void __launch_bounds__(256)
-    gdp_recurrence_decode_f4_kernel(const float* __restrict__ qn, const float* __restrict__ kn,
-                                    const float* __restrict__ vv, const float* __restrict__ alpha,
-                                    const float* __restrict__ beta, const float* __restrict__ dt,
-                                    const float* __restrict__ ssm_a, float* __restrict__ s, float* __restrict__ out,
-                                    int heads, int v_dim) {
+    gdp_recurrence_f4_kernel(const float* __restrict__ qn, const float* __restrict__ kn,
+                             const float* __restrict__ vv, const float* __restrict__ alpha,
+                             const float* __restrict__ beta, const float* __restrict__ dt,
+                             const float* __restrict__ ssm_a, float* __restrict__ s, float* __restrict__ out,
+                             int rows, int heads, int v_dim) {
     const int nw = (int) (blockDim.x / kWarp);
     const int cols_per_block = nw * 2;
     const int cols_per_head = (v_dim + cols_per_block - 1) / cols_per_block;
@@ -354,50 +359,63 @@ __global__ void __launch_bounds__(256)
     float4* col1 = has1 ? (col0 + 32) : nullptr;
     float4 c0 = col0[lane];
     float4 c1 = has1 ? col1[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float dt_h = dt[h];
+    const float ssm_a_h = ssm_a[h];
 
-    const float4 qv = reinterpret_cast<const float4*>(qn + (size_t) h * 128u)[lane];
-    float g0 = 0.0f;
-    if (lane == 0) g0 = expf(softplusf(alpha[h] + dt[h]) * ssm_a[h]);
-    g0 = __shfl_sync(0xffffffffu, g0, 0, kWarp);
+    for (int t = 0; t < rows; ++t) {
+        float4 qv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if constexpr (WRITE_OUT) {
+            qv = reinterpret_cast<const float4*>(qn + (size_t) t * k_row + (size_t) h * 128u)[lane];
+        }
+        float g0 = 0.0f;
+        if (lane == 0) g0 = expf(softplusf(alpha[(size_t) t * (size_t) heads + (size_t) h] + dt_h) * ssm_a_h);
+        g0 = __shfl_sync(0xffffffffu, g0, 0, kWarp);
 
 #pragma unroll
-    for (int u = 0; u < 3; ++u) {
-        const float4 kv = reinterpret_cast<const float4*>(kn + (size_t) u * k_row + (size_t) h * 128u)[lane];
-        const float decay = u == 0 ? g0 : 1.0f;
-        float bt = 0.0f;
-        if (lane == 0) bt = 1.0f / (1.0f + expf(-beta[(size_t) u * (size_t) heads + (size_t) h]));
-        bt = __shfl_sync(0xffffffffu, bt, 0, kWarp);
-        float sk0 = (c0.x * kv.x + c0.y * kv.y + c0.z * kv.z + c0.w * kv.w) * decay;
-        float sk1 = (c1.x * kv.x + c1.y * kv.y + c1.z * kv.z + c1.w * kv.w) * decay;
-        sk0 = warp_sum(sk0);
-        sk1 = warp_sum(sk1);
-        const size_t vat = (size_t) u * v_row + (size_t) h * (size_t) v_dim + (size_t) j0;
-        const float v0 = vv[vat];
-        const float v1 = has1 ? vv[vat + 1] : 0.0f;
-        const float d0 = (v0 - sk0) * bt;
-        const float d1 = (v1 - sk1) * bt;
-        c0.x = fmaf(kv.x, d0, c0.x * decay);
-        c0.y = fmaf(kv.y, d0, c0.y * decay);
-        c0.z = fmaf(kv.z, d0, c0.z * decay);
-        c0.w = fmaf(kv.w, d0, c0.w * decay);
-        if (has1) {
-            c1.x = fmaf(kv.x, d1, c1.x * decay);
-            c1.y = fmaf(kv.y, d1, c1.y * decay);
-            c1.z = fmaf(kv.z, d1, c1.z * decay);
-            c1.w = fmaf(kv.w, d1, c1.w * decay);
-        }
-        if (u == 2) {
-            float o0 = warp_sum(c0.x * qv.x + c0.y * qv.y + c0.z * qv.z + c0.w * qv.w);
-            float o1 = has1 ? warp_sum(c1.x * qv.x + c1.y * qv.y + c1.z * qv.z + c1.w * qv.w) : 0.0f;
-            if (lane == 0) {
-                const size_t oat = (size_t) h * (size_t) v_dim + (size_t) j0;
-                out[oat] = o0;
-                if (has1) out[oat + 1] = o1;
+        for (int u = 0; u < 3; ++u) {
+            const float4 kv =
+                reinterpret_cast<const float4*>(kn + ((size_t) t * 3u + (size_t) u) * k_row + (size_t) h * 128u)[lane];
+            const float decay = u == 0 ? g0 : 1.0f;
+            float bt = 0.0f;
+            if (lane == 0)
+                bt = 1.0f / (1.0f + expf(-beta[((size_t) t * 3u + (size_t) u) * (size_t) heads + (size_t) h]));
+            bt = __shfl_sync(0xffffffffu, bt, 0, kWarp);
+            float sk0 = (c0.x * kv.x + c0.y * kv.y + c0.z * kv.z + c0.w * kv.w) * decay;
+            float sk1 = (c1.x * kv.x + c1.y * kv.y + c1.z * kv.z + c1.w * kv.w) * decay;
+            sk0 = warp_sum(sk0);
+            sk1 = warp_sum(sk1);
+            const size_t vat = ((size_t) t * 3u + (size_t) u) * v_row + (size_t) h * (size_t) v_dim + (size_t) j0;
+            const float v0 = vv[vat];
+            const float v1 = has1 ? vv[vat + 1] : 0.0f;
+            const float d0 = (v0 - sk0) * bt;
+            const float d1 = (v1 - sk1) * bt;
+            c0.x = fmaf(kv.x, d0, c0.x * decay);
+            c0.y = fmaf(kv.y, d0, c0.y * decay);
+            c0.z = fmaf(kv.z, d0, c0.z * decay);
+            c0.w = fmaf(kv.w, d0, c0.w * decay);
+            if (has1) {
+                c1.x = fmaf(kv.x, d1, c1.x * decay);
+                c1.y = fmaf(kv.y, d1, c1.y * decay);
+                c1.z = fmaf(kv.z, d1, c1.z * decay);
+                c1.w = fmaf(kv.w, d1, c1.w * decay);
+            }
+            if constexpr (WRITE_OUT) {
+                if (u == 2) {
+                    float o0 = warp_sum(c0.x * qv.x + c0.y * qv.y + c0.z * qv.z + c0.w * qv.w);
+                    float o1 = has1 ? warp_sum(c1.x * qv.x + c1.y * qv.y + c1.z * qv.z + c1.w * qv.w) : 0.0f;
+                    if (lane == 0) {
+                        const size_t oat = (size_t) t * v_row + (size_t) h * (size_t) v_dim + (size_t) j0;
+                        out[oat] = o0;
+                        if (has1) out[oat + 1] = o1;
+                    }
+                }
             }
         }
     }
-    col0[lane] = c0;
-    if (has1) col1[lane] = c1;
+    if constexpr (!RO_MODE) {
+        col0[lane] = c0;
+        if (has1) col1[lane] = c1;
+    }
 }
 #endif
 
@@ -1498,6 +1516,61 @@ __global__ void gdp_conv3_silu_kernel(const float* __restrict__ qx, const float*
     *out = y * (1.0f / (1.0f + expf(-y)));
 }
 
+__global__ void gdp_conv3_silu_rows_kernel(const float* __restrict__ qx, const float* __restrict__ kx,
+                                           const float* __restrict__ vx, float* __restrict__ qs,
+                                           float* __restrict__ ks, float* __restrict__ vs,
+                                           const float* __restrict__ qw, const float* __restrict__ kw,
+                                           const float* __restrict__ vw, float* __restrict__ qo,
+                                           float* __restrict__ ko, float* __restrict__ vo, int qch, int kch, int vch,
+                                           int rows, bool ro_mode) {
+    const int c = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    const float *x, *w;
+    float *st, *out;
+    int ch_stride;
+    if (c < qch) {
+        const int ch = c;
+        x = qx + ch;
+        st = qs + (size_t) ch * 3;
+        w = qw + (size_t) ch * 4;
+        out = qo ? (qo + ch) : nullptr;
+        ch_stride = qch;
+    } else if (c < qch + kch) {
+        const int ch = c - qch;
+        x = kx + ch;
+        st = ks + (size_t) ch * 3;
+        w = kw + (size_t) ch * 4;
+        out = ko ? (ko + ch) : nullptr;
+        ch_stride = kch;
+    } else if (c < qch + kch + vch) {
+        const int ch = c - qch - kch;
+        x = vx + ch;
+        st = vs + (size_t) ch * 3;
+        w = vw + (size_t) ch * 4;
+        out = vo ? (vo + ch) : nullptr;
+        ch_stride = vch;
+    } else {
+        return;
+    }
+    float s0 = st[0], s1 = st[1], s2 = st[2];
+    const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    for (int row = 0; row < rows; ++row) {
+        const size_t at = (size_t) row * (size_t) ch_stride;
+        const float v = x[at];
+        if (out) {
+            const float y = s0 * w0 + s1 * w1 + s2 * w2 + v * w3;
+            out[at] = y * (1.0f / (1.0f + expf(-y)));
+        }
+        s0 = s1;
+        s1 = s2;
+        s2 = v;
+    }
+    if (!ro_mode) {
+        st[0] = s0;
+        st[1] = s1;
+        st[2] = s2;
+    }
+}
+
 __global__ void l2_norm_qk_kernel(float* __restrict__ q, float* __restrict__ k, int q_rows, int width, float eps,
                                   float q_scale, float k_scale) {
     const int row = (int) blockIdx.x;
@@ -1829,6 +1902,18 @@ void gdp_conv3_silu_decode(const float* q_in, const float* k_in, const float* v_
     check_launch("gdp_conv3_silu_decode");
 }
 
+void gdp_conv3_silu_rows(const float* q_in, const float* k_in, const float* v_in, float* q_state, float* k_state,
+                         float* v_state, const float* q_w, const float* k_w, const float* v_w, float* q_out,
+                         float* k_out, float* v_out, int q_channels, int k_channels, int v_channels, int rows,
+                         bool ro_mode, void* stream) {
+    const int total = q_channels + k_channels + v_channels;
+    if (total <= 0 || rows <= 0) return;
+    gdp_conv3_silu_rows_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        q_in, k_in, v_in, q_state, k_state, v_state, q_w, k_w, v_w, q_out, k_out, v_out, q_channels, k_channels,
+        v_channels, rows, ro_mode);
+    check_launch("gdp_conv3_silu_rows");
+}
+
 void l2_norm_qk_decode(float* q, float* k, int q_rows, int k_rows, int width, float eps, float q_scale, float k_scale,
                        void* stream) {
     if (q_rows + k_rows <= 0) return;
@@ -1998,7 +2083,7 @@ void l2_norm_rows(float* x, int rows, int width, float eps, float extra_scale, v
 void gdp_recurrence(const float* q_norm, const float* k_norm, const float* v_conv, const float* alpha,
                     const float* beta, const float* dt_bias, const float* ssm_a, float* state, float* out,
                     int rows, int heads, int dim, int v_dim, int r, float eps, void* stream,
-                    float* snap, size_t snap_stride, unsigned snaps) {
+                    float* snap, size_t snap_stride, unsigned snaps, bool ro_mode) {
     (void) eps;
     const int nw = 8;
     const int cols_per_head = (v_dim + nw * 2 - 1) / (nw * 2);
@@ -2008,19 +2093,33 @@ void gdp_recurrence(const float* q_norm, const float* k_norm, const float* v_con
         const char* v = std::getenv("STRATA_NEMO_GDP_F4");
         return !(v && v[0] == '0');
     }();
-    if (gdp_f4_on && rows == 1 && !snap && dim == 128 && r == 3 &&
-        (((uintptr_t) state | (uintptr_t) q_norm | (uintptr_t) k_norm) & 15u) == 0u) {
-        gdp_recurrence_decode_f4_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
-            q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, heads, v_dim);
-        check_launch("gdp_recurrence_decode_f4");
+    const bool write_out = (out != nullptr && q_norm != nullptr);
+    if (gdp_f4_on && rows >= 1 && !snap && dim == 128 && r == 3 &&
+        (((uintptr_t) state | (uintptr_t) k_norm | (write_out ? (uintptr_t) q_norm : 0u)) & 15u) == 0u) {
+        if (ro_mode) {
+            if (write_out)
+                gdp_recurrence_f4_kernel<true, true><<<blocks, 256, 0, (cudaStream_t) stream>>>(
+                    q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, v_dim);
+            else
+                gdp_recurrence_f4_kernel<true, false><<<blocks, 256, 0, (cudaStream_t) stream>>>(
+                    q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, v_dim);
+        } else {
+            if (write_out)
+                gdp_recurrence_f4_kernel<false, true><<<blocks, 256, 0, (cudaStream_t) stream>>>(
+                    q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, v_dim);
+            else
+                gdp_recurrence_f4_kernel<false, false><<<blocks, 256, 0, (cudaStream_t) stream>>>(
+                    q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, v_dim);
+        }
+        check_launch("gdp_recurrence_f4");
         return;
     }
 #endif
     const size_t sh = (size_t) 2 * (size_t) dim * sizeof(float);
-    if (dim == 32) gdp_recurrence_kernel<1><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps);
-    else if (dim == 64) gdp_recurrence_kernel<2><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps);
-    else if (dim == 128) gdp_recurrence_kernel<4><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps);
-    else if (dim == 256) gdp_recurrence_kernel<8><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps);
+    if (dim == 32) gdp_recurrence_kernel<1><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps, ro_mode);
+    else if (dim == 64) gdp_recurrence_kernel<2><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps, ro_mode);
+    else if (dim == 128) gdp_recurrence_kernel<4><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps, ro_mode);
+    else if (dim == 256) gdp_recurrence_kernel<8><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps, ro_mode);
     else throw std::runtime_error("nemochonk gdp_recurrence: unsupported state dim " + std::to_string(dim));
     check_launch("gdp_recurrence");
 }
