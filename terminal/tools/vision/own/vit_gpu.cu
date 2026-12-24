@@ -1518,11 +1518,11 @@ __global__ void k_pix_gelu_cast(const float* __restrict__ y, int n, void* out, i
 }
 
 // each KxK merged patch block of the patch grid gathered channel-major (ggml's im2col: channel after channel, ky outer, kx inner) into `out`
-// [M][K*K*D], cast to `kind`.  x is the patch grid [pw*ph][D] in reading order; merged row m is (by, bx) = (m / ox, m % ox).
-__global__ void k_pix_gather_cast(const float* __restrict__ x, int pw, int K, int D, void* out, int kind) {
-    const int ox = pw / K, m = (int) blockIdx.x, by = m / ox, bx = m % ox;
+// [rn][K*K*D] for chunk rows [r0, r0 + rn), cast to `kind`.  x is the patch grid [pw*ph][D] in reading order; merged row m is (by, bx) = (m / ox, m % ox).
+__global__ void k_pix_gather_cast(const float* __restrict__ x, int pw, int K, int D, int r0, void* out, int kind) {
+    const int ox = pw / K, m = r0 + (int) blockIdx.x, by = m / ox, bx = m % ox;
     const int K2 = K * K, Kin = K2 * D;
-    const size_t dstbase = (size_t) m * (size_t) Kin;
+    const size_t dstbase = (size_t) blockIdx.x * (size_t) Kin;
     for (int e = (int) threadIdx.x; e < Kin; e += (int) blockDim.x) {
         const int d = e / K2, r = e % K2, ky = r / K, kx = r % K;
         const int t = (by * K + ky) * pw + (bx * K + kx);
@@ -3069,7 +3069,7 @@ bool VitGpuImpl::encode_pixtral(const PreparedImage& img, std::vector<float>& ro
     const int RM = std::max(1, R / (K * K));
     for (int r0 = 0; r0 < M; r0 += RM) {
         const int rn = std::min(RM, M - r0);
-        k_pix_gather_cast<<<rn, 256>>>(d_x, pw, K, D, a16, (int) pix_pm.kind);
+        k_pix_gather_cast<<<rn, 256>>>(d_x, pw, K, D, r0, a16, (int) pix_pm.kind);
         if (!gemm(pix_pm, a16, rn, d_y, dtype(pix_pm.kind), err)) return false;
         k_cast<<<blocks_for((size_t) rn * (size_t) g.patch_merger_out), 256>>>(d_y, (size_t) rn * (size_t) g.patch_merger_out,
                                                                                 d_f16, (int) pix_mm1.kind);

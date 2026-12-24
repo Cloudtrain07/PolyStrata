@@ -102,12 +102,13 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
 - Opt-in host expert cache (`STRATA_NEMO_HOST_CACHE_MB`, whose PR #909 name `NC_HOST_CACHE_MIB` is accepted as an
   alias; `0` or unset off, `auto` or a MiB number on): when the GGUF is larger than the page cache can keep, the
   engine selects the cold (outside-VRAM) experts with the highest profile use counts, locks their mapped pages in RAM
-  with `mlock` up to the budget, drops the mapped pages of dense and VRAM-resident weights, and prefetches the
-  remaining cold experts and `token_embd.weight` into the page cache. While it is on, the engine's background cold
-  mapper and page-cache read-ahead are disabled; expert swaps stay off unless `STRATA_NEMO_HOST_CACHE_SWAPS=1`.
-  `auto` leaves 8 GiB of host RAM free above the baseline in use and caps the cache at the cold experts' bytes; a
-  number is capped the same way. On Linux only (the lock is `mlock`); it needs a memlock limit that allows the
-  chosen size (the server container's `ulimit memlock=-1` does). `STRATA_NEMO_HOST_CACHE_SWAPS=1` (opt-in) keeps the
+  with `mlock` (Linux) or `VirtualLock` (Windows) up to the budget, drops the mapped pages of dense and VRAM-resident
+  weights, and prefetches the remaining cold experts and `token_embd.weight` into the page cache. While it is on, the
+  engine's background cold mapper and page-cache read-ahead are disabled; expert swaps stay off unless
+  `STRATA_NEMO_HOST_CACHE_SWAPS=1`. `auto` leaves 8 GiB of host RAM free above the baseline in use and caps the cache
+  at the cold experts' bytes; a number is capped the same way. Supported on Linux (`mlock`, needs a memlock limit that
+  allows the chosen size, such as `ulimit memlock=-1`) and Windows (`VirtualLock`, expanding process working-set
+  limits when permitted). `STRATA_NEMO_HOST_CACHE_SWAPS=1` (opt-in) keeps the
   source pages of the VRAM-resident experts locked too and leaves expert swaps on, so hot cold experts still move
   into VRAM as an answer is written while their replacements remain fast CPU experts in locked RAM. It needs about
   the VRAM experts' bytes more host RAM (7.1 GiB for 2,283 experts at load on the 16 GB card below); with all

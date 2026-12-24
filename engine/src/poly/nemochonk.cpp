@@ -1147,8 +1147,9 @@ void Nemochonk::prepare_lm_head() {
 #endif
 }
 
+#if !defined(STRATA_GPU_METAL)
 bool Nemochonk::try_bitplane_picks(const float* h, int rows, Likeliest* out) {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_SYCL)
     if (!lm_head_sm120_ || !h || !out || rows < 1 || rows > 16 || opt_.dump || output_.scale != 1.0f) return false;
     kernels::native_quantize_q8_1(h, xq_, output_.n_in * rows, 1, st_);
     return q4_lm_head_sm120_pick_likeliest(lm_head_sm120_, xq_, rows, out, st_);
@@ -1157,13 +1158,15 @@ bool Nemochonk::try_bitplane_picks(const float* h, int rows, Likeliest* out) {
     return false;
 #endif
 }
+#endif
 
 void Nemochonk::on_prompt_mapped() {
     stage_layer_ = -1;
 }
 
+#if !defined(STRATA_GPU_METAL)
 bool Nemochonk::ro_verify_supported() const {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_SYCL)
     return false;
 #else
     static const bool ro_en = [] {
@@ -1175,19 +1178,25 @@ bool Nemochonk::ro_verify_supported() const {
     return true;
 #endif
 }
+#endif
 
 int Nemochonk::custom_burst_cap() const {
+#if defined(STRATA_GPU_METAL)
+    return 0;
+#else
     if (!ro_verify_supported() || opt_.dump || opt_.batch > 0) return 0;
     return std::min({31, rows_, kStageRows - 1});
+#endif
 }
 
+#if !defined(STRATA_GPU_METAL)
 bool Nemochonk::ro_verify_active(int t) const {
     if (bound_ != 0) return false;
     return ro_verify_supported() && ro_buf_ != nullptr && t >= 2 && t <= ro_max_rows_ && !rows_of_ && !in_read_;
 }
 
 void Nemochonk::alloc_ro_verify() {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_SYCL)
     if (!ro_verify_supported() || ro_buf_ != nullptr) return;
     ro_layers_ = 0;
     for (int il = 0; il < n_layer_; ++il) {
@@ -1210,7 +1219,7 @@ void Nemochonk::alloc_ro_verify() {
 }
 
 void Nemochonk::commit_ro_verify(int n) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_SYCL)
     (void) n;
 #else
     if (n <= 0 || n > ro_max_rows_ || !ro_buf_) throw std::logic_error("nemochonk: invalid commit_ro_verify");
@@ -1239,6 +1248,7 @@ void Nemochonk::commit_ro_verify(int n) {
     }
 #endif
 }
+#endif
 
 int Nemochonk::max_draft_vram_experts() const {
     if (const char* v = std::getenv("STRATA_NEMO_DRAFT_EXPERTS")) {
@@ -1636,6 +1646,7 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
             fn();
             return;
         }
+        quiesce_swaps_for_capture();
         cudaGraph_t g = nullptr;
         if (cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -2350,17 +2361,19 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         }
         const double o0 = pmode ? nemo_now_ms() : 0.0;
         bool fused_epilogue = false;
-        if ((nc > 0 || cpu_any) && float_matrix(B.latent_up.type)) {
+        if (nc == 0 && !cpu_any) {
+            ck(cudaMemsetAsync(h_, 0, (size_t) n_embd_ * sizeof(float), cs(st_)), "nemo moe zero");
+        } else if (float_matrix(B.latent_up.type)) {
             nemochonk::decode_moe_combine_norm(dec_out_, cw, nc, cpu_any ? lat_cpu_dev_ : nullptr,
                                                fp(B.routed_norm), latent_out_, latent_, rms_eps_, st_);
             lin(B.latent_up, latent_out_, h_, 1);
         } else {
             // the fused epilogue writes the hyper-connection streams; the block that guesses ahead has none
-            if ((nc > 0 || cpu_any) && B.hc_ffn_mix.p && B.latent_up.type == kTypeQ8_0 && B.latent_up.scale == 1.0f)
+            if (B.hc_ffn_mix.p && B.latent_up.type == kTypeQ8_0 && B.latent_up.scale == 1.0f)
                 fused_epilogue = nemochonk::decode_moe_combine_latent_hc3(
                     dec_out_, cw, nc, cpu_any ? lat_cpu_dev_ : nullptr, fp(B.routed_norm), B.latent_up.p, r_, fo_,
                     fp(B.hc_ffn_mix), fp(B.hc_ffn_write), xq_lat_, n_embd_, latent_, rms_eps_, st_);
-            if (!fused_epilogue && (nc > 0 || cpu_any)) {
+            if (!fused_epilogue) {
                 nemochonk::decode_moe_combine_norm_q8(dec_out_, cw, nc, cpu_any ? lat_cpu_dev_ : nullptr,
                                                       fp(B.routed_norm), xq_lat_, latent_, rms_eps_, st_);
                 lin(B.latent_up, latent_out_, h_, 1, xq_lat_);
@@ -2983,6 +2996,8 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         } else if (cpu_any) {
             ck(cudaMemcpyAsync(latent_out_, lat_h, nl * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "latent out");
             ck(cudaStreamSynchronize(cs(st_)), "latent out");
+        } else {
+            ck(cudaMemsetAsync(latent_out_, 0, nl * sizeof(float), cs(st_)), "latent out zero");
         }
         if (pmode) {
             nemo_prof_add(15, nemo_now_ms() - ex0);

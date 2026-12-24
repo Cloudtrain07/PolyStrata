@@ -43,7 +43,9 @@ protected:
     void set_prompt_extra(void* p, size_t bytes) override;
     void on_prompt_mapped() override;
     void prepare_lm_head() override;
+#if !defined(STRATA_GPU_METAL)
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
+#endif
     int widest() const override;
     int streams() const override { return 3; }
     void layer_head(Layer& L, int il, int n) override;
@@ -102,10 +104,12 @@ protected:
     void draft_step(int32_t token, int i) override;
     void on_zero_draft_gap(int64_t from, int64_t to) override;
     bool custom_moe_in_head() const override { return true; }
+#if !defined(STRATA_GPU_METAL)
     bool ro_verify_supported() const override;
     bool ro_verify_active(int t) const override;
     void alloc_ro_verify() override;
     void commit_ro_verify(int n) override;
+#endif
     int max_draft_vram_experts() const override;
 
 private:
