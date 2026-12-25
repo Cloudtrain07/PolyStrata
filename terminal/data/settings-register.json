@@ -22838,14 +22838,14 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5143,
+     "line": 761,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
-   "parse": "int",
-   "default_state": "off",
-   "code_default": "0",
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -22857,9 +22857,9 @@
    "since": null,
    "last_commit": "",
    "last_date": "",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly/metal",
-   "note": "Opt-in total row budget cap (1..64; 0/unset = disabled) for Metal multi-slot batched DFlash2 step_multi() verification. Dynamically clamps per-slot draft depth k_batch = min(k_want, floor(min(step_multi_max_rows(), max_rows)/active_slots) - 1, block_cap, kMaxDrafts).",
+   "note": "Total row budget cap (1..64; 0 = uncapped) for Metal multi-slot batched DFlash2 step_multi() verification. Dynamically clamps per-slot draft depth k_batch = min(k_want, floor(min(step_multi_max_rows(), max_rows)/active_slots) - 1, block_cap, kMaxDrafts). Default 6 on verified Apple9 M4 <= 24 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE (bypassed when STRATA_METAL_BATCH_DF2_K is set explicitly and this var is unset); 0 (uncapped) on other Metal tiers (including apple9-m3-24g and apple10-64g+) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -28255,6 +28255,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_M41_FP8",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/m41_prefill.cpp",
+     "line": 94,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple11 Metal 4.1 (MTLLanguageVersion4_1) native direct-store FP8 E4M3FN x FP8 E4M3FN -> F32 Swizzle-M (GROUP_M=8) dense prefill with 1-pass balanced alpha=16 streaming quantization (0=off [default], 1=on; excludes NVFP4 and F32; fails closed on non-Apple11 with 0 extra pipelines and 0 extra bytes).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_M41_MXFP4",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/m41_prefill.cpp",
+     "line": 76,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple11 Metal 4.1 (MTLLanguageVersion4_1) hardware zero-LUT F16 x MXFP4 -> F32 dense prefill via planar UE8M0 block-32 repack and <=1024 out/SG NAX tiles (0=off [default], 1=on for M>=128 shapes falling back from FP16 DqStore, force=always prefer over DenseI8/FP16 DqStore for M>=64; fails closed on non-Apple11 with 0 extra pipelines and 0 extra bytes).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_M5_DECODE",
    "backends": [
     "metal"
@@ -28469,6 +28535,39 @@
    "status": "default",
    "owner": "metal/poly",
    "note": "[reviewed] Metal strata-poly: quantized products through the mm row tiles, on unless =0 (engine/metal/src/poly/quantized.cpp:54)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MMQ_SIZED_ALLOC",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 16744,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Proportional Metal deferred MoE MMQ/mqx allocation buckets ({128, 256, 512, rows_}) instead of materializing full prompt-batch rows_ on short prompts, with safe in-prompt regrow on larger batches. Default OFF on all Metal tiers; set =1 to opt in, =0 to force off.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -46344,13 +46443,13 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 5146,
+     "line": 5449,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -46365,7 +46464,7 @@
    "last_date": "",
    "status": "opt-in",
    "owner": "poly/metal",
-   "note": "Default OFF (0); set =1 to apply per-slot cumulative-probability confidence-cut pruning (using Engine::effective_dflash2_conf_cut()) to Metal multi-slot batched DFlash2 drafts before grammar pruning and step_multi() verification.",
+   "note": "Default OFF (0); set =1 to apply per-slot cumulative-probability confidence-cut pruning (using Engine::effective_dflash2_conf_cut(), falling back to Engine::auto_dflash2_conf_cut() when solo conf-cut is unset or 0) to Metal multi-slot batched DFlash2 drafts before grammar pruning and step_multi() verification.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54488,6 +54587,39 @@
    "status": "default",
    "owner": "metal/poly",
    "note": "Maximum disk-only experts per layer in automatic SME selection.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_SME_FMOPA",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cpu_experts_sme.cpp",
+     "line": 795,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in direct ARM SME2 FMOPA (FP16 x FP16 -> FP32) matmul backend for Apple Silicon CPU MoE prefill (0=off [default, existing Accelerate BNNS path], 1=on; requires FEAT_SME, FEAT_SME2, SME_F16F32, and SVL == 64 bytes, failing closed to BNNS otherwise).",
    "retire_after": "",
    "retired_in": ""
   },
