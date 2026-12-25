@@ -48991,6 +48991,46 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE",
+   "backends": [
+    "cuda",
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/bf16_wide_gemv_test.cu",
+     "line": 145,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/kernels.cu",
+     "line": 4923,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in wide shared-expert gate fusion on CUDA (default OFF): allows Qwen4::fuse_sh_gate() up to 64 rows when in_step_ && all_cached(), routes paired BF16 (n_out2 == 1) through wide vec8 GEMV, and guards standalone n_out == 1 (rows >= 32) with gemv_vec1_kernel.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_GDN_STATE_BF16",
    "backends": [
     "cuda"
@@ -49217,6 +49257,39 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Opt-in CUDA/HIP large-M token-aggregated MoE prefill (=1 only; default off). Aggregates multi-pack prefill windows up to 4096 tokens using temporary VMM loan/reclaim (cuda_agg_take()/cuda_agg_give()), coarse descending-count grouped INT8/NVFP4 MMA sub-batches, race-free moe_gather_add, and 6-slot monotonic residual ring.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_MOE_HYBRID_TC",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/moe_grouped_tc.cu",
+     "line": 2057,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: CUDA SM80+ 2-stream hybrid grouped MoE fast path for n_tok > 32 (rr <= 512) splitting hot experts (HOT_MIN=8, TILE_CN=32) to mma.sync.m16n8k32 INT8 Tensor Core GU+Down kernels (Q4_K/Q5_K/Q6_K/Q8_0) concurrently with cold experts on a per-(device, stream) side stream running SIMT poly_gu_fused+poly_down_lds, graph-capturable via event fork/join; n_tok <= 32 stays byte-identical on SIMT/tiled (default OFF; always inactive on HIP/Metal/SYCL/<sm_80; engine/src/poly/moe_grouped_tc.cu)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53640,6 +53713,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_MTP_BF16_TO_Q8",
+   "backends": [
+    "cuda-hip",
+    "metal",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/mtp_bf16_q8.hpp",
+     "line": 49,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: convert BF16 routed expert tensors on MTP draft layers only (il >= n_layer_) to GGML Q8_0 in host memory at load time inside Engine::load_moe() so draft layers can enter VRAM and allow all_cached() = true across all backends while keeping trunk layers and target logits untouched (default OFF; engine/src/poly/mtp_bf16_q8.hpp).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_MTP_CUM",
    "backends": [
     "cuda-hip"
@@ -56494,6 +56597,39 @@
    "status": "opt-in",
    "owner": "cuda/poly",
    "note": "Opt-in (default OFF) on CUDA SM80+: =1 enables double-buffered static-SMEM unmasked tiled INT8 TC MMA (NTILES=2 for ncols=9..16, NTILES=4 for ncols>16) across Q6_K, Q5_K, and Q4_K (engine/src/poly/wide_mmvq.cu).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_WIDE_FAST_N64",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/wide_mmvq.hpp",
+     "line": 49,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (default OFF) on CUDA SM80+: truthy enables 1-pass 64-col K-quant MMA (NTILES=8 with bias-trick i2f_fast) across Q6_K/Q5_K/Q4_K, 1-pass 16-col indexed MTP draft head (NTILES=2), and 64-row MTP d_proj_ inside Qwen4::draft_rows_of().",
    "retire_after": "",
    "retired_in": ""
   },
