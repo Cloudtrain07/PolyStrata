@@ -55093,6 +55093,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_SPLIT_BATCH_MTP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/split_batch_mtp.hpp",
+     "line": 36,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: enable cross-stage --batch-mtp speculative batching across --layer-split stages by allocating per-sequence rollback snapshots on non-last stages and forwarding draft_many()/step(..., guesses)/keep_step() across the split chain (default OFF).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_SPLIT_DFLASH2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/split_dflash2.hpp",
+     "line": 43,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: enable solo local-tap DFlash2 external drafting on the final --layer-split stage when all tap layers execute locally on that stage (CUDA/HIP only; default OFF).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_SPLIT_ELASTIC",
    "backends": [
     "cuda-hip"
@@ -55128,6 +55194,67 @@
    "status": "rollback",
    "owner": "poly",
    "note": "0: roll back per-stage elastic KV coordination, startup per-card KV ceilings, split adaptive expert swaps/doorbell retention, and bounded pinned MTP row bounce on --layer-split runs (default ON; engine/src/poly/engine.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_SPLIT_RO_VERIFY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/split_ro_verify.hpp",
+     "line": 36,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: opt-in cross-stage zero-replay read-only GDN/PLE verification across --layer-split stages (coordinated all-stage activation, zero tree-verify VRAM on split; default OFF; engine/src/poly/split_ro_verify.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_SPLIT_WHOLE_STEP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/split_step_graph.hpp",
+     "line": 55,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: on CUDA/HIP --layer-split runs, propagate step_picks() to the final stage for GPU argmax picks, enable whole-stage step graph capture/replay on earlier split stages (with indirect graph metadata and deferred GR fusion), and upload pinned pass_ inputs directly via cudaMemcpyAsync H2D DMA without host memcpy (default OFF; engine/src/poly/split_step_graph.hpp)",
    "retire_after": "",
    "retired_in": ""
   },

@@ -32,6 +32,7 @@
 #include "cpu_experts_sme.hpp"
 #endif
 #include "poly_tree.hpp"
+#include "split_step_graph.hpp"
 #include "stage_rest_coalesce.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
@@ -506,7 +507,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 61;
+constexpr uint32_t kPolyEngineAbiRev = 62;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -835,7 +836,9 @@ public:
 #endif
     /// Optional hint from caller before a multi-chunk prompt read loop giving the total target prompt length,
     /// allowing sliding-window drafters (DFlash2/DMTP) to skip D2H/context work for tokens outside the final window.
-    virtual void set_prompt_end_hint(int64_t end_pos) { (void) end_pos; }
+    virtual void set_prompt_end_hint(int64_t end_pos) {
+        if (next_) next_->set_prompt_end_hint(end_pos);
+    }
     /// Optional whole-prompt lookahead hook called before a chunked read() loop with the unread prompt slice
     /// `[pos0 .. pos0 + total_n)`, enabling prompt-wide PLE deduplication and cross-window async prefetch.
     virtual void prompt_begins(const int32_t* tokens, int64_t pos0, int64_t total_n) {
@@ -856,7 +859,7 @@ public:
     /// guess at what follows the one before it.  logits_of(i) then holds the scores of the token after the i-th, so
     /// the guesses can be checked, and keep(n) makes the first n tokens part of the sequence and forgets the rest.
     /// What a kept token computed is what eval() would have computed for it.
-    int max_window() const { return opt_.window; }
+    int max_window() const { return next_ ? std::min(opt_.window, next_->max_window()) : opt_.window; }
     /// --partial-window widened this start's window (wide_cap.hpp): the draft block's guesses then go through WideCap.
     bool partial_window_on() const { return partial_window_on_; }
     void window(const int32_t* tokens, int t, const PolyTreeSpec* tree = nullptr,
@@ -865,9 +868,18 @@ public:
         return next_ ? next_->logits_of(i) : (wlogits_host_ ? wlogits_host_ : h_wlogits_) + (size_t) i * n_vocab_;
     }
     /// The next step() leaves its rows' most likely tokens (picked()) on the host in place of their scores, which
-    /// stay on the card: the scores of 8 rows of Qwen3.6 are 7.9 MB to copy and to search on the host.  On one card;
-    /// a step() takes it back.  picked() is the token either way.
+    /// stay on the card: the scores of 8 rows of Qwen3.6 are 7.9 MB to copy and to search on the host.  On one card,
+    /// or on the last card of a layer split when STRATA_POLY_SPLIT_WHOLE_STEP=1; a step() takes it back.  picked() is
+    /// the token either way.
     void step_picks(bool keep_logits = false) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (split_step_picks_propagate(next_ != nullptr, split_whole_step_enabled())) {
+            step_picks_ = false;
+            step_picks_keep_logits_ = false;
+            next_->step_picks(keep_logits);
+            return;
+        }
+#endif
         step_picks_ = !next_;
         step_picks_keep_logits_ = !next_ && keep_logits;
     }
@@ -939,6 +951,8 @@ public:
 #endif
     /// True when the active model family supplies its own block drafter (e.g. DFlash2), independent of all_cached().
     bool has_own_blocks() const { return next_ ? next_->has_own_blocks() : own_blocks(); }
+    /// True when this engine runs as part of a multi-GPU `--layer-split` pipeline.
+    bool is_split() const noexcept { return split_; }
     /// True when an active bit-plane LM head fast path is ready for exact greedy argmax picks.
     bool has_bitplane_picks() const { return next_ ? next_->has_bitplane_picks() : bitplane_picks_ready(); }
     /// Opt-in Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp) via STRATA_POLY_HYBRID_DF2=1.
@@ -1015,9 +1029,9 @@ public:
     virtual const PolyTreeSpec16* block_tree16() const { return nullptr; }
     /// Request-level gate updated before draft() so T>0 / XGrammar / Leviathan / OOM-fallback requests stay linear.
     void set_tree16_request_allowed(bool allow) { tree16_request_allowed_ = allow; }
-    int block_drafts() const { return block_n_; }
-    int32_t block_token(int i) const { return h_block_[i].token; }
-    float block_prob(int i) const { return h_block_[i].prob; }
+    int block_drafts() const { return next_ ? next_->block_drafts() : block_n_; }
+    int32_t block_token(int i) const { return next_ ? next_->block_token(i) : h_block_[i].token; }
+    float block_prob(int i) const { return next_ ? next_->block_prob(i) : h_block_[i].prob; }
     /// Test only: the calls read()'s layer-major path gave the draft block's rows (draft_rows()) on the card that has
     /// the block, since load.  Two or more in one read are back-to-back refills of its pinned input rows.
     int64_t read_draft_calls_for_test() const { return next_ ? next_->read_draft_calls_for_test() : read_draft_calls_; }
@@ -1898,10 +1912,11 @@ protected:
     ///   embedded MTP rather than dropping all speculation;
     /// - if hybrid DFlash2 is active under --batch > 0, load embedded MTP only when --batch-mtp is enabled.
     static bool should_load_embedded_draft(bool draft, int window, bool ext_block_drafter, bool split, int batch,
-                                           bool hybrid_df2, bool batch_mtp, bool native_batch_df2 = false) noexcept {
+                                           bool hybrid_df2, bool batch_mtp, bool native_batch_df2 = false,
+                                           bool split_df2 = false) noexcept {
         if (!draft || window == 1) return false;
         if (!ext_block_drafter) return true;
-        if (native_batch_df2) return false;
+        if (native_batch_df2 || split_df2) return false;
         if (split || (batch > 0 && !hybrid_df2)) return true;
         return hybrid_df2 && batch > 0 && !split && batch_mtp;
     }
@@ -3561,6 +3576,12 @@ protected:
     int d_topk_rows_ = 0;                                 ///< allocated rows in d_topk_ / h_topk_
     bool step_topk_ = false, eval_topk_ = false;          ///< requested for next step*() / eval() / window()
     bool topk_active_ = false, eval_topk_active_ = false; ///< what the last step*()/window() or eval() left in h_topk_
+    void clear_next_step_picks() noexcept {
+        for (Engine* e = next_.get(); e; e = e->next_.get()) {
+            e->step_picks_ = false;
+            e->step_picks_keep_logits_ = false;
+        }
+    }
     virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out,
                                float* out_h = nullptr);
     std::vector<int> step_seqs_, step_rows_, step_snap_idx_;   ///< the sequences of the step, row counts, and snap slots
@@ -4380,6 +4401,8 @@ protected:
 
     // Layer-split elastic KV, split adaptive swaps, and bounded pinned MTP row bounce (STRATA_POLY_SPLIT_ELASTIC=1).
     bool split_elastic_ = true;
+    /// Non-last split stage hint set in Engine::open() before load(): last stage may load an MTP draft block.
+    bool split_has_draft_ = false;
     size_t stage_pool_bytes_ = 0;
     float* h_mtp_bounce_ = nullptr;
     int h_mtp_bounce_rows_ = 0;
@@ -4392,6 +4415,7 @@ protected:
     void fold_stage_use_and_rank(int written);
     StageKvCeiling kv_ceiling_card(int stage_idx, int64_t cap_tokens = -1) const;
     const Engine* stage_at(int stage) const;
+    bool split_all_stages_ro_ready(int t) const;
     bool in_kv_reclaim_hook() const noexcept { return in_kv_reclaim_hook_; }
 
     // Opt-in CUDA double-buffered pinned staging ring for save_rows()/load_rows() (STRATA_POLY_PINNED_ROW_RING).
