@@ -93,11 +93,11 @@ _FAKE = td._FAKE.replace("decision=1 engine=", "decision=1 decision_kv=1 engine=
 class KvHTTP(tp.FakeEngineCase):
     enable = td.HTTPTests.enable
 
-    def start(self, slots):
+    def start(self, slots, more=()):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.wire_log = Path(folder.name) / "wire.log"
-        super().start(slots, more=("--rawlog", str(self.wire_log)))
+        super().start(slots, more=("--rawlog", str(self.wire_log), *more))
 
     def post(self, payload):
         req = urllib.request.Request(self.base + "/v1/classifier", data=json.dumps(payload).encode(),

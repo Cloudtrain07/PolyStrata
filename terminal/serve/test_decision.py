@@ -154,7 +154,10 @@ class HTTPTests(tp.FakeEngineCase):
         flag.start()
         self.addCleanup(flag.stop)
         with mock.patch.object(tp, "FAKE_BATCH", fake):
-            self.start(slots, more=more)
+            if more:
+                self.start(slots, more=more)
+            else:
+                self.start(slots)
 
     def call(self, n=2, route="classifier"):
         req = urllib.request.Request(self.base + "/v1/" + route, data=json.dumps(sample(n)).encode(),
