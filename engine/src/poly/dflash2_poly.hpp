@@ -20,6 +20,7 @@
 
 #include "poly_tree.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -234,18 +235,15 @@ public:
     int n_slot_rings() const;
     void reset_slot(int slot);
     bool copy_slot_ring(int from_slot, int to_slot, std::string& err);
-    size_t slot_ring_bytes() const { return 0; }
-    bool save_slot_ring_host(int, void*, int32_t&, std::string& err) {
-        err = "dflash2_poly: save_slot_ring_host not implemented on Metal";
-        return false;
-    }
-    bool load_slot_ring_host(int, const void*, int32_t, std::string& err) {
-        err = "dflash2_poly: load_slot_ring_host not implemented on Metal";
-        return false;
-    }
+    size_t slot_ring_bytes() const;
+    bool save_slot_ring_host(int slot, void* host_dst, int32_t& epoch_out, std::string& err);
+    bool load_slot_ring_host(int slot, const void* host_src, int32_t epoch_in, std::string& err);
     bool context_slot(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     /// Copy KV ring & epoch state from `from_slot` to `to_slot` (lazily allocating `to_slot` if > 0).
     bool copy_slot(int from_slot, int to_slot, std::string& err);
+    /// Batched variant of copy_slot(): when `src_empty == true`, resets owned `to_slots` (0 blits, 0 allocs);
+    /// otherwise allocates missing `to_slots`, enqueues all D2D copies on `cs`, and synchronizes once.
+    bool copy_slot_many(int from_slot, const std::vector<int>& to_slots, bool src_empty, std::string& err);
     /// Asynchronously enqueue `n` context rows into `slot`'s KV ring on `stream()` without syncing between slots
     /// or touching shared `h_meta` (uses per-slot device epoch + `ctx_batch` chunking).
     /// Call `flush_async()` once after enqueueing a wave; `context_wait()` / `draft_batch()` synchronizes before use.
@@ -299,6 +297,19 @@ public:
         err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
         return false;
     }
+    bool copy_slot_many(int from_slot, const std::vector<int>& to_slots, bool src_empty, std::string& err) {
+        if (src_empty) {
+            for (int to : to_slots) {
+                if (to != from_slot) reset_slot(to);
+            }
+            return true;
+        }
+        for (int to : to_slots) {
+            if (to == from_slot) continue;
+            if (!copy_slot(from_slot, to, err)) return false;
+        }
+        return true;
+    }
     bool context_slot_async(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err) {
         return context_slot(slot, taps_dev, n, pos0, err);
     }
@@ -348,6 +359,19 @@ public:
     bool copy_slot(int, int, std::string& err) {
         err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
         return false;
+    }
+    bool copy_slot_many(int from_slot, const std::vector<int>& to_slots, bool src_empty, std::string& err) {
+        if (src_empty) {
+            for (int to : to_slots) {
+                if (to != from_slot) reset_slot(to);
+            }
+            return true;
+        }
+        for (int to : to_slots) {
+            if (to == from_slot) continue;
+            if (!copy_slot(from_slot, to, err)) return false;
+        }
+        return true;
     }
     bool context_slot_async(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err) {
         return context_slot(slot, taps_dev, n, pos0, err);
@@ -464,12 +488,14 @@ public:
 
 #if defined(STRATA_GPU_METAL)
     /// Opt-in B<=16 Apple10 solo speculative tree selector (STRATA_METAL_TREE_VERIFY=1; greedy T=0).
-    void set_tree16_mode(bool on, int max_nodes = 8, float temp = 1.0f, float depth_decay = 0.96f, int max_width = 3);
+    void set_tree16_mode(bool on, int max_nodes = 8, float temp = 1.0f, float depth_decay = 0.96f, int max_width = 3,
+                         int width_d0 = 0, int width_d1 = 0, int width_d2 = 0, int off_spine_permille = 0);
     bool tree16_mode() const;
     /// Mapped pinned PolyTreeSpec16 populated by the last completed draft() / draft_finish() when tree16_mode() is on.
     const PolyTreeSpec16* last_tree16() const;
 #else
-    void set_tree16_mode(bool, int = 8, float = 1.0f, float = 0.96f, int = 3) {}
+    void set_tree16_mode(bool, int = 8, float = 1.0f, float = 0.96f, int = 3,
+                         int = 0, int = 0, int = 0, int = 0) {}
     bool tree16_mode() const { return false; }
     const PolyTreeSpec16* last_tree16() const { return nullptr; }
 #endif
@@ -562,8 +588,52 @@ inline DFlash2DrawContext& dflash2_draw_context() noexcept {
     return ctx;
 }
 
+/// Validate and sanitize a host-copied DFlash2 KV ring tag array (`kRing` int64 entries) for a snapshot
+/// at logical position `pos` when the live ring is synced up to `synced >= pos`.
+///
+/// Counts the exact contiguous valid suffix `[pos - actual_warm, pos)` matching `(epoch << 32) | p`
+/// up to `min(pos, keep, kRing)` tokens, then sweeps all `kRing` slots to wipe any trailing `[pos, synced)`
+/// or earlier gapped/stale/wrong-epoch entries to `-1`. Returns `actual_warm`.
+inline int64_t sanitize_df2_ring_tags_at_pos(int64_t* tag_host, int64_t pos, int64_t synced,
+                                             int64_t keep, int32_t epoch) noexcept {
+    constexpr int64_t kRing = DFlash2Drafter::kRing;
+    if (!tag_host || pos <= 0 || synced < pos || keep <= 0 || epoch < 0) return 0;
+
+    const int64_t max_len = std::min<int64_t>({pos, keep, kRing});
+    const uint64_t ep_hi = uint64_t(uint32_t(epoch)) << 32;
+
+    int64_t actual_warm = 0;
+    for (int64_t back = 1; back <= max_len; ++back) {
+        const int64_t p = pos - back;
+        const int64_t expect = static_cast<int64_t>(ep_hi | (uint64_t(p) & 0xFFFFFFFFULL));
+        if (tag_host[static_cast<size_t>(p % kRing)] != expect) break;
+        ++actual_warm;
+    }
+
+    const int64_t lo = pos - actual_warm;
+    for (int64_t slot = 0; slot < kRing; ++slot) {
+        const int64_t raw = tag_host[static_cast<size_t>(slot)];
+        if (raw == -1) continue;
+        const uint64_t u = static_cast<uint64_t>(raw);
+        const bool ep_ok = (u >> 32) == uint64_t(uint32_t(epoch));
+        const int64_t tp = static_cast<int64_t>(u & 0xFFFFFFFFULL);
+        const bool keep_entry = ep_ok && tp >= lo && tp < pos && (tp % kRing) == slot;
+        if (!keep_entry) {
+            tag_host[static_cast<size_t>(slot)] = -1;
+        }
+    }
+    return actual_warm;
+}
+
 #if defined(STRATA_GPU_METAL)
 namespace metal_detail {
+/// Opt-in Metal DFlash2 prefix KV ring host snapshot cache (STRATA_METAL_DF2_RING_CACHE=1, default OFF).
+/// Fails closed with 0 B allocated on < 64 GiB unified memory Macs.
+bool metal_df2_ring_cache_enabled() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_DF2_RING_CACHE (-1 = env default, 0 = off, 1 = on).
+void set_metal_df2_ring_cache_for_test(int mode) noexcept;
+
 /// Direct Metal dispatcher for `df2_select_mini_tree_batch_{bf16,q4}` (M in [4, 6], max_branch_nodes <= 2).
 void dispatch_df2_select_mini_tree_batch_test(
     bool codebook_q4, const float* hsel, const float* topval, const int32_t* toptok,
@@ -579,7 +649,22 @@ void dispatch_df2_select_tree16_test(
     int32_t* out_tok, float* out_prob, PolyTreeSpec16* out_tree16, int64_t vocab_size,
     int rank, int rows, int max_width, int target_nodes,
     float out_mult, float softcap, float tree_temp, float depth_decay, void* stream,
+    int width_d0 = 0, int width_d1 = 0, int width_d2 = 0, int off_spine_permille = 0,
     const int32_t* draw_meta = nullptr, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr);
+
+inline void dispatch_df2_select_tree16_test(
+    bool codebook_q4, const float* hsel, const float* topval, const int32_t* toptok,
+    const void* pred_cb, const void* succ_cb, const int32_t* anchor_tok,
+    int32_t* out_tok, float* out_prob, PolyTreeSpec16* out_tree16, int64_t vocab_size,
+    int rank, int rows, int max_width, int target_nodes,
+    float out_mult, float softcap, float tree_temp, float depth_decay, void* stream,
+    const int32_t* draw_meta, int32_t* out_q_ids = nullptr, float* out_q_p = nullptr) {
+    dispatch_df2_select_tree16_test(
+        codebook_q4, hsel, topval, toptok, pred_cb, succ_cb, anchor_tok,
+        out_tok, out_prob, out_tree16, vocab_size, rank, rows, max_width, target_nodes,
+        out_mult, softcap, tree_temp, depth_decay, stream,
+        0, 0, 0, 0, draw_meta, out_q_ids, out_q_p);
+}
 
 /// Direct Metal dispatcher for `df2_select_{bf16,q4}` with optional Leviathan `draw_meta` / `out_q_ids` / `out_q_p`.
 void dispatch_df2_select_test(

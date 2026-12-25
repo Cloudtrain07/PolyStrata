@@ -91,6 +91,7 @@
 #include "../../metal/src/poly/gdn_mpp_v2.hpp"
 #include "../../metal/src/poly/moe_i8.hpp"
 #include "../../metal/src/poly/dense_a10.hpp"
+#include "../../metal/src/poly/dense_a10_b32.hpp"
 #include "../../metal/src/poly/gdn_a10.hpp"
 #include "../../metal/src/poly/moe_a10.hpp"
 #include "../../metal/src/poly/moe_a10_b64.hpp"
@@ -7307,6 +7308,14 @@ bool Engine::metal_copy_seq_batch_enabled() noexcept {
 #endif
 }
 
+bool Engine::metal_copy_seq_df2_batch_enabled() noexcept {
+#if defined(STRATA_GPU_METAL)
+    return metal_detail::parse_optional_bool_env("STRATA_METAL_COPY_SEQ_DF2_BATCH") == 1;
+#else
+    return false;
+#endif
+}
+
 double Engine::default_dcut_min_slope() const noexcept {
 #if defined(STRATA_GPU_METAL)
     return solo_df2_chain_tuned() ? 0.05 : 0.16;
@@ -7350,7 +7359,8 @@ float Engine::effective_dflash2_conf_cut() const noexcept {
 
 void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {
     if (dsts.empty()) return;
-    if (!metal_copy_seq_batch_enabled() || dsts.size() <= 1 || next_ != nullptr || basinkv_paged()) {
+    if ((!metal_copy_seq_batch_enabled() && !metal_copy_seq_df2_batch_enabled()) ||
+        dsts.size() <= 1 || next_ != nullptr || basinkv_paged()) {
         for (int to : dsts) copy_seq(from, to);
         return;
     }
@@ -7455,17 +7465,36 @@ void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {
 
     // Pass 3: Finalize host metadata and architecture hooks for every destination.
     bool any_healed = false;
-    for (int to : clean_dsts) {
-        hold(to);
-        pos_ = pos;
-        draft_pos_ = draft_pos;
-        images_ = images;
-        ++images_set_;
-        ahead_pos_ = -1;
-        on_copy_seq(from, to);
-        if (draft_ && draft_pos_ < pos_) {
-            heal_draft_gap();
-            any_healed = true;
+    if (metal_copy_seq_df2_batch_enabled()) {
+        for (int to : clean_dsts) {
+            hold(to);
+            pos_ = pos;
+            draft_pos_ = draft_pos;
+            images_ = images;
+            ++images_set_;
+            ahead_pos_ = -1;
+        }
+        on_copy_seq_many(from, clean_dsts);
+        for (int to : clean_dsts) {
+            hold(to);
+            if (draft_ && draft_pos_ < pos_) {
+                heal_draft_gap();
+                any_healed = true;
+            }
+        }
+    } else {
+        for (int to : clean_dsts) {
+            hold(to);
+            pos_ = pos;
+            draft_pos_ = draft_pos;
+            images_ = images;
+            ++images_set_;
+            ahead_pos_ = -1;
+            on_copy_seq(from, to);
+            if (draft_ && draft_pos_ < pos_) {
+                heal_draft_gap();
+                any_healed = true;
+            }
         }
     }
     if (any_healed) sync_st("copy_seq_many");
@@ -18180,6 +18209,7 @@ void Engine::alloc() {
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_optimize) {
         poly::warm_dense_a10_pipelines();
+        poly::warm_dense_a10_b32_pipelines();
         poly::warm_gdn_a10_pipelines();
         poly::warm_moe_a10_pipelines();
         poly::warm_moe_a10_b64_pipelines();
@@ -20582,6 +20612,26 @@ const void* Engine::prepare_a10_half_x(const float* x, int ni, int n) {
     }
     return xh;
 }
+
+const void* Engine::prepare_a10_b32_half_x(const float* x, int ni, int n) {
+    if (!x || (same_x_ > 0 && held_x_ == x)) return nullptr;
+    if (same_x_ > 0 && a10_held_x_ == x && a10_held_cols_ == ni && a10_held_n_ == n && a10_held_xh_ != nullptr) {
+        return a10_held_xh_;
+    }
+    void* xh = poly::metal_dense_a10_b32_to_half(x, ni, n, st_);
+    if (same_x_ > 0 && xh) {
+        a10_held_x_ = x;
+        a10_held_xh_ = xh;
+        a10_held_cols_ = ni;
+        a10_held_n_ = n;
+    } else {
+        a10_held_x_ = nullptr;
+        a10_held_xh_ = nullptr;
+        a10_held_cols_ = 0;
+        a10_held_n_ = 0;
+    }
+    return xh;
+}
 #endif
 
 // Two Q8_0 matrices on one input, a few tokens' worth (Unsloth's files keep attention, the recurrent layers'
@@ -20728,6 +20778,18 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
     }
 #endif
 #else
+    if (metal_detail::metal_dense_i8_r256_opt_enabled() && n >= 128 && n <= 256 && mmq_ && !prompt_lent_ &&
+        !work_lent_ && w1.type == w2.type && w1.n_in == w2.n_in && w1.n_out == w2.n_out &&
+        w1.scale == 1.0f && w2.scale == 1.0f && !(half_sum_guard_ && Mmq::half_sums((int) w1.type))) {
+        if (xq_is_half && xq != nullptr && !xh_in && quantize_once() && same_x_ > 0 && mm_rows_active(w1.n_in) && held_xq_ != xq)
+            hold_x(x, w1.n_in, n, -1, xq);
+        const bool held = quantize_once() && same_x_ > 0 && held_x_ == x && held_xq_ && held_cols_ == w1.n_in && held_n_ == n;
+        const void* const xh_arg = xh_in ? xh_in : ((xq_is_half && xq) ? xq : nullptr);
+        const void* const xp = xh_arg ? xh_arg : (held ? held_xq_ : static_cast<const void*>(x));
+        poly::DenseI8EpochScope i8_ep((held && xp == held_xq_) ? held_x_epoch() : 0);
+        if (metal_detail::metal_dense_i8_mul_pair(w1.p, w2.p, (int) w1.type, w1.n_out, w2.n_out, w1.n_in, xp, !xh_arg && !held, n, y1, y2, st_))
+            return;
+    }
     if (xq_is_half && xq != nullptr && n >= kStageRows && w1.n_in == w2.n_in &&
         !(half_sum_guard_ && (Mmq::half_sums((int) w1.type) || Mmq::half_sums((int) w2.type)))) {
         SameX same(*this);
@@ -20746,6 +20808,21 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
             lin_half(w1, x, y1, n, xh);
             lin_half(w2, x, y2, n, xh);
             return;
+        }
+    }
+    if (opt_.metal_optimize && n >= 17 && n <= 64 &&
+        w1.p && w2.p && w1.type == w2.type && w1.n_in == w2.n_in &&
+        w1.scale == 1.0f && w2.scale == 1.0f && x != nullptr &&
+        !poly::metal_planar_q8_is_registered(w1.p) && !poly::metal_planar_q8_is_registered(w2.p)) {
+        const void* ws[2] = {w1.p, w2.p};
+        const int n_outs[2] = {w1.n_out, w2.n_out};
+        if (poly::metal_dense_a10_b32_many_fits((int) w1.type, ws, w1.n_in, n_outs, 2, n)) {
+            if (const void* xh = eff_xh ? eff_xh : prepare_a10_b32_half_x(x, w1.n_in, n)) {
+                float* ys[2] = {y1, y2};
+                if (poly::metal_dense_a10_b32_mul_many_f16((int) w1.type, ws, xh, ys, n_outs, 2, w1.n_in, n, st_)) {
+                    return;
+                }
+            }
         }
     }
     if (opt_.metal_optimize && n < kStageRows &&
@@ -20790,6 +20867,21 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
                 kernels::native_mmvq_many_rows((int) w1.type, many, w1.n_in, n, st_);
                 return;
             }
+        }
+    }
+    if (eff_xh && opt_.metal_optimize && n >= 17 && n <= 64) {
+        auto b32_ok = [&](const Dev& w) {
+            return w.p && w.scale == 1.0f && !poly::metal_planar_q8_is_registered(w.p) &&
+                   poly::metal_dense_a10_b32_fits((int) w.type, w.p, w.n_in, w.n_out, n);
+        };
+        const bool b1 = b32_ok(w1);
+        const bool b2 = b32_ok(w2);
+        if (b1 || b2) {
+            if (b1) lin_half(w1, x, y1, n, eff_xh);
+            else lin(w1, x, y1, n, xq);
+            if (b2) lin_half(w2, x, y2, n, eff_xh);
+            else lin(w2, x, y2, n, xq);
+            return;
         }
     }
 #endif
@@ -21115,6 +21207,19 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         if (hip_q6k_head_mul(w.p, head_xq, y, w.n_in, w.n_out, n, st_)) return;
     }
 #endif
+#if defined(STRATA_GPU_METAL)
+    if (opt_.metal_optimize && n >= 17 && n <= 64 &&
+        (xq == nullptr || xq_is_half || (xq == xq_ && x == xn_)) &&
+        (rows_per_x == 0 || rows_per_x == w.n_out) &&
+        w.scale == 1.0f && w.p != nullptr &&
+        !poly::metal_planar_q8_is_registered(w.p) &&
+        poly::metal_dense_a10_b32_fits((int) w.type, w.p, w.n_in, w.n_out, n)) {
+        const void* xh = (xq_is_half && xq) ? xq : prepare_a10_b32_half_x(x, w.n_in, n);
+        if (xh && poly::metal_dense_a10_b32_mul_f16((int) w.type, w.p, xh, y, w.n_in, w.n_out, n, st_)) {
+            return;
+        }
+    }
+#endif
 #if defined(STRATA_POLY_HIP_F16_WMMA)
     const bool hip_q8p_wmma =
         (w.type == prefill_q8::kTypeQ8Planes && (rows_per_x == 0 || rows_per_x == w.n_out) &&
@@ -21181,6 +21286,10 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
 #if defined(STRATA_GPU_METAL)
         // On Metal, Mmq::quantize() writes type-independent FP16 (or Q8_1), so reuse across mixed-type SameX weights.
         const bool held = keep && held_x_ == x && held_xq_ != nullptr && held_cols_ == w.n_in && held_n_ == n;
+        if (!held && !guard && (!keep || (held_x_ != nullptr && held_x_ != x)) &&
+            metal_detail::metal_dense_i8_r256_opt_enabled() && n >= 128 &&
+            metal_detail::metal_dense_i8_mul_f32(w.p, (int) w.type, w.n_out, w.n_in, x, n, y, st_))
+            return;
 #else
         const bool held = keep && held_x_ == x && held_xq_ != nullptr && held_cols_ == w.n_in && held_n_ == n && held_type_ == (int) w.type;
 #endif
@@ -36369,9 +36478,15 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
         return false;
     }
     const int t16_cap = tree16_window_cap();
+    const bool t16_adapt = Guesses::tree16_adapt_enabled();
+    const bool t16_bucket_ok =
+        t16_adapt ? (t <= t16_cap && (t == t16_cap || t == 4 || t == 8 || t == 12)) : (t == t16_cap);
+    const bool t16_shape_ok = (tree16 != nullptr) && (t16_adapt || !tree16->is_linear);
     const bool use_tree16 =
-        t16_cap >= 2 && t == t16_cap && tree16 != nullptr && !tree16->is_linear &&
-        t <= 16 && tree16_verify_active(t);
+        t16_cap >= 2 && t16_bucket_ok && t16_shape_ok && t >= 2 && t <= 16 && tree16_verify_active(t);
+    if (!use_tree16 && tree16 != nullptr && !tree16->is_linear && t >= 2 && t <= 16 && tree16_verify_active(t)) {
+        return false;
+    }
     if (!use_tree16 && tree != nullptr && !tree->is_linear && t >= 2 && t <= 8 && tree_verify_active(t)) {
         return false;
     }
@@ -37295,6 +37410,16 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }
         behind.wait();
         settle.now();
+#if defined(STRATA_GPU_METAL)
+        if (n > 0 && !checkpoint_packed() && wants_mid_read_state_saved()) {
+            const int64_t read_pos0 = pos_ - n;
+            for (int m = 0; m < n_marks; ++m) {
+                if (marks[m].state && marks[m].at > 0 && marks[m].at <= n) {
+                    on_state_saved(marks[m].state, card_state_bytes(), read_pos0 + marks[m].at);
+                }
+            }
+        }
+#endif
         return true;
     }
     // STRATA_POLY_STAGE_NEXT: where a call's row tables go to the card by a kernel (kernel_tables_): a copy of them
@@ -39138,8 +39263,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     else if (n > 0) {
         on_read_done(pos0, n);
         if (!checkpoint_packed()) {
+            const bool mid_read = wants_mid_read_state_saved();
             for (int m = 0; m < n_marks; ++m)
-                if (marks[m].state && marks[m].at == n)
+                if (marks[m].state && (marks[m].at == n || (mid_read && marks[m].at > 0 && marks[m].at < n)))
                     on_state_saved(marks[m].state, card_state_bytes(), pos0 + marks[m].at);
         }
     }
@@ -39264,8 +39390,9 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
     if (n > 0) {
         on_read_done(pos0, n);
         if (!checkpoint_packed()) {
+            const bool mid_read = wants_mid_read_state_saved();
             for (int m = 0; m < n_marks; ++m)
-                if (marks[m].state && marks[m].at == n)
+                if (marks[m].state && (marks[m].at == n || (mid_read && marks[m].at > 0 && marks[m].at < n)))
                     on_state_saved(marks[m].state, card_state_bytes(), pos0 + marks[m].at);
         }
     }
@@ -39447,7 +39574,12 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
     }
     OnCard here(device_, split_);
     end_read();
-    const bool want_tree16 = !next_ && !pass_ && tree16 != nullptr && !tree16->is_linear &&
+    const int t16_cap = tree16_window_cap();
+    const bool t16_adapt_linear_ok =
+        Guesses::tree16_adapt_enabled() && t16_cap >= 2 && t <= t16_cap &&
+        (t == t16_cap || t == 4 || t == 8 || t == 12);
+    const bool want_tree16 = !next_ && !pass_ && tree16 != nullptr &&
+                             (!tree16->is_linear || t16_adapt_linear_ok) &&
                              t >= 2 && t <= 16 && tree16_verify_active(t);
     if (t > opt_.window && !want_tree16) {
         clear_next_picks();

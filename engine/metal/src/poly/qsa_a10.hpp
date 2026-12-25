@@ -37,6 +37,11 @@ int metal_qsa_seqs_split_boost() noexcept;
 bool metal_qsa_a10_cow_enabled() noexcept;
 void metal_qsa_a10_cow_set_override(int v) noexcept;
 
+/// Opt-in Apple10 2-segment Q8_0 KV Copy-on-Write single-sequence QSA decode attend toggle
+/// (STRATA_METAL_QSA_A10_SOLO_COW, default OFF / 0; requires metal_qsa_a10_fast_enabled() && metal_qsa_a10_cow_enabled()).
+bool metal_qsa_a10_solo_cow_enabled() noexcept;
+void metal_qsa_a10_solo_cow_set_override(int v) noexcept;
+
 /// Vectorized 0-TGSM 0-barrier NVFP4-G16 QSA decode attend toggle
 /// (STRATA_METAL_QSA_NVFP4_FAST: 0 = off, 1 = on, unset = autotune && verified Apple9 tier [apple9-m4-16g, apple9-m3-24g]).
 bool metal_qsa_nvfp4_fast_enabled() noexcept;
@@ -49,6 +54,14 @@ bool q4_qsa_a10_attend(const float* q, const uint16_t* keys, const uint16_t* val
                        const float* qg, void* out_xh, float* out_f32, void* q8_out,
                        float* part_buf, size_t part_floats,
                        int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+
+/// Opt-in Apple10 2-segment Q8_0 KV CoW single-sequence QSA decode attend (rows in 1..16, ring == 0, contiguous Q8_0).
+/// Delegates to q4_qsa_a10_attend_seqs; returns true iff launched, false to fall back safely to existing paths.
+bool q4_qsa_a10_attend_solo_cow_try(const float* q, Kvq8 kq8, Kvq8 vq8, const QsaKv2Seg* pfx,
+                                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                    const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                                    float* part_buf, size_t part_floats,
+                                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
 
 /// Opt-in gated single-sequence NVFP4-G16 QSA attend (supports out_f32, out_xh, q8_out, q8_out+out_f32, out_xh+out_f32).
 /// Returns true iff launched; false to fall back safely to existing paths.
@@ -155,6 +168,27 @@ bool qsa_a10_attend_seqs_nvfp4_raw(const float* q, const Q4MetalKvSeqs& seqs,
                                    float* part_buf, size_t part_floats,
                                    int dim, int n_head, int n_kv, float scale, void* stream,
                                    bool fexp = false, int force_merge_v2 = -1, int force_boost = -1);
+
+/// Per-row device-side NVFP4 1-seg / 2-seg CoW descriptor (40 bytes, 8-byte aligned).
+/// Supports up to kMaxRows = 256 rows in a single Metal dispatch (eliminating Q4MetalKvSeqs::kMax = 32 chunking).
+struct QsaA10SeqsDevDesc {
+    static constexpr int kMaxRows = 256;
+    const void* k_data = nullptr;
+    const void* v_data = nullptr;
+    const void* pfx_k_data = nullptr;
+    const void* pfx_v_data = nullptr;
+    int32_t pfx_len = 0;
+    int32_t pad = 0;
+};
+static_assert(sizeof(QsaA10SeqsDevDesc) == 40, "QsaA10SeqsDevDesc size mismatch");
+
+/// Shared merge dispatcher (f32 / gate_half / gate_q8, 1-warp or 8-warp w8) for split-K QSA kernels (rows <= 256).
+void qsa_a10_launch_merge_raw(const float* part_acc, const float* part_m, const float* part_l,
+                              size_t acc_floats, size_t ml_floats,
+                              const float* qg, void* out_xh, float* out_f32, void* q8_out,
+                              bool want_xh, bool want_q8,
+                              int n_splits, int n_head, int rows, void* stream,
+                              bool use_w8 = true);
 
 }  // namespace metal_detail
 

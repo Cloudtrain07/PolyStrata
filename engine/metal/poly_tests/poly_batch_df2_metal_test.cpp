@@ -19,13 +19,20 @@
 //  12) draft_batch_mini_tree() parity vs graph-OFF + BatchGraphKey isolation (mini_tree, tree_m, df2_attn_batch)
 //  13) Q6_K compact head (N=2048, non-multiple-of-8 draft_vocab=4099): Planar Q6_K + DF2_A10/Q8_V2 + orig_head_w
 //      fallback + TileQ6K_N8 (head_pad_rows=4104) parity for draft_batch() & draft_batch_mini_tree() vs solo draft()
+//  14) Opt-in step-verify GDN adjoint (STRATA_METAL_GDN_STEP_ADJOINT): env/override/eligibility policy checks,
+//      non-Apple10 fail-closed 0-alloc check, and live Metal GPU parity (linear & branching mini-tree, FP32 & BF16,
+//      including commit staging outputs and subsequent q4_gdn_commit_all_layers_seqs[_path] parity)
 #include "batch_budget.hpp"
 #include "dense_a10.hpp"
 #include "dflash2_a10_test.hpp"
 #include "dflash2_poly.hpp"
+#include "gdn_a10.hpp"
+#include "gdn_state_bf16.hpp"
+#include "gdn_step_adjoint.hpp"
 #include "ggml.h"
 #include "gguf_types.hpp"
 #include "hw_topo.hpp"
+#include "poly_tree.hpp"
 #include "qwen4_kernels.hpp"
 #include "repack.hpp"
 #include "runtime.hpp"
@@ -3434,6 +3441,1275 @@ int test_dflash2_step_r256_batch64(g::Stream s, const std::string& model_dir) {
     return bad;
 }
 
+// ============================================================================
+// 14. Step-Verify GDN Adjoint (STRATA_METAL_GDN_STEP_ADJOINT):
+//     Policy / eligibility guard truth table + non-Apple10 fail-closed 0-alloc
+//     + live Metal GPU parity for linear (B=16, B=28) and branching mini-tree
+//     (M={4,4,4,4}, M={7,8,6,7}, 2 branch nodes, depth up to 6) in FP32 & BF16,
+//     plus commit staging and q4_gdn_commit_all_layers_seqs[_path] round-trip.
+// ============================================================================
+
+int test_gdn_step_adjoint_policy_and_parity(g::Stream s) {
+    namespace md = p::metal_detail;
+    int bad = 0;
+    auto check = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  FAIL gdn_step_adjoint: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    const md::MetalHwTopo orig_topo = md::hw_topo();
+    const bool prev_opt = g::metal::optimize();
+    struct RestoreGuard {
+        bool prev_opt;
+        ~RestoreGuard() {
+            p::set_gdn_step_adjoint_for_test(-1);
+            md::set_hw_topo_override_for_test(nullptr);
+            p::metal_dense_a10_set_override(-1);
+            p::metal_gdn_a10_set_override(-1);
+            p::metal_gdn_a10_set_seqs_adjoint_override(-1);
+            g::metal::set_optimize(prev_opt);
+        }
+    } guard{prev_opt};
+
+    // --- 14a. Env parser, default OFF, and test override rollback ---
+    check(!p::parse_gdn_step_adjoint_env(nullptr), "parse(nullptr) must be false");
+    check(!p::parse_gdn_step_adjoint_env(""), "parse(\"\") must be false");
+    for (const char* neg : {"0", "false", "FALSE", "off", "OFF", "no", "yes", "YES", "2", "auto", " 1", "1 ", "true1", "onx"}) {
+        if (p::parse_gdn_step_adjoint_env(neg)) {
+            std::printf("  FAIL gdn_step_adjoint: parse(\"%s\") expected false\n", neg);
+            ++bad;
+        }
+    }
+    for (const char* pos : {"1", "true", "TRUE", "True", "TrUe", "on", "ON", "On", "oN"}) {
+        if (!p::parse_gdn_step_adjoint_env(pos)) {
+            std::printf("  FAIL gdn_step_adjoint: parse(\"%s\") expected true\n", pos);
+            ++bad;
+        }
+    }
+
+    const bool env_expected = p::parse_gdn_step_adjoint_env(std::getenv("STRATA_METAL_GDN_STEP_ADJOINT"));
+    check(p::gdn_step_adjoint_enabled() == env_expected, "initial gdn_step_adjoint_enabled() must match env (default OFF)");
+    p::set_gdn_step_adjoint_for_test(1);
+    check(p::gdn_step_adjoint_enabled(), "override(1) must enable gdn_step_adjoint_enabled()");
+    p::set_gdn_step_adjoint_for_test(0);
+    check(!p::gdn_step_adjoint_enabled(), "override(0) must disable gdn_step_adjoint_enabled()");
+    p::set_gdn_step_adjoint_for_test(-1);
+    check(p::gdn_step_adjoint_enabled() == env_expected, "override(-1) must roll back to env");
+
+    // --- 14b. Eligibility predicate truth table ---
+    check(p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 1.0f, 4096, 2048, 4096, 2048, false, true, true),
+          "wo_eligible baseline must be true");
+    check(!p::gdn_step_adjoint_wo_eligible(false, true, false, false, true, 1.0f, 4096, 2048, 4096, 2048, false, true, true),
+          "metal_optimize=false must reject");
+    check(!p::gdn_step_adjoint_wo_eligible(true, false, false, false, true, 1.0f, 4096, 2048, 4096, 2048, false, true, true),
+          "rows_lt_stage=false must reject");
+    check(!p::gdn_step_adjoint_wo_eligible(true, true, true, false, true, 1.0f, 4096, 2048, 4096, 2048, false, true, true),
+          "q_wo=true must reject");
+    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, true, true, 1.0f, 4096, 2048, 4096, 2048, false, true, true),
+          "dump=true must reject");
+    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, false, 1.0f, 4096, 2048, 4096, 2048, false, true, true),
+          "wo_valid=false must reject");
+    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 0.5f, 4096, 2048, 4096, 2048, false, true, true),
+          "wo_scale!=1 must reject");
+    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 1.0f, 2048, 2048, 4096, 2048, false, true, true),
+          "wo_n_in!=d_inner must reject");
+    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 1.0f, 4096, 1024, 4096, 2048, false, true, true),
+          "wo_n_out!=n_embd must reject");
+    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 1.0f, 4096, 2048, 4096, 2048, true, true, true),
+          "planar_q8_registered=true must reject");
+    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 1.0f, 4096, 2048, 4096, 2048, false, false, true),
+          "dense_fits=false must reject");
+    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 1.0f, 4096, 2048, 4096, 2048, false, true, false),
+          "seqs_adjoint_enabled=false must reject");
+
+    // --- 14c. Non-Apple10 fail-closed & 0-scratch-alloc check ---
+    constexpr int s_dim = 128;
+    constexpr int v_heads = 8;
+    constexpr int k_heads = 4;
+    constexpr int d_inner = v_heads * s_dim;
+    constexpr int qk_dim = k_heads * s_dim;
+    constexpr int conv_dim = 2 * qk_dim + d_inner;
+    constexpr int qg_cols = conv_dim + d_inner;
+    constexpr float eps = 1e-6f;
+
+    auto verify_non_a10_blocked = [&](const char* stage, bool require_zero_scratch) {
+        g::metal::set_optimize(true);
+        p::metal_dense_a10_set_override(1);
+        p::metal_gdn_a10_set_override(1);
+        p::metal_gdn_a10_set_seqs_adjoint_override(1);
+        const size_t gdn_sc_before = md::gdn_a10_scratch_allocated_bytes();
+        const size_t dense_sc_before = md::dense_a10_scratch_allocated_bytes();
+        if (require_zero_scratch) {
+            if (gdn_sc_before != 0 || dense_sc_before != 0) {
+                std::printf("  FAIL gdn_step_adjoint (%s): non-Apple10 scratch before=%zu/%zu != 0\n",
+                            stage, gdn_sc_before, dense_sc_before);
+                ++bad;
+            }
+        }
+        check(!p::metal_gdn_a10_seqs_adjoint_enabled(false), "non-Apple10: seqs_adjoint(FP32) must be false");
+        check(!p::metal_gdn_a10_seqs_adjoint_enabled(true), "non-Apple10: seqs_adjoint(BF16) must be false");
+        p::Q4GdnRoSeqs dummy_segs{};
+        dummy_segs.n = 1;
+        dummy_segs.first[0] = 0;
+        dummy_segs.rows[0] = 4;
+        if (p::metal_gdn_a10_decode_ro_seqs_adjoint(
+                nullptr, nullptr, nullptr, dummy_segs, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                s_dim, v_heads, k_heads, 4, eps, s, false) != nullptr) {
+            std::printf("  FAIL gdn_step_adjoint (%s): non-Apple10 decode_ro_seqs_adjoint must return nullptr\n", stage);
+            ++bad;
+        }
+        if (md::gdn_a10_scratch_allocated_bytes() != gdn_sc_before ||
+            md::dense_a10_scratch_allocated_bytes() != dense_sc_before) {
+            std::printf("  FAIL gdn_step_adjoint (%s): non-Apple10 scratch grew (%zu->%zu, %zu->%zu)\n",
+                        stage, gdn_sc_before, md::gdn_a10_scratch_allocated_bytes(),
+                        dense_sc_before, md::dense_a10_scratch_allocated_bytes());
+            ++bad;
+        }
+    };
+
+    if (!orig_topo.is_apple10) {
+        verify_non_a10_blocked("before_override", /*require_zero_scratch=*/true);
+    }
+
+    // --- 14d. Live Metal GPU parity (high-level on Apple10; raw poly_a10_gdn_adjoint_seqs_s2 on non-Apple10 M4) ---
+    md::MetalHwTopo a10_topo = orig_topo;
+    a10_topo.is_apple10 = true;
+    a10_topo.gpu_gen = std::max(a10_topo.gpu_gen, 17);
+    md::set_hw_topo_override_for_test(&a10_topo);
+    g::metal::set_optimize(true);
+    p::metal_dense_a10_set_override(1);
+    p::metal_gdn_a10_set_override(1);
+    p::metal_gdn_a10_set_seqs_adjoint_override(1);
+
+    // On real Apple10, metal_gdn_a10_seqs_adjoint_enabled() is true and exercises metal_gdn_a10_decode_ro_seqs_adjoint
+    // directly (including DenseA10Scratch::xh_main & GdnA10Scratch). On non-Apple10 (e.g. Apple9 M4), coop_k4()
+    // stays false so metal_dense_a10_enabled() fails closed, and we execute the identical live Metal GPU kernels
+    // via metal_detail::gdn_a10_adjoint_seqs_raw into caller-supplied FP16 out_xh & head_done buffers.
+    const bool use_high_level = p::metal_gdn_a10_seqs_adjoint_enabled(false) &&
+                                p::metal_gdn_a10_seqs_adjoint_enabled(true);
+    if (orig_topo.is_apple10) {
+        check(use_high_level, "Apple10: metal_gdn_a10_seqs_adjoint_enabled(FP32 & BF16) must be true");
+    }
+
+    auto pack_bf16 = [](const std::vector<float>& f) {
+        std::vector<uint16_t> b(f.size());
+        for (size_t i = 0; i < f.size(); ++i) b[i] = p::gdn_f32_to_bf16_rtne(f[i]);
+        return b;
+    };
+    auto unpack_bf16 = [](const std::vector<uint16_t>& b) {
+        std::vector<float> f(b.size());
+        for (size_t i = 0; i < b.size(); ++i) {
+            const uint32_t u = p::gdn_bf16_to_f32_bits(b[i]);
+            std::memcpy(&f[i], &u, 4);
+        }
+        return f;
+    };
+    auto pack_path8 = [](const std::vector<int>& path) {
+        uint64_t packed = 0;
+        for (size_t i = 0; i < path.size() && i < 8; ++i) {
+            packed |= (uint64_t(uint8_t(path[i])) << (8u * i));
+        }
+        return packed;
+    };
+    auto check_vec = [](const std::vector<float>& got, const std::vector<float>& ref,
+                        double rel_l2_tol, double rel_max_tol, double* out_l2 = nullptr,
+                        double* out_max = nullptr) -> bool {
+        if (got.size() != ref.size()) return false;
+        double diff2 = 0.0, ref2 = 0.0, max_abs = 0.0, max_ref = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) return false;
+            const double d = double(got[i]) - double(ref[i]);
+            max_abs = std::max(max_abs, std::fabs(d));
+            max_ref = std::max(max_ref, std::fabs(double(ref[i])));
+            diff2 += d * d;
+            ref2 += double(ref[i]) * double(ref[i]);
+        }
+        const double rel_l2 = std::sqrt(diff2) / (1e-8 + std::sqrt(ref2));
+        const double rel_max = max_abs / (1e-6 + max_ref);
+        if (out_l2) *out_l2 = rel_l2;
+        if (out_max) *out_max = rel_max;
+        return rel_l2 <= rel_l2_tol && rel_max <= rel_max_tol;
+    };
+
+    auto run_case = [&](const char* label, const std::vector<int>& seq_rows, bool is_tree, bool state_bf16,
+                        int p_tiles, const std::vector<std::vector<int8_t>>& raw_pars,
+                        const std::vector<int>& tree_slot_ids,
+                        const std::vector<std::vector<int>>& commit_paths, uint32_t seed) -> int {
+        int cbad = 0;
+        const int n_seqs = int(seq_rows.size());
+        int total_rows = 0;
+        std::vector<int> firsts(size_t(n_seqs), 0);
+        for (int si = 0; si < n_seqs; ++si) {
+            firsts[size_t(si)] = total_rows;
+            total_rows += seq_rows[size_t(si)];
+        }
+
+        const auto qg = rand_f32(size_t(total_rows) * qg_cols, seed + 1u, 0.4f);
+        const auto ba = rand_f32(size_t(total_rows) * 2 * v_heads, seed + 2u, 0.5f);
+        const auto cw = rand_f32(size_t(conv_dim) * 4, seed + 3u, 0.25f);
+        const auto dt = rand_f32(size_t(v_heads), seed + 4u, 0.3f);
+        auto a_vec = rand_f32(size_t(v_heads), seed + 5u, 0.4f);
+        for (float& x : a_vec) x = -std::fabs(x) - 0.1f;
+        auto onorm = rand_f32(size_t(s_dim), seed + 6u, 0.3f);
+        for (float& x : onorm) x += 1.0f;
+
+        Buffer d_qg(qg), d_ba(ba), d_cw(cw), d_dt(dt), d_a(a_vec), d_onorm(onorm);
+
+        const size_t n_seqs_u = static_cast<size_t>(n_seqs);
+        std::vector<std::vector<float>> past0(n_seqs_u), state0_f(n_seqs_u);
+        std::vector<std::vector<uint16_t>> state0_b(n_seqs_u);
+        std::vector<std::unique_ptr<Buffer>> d_past_ref, d_state_ref, d_past_adj, d_state_adj;
+        p::Q4GdnRoSeqs segs_ref{}, segs_adj{};
+        segs_ref.n = segs_adj.n = n_seqs;
+
+        for (int si = 0; si < n_seqs; ++si) {
+            past0[size_t(si)] = rand_f32(size_t(conv_dim) * 3, seed + 20u + uint32_t(si) * 2u, 0.25f);
+            state0_f[size_t(si)] = rand_f32(size_t(v_heads) * s_dim * s_dim, seed + 21u + uint32_t(si) * 2u, 0.08f);
+            d_past_ref.push_back(std::make_unique<Buffer>(past0[size_t(si)]));
+            d_past_adj.push_back(std::make_unique<Buffer>(past0[size_t(si)]));
+            if (state_bf16) {
+                state0_b[size_t(si)] = pack_bf16(state0_f[size_t(si)]);
+                d_state_ref.push_back(std::make_unique<Buffer>(state0_b[size_t(si)].size() * 2u));
+                d_state_ref.back()->put(state0_b[size_t(si)].data(), state0_b[size_t(si)].size() * 2u);
+                d_state_adj.push_back(std::make_unique<Buffer>(state0_b[size_t(si)].size() * 2u));
+                d_state_adj.back()->put(state0_b[size_t(si)].data(), state0_b[size_t(si)].size() * 2u);
+            } else {
+                d_state_ref.push_back(std::make_unique<Buffer>(state0_f[size_t(si)]));
+                d_state_adj.push_back(std::make_unique<Buffer>(state0_f[size_t(si)]));
+            }
+            segs_ref.first[si] = segs_adj.first[si] = firsts[size_t(si)];
+            segs_ref.rows[si] = segs_adj.rows[si] = seq_rows[size_t(si)];
+            segs_ref.past[si] = d_past_ref.back()->as();
+            segs_ref.state[si] = d_state_ref.back()->as();
+            segs_adj.past[si] = d_past_adj.back()->as();
+            segs_adj.state[si] = d_state_adj.back()->as();
+        }
+
+        // Build optional non-identity tree table when is_tree == true.
+        constexpr int kTreeSlots = 6;
+        std::vector<p::PolyTreeSpec> h_trees(kTreeSlots);
+        for (int k = 0; k < kTreeSlots; ++k) p::fill_linear_poly_tree(h_trees[size_t(k)], 1);
+        std::unique_ptr<Buffer> d_trees;
+        int seq_ids[p::Q4GdnRoSeqs::kMaxSeqs]{};
+        if (is_tree) {
+            for (int si = 0; si < n_seqs; ++si) {
+                const int slot = tree_slot_ids[size_t(si)];
+                seq_ids[si] = slot;
+                p::rebuild_poly_tree_dfs(int(raw_pars[size_t(si)].size()), raw_pars[size_t(si)].data(),
+                                         nullptr, nullptr, h_trees[size_t(slot)], nullptr);
+            }
+            d_trees = std::make_unique<Buffer>(size_t(kTreeSlots) * sizeof(p::PolyTreeSpec));
+            d_trees->put(h_trees.data(), size_t(kTreeSlots) * sizeof(p::PolyTreeSpec));
+        }
+
+        const size_t qkv_elems = size_t(total_rows) * conv_dim;
+        const size_t ab_elems = size_t(total_rows) * v_heads;
+        const size_t out_elems = size_t(total_rows) * d_inner;
+
+        Buffer ref_raw(qkv_elems * 4u), ref_qkv(qkv_elems * 4u);
+        Buffer ref_al(ab_elems * 4u), ref_be(ab_elems * 4u), ref_out(out_elems * 4u);
+        Buffer adj_raw(qkv_elems * 4u), adj_qkv(qkv_elems * 4u);
+        Buffer adj_al(ab_elems * 4u), adj_be(ab_elems * 4u), adj_out(out_elems * 4u);
+        Buffer raw_xh(out_elems * 2u), raw_hd(size_t(n_seqs) * size_t(v_heads) * 4u);
+        ck(g::memset_async(adj_raw.ptr, 0x7F, qkv_elems * 4u, s));
+        ck(g::memset_async(adj_qkv.ptr, 0x7F, qkv_elems * 4u, s));
+        ck(g::memset_async(adj_al.ptr, 0x7F, ab_elems * 4u, s));
+        ck(g::memset_async(adj_be.ptr, 0x7F, ab_elems * 4u, s));
+        ck(g::memset_async(adj_out.ptr, 0x7F, out_elems * 4u, s));
+        ck(g::memset_async(raw_xh.ptr, 0x7F, out_elems * 2u, s));
+        ck(g::memset_async(raw_hd.ptr, 0, size_t(n_seqs) * size_t(v_heads) * 4u, s));
+
+        if (is_tree) {
+            p::Q4GdnRoSeqsTree tsegs{};
+            tsegs.base = segs_ref;
+            tsegs.d_trees = d_trees->as<p::PolyTreeSpec>();
+            for (int si = 0; si < n_seqs; ++si) tsegs.tree_idx[si] = seq_ids[si];
+            p::q4_gdn_decode_fused_ro_seqs_tree(
+                d_qg.as(), d_ba.as(), d_cw.as(), tsegs,
+                ref_raw.as(), ref_qkv.as(), ref_al.as(), ref_be.as(),
+                d_dt.as(), d_a.as(), d_onorm.as(), ref_out.as(), nullptr,
+                s_dim, v_heads, k_heads, total_rows, eps, s, state_bf16);
+        } else {
+            p::q4_gdn_decode_fused_ro_seqs(
+                d_qg.as(), d_ba.as(), d_cw.as(), segs_ref,
+                ref_raw.as(), ref_qkv.as(), ref_al.as(), ref_be.as(),
+                d_dt.as(), d_a.as(), d_onorm.as(), ref_out.as(), nullptr,
+                s_dim, v_heads, k_heads, total_rows, eps, s, state_bf16);
+        }
+
+        const uint64_t cnt_before = md::gdn_a10_adjoint_seqs_dispatch_count_for_test();
+        void* wo_xh = nullptr;
+        if (use_high_level) {
+            p::metal_gdn_a10_set_override(p_tiles == 8 ? 1 : 16);
+            wo_xh = p::metal_gdn_a10_decode_ro_seqs_adjoint(
+                d_qg.as(), d_ba.as(), d_cw.as(), segs_adj,
+                adj_raw.as(), adj_qkv.as(), adj_al.as(), adj_be.as(),
+                d_dt.as(), d_a.as(), d_onorm.as(), adj_out.as(),
+                is_tree ? d_trees->as<p::PolyTreeSpec>() : nullptr,
+                is_tree ? seq_ids : nullptr,
+                s_dim, v_heads, k_heads, total_rows, eps, s, state_bf16);
+        } else {
+            if (md::gdn_a10_adjoint_seqs_raw(
+                    p_tiles, state_bf16,
+                    d_qg.as(), d_ba.as(), d_cw.as(), segs_adj,
+                    adj_raw.as(), adj_qkv.as(), adj_al.as(), adj_be.as(),
+                    d_dt.as(), d_a.as(), d_onorm.as(), adj_out.as(),
+                    raw_xh.ptr, raw_hd.as<uint32_t>(),
+                    is_tree ? d_trees->as<p::PolyTreeSpec>() : nullptr,
+                    is_tree ? seq_ids : nullptr,
+                    s_dim, v_heads, k_heads, total_rows, eps, s)) {
+                wo_xh = raw_xh.ptr;
+            }
+        }
+        ck(g::stream_synchronize(s));
+        const uint64_t cnt_after = md::gdn_a10_adjoint_seqs_dispatch_count_for_test();
+
+        if (!wo_xh || cnt_after != cnt_before + 1u) {
+            std::printf("  FAIL %s: adjoint_seqs(%s) wo_xh=%p cnt=%llu->%llu\n",
+                        label, use_high_level ? "high-level" : "raw",
+                        wo_xh, (unsigned long long) cnt_before, (unsigned long long) cnt_after);
+            return 1;
+        }
+
+        // Verify strict read-only guarantee on live past/state before commit.
+        for (int si = 0; si < n_seqs; ++si) {
+            const auto gp = d_past_adj[size_t(si)]->read<float>(past0[size_t(si)].size());
+            if (std::memcmp(gp.data(), past0[size_t(si)].data(), past0[size_t(si)].size() * 4u) != 0) {
+                std::printf("  FAIL %s: seq %d mutated live past before commit\n", label, si);
+                ++cbad;
+            }
+            if (state_bf16) {
+                const auto gs = d_state_adj[size_t(si)]->read<uint16_t>(state0_b[size_t(si)].size());
+                if (std::memcmp(gs.data(), state0_b[size_t(si)].data(), state0_b[size_t(si)].size() * 2u) != 0) {
+                    std::printf("  FAIL %s: seq %d mutated live BF16 state before commit\n", label, si);
+                    ++cbad;
+                }
+            } else {
+                const auto gs = d_state_adj[size_t(si)]->read<float>(state0_f[size_t(si)].size());
+                if (std::memcmp(gs.data(), state0_f[size_t(si)].data(), state0_f[size_t(si)].size() * 4u) != 0) {
+                    std::printf("  FAIL %s: seq %d mutated live FP32 state before commit\n", label, si);
+                    ++cbad;
+                }
+            }
+        }
+
+        // Decode FP16 wo_xh.
+        std::vector<uint16_t> h_xh(out_elems);
+        ck(g::memcpy_sync(h_xh.data(), wo_xh, out_elems * 2u, g::kDeviceToHost));
+        std::vector<float> got_xh(out_elems);
+        for (size_t i = 0; i < out_elems; ++i) got_xh[i] = ggml_fp16_to_fp32(h_xh[i]);
+
+        const auto g_out = adj_out.read<float>(out_elems);
+        const auto r_out = ref_out.read<float>(out_elems);
+        const auto g_raw = adj_raw.read<float>(qkv_elems);
+        const auto r_raw = ref_raw.read<float>(qkv_elems);
+        const auto g_qkv = adj_qkv.read<float>(qkv_elems);
+        const auto r_qkv = ref_qkv.read<float>(qkv_elems);
+        const auto g_al = adj_al.read<float>(ab_elems);
+        const auto r_al = ref_al.read<float>(ab_elems);
+        const auto g_be = adj_be.read<float>(ab_elems);
+        const auto r_be = ref_be.read<float>(ab_elems);
+
+        // poly_a10_gdn_adjoint_seqs_s2 stores pre-RMSNorm o[t,h,j] in gated_io (read by the fused vec4 epilogue
+        // to emit final gated FP16 directly into out_xh). Apply RMSNorm(o) * o_norm * sigmoid(z) to verify gated_io
+        // FP32 values directly against ref_out, in addition to verifying FP16 out_xh directly against ref_out.
+        std::vector<float> gated_from_o(out_elems, 0.0f);
+        for (int t = 0; t < total_rows; ++t) {
+            const float* z_row = qg.data() + size_t(t) * qg_cols + conv_dim;
+            for (int h = 0; h < v_heads; ++h) {
+                const size_t base = size_t(t) * d_inner + size_t(h) * s_dim;
+                double ss = 0.0;
+                for (int j = 0; j < s_dim; ++j) {
+                    const double ov = double(g_out[base + size_t(j)]);
+                    ss += ov * ov;
+                }
+                const float inv_rms = 1.0f / std::sqrt(float(ss / double(s_dim)) + eps);
+                for (int j = 0; j < s_dim; ++j) {
+                    const float zv = z_row[size_t(h) * s_dim + size_t(j)];
+                    const float sig = 1.0f / (1.0f + std::exp(-zv));
+                    gated_from_o[base + size_t(j)] = g_out[base + size_t(j)] * inv_rms * onorm[size_t(j)] * sig;
+                }
+            }
+        }
+
+        double l2_out = 0, l2_xh = 0, l2_raw = 0, l2_qkv = 0, l2_al = 0, l2_be = 0;
+        const bool ok_raw = check_vec(g_raw, r_raw, 1e-6, 1e-6, &l2_raw);
+        const bool ok_qkv = check_vec(g_qkv, r_qkv, 2e-4, 5e-4, &l2_qkv);
+        const bool ok_al = check_vec(g_al, r_al, 2e-4, 5e-4, &l2_al);
+        const bool ok_be = check_vec(g_be, r_be, 2e-4, 5e-4, &l2_be);
+        const bool ok_out = check_vec(gated_from_o, r_out, 5e-4, 2e-3, &l2_out);
+        const bool ok_xh = check_vec(got_xh, r_out, 1e-3, 3e-3, &l2_xh);
+        if (!ok_raw || !ok_qkv || !ok_al || !ok_be || !ok_out || !ok_xh) {
+            std::printf("  FAIL %s decode parity: raw=%.2e(%d) qkv=%.2e(%d) al=%.2e(%d) be=%.2e(%d) "
+                        "gated_io=%.2e(%d) xh=%.2e(%d)\n",
+                        label, l2_raw, int(ok_raw), l2_qkv, int(ok_qkv), l2_al, int(ok_al),
+                        l2_be, int(ok_be), l2_out, int(ok_out), l2_xh, int(ok_xh));
+            ++cbad;
+        }
+
+        // Subsequent commit round-trip: verify ref and adjoint staging produce identical committed past & state.
+        if (is_tree) {
+            std::vector<p::Q4GdnRoCommitPathItem> ref_items(n_seqs_u), adj_items(n_seqs_u);
+            for (int si = 0; si < n_seqs; ++si) {
+                const int f = firsts[size_t(si)];
+                const uint64_t pp = pack_path8(commit_paths[size_t(si)]);
+                const int32_t nk = int32_t(commit_paths[size_t(si)].size());
+                ref_items[size_t(si)] = {
+                    d_past_ref[size_t(si)]->as(), d_state_ref[size_t(si)]->as(),
+                    ref_raw.as() + size_t(f) * conv_dim, ref_qkv.as() + size_t(f) * conv_dim,
+                    ref_al.as() + size_t(f) * v_heads, ref_be.as() + size_t(f) * v_heads,
+                    pp, nk, 0,
+                };
+                adj_items[size_t(si)] = {
+                    d_past_adj[size_t(si)]->as(), d_state_adj[size_t(si)]->as(),
+                    adj_raw.as() + size_t(f) * conv_dim, adj_qkv.as() + size_t(f) * conv_dim,
+                    adj_al.as() + size_t(f) * v_heads, adj_be.as() + size_t(f) * v_heads,
+                    pp, nk, 0,
+                };
+            }
+            p::q4_gdn_commit_all_layers_seqs_path(ref_items.data(), n_seqs, s_dim, v_heads, k_heads, s, state_bf16);
+            p::q4_gdn_commit_all_layers_seqs_path(adj_items.data(), n_seqs, s_dim, v_heads, k_heads, s, state_bf16);
+        } else {
+            std::vector<p::Q4GdnRoCommitItem> ref_items(n_seqs_u), adj_items(n_seqs_u);
+            for (int si = 0; si < n_seqs; ++si) {
+                const int f = firsts[size_t(si)];
+                const int32_t nk = int32_t(commit_paths[size_t(si)].size());
+                ref_items[size_t(si)] = {
+                    d_past_ref[size_t(si)]->as(), d_state_ref[size_t(si)]->as(),
+                    ref_raw.as() + size_t(f) * conv_dim, ref_qkv.as() + size_t(f) * conv_dim,
+                    ref_al.as() + size_t(f) * v_heads, ref_be.as() + size_t(f) * v_heads,
+                    nk, 0,
+                };
+                adj_items[size_t(si)] = {
+                    d_past_adj[size_t(si)]->as(), d_state_adj[size_t(si)]->as(),
+                    adj_raw.as() + size_t(f) * conv_dim, adj_qkv.as() + size_t(f) * conv_dim,
+                    adj_al.as() + size_t(f) * v_heads, adj_be.as() + size_t(f) * v_heads,
+                    nk, 0,
+                };
+            }
+            p::q4_gdn_commit_all_layers_seqs(ref_items.data(), n_seqs, s_dim, v_heads, k_heads, s, state_bf16);
+            p::q4_gdn_commit_all_layers_seqs(adj_items.data(), n_seqs, s_dim, v_heads, k_heads, s, state_bf16);
+        }
+        ck(g::stream_synchronize(s));
+
+        double worst_past = 0.0, worst_state = 0.0;
+        for (int si = 0; si < n_seqs; ++si) {
+            double lp = 0.0, ls = 0.0;
+            const auto gp = d_past_adj[size_t(si)]->read<float>(past0[size_t(si)].size());
+            const auto rp = d_past_ref[size_t(si)]->read<float>(past0[size_t(si)].size());
+            const bool ok_p = check_vec(gp, rp, 1e-6, 1e-6, &lp);
+            worst_past = std::max(worst_past, lp);
+            bool ok_s = false;
+            if (state_bf16) {
+                const auto gs = unpack_bf16(d_state_adj[size_t(si)]->read<uint16_t>(state0_b[size_t(si)].size()));
+                const auto rs = unpack_bf16(d_state_ref[size_t(si)]->read<uint16_t>(state0_b[size_t(si)].size()));
+                ok_s = check_vec(gs, rs, 2e-3, 1e-2, &ls);
+            } else {
+                const auto gs = d_state_adj[size_t(si)]->read<float>(state0_f[size_t(si)].size());
+                const auto rs = d_state_ref[size_t(si)]->read<float>(state0_f[size_t(si)].size());
+                ok_s = check_vec(gs, rs, 5e-4, 1e-3, &ls);
+            }
+            worst_state = std::max(worst_state, ls);
+            if (!ok_p || !ok_s) {
+                std::printf("  FAIL %s commit parity seq=%d: past=%.2e(%d) state=%.2e(%d)\n",
+                            label, si, lp, int(ok_p), ls, int(ok_s));
+                ++cbad;
+            }
+        }
+        std::printf("  [%s] %-32s (%s,P=%2d) gated=%.2e xh=%.2e qkv=%.2e commit_p=%.2e commit_s=%.2e\n",
+                    cbad == 0 ? "PASS" : "FAIL", label, use_high_level ? "hl" : "raw", p_tiles,
+                    l2_out, l2_xh, l2_qkv, worst_past, worst_state);
+        return cbad;
+    };
+
+    // 1. Linear 4-seq M=4 (B=16) and M=7 (B=28), FP32 & BF16, P=8 & P=16
+    const std::vector<std::vector<int>> lin4_keep = {{0}, {0, 1, 2, 3}, {0, 1}, {0, 1, 2}};
+    const std::vector<std::vector<int>> lin7_keep = {{0, 1}, {0, 1, 2, 3, 4, 5, 6}, {0, 1, 2, 3, 4}, {0}};
+    for (int pt : {8, 16}) {
+        for (bool bf16 : {false, true}) {
+            bad += run_case(bf16 ? "lin_4x4_B16_BF16" : "lin_4x4_B16_FP32",
+                            {4, 4, 4, 4}, /*is_tree=*/false, bf16, pt, {}, {}, lin4_keep,
+                            (bf16 ? 7100u : 7000u) + uint32_t(pt));
+            bad += run_case(bf16 ? "lin_4x7_B28_BF16" : "lin_4x7_B28_FP32",
+                            {7, 7, 7, 7}, /*is_tree=*/false, bf16, pt, {}, {}, lin7_keep,
+                            (bf16 ? 7300u : 7200u) + uint32_t(pt));
+        }
+    }
+
+    // 2. Branching mini-tree 4-seq M={4,4,4,4} (B=16) with non-identity seq_ids
+    const std::vector<std::vector<int8_t>> tree16_pars = {
+        {-1, 0, 1, 0},  // branch at root 0
+        {-1, 0, 0, 0},  // 3-way branch at root 0
+        {-1, 0, 1, 1},  // branch at node 1
+        {-1, 0, 1, 2},  // linear chain inside tree path
+    };
+    const std::vector<int> tree16_slots = {3, 1, 5, 2};
+    const std::vector<std::vector<int>> tree16_paths = {{0, 3}, {0, 2}, {0, 1, 3}, {0, 1, 2, 3}};
+
+    // 3. Heterogeneous branching mini-tree 4-seq M={7,8,6,7} (B=28):
+    //    2 branch nodes per tree (seqs 0, 2, 3) and depth up to 6 (seq 1: 0->1->2->3->4->5->6 + branch 2->7).
+    const std::vector<std::vector<int8_t>> tree28_pars = {
+        {-1, 0, 1, 2, 3, 2, 0},        // M=7, 2 branch nodes (0, 2), depth 4
+        {-1, 0, 1, 2, 3, 4, 5, 2},     // M=8, branch at 2, depth 6 (7 nodes on root..leaf path)
+        {-1, 0, 1, 2, 1, 0},           // M=6, 2 branch nodes (0, 1), depth 3
+        {-1, 0, 1, 2, 3, 3, 1},        // M=7, 2 branch nodes (1, 3), depth 4
+    };
+    const std::vector<int> tree28_slots = {4, 2, 0, 5};
+    const std::vector<std::vector<int>> tree28_paths = {
+        {0, 1, 2, 5},              // alternate branch at node 2
+        {0, 1, 2, 3, 4, 5, 6},     // full depth-6 path
+        {0, 1, 4},                 // alternate branch at node 1
+        {0, 1, 2, 3, 5},           // alternate branch at node 3
+    };
+
+    for (int pt : {8, 16}) {
+        for (bool bf16 : {false, true}) {
+            bad += run_case(bf16 ? "tree_4x4_B16_BF16" : "tree_4x4_B16_FP32",
+                            {4, 4, 4, 4}, /*is_tree=*/true, bf16, pt, tree16_pars, tree16_slots, tree16_paths,
+                            (bf16 ? 7500u : 7400u) + uint32_t(pt));
+            bad += run_case(bf16 ? "tree_7867_B28_BF16" : "tree_7867_B28_FP32",
+                            {7, 8, 6, 7}, /*is_tree=*/true, bf16, pt, tree28_pars, tree28_slots, tree28_paths,
+                            (bf16 ? 7700u : 7600u) + uint32_t(pt));
+        }
+    }
+
+    // --- 14e. Clear hw_topo override (or force non-Apple10 on Apple10) and verify nullptr & 0 scratch growth ---
+    if (!orig_topo.is_apple10) {
+        md::set_hw_topo_override_for_test(nullptr);
+        verify_non_a10_blocked("after_clear", /*require_zero_scratch=*/true);
+    } else {
+        md::MetalHwTopo fake_a9 = orig_topo;
+        fake_a9.is_apple10 = false;
+        fake_a9.gpu_gen = 16;
+        md::set_hw_topo_override_for_test(&fake_a9);
+        verify_non_a10_blocked("fake_a9_override", /*require_zero_scratch=*/false);
+        md::set_hw_topo_override_for_test(nullptr);
+    }
+
+    std::printf("[%s] Step-verify GDN adjoint policy + live GPU parity (linear & mini-tree, FP32 & BF16, %s): bad=%d\n",
+                bad == 0 ? "PASS" : "FAIL", use_high_level ? "high-level" : "raw-live", bad);
+    return bad;
+}
+
+int test_dflash2_ring_snapshot_and_policy(const std::string& model_dir) {
+    using p::DFlash2Drafter;
+    namespace md = strata::poly::metal_detail;
+
+    int bad = 0;
+    auto check = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL test_dflash2_ring_snapshot_and_policy: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    // 1) Policy tests: strictly Default-OFF, fail-closed < 64 GiB RAM (0 B allocated), opt-in >= 64 GiB.
+    {
+        struct PolicyGuard {
+            ~PolicyGuard() {
+                md::set_metal_df2_ring_cache_for_test(-1);
+                md::set_hw_topo_override_for_test(nullptr);
+            }
+        } guard;
+
+        md::MetalHwTopo topo_16g{};
+        topo_16g.host_ram_bytes = uint64_t(16) << 30;
+        md::MetalHwTopo topo_63g{};
+        topo_63g.host_ram_bytes = (uint64_t(64) << 30) - 1u;
+        md::MetalHwTopo topo_64g{};
+        topo_64g.host_ram_bytes = uint64_t(64) << 30;
+
+        md::set_hw_topo_override_for_test(&topo_64g);
+        {
+            ScopedEnv unset_env("STRATA_METAL_DF2_RING_CACHE", nullptr);
+            md::set_metal_df2_ring_cache_for_test(-1);
+            check(!md::metal_df2_ring_cache_enabled(), "default-OFF when env unset on >= 64 GiB");
+        }
+        {
+            ScopedEnv off_env("STRATA_METAL_DF2_RING_CACHE", "0");
+            md::set_metal_df2_ring_cache_for_test(-1);
+            check(!md::metal_df2_ring_cache_enabled(), "env=0 disables on >= 64 GiB");
+        }
+        {
+            ScopedEnv on_env("STRATA_METAL_DF2_RING_CACHE", "1");
+            md::set_metal_df2_ring_cache_for_test(-1);
+            check(md::metal_df2_ring_cache_enabled(), "env=1 enables on >= 64 GiB");
+            md::set_metal_df2_ring_cache_for_test(0);
+            check(!md::metal_df2_ring_cache_enabled(), "override=0 disables even when env=1");
+        }
+        {
+            ScopedEnv on_env("STRATA_METAL_DF2_RING_CACHE", "1");
+            md::set_metal_df2_ring_cache_for_test(-1);
+            md::set_hw_topo_override_for_test(&topo_16g);
+            check(!md::metal_df2_ring_cache_enabled(), "env=1 fails closed on 16 GiB");
+            md::set_metal_df2_ring_cache_for_test(1);
+            check(!md::metal_df2_ring_cache_enabled(), "override=1 fails closed on 16 GiB");
+            md::set_hw_topo_override_for_test(&topo_63g);
+            check(!md::metal_df2_ring_cache_enabled(), "override=1 fails closed on < 64 GiB");
+            md::set_hw_topo_override_for_test(&topo_64g);
+            check(md::metal_df2_ring_cache_enabled(), "override=1 enables on 64 GiB");
+        }
+    }
+
+    // 2) Unloaded drafter returns 0 bytes and rejects save/load.
+    {
+        DFlash2Drafter unloaded;
+        std::string err;
+        int32_t ep = 0;
+        uint8_t dummy[8] = {};
+        check(unloaded.slot_ring_bytes() == 0, "unloaded slot_ring_bytes == 0");
+        check(!unloaded.save_slot_ring_host(0, dummy, ep, err), "unloaded save rejected");
+        check(!unloaded.load_slot_ring_host(0, dummy, 1, err), "unloaded load rejected");
+    }
+
+    // 3) Round-trip save/load across slot 0 and lazy extra slot 3 (plus fresh slot 5) for both FP16 & FP32 KV.
+    constexpr int N = 512, V = 256, TAP_N = 2 * N;
+    auto h_embed = rand_f32(size_t(V) * N, 8801u, 0.4f);
+    auto h_head = rand_f32(size_t(V) * N, 8802u, 0.3f);
+    Buffer d_embed(h_embed), d_head(h_head);
+
+    float max_perr = 0.0f;
+    int tok_mm = 0;
+
+    for (int kv_fp16 : {1, 0}) {
+        ScopedEnv kv_env("STRATA_POLY_DF2_KV_FP16", kv_fp16 ? "1" : "0");
+        ScopedEnv ab_env("STRATA_METAL_DF2_ATTN_BATCH", kv_fp16 ? "1" : "0");
+
+        DFlash2Drafter d;
+        DFlash2Drafter::LoadOptions opts;
+        opts.quant = DFlash2Drafter::WeightQuant::kBF16;
+        std::string err;
+        if (!d.load(model_dir, 0, err, opts) ||
+            !d.bind_device_embed(d_embed.ptr, p::kTypeF32, V, err) ||
+            !d.bind_head(d_head.ptr, p::kTypeF32, V, {}, err) ||
+            !d.prepare(nullptr, err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) setup: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+        d.set_graphs_enabled(true);
+
+        const size_t elem_b = kv_fp16 ? sizeof(uint16_t) : sizeof(float);
+        const size_t expect_bytes = size_t(d.config().num_layers) * 2u * size_t(DFlash2Drafter::kRing) *
+                                        size_t(d.config().num_kv_heads) * 128u * elem_b +
+                                    size_t(DFlash2Drafter::kRing) * sizeof(int64_t);
+        const size_t rbytes = d.slot_ring_bytes();
+        check(rbytes == expect_bytes && rbytes > 0, "slot_ring_bytes matches expected formula");
+
+        std::vector<uint8_t> buf0(rbytes, 0), buf3(rbytes, 0);
+        int32_t ep0 = -1, ep3 = -1;
+
+        // Invalid args and unallocated extra slot checks.
+        check(!d.save_slot_ring_host(0, nullptr, ep0, err), "save null dst rejected");
+        check(!d.save_slot_ring_host(-1, buf0.data(), ep0, err), "save negative slot rejected");
+        check(!d.save_slot_ring_host(DFlash2Drafter::kMaxBatchSlots, buf0.data(), ep0, err), "save oob slot rejected");
+        check(!d.save_slot_ring_host(3, buf3.data(), ep3, err), "save unallocated extra slot 3 rejected");
+        check(!d.load_slot_ring_host(0, nullptr, 1, err), "load null src rejected");
+        check(!d.load_slot_ring_host(-1, buf0.data(), 1, err), "load negative slot rejected");
+        check(!d.load_slot_ring_host(DFlash2Drafter::kMaxBatchSlots, buf0.data(), 1, err), "load oob slot rejected");
+        check(!d.load_slot_ring_host(0, buf0.data(), -1, err), "load negative epoch_in rejected");
+        check(!d.load_slot_ring_host(0, buf0.data(), INT32_MIN, err), "load INT32_MIN epoch_in rejected");
+        check(!d.load_slot_ring_host(0, buf0.data(), INT32_MAX - 1, err), "load INT32_MAX-1 epoch_in rejected");
+        check(!d.load_slot_ring_host(0, buf0.data(), INT32_MAX, err), "load INT32_MAX epoch_in rejected");
+
+        // Ingest 48 distinct context tokens into slot 0 and slot 3.
+        constexpr int n_ctx = 48;
+        Buffer d_taps0(rand_f32(size_t(n_ctx) * TAP_N, 8810u + uint32_t(kv_fp16), 0.5f));
+        Buffer d_taps3(rand_f32(size_t(n_ctx) * TAP_N, 8820u + uint32_t(kv_fp16), 0.5f));
+        if (!d.context_slot(0, d_taps0.as(), n_ctx, 0, err) ||
+            !d.context_slot(3, d_taps3.as(), n_ctx, 0, err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) context_slot: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+
+        const int nd = d.block_size() - 1;
+        std::vector<int32_t> ref_t0(nd, -1), ref_t3(nd, -1);
+        std::vector<float> ref_p0(nd, -1.0f), ref_p3(nd, -1.0f);
+        if (!d.draft_slot(0, nullptr, 0, n_ctx, 17, ref_t0.data(), ref_p0.data(), err) ||
+            !d.draft_slot(3, nullptr, 0, n_ctx, 29, ref_t3.data(), ref_p3.data(), err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) ref draft_slot: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+
+        // Save both rings to host snapshots.
+        if (!d.save_slot_ring_host(0, buf0.data(), ep0, err) ||
+            !d.save_slot_ring_host(3, buf3.data(), ep3, err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) save_slot_ring_host: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+
+        // Reset both slots multiple times (advancing epochs) and overwrite with different context so rings are dirty.
+        for (int r = 0; r < 3; ++r) {
+            d.reset_slot(0);
+            d.reset_slot(3);
+        }
+        Buffer d_noise(rand_f32(size_t(n_ctx) * TAP_N, 8899u + uint32_t(kv_fp16), 0.7f));
+        if (!d.context_slot(0, d_noise.as(), n_ctx, 0, err) ||
+            !d.context_slot(3, d_noise.as(), n_ctx, 0, err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) noise context_slot: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+
+        // Reload slot 0, slot 3, AND fresh lazy slot 5 (with buf0) from host snapshots.
+        if (!d.load_slot_ring_host(0, buf0.data(), ep0, err) ||
+            !d.load_slot_ring_host(3, buf3.data(), ep3, err) ||
+            !d.load_slot_ring_host(5, buf0.data(), ep0, err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) load_slot_ring_host: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+
+        // Verify exact draft_slot() parity (max_perr == 0.0f) on slot 0, slot 3, and fresh slot 5.
+        std::vector<int32_t> got_t0(nd, -1), got_t3(nd, -1), got_t5(nd, -1);
+        std::vector<float> got_p0(nd, -1.0f), got_p3(nd, -1.0f), got_p5(nd, -1.0f);
+        if (!d.draft_slot(0, nullptr, 0, n_ctx, 17, got_t0.data(), got_p0.data(), err) ||
+            !d.draft_slot(3, nullptr, 0, n_ctx, 29, got_t3.data(), got_p3.data(), err) ||
+            !d.draft_slot(5, nullptr, 0, n_ctx, 17, got_t5.data(), got_p5.data(), err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) restored draft_slot: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+        for (int j = 0; j < nd; ++j) {
+            if (got_t0[j] != ref_t0[j]) ++tok_mm;
+            if (got_t3[j] != ref_t3[j]) ++tok_mm;
+            if (got_t5[j] != ref_t0[j]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(got_p0[j] - ref_p0[j]));
+            max_perr = std::max(max_perr, std::fabs(got_p3[j] - ref_p3[j]));
+            max_perr = std::max(max_perr, std::fabs(got_p5[j] - ref_p0[j]));
+        }
+
+        // Verify draft_batch() on restored slots (exercises d_slot_epochs & batched attention).
+        float* land = d.batch_landing(err);
+        if (!land) {
+            std::printf("FAIL ring_snapshot(fp16=%d) batch_landing: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+        DFlash2Drafter::BatchSlotReq breqs[3] = {
+            {0, 0, 0, n_ctx, 17},
+            {3, 0, 0, n_ctx, 29},
+            {5, 0, 0, n_ctx, 17},
+        };
+        std::vector<int32_t> bt(3 * nd, -1);
+        std::vector<float> bp(3 * nd, -1.0f);
+        if (!d.draft_batch(land, breqs, 3, bt.data(), bp.data(), nd, err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) restored draft_batch: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+        for (int j = 0; j < nd; ++j) {
+            if (bt[0 * nd + j] != ref_t0[j]) ++tok_mm;
+            if (bt[1 * nd + j] != ref_t3[j]) ++tok_mm;
+            if (bt[2 * nd + j] != ref_t0[j]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(bp[0 * nd + j] - ref_p0[j]));
+            max_perr = std::max(max_perr, std::fabs(bp[1 * nd + j] - ref_p3[j]));
+            max_perr = std::max(max_perr, std::fabs(bp[2 * nd + j] - ref_p0[j]));
+        }
+
+        // Verify reset() after reload still invalidates cleanly (epoch monotonicity preserved).
+        d.reset();
+        std::vector<int32_t> cold_t(nd, -1), post_t(nd, -1);
+        std::vector<float> cold_p(nd, -1.0f), post_p(nd, -1.0f);
+        if (!d.draft_slot(0, nullptr, 0, n_ctx, 17, post_t.data(), post_p.data(), err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) post-reset draft_slot: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+        DFlash2Drafter d_cold;
+        if (!d_cold.load(model_dir, 0, err, opts) ||
+            !d_cold.bind_device_embed(d_embed.ptr, p::kTypeF32, V, err) ||
+            !d_cold.bind_head(d_head.ptr, p::kTypeF32, V, {}, err) ||
+            !d_cold.draft_slot(0, nullptr, 0, n_ctx, 17, cold_t.data(), cold_p.data(), err)) {
+            std::printf("FAIL ring_snapshot(fp16=%d) cold ref: %s\n", kv_fp16, err.c_str());
+            return 1;
+        }
+        for (int j = 0; j < nd; ++j) {
+            if (post_t[j] != cold_t[j]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(post_p[j] - cold_p[j]));
+        }
+
+        // Verify mid-read snapshot tail-tag invalidation: snapshot at synced=48 with tags [36..48)
+        // invalidated to -1 must draft bit-identically (max_perr == 0.0) to a clean ring at pos=36.
+        {
+            constexpr int n_full = 48;
+            constexpr int n_mark = 36;
+            auto h_full = rand_f32(size_t(n_full) * TAP_N, 8870u + uint32_t(kv_fp16), 0.5f);
+            Buffer d_full(h_full);
+            Buffer d_pfx(std::vector<float>(h_full.begin(), h_full.begin() + ptrdiff_t(size_t(n_mark) * TAP_N)));
+
+            d.reset_slot(0);
+            if (!d.context_slot(0, d_pfx.as(), n_mark, 0, err)) {
+                std::printf("FAIL ring_snapshot(fp16=%d) tail-trim ref ctx: %s\n", kv_fp16, err.c_str());
+                return 1;
+            }
+            std::vector<int32_t> mark_ref_t(nd, -1), mark_got_t(nd, -1);
+            std::vector<float> mark_ref_p(nd, -1.0f), mark_got_p(nd, -1.0f);
+            if (!d.draft_slot(0, nullptr, 0, n_mark, 41, mark_ref_t.data(), mark_ref_p.data(), err)) {
+                std::printf("FAIL ring_snapshot(fp16=%d) tail-trim ref draft: %s\n", kv_fp16, err.c_str());
+                return 1;
+            }
+
+            d.reset_slot(0);
+            if (!d.context_slot(0, d_full.as(), n_full, 0, err)) {
+                std::printf("FAIL ring_snapshot(fp16=%d) tail-trim full ctx: %s\n", kv_fp16, err.c_str());
+                return 1;
+            }
+            std::vector<uint8_t> buf_trim(rbytes, 0);
+            int32_t ep_trim = -1;
+            if (!d.save_slot_ring_host(0, buf_trim.data(), ep_trim, err)) {
+                std::printf("FAIL ring_snapshot(fp16=%d) tail-trim save: %s\n", kv_fp16, err.c_str());
+                return 1;
+            }
+            const size_t tag_bytes = size_t(DFlash2Drafter::kRing) * sizeof(int64_t);
+            auto* tag_host = reinterpret_cast<int64_t*>(buf_trim.data() + (rbytes - tag_bytes));
+            const int64_t actual_warm = p::sanitize_df2_ring_tags_at_pos(tag_host, n_mark, n_full, 2048, ep_trim);
+            check(actual_warm == n_mark, "sanitize_df2_ring_tags_at_pos exact warm count on tail trim");
+            d.reset_slot(0);
+            if (!d.load_slot_ring_host(0, buf_trim.data(), ep_trim, err) ||
+                !d.draft_slot(0, nullptr, 0, n_mark, 41, mark_got_t.data(), mark_got_p.data(), err)) {
+                std::printf("FAIL ring_snapshot(fp16=%d) tail-trim load/draft: %s\n", kv_fp16, err.c_str());
+                return 1;
+            }
+            for (int j = 0; j < nd; ++j) {
+                if (mark_got_t[j] != mark_ref_t[j]) ++tok_mm;
+                max_perr = std::max(max_perr, std::fabs(mark_got_p[j] - mark_ref_p[j]));
+            }
+        }
+    }
+
+    // 3b) Direct unit tests for sanitize_df2_ring_tags_at_pos (empty, under-filled, Swiss-cheese gap, kRing wrap, wrong epoch/slot).
+    {
+        constexpr int64_t kRing = DFlash2Drafter::kRing;
+        auto mk_tag = [](int32_t ep, int64_t pos) -> int64_t {
+            return static_cast<int64_t>((uint64_t(uint32_t(ep)) << 32) | (uint64_t(pos) & 0xFFFFFFFFULL));
+        };
+
+        // Invalid arguments fail closed to 0.
+        std::vector<int64_t> tags(size_t(kRing), -1);
+        check(p::sanitize_df2_ring_tags_at_pos(nullptr, 100, 100, 2048, 1) == 0, "sanitize null tag_host");
+        check(p::sanitize_df2_ring_tags_at_pos(tags.data(), 0, 10, 2048, 1) == 0, "sanitize pos<=0");
+        check(p::sanitize_df2_ring_tags_at_pos(tags.data(), 100, 99, 2048, 1) == 0, "sanitize synced<pos");
+        check(p::sanitize_df2_ring_tags_at_pos(tags.data(), 100, 100, 0, 1) == 0, "sanitize keep<=0");
+        check(p::sanitize_df2_ring_tags_at_pos(tags.data(), 100, 100, 2048, -1) == 0, "sanitize epoch<0");
+
+        // Empty ring -> 0.
+        check(p::sanitize_df2_ring_tags_at_pos(tags.data(), 500, 500, 2048, 3) == 0, "sanitize empty ring == 0");
+
+        // Under-filled ring: 8 valid tokens, then 31 valid tokens (< 32 threshold).
+        for (int64_t fill : {int64_t(8), int64_t(31)}) {
+            std::fill(tags.begin(), tags.end(), int64_t(-1));
+            for (int64_t p = 100 - fill; p < 100; ++p) tags[size_t(p % kRing)] = mk_tag(4, p);
+            const int64_t got = p::sanitize_df2_ring_tags_at_pos(tags.data(), 100, 100, 2048, 4);
+            check(got == fill, "sanitize under-filled ring exact warm count");
+            for (int64_t s = 0; s < kRing; ++s) {
+                const bool want = (s >= 100 - fill && s < 100);
+                check(want ? (tags[size_t(s)] == mk_tag(4, s)) : (tags[size_t(s)] == -1),
+                      "sanitize under-filled ring slot state");
+            }
+        }
+
+        // Swiss-cheese gapped ring: [0, 100) + hole [100, 553) + [553, 1000) -> returns 447 & wipes [0, 100) to -1.
+        {
+            std::fill(tags.begin(), tags.end(), int64_t(-1));
+            for (int64_t p = 0; p < 100; ++p) tags[size_t(p % kRing)] = mk_tag(7, p);
+            for (int64_t p = 553; p < 1000; ++p) tags[size_t(p % kRing)] = mk_tag(7, p);
+            // Also inject a wrong-epoch tag and a wrong-slot tag outside the valid suffix.
+            tags[1200] = mk_tag(6, 1200);
+            tags[1300] = mk_tag(7, 800);
+            const int64_t got = p::sanitize_df2_ring_tags_at_pos(tags.data(), 1000, 1000, 2048, 7);
+            check(got == 447, "sanitize swiss-cheese returns 447");
+            for (int64_t s = 0; s < kRing; ++s) {
+                if (s >= 553 && s < 1000) {
+                    check(tags[size_t(s)] == mk_tag(7, s), "sanitize swiss-cheese preserves contiguous suffix");
+                } else {
+                    check(tags[size_t(s)] == -1, "sanitize swiss-cheese wipes pre-hole/wrong-epoch/wrong-slot tags");
+                }
+            }
+        }
+
+        // kRing wraparound: pos=2050, synced=2080 across kRing=2064 with [32, 2080) populated.
+        // Must return 2018 (= 2050 - 32), preserve [32, 2050), and wipe [2050, 2080) (slots 2050..2063 & 0..15).
+        {
+            std::fill(tags.begin(), tags.end(), int64_t(-1));
+            for (int64_t p = 32; p < 2080; ++p) tags[size_t(p % kRing)] = mk_tag(5, p);
+            const int64_t got = p::sanitize_df2_ring_tags_at_pos(tags.data(), 2050, 2080, 2048, 5);
+            check(got == 2018, "sanitize kRing wraparound returns 2018");
+            for (int64_t s = 0; s < kRing; ++s) {
+                if (s >= 32 && s < 2050) {
+                    check(tags[size_t(s)] == mk_tag(5, s), "sanitize wraparound preserves [32, 2050)");
+                } else {
+                    check(tags[size_t(s)] == -1, "sanitize wraparound wipes [2050, 2080) and [16, 32)");
+                }
+            }
+        }
+    }
+
+    // 4) Legacy contiguous multi-slot (`init_slot_rings`) round-trip on slot 0 and slot 2.
+    {
+        ScopedEnv kv_env("STRATA_POLY_DF2_KV_FP16", "1");
+        DFlash2Drafter d_ms;
+        DFlash2Drafter::LoadOptions opts;
+        opts.quant = DFlash2Drafter::WeightQuant::kBF16;
+        std::string err;
+        if (!d_ms.load(model_dir, 0, err, opts) ||
+            !d_ms.bind_device_embed(d_embed.ptr, p::kTypeF32, V, err) ||
+            !d_ms.bind_head(d_head.ptr, p::kTypeF32, V, {}, err) ||
+            !d_ms.init_slot_rings(4, err)) {
+            std::printf("FAIL ring_snapshot(ms) setup: %s\n", err.c_str());
+            return 1;
+        }
+        const size_t rbytes = d_ms.slot_ring_bytes();
+        std::vector<uint8_t> buf2(rbytes, 0);
+        int32_t ep2 = -1;
+        check(!d_ms.save_slot_ring_host(4, buf2.data(), ep2, err), "ms save oob rejected");
+        check(!d_ms.load_slot_ring_host(4, buf2.data(), 1, err), "ms load oob rejected");
+
+        constexpr int n_ctx = 32;
+        const int nd = d_ms.block_size() - 1;
+        Buffer d_taps2(rand_f32(size_t(n_ctx) * TAP_N, 8855u, 0.5f));
+        if (!d_ms.context_slot(2, d_taps2.as(), n_ctx, 0, err)) {
+            std::printf("FAIL ring_snapshot(ms) context_slot(2): %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<int32_t> ref_t2(nd, -1), got_t2(nd, -1);
+        std::vector<float> ref_p2(nd, -1.0f), got_p2(nd, -1.0f);
+        DFlash2Drafter::SlotDraftItem item{2, nullptr, 0, n_ctx, 23, ref_t2.data(), ref_p2.data()};
+        if (!d_ms.draft_slots(&item, 1, nd, err) ||
+            !d_ms.save_slot_ring_host(2, buf2.data(), ep2, err)) {
+            std::printf("FAIL ring_snapshot(ms) ref/save: %s\n", err.c_str());
+            return 1;
+        }
+        d_ms.reset_slot(2);
+        if (!d_ms.load_slot_ring_host(2, buf2.data(), ep2, err)) {
+            std::printf("FAIL ring_snapshot(ms) load: %s\n", err.c_str());
+            return 1;
+        }
+        item.drafts = got_t2.data();
+        item.probs = got_p2.data();
+        if (!d_ms.draft_slots(&item, 1, nd, err)) {
+            std::printf("FAIL ring_snapshot(ms) restored draft_slots: %s\n", err.c_str());
+            return 1;
+        }
+        for (int j = 0; j < nd; ++j) {
+            if (got_t2[j] != ref_t2[j]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(got_p2[j] - ref_p2[j]));
+        }
+    }
+
+    if (tok_mm > 0 || max_perr > 0.0f) ++bad;
+    std::printf("[%s] DFlash2 Metal ring snapshot round-trip + STRATA_METAL_DF2_RING_CACHE policy: "
+                "tok_mm=%d max_perr=%.2e bad=%d\n",
+                bad == 0 ? "PASS" : "FAIL", tok_mm, max_perr, bad);
+    return bad;
+}
+
+int test_dflash2_copy_slot_many_parity(const std::string& model_dir) {
+    using p::DFlash2Drafter;
+    ScopedEnv batch_env("STRATA_METAL_COPY_SEQ_DF2_BATCH", "1");
+    ScopedEnv kv1("STRATA_POLY_DF2_KV_FP16", "1");
+    ScopedEnv ab1("STRATA_METAL_DF2_ATTN_BATCH", "1");
+
+    constexpr int N = 512, V = 256, TAP_N = 2 * N;
+    constexpr int kSlots = 8;
+    auto h_embed = rand_f32(size_t(V) * N, 9101u, 0.4f);
+    auto h_head = rand_f32(size_t(V) * N, 9102u, 0.3f);
+    Buffer d_embed(h_embed), d_head(h_head);
+
+    auto setup = [&](DFlash2Drafter& d) -> bool {
+        DFlash2Drafter::LoadOptions opts;
+        opts.quant = DFlash2Drafter::WeightQuant::kBF16;
+        std::string err;
+        if (!d.load(model_dir, 0, err, opts)) {
+            std::printf("FAIL copy_slot_many load: %s\n", err.c_str());
+            return false;
+        }
+        return d.bind_device_embed(d_embed.ptr, p::kTypeF32, V, err) &&
+               d.bind_head(d_head.ptr, p::kTypeF32, V, {}, err) &&
+               d.prepare(nullptr, err);
+    };
+
+    int bad = 0;
+    std::string err;
+
+    // 1) Warm copy_slot_many(0, {1..7}, src_empty=false) vs per-slot copy_slot(0, i)
+    {
+        DFlash2Drafter d_many, d_ref;
+        if (!setup(d_many) || !setup(d_ref)) return 1;
+        const int nd = d_many.block_size() - 1;
+        auto h_seed = rand_f32(size_t(12) * TAP_N, 9110u, 0.5f);
+        Buffer d_seed(h_seed);
+        if (!d_many.context_slot(0, d_seed.as(), 12, 0, err) ||
+            !d_ref.context_slot(0, d_seed.as(), 12, 0, err)) {
+            std::printf("FAIL copy_slot_many(warm) seed0: %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<int> dsts = {1, 2, 3, 4, 5, 6, 7};
+        if (!d_many.copy_slot_many(0, dsts, /*src_empty=*/false, err)) {
+            std::printf("FAIL copy_slot_many(warm): %s\n", err.c_str());
+            return 1;
+        }
+        for (int to : dsts) {
+            if (!d_ref.copy_slot(0, to, err)) {
+                std::printf("FAIL copy_slot_many(warm) ref copy_slot(%d): %s\n", to, err.c_str());
+                return 1;
+            }
+        }
+        float* land_m = d_many.batch_landing(err);
+        float* land_r = d_ref.batch_landing(err);
+        if (!land_m || !land_r) return 1;
+        auto h_new = rand_f32(size_t(kSlots * 3) * TAP_N, 9120u, 0.45f);
+        ck(g::memcpy_sync(land_m, h_new.data(), h_new.size() * sizeof(float), g::kHostToDevice));
+        ck(g::memcpy_sync(land_r, h_new.data(), h_new.size() * sizeof(float), g::kHostToDevice));
+        DFlash2Drafter::BatchSlotReq reqs[kSlots]{};
+        for (int i = 0; i < kSlots; ++i) {
+            reqs[i] = {i, i * 3, 3, 12, 17 + i * 19};
+        }
+        std::vector<int32_t> tm(size_t(kSlots * nd), -1), tr(size_t(kSlots * nd), -1);
+        std::vector<float> pm(size_t(kSlots * nd), -1.0f), pr(size_t(kSlots * nd), -1.0f);
+        if (!d_many.draft_batch(land_m, reqs, kSlots, tm.data(), pm.data(), nd, err) ||
+            !d_ref.draft_batch(land_r, reqs, kSlots, tr.data(), pr.data(), nd, err)) {
+            std::printf("FAIL copy_slot_many(warm) draft_batch: %s\n", err.c_str());
+            return 1;
+        }
+        int tok_mm = 0;
+        float max_perr = 0.0f;
+        for (size_t i = 0; i < tm.size(); ++i) {
+            if (tm[i] != tr[i]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(pm[i] - pr[i]));
+        }
+        if (tok_mm > 0 || max_perr > 1e-5f) ++bad;
+        std::printf("[%s] DFlash2 copy_slot_many(warm, 7 dsts): tok_mm=%d max_perr=%.2e\n",
+                    (tok_mm == 0 && max_perr <= 1e-5f) ? "PASS" : "FAIL", tok_mm, max_perr);
+    }
+
+    // 2) Empty copy_slot_many(0, {1..6}, src_empty=true): invalidates owned slots 1..3, skips alloc for unowned 4..6
+    {
+        DFlash2Drafter d_many, d_ref;
+        if (!setup(d_many) || !setup(d_ref)) return 1;
+        const int nd = d_many.block_size() - 1;
+        // Pre-populate stale context into slots 1..3 ONLY (leaving 4..6 unowned!)
+        auto h_stale = rand_f32(size_t(16) * TAP_N, 9130u, 0.9f);
+        Buffer d_stale(h_stale);
+        for (int s_id : {1, 2, 3}) {
+            if (!d_many.context_slot(s_id, d_stale.as(), 16, 0, err) ||
+                !d_ref.context_slot(s_id, d_stale.as(), 16, 0, err)) {
+                std::printf("FAIL copy_slot_many(empty) stale slot %d: %s\n", s_id, err.c_str());
+                return 1;
+            }
+        }
+        const uint64_t vram_before_empty = d_many.vram_bytes();
+        std::vector<int> dsts = {1, 2, 3, 4, 5, 6};
+        if (!d_many.copy_slot_many(0, dsts, /*src_empty=*/true, err)) {
+            std::printf("FAIL copy_slot_many(empty): %s\n", err.c_str());
+            return 1;
+        }
+        const uint64_t vram_after_empty = d_many.vram_bytes();
+        if (vram_after_empty != vram_before_empty) {
+            std::printf("FAIL copy_slot_many(empty) allocated VRAM (%llu -> %llu) for unowned slots!\n",
+                        (unsigned long long) vram_before_empty, (unsigned long long) vram_after_empty);
+            ++bad;
+        }
+        for (int to : dsts) d_ref.reset_slot(to);
+
+        // Ingest fresh context at pos0=12 into slots 1..6 via context_slot_async:
+        // d_many runs with STRATA_METAL_COPY_SEQ_DF2_BATCH=1 (fast ensure_slot), d_ref with =0 (legacy ensure_slot).
+        std::vector<std::unique_ptr<Buffer>> d_fresh;
+        for (int idx = 0; idx < 6; ++idx) {
+            const int s_id = idx + 1;
+            auto h_fr = rand_f32(size_t(6) * TAP_N, 9140u + uint32_t(idx), 0.35f);
+            d_fresh.push_back(std::make_unique<Buffer>(h_fr));
+            setenv("STRATA_METAL_COPY_SEQ_DF2_BATCH", "1", 1);
+            const bool ok_m = d_many.context_slot_async(s_id, d_fresh.back()->as(), 6, 12, err);
+            setenv("STRATA_METAL_COPY_SEQ_DF2_BATCH", "0", 1);
+            const bool ok_r = d_ref.context_slot_async(s_id, d_fresh.back()->as(), 6, 12, err);
+            setenv("STRATA_METAL_COPY_SEQ_DF2_BATCH", "1", 1);
+            if (!ok_m || !ok_r) {
+                std::printf("FAIL copy_slot_many(empty) context_slot_async(%d): %s\n", s_id, err.c_str());
+                return 1;
+            }
+        }
+        d_many.flush_async();
+        d_ref.flush_async();
+
+        float* land_m = d_many.batch_landing(err);
+        float* land_r = d_ref.batch_landing(err);
+        if (!land_m || !land_r) return 1;
+        DFlash2Drafter::BatchSlotReq reqs[6]{};
+        for (int idx = 0; idx < 6; ++idx) {
+            reqs[idx] = {idx + 1, 0, 0, 18, 23 + idx * 17};
+        }
+        std::vector<int32_t> tm(size_t(6 * nd), -1), tr(size_t(6 * nd), -1);
+        std::vector<float> pm(size_t(6 * nd), -1.0f), pr(size_t(6 * nd), -1.0f);
+        if (!d_many.draft_batch(land_m, reqs, 6, tm.data(), pm.data(), nd, err) ||
+            !d_ref.draft_batch(land_r, reqs, 6, tr.data(), pr.data(), nd, err)) {
+            std::printf("FAIL copy_slot_many(empty) draft_batch: %s\n", err.c_str());
+            return 1;
+        }
+        int tok_mm = 0;
+        float max_perr = 0.0f;
+        for (size_t i = 0; i < tm.size(); ++i) {
+            if (tm[i] != tr[i]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(pm[i] - pr[i]));
+        }
+        if (tok_mm > 0 || max_perr > 1e-5f) ++bad;
+        std::printf("[%s] DFlash2 copy_slot_many(empty, 3 owned + 3 unowned + fast ensure_slot): "
+                    "tok_mm=%d max_perr=%.2e vram_delta=%lld\n",
+                    (tok_mm == 0 && max_perr <= 1e-5f && vram_after_empty == vram_before_empty) ? "PASS" : "FAIL",
+                    tok_mm, max_perr, (long long) (vram_after_empty - vram_before_empty));
+    }
+
+    // 3) Regression test (Finding #1): from > 0 with bumped epoch copied to to == 0, then invalidated via src_empty=true / reset_slot(0)
+    {
+        DFlash2Drafter d_many, d_single, d_ref;
+        if (!setup(d_many) || !setup(d_single) || !setup(d_ref)) return 1;
+        const int nd = d_many.block_size() - 1;
+        auto h_init = rand_f32(size_t(2) * TAP_N, 9150u, 0.25f);
+        auto h_stale = rand_f32(size_t(12) * TAP_N, 9151u, 1.2f);
+        auto h_fresh = rand_f32(size_t(6) * TAP_N, 9152u, 0.4f);
+        Buffer d_init(h_init), d_stale(h_stale), d_fresh(h_fresh);
+
+        // Allocate slot 1 and bump its epoch twice (0 -> 1 -> 2 > initial max_epoch=1), then stamp stale KV into slot 1.
+        for (DFlash2Drafter* dp : {&d_many, &d_single}) {
+            if (!dp->context_slot(1, d_init.as(), 2, 0, err)) {
+                std::printf("FAIL copy_slot_many(to==0 epoch) init slot 1: %s\n", err.c_str());
+                return 1;
+            }
+            dp->reset_slot(1);
+            dp->reset_slot(1);
+            if (!dp->context_slot(1, d_stale.as(), 12, 0, err)) {
+                std::printf("FAIL copy_slot_many(to==0 epoch) stale slot 1: %s\n", err.c_str());
+                return 1;
+            }
+        }
+        if (!d_many.copy_slot_many(1, {0}, /*src_empty=*/false, err) ||
+            !d_many.copy_slot_many(2, {0}, /*src_empty=*/true, err)) {
+            std::printf("FAIL copy_slot_many(to==0 epoch) d_many: %s\n", err.c_str());
+            return 1;
+        }
+        if (!d_single.copy_slot(1, 0, err)) {
+            std::printf("FAIL copy_slot_many(to==0 epoch) d_single copy_slot: %s\n", err.c_str());
+            return 1;
+        }
+        d_single.reset_slot(0);
+        d_ref.reset_slot(0);
+
+        // Ingest fresh context at pos0=12 into slot 0 on all three; if slot 0 collided with stale epoch 2,
+        // attention will read stale pos 0..11 KV and diverge sharply from clean d_ref.
+        if (!d_many.context_slot(0, d_fresh.as(), 6, 12, err) ||
+            !d_single.context_slot(0, d_fresh.as(), 6, 12, err) ||
+            !d_ref.context_slot(0, d_fresh.as(), 6, 12, err)) {
+            std::printf("FAIL copy_slot_many(to==0 epoch) fresh slot 0: %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<int32_t> tm(size_t(nd), -1), ts(size_t(nd), -1), tr(size_t(nd), -1);
+        std::vector<float> pm(size_t(nd), -1.0f), ps(size_t(nd), -1.0f), pr(size_t(nd), -1.0f);
+        if (!d_many.draft_slot(0, nullptr, 0, 18, 41, tm.data(), pm.data(), err) ||
+            !d_single.draft_slot(0, nullptr, 0, 18, 41, ts.data(), ps.data(), err) ||
+            !d_ref.draft_slot(0, nullptr, 0, 18, 41, tr.data(), pr.data(), err)) {
+            std::printf("FAIL copy_slot_many(to==0 epoch) draft_slot(0): %s\n", err.c_str());
+            return 1;
+        }
+        int tok_mm = 0;
+        float max_perr = 0.0f;
+        for (int i = 0; i < nd; ++i) {
+            if (tm[size_t(i)] != tr[size_t(i)] || ts[size_t(i)] != tr[size_t(i)]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(pm[size_t(i)] - pr[size_t(i)]));
+            max_perr = std::max(max_perr, std::fabs(ps[size_t(i)] - pr[size_t(i)]));
+        }
+        if (tok_mm > 0 || max_perr > 1e-5f) ++bad;
+        std::printf("[%s] DFlash2 copy_slot/copy_slot_many(to==0 bumped epoch collision check): "
+                    "tok_mm=%d max_perr=%.2e\n",
+                    (tok_mm == 0 && max_perr <= 1e-5f) ? "PASS" : "FAIL", tok_mm, max_perr);
+    }
+
+    // 4) Regression test (Finding #2): multi-slot rings (init_slot_rings(4), n_rings > 1) copy_slot_many(1, {0, 2})
+    {
+        DFlash2Drafter d_many, d_ref;
+        if (!setup(d_many) || !setup(d_ref)) return 1;
+        if (!d_many.init_slot_rings(4, err) || !d_ref.init_slot_rings(4, err)) {
+            std::printf("FAIL copy_slot_many(n_rings=4) init_slot_rings: %s\n", err.c_str());
+            return 1;
+        }
+        const int nd = d_many.block_size() - 1;
+        auto h_seed = rand_f32(size_t(12) * TAP_N, 9160u, 0.5f);
+        auto h_step = rand_f32(size_t(3 * 2) * TAP_N, 9161u, 0.4f);
+        Buffer d_seed(h_seed), d_step(h_step);
+
+        if (!d_many.context_slot(1, d_seed.as(), 12, 0, err) ||
+            !d_ref.context_slot(1, d_seed.as(), 12, 0, err)) {
+            std::printf("FAIL copy_slot_many(n_rings=4) seed slot 1: %s\n", err.c_str());
+            return 1;
+        }
+        if (!d_many.copy_slot_many(1, {0, 2}, /*src_empty=*/false, err)) {
+            std::printf("FAIL copy_slot_many(n_rings=4) warm: %s\n", err.c_str());
+            return 1;
+        }
+        if (!d_ref.copy_slot(1, 0, err) || !d_ref.copy_slot(1, 2, err)) {
+            std::printf("FAIL copy_slot_many(n_rings=4) ref copy_slot: %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<int32_t> dm(size_t(3 * nd), -1), dr(size_t(3 * nd), -1);
+        std::vector<float> pm(size_t(3 * nd), -1.0f), pr(size_t(3 * nd), -1.0f);
+        DFlash2Drafter::SlotDraftItem im[3]{}, ir[3]{};
+        for (int s_id = 0; s_id < 3; ++s_id) {
+            const float* tp = d_step.as() + size_t(s_id * 2) * size_t(TAP_N);
+            im[s_id] = {s_id, tp, 2, 12, 31 + s_id * 13, dm.data() + size_t(s_id * nd), pm.data() + size_t(s_id * nd)};
+            ir[s_id] = {s_id, tp, 2, 12, 31 + s_id * 13, dr.data() + size_t(s_id * nd), pr.data() + size_t(s_id * nd)};
+        }
+        if (!d_many.draft_slots(im, 3, nd, err) || !d_ref.draft_slots(ir, 3, nd, err)) {
+            std::printf("FAIL copy_slot_many(n_rings=4) draft_slots warm: %s\n", err.c_str());
+            return 1;
+        }
+        int tok_mm = 0;
+        float max_perr = 0.0f;
+        for (size_t i = 0; i < dm.size(); ++i) {
+            if (dm[i] != dr[i]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(pm[i] - pr[i]));
+        }
+
+        // Also check slot 0 via single-slot draft_slot(0) (validates d_slot_epochs[0] / impl_->epoch sync)
+        std::vector<int32_t> d0m(size_t(nd), -1), d0r(size_t(nd), -1);
+        std::vector<float> p0m(size_t(nd), -1.0f), p0r(size_t(nd), -1.0f);
+        if (!d_many.draft_slot(0, nullptr, 0, 14, 57, d0m.data(), p0m.data(), err) ||
+            !d_ref.draft_slot(0, nullptr, 0, 14, 57, d0r.data(), p0r.data(), err)) {
+            std::printf("FAIL copy_slot_many(n_rings=4) draft_slot(0): %s\n", err.c_str());
+            return 1;
+        }
+        for (int i = 0; i < nd; ++i) {
+            if (d0m[size_t(i)] != d0r[size_t(i)]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(p0m[size_t(i)] - p0r[size_t(i)]));
+        }
+
+        // And validate empty invalidation on n_rings > 1
+        if (!d_many.copy_slot_many(3, {0, 2}, /*src_empty=*/true, err)) {
+            std::printf("FAIL copy_slot_many(n_rings=4) empty: %s\n", err.c_str());
+            return 1;
+        }
+        d_ref.reset_slot(0);
+        d_ref.reset_slot(2);
+        auto h_fr = rand_f32(size_t(2 * 3) * TAP_N, 9162u, 0.35f);
+        Buffer d_fr(h_fr);
+        DFlash2Drafter::SlotDraftItem em[2]{}, er[2]{};
+        const int eslots[2] = {0, 2};
+        for (int k = 0; k < 2; ++k) {
+            const float* tp = d_fr.as() + size_t(k * 3) * size_t(TAP_N);
+            em[k] = {eslots[k], tp, 3, 14, 67 + k * 11, dm.data() + size_t(k * nd), pm.data() + size_t(k * nd)};
+            er[k] = {eslots[k], tp, 3, 14, 67 + k * 11, dr.data() + size_t(k * nd), pr.data() + size_t(k * nd)};
+        }
+        if (!d_many.draft_slots(em, 2, nd, err) || !d_ref.draft_slots(er, 2, nd, err)) {
+            std::printf("FAIL copy_slot_many(n_rings=4) draft_slots empty: %s\n", err.c_str());
+            return 1;
+        }
+        for (int i = 0; i < 2 * nd; ++i) {
+            if (dm[size_t(i)] != dr[size_t(i)]) ++tok_mm;
+            max_perr = std::max(max_perr, std::fabs(pm[size_t(i)] - pr[size_t(i)]));
+        }
+        if (tok_mm > 0 || max_perr > 1e-5f) ++bad;
+        std::printf("[%s] DFlash2 copy_slot_many(n_rings=4, warm {0,2} + slot0 + empty {0,2}): "
+                    "tok_mm=%d max_perr=%.2e\n",
+                    (tok_mm == 0 && max_perr <= 1e-5f) ? "PASS" : "FAIL", tok_mm, max_perr);
+    }
+
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -3473,6 +4749,9 @@ int main() {
     bad += test_dflash2_batch_q6k_compact_head_a10();
     bad += test_dflash2_step_r64_batch16(tmp_dir);
     bad += test_dflash2_step_r256_batch64(s, tmp_dir);
+    bad += test_gdn_step_adjoint_policy_and_parity(s);
+    bad += test_dflash2_ring_snapshot_and_policy(tmp_dir);
+    bad += test_dflash2_copy_slot_many_parity(tmp_dir);
 
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);

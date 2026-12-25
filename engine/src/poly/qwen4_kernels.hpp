@@ -1070,15 +1070,22 @@ bool q4_qsa_score_v3_raw(const float* idx_q, const void* idx_pool, bool pool_f16
 bool q4_qsa_attend_v3_raw(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                           const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                           float* out, float* part_buf, size_t part_floats,
-                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                          const QsaKv2Seg* pfx = nullptr);
 bool q4_qsa_attend_v3_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                                 const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                                 float* out, float* part_buf, size_t part_floats,
-                                int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+                                int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                                const QsaKv2Seg* pfx = nullptr);
 void set_qsa_prefill_v3_for_test(int mode) noexcept;
 void set_qsa_prefill_v3_fast_for_test(int mode) noexcept;
+void set_qsa_v3_cow_for_test(int mode) noexcept;
+void set_pack_head_cow_par_for_test(int mode) noexcept;
 bool q4_qsa_prefill_v3_enabled() noexcept;
 bool q4_qsa_prefill_v3_fast_enabled() noexcept;
+bool q4_qsa_v3_cow_enabled() noexcept;
+bool q4_pack_head_cow_par_enabled() noexcept;
+int q4_pack_head_cow_par_max_calls() noexcept;
 bool qsa_score_v4_enabled() noexcept;
 void set_qsa_score_v4_for_test(int mode) noexcept;
 size_t q4_qsa_mpp_store_bytes() noexcept;
@@ -1210,6 +1217,52 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
                          , bool sel_sorted = true
 #endif
                          );
+
+/// Scratch floats required for one call's packed FP16 Q tile `qh` in two-phase V3 NVFP4 QSA attention.
+inline size_t q4_qsa_attend_nvfp4_v3_qh_floats(int n_kv, int rows) noexcept {
+    if (n_kv <= 0 || rows <= 0) return 0;
+    const size_t rows_pad = (size_t(rows) + 7u) & ~size_t(7u);
+    return rows_pad * size_t(n_kv) * 8ULL * 256ULL * 2ULL / sizeof(float);
+}
+
+#if defined(STRATA_GPU_METAL)
+/// Returns true iff `q4_qsa_attend_nvfp4` on Metal is guaranteed to take its single-dispatch,
+/// zero-scratch batch kernel (`q4_qsa_attend_batch[_mma]_nvfp4[_cow]_{8,16}`), making it safe
+/// to run multiple independent sequences inside a single `gpu::metal::ParallelScope`.
+bool q4_qsa_attend_nvfp4_is_single_dispatch(int dim, int n_head, int n_kv, int rows, bool has_cow);
+
+/// Returns true iff two-phase parallel V3 MPP NVFP4 QSA attention (`pack_q` + `run_packed`)
+/// is supported and ready for this geometry on Metal.
+bool q4_qsa_attend_nvfp4_v3_can_par(int dim, int n_head, int n_kv, int rows, bool has_cow);
+
+/// Phase 1 of two-phase parallel V3 NVFP4 QSA attention: packs `q` into caller-supplied 16B-aligned `qh`.
+void q4_qsa_attend_nvfp4_v3_pack_q(const float* q, void* qh,
+                                   int dim, int n_head, int n_kv, int rows, void* stream);
+
+/// Phase 2 of two-phase parallel V3 NVFP4 QSA attention: attends over NVFP4 KV using pre-packed `qh`.
+/// Supports optional 2-segment CoW prefix (`pfx != nullptr && pfx->pfx_len > 0`).
+void q4_qsa_attend_nvfp4_v3_run_packed(const void* qh, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                                       const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                       float* out, int dim, int n_head, int n_kv, int rows,
+                                       float scale, int ring, void* stream,
+                                       const QsaKv2Seg* pfx = nullptr);
+
+/// Returns true iff `q4_qsa_score` / `q4_qsa_score_f16` on Metal is guaranteed to take a single-dispatch,
+/// zero-shared-scratch kernel (never touching `qsa_mpp_k_store()`), making it safe in `ParallelScope`.
+bool q4_qsa_score_pool_is_single_dispatch(int rows, int max_blocks, bool has_pfx, bool fp16_pool) noexcept;
+#else
+inline bool q4_qsa_attend_nvfp4_is_single_dispatch(int, int, int, int, bool) noexcept { return false; }
+inline bool q4_qsa_attend_nvfp4_v3_can_par(int, int, int, int, bool) noexcept { return false; }
+inline void q4_qsa_attend_nvfp4_v3_pack_q(const float*, void*, int, int, int, int, void*) noexcept {}
+inline void q4_qsa_attend_nvfp4_v3_run_packed(const void*, const uint8_t*, const uint8_t*,
+                                              const int32_t*, int, const int32_t*,
+                                              float*, int, int, int, int, float, int, void*
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                              , const QsaKv2Seg* = nullptr
+#endif
+                                              ) noexcept {}
+inline bool q4_qsa_score_pool_is_single_dispatch(int, int, bool, bool) noexcept { return false; }
+#endif
 
 /// For tests: false forces q4_qsa_attend_nvfp4() (and on Metal, q4_attend_nvfp4()) to take the fused SIMT batch
 /// kernel instead of the FP16 MMA/Tensor Core prompt kernel so the two can be compared against each other and FP64
@@ -1734,6 +1787,8 @@ bool metal_qsa_a10_merge_v2_enabled() noexcept;
 void metal_qsa_a10_merge_v2_set_override(int v) noexcept;
 bool metal_qsa_a10_cow_enabled() noexcept;
 void metal_qsa_a10_cow_set_override(int v) noexcept;
+bool metal_qsa_a10_solo_cow_enabled() noexcept;
+void metal_qsa_a10_solo_cow_set_override(int v) noexcept;
 bool metal_qsa_seqs_split_boost_enabled() noexcept;
 void metal_qsa_seqs_split_boost_set_override(int v) noexcept;
 bool metal_qsa_decode_shared_pfx_enabled() noexcept;

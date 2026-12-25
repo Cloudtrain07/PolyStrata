@@ -23317,6 +23317,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_COPY_SEQ_DF2_BATCH",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 7251,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    },
+    {
+     "file": "engine/metal/src/poly/dflash2_poly.cpp",
+     "line": 623,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 to batch Engine::copy_seq_many() Pass 3 via Qwen4::on_copy_seq_many() and DFlash2Drafter::copy_slot_many() (skipping empty-ring copies and redundant kring/vring memsets on Metal UMA).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_CTAB",
    "backends": [
     "metal"
@@ -23414,6 +23453,34 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Apple10 Metal 4 matmul2d dense decode and MoE decode suite (off by default; =1 enables on Apple10). Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DENSE_A10_B32",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dense_a10_b32.cpp",
+     "line": 31,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (=1, default OFF) Apple10 Metal 4 TM=32 (rows in [17, 64]) TileQ8_0_K8 dense decode GEMM (pipelined 16_k8 for sum_no < 4096, 32_k4 for sum_no >= 4096; requires STRATA_METAL_PLANAR_Q8_K8=1 and fails closed on non-Apple10).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24030,6 +24097,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DENSE_I8_R256_OPT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 948,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 R=128..256 dense INT8 dynamic Split-K (dyn_sk4/8 + reduce_v4), direct FP32->INT8 quantizer, zero-copy 2-pointer paired GEMM, and GR w_up PersistentWCache; default OFF.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DENSE_I8_SPLITK_SMALL_N",
    "backends": [
     "metal"
@@ -24296,6 +24396,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DF2_BATCH_A10_MPP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/df2_batch_a10.cpp",
+     "line": 41,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 on Apple10 Metal 4 to enable 32-Q shared-KV MPP batched DFlash2 attention (df2_attn_part_batch_f16_mpp, up to 64 reqs; requires STRATA_POLY_DF2_KV_FP16=1 and STRATA_METAL_DF2_ATTN_BATCH=1) and zero-atomic M=17..32 sk=1 Q8_0 GEMM for total_rows >= 2048 (requires STRATA_METAL_DF2_A10=1 and STRATA_METAL_DF2_Q8_V2=1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DF2_BATCH_EARLY_COMMIT",
    "backends": [
     "metal"
@@ -24494,6 +24627,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DF2_LARGE_M",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/df2_batch_a10.cpp",
+     "line": 54,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 on Apple10 Metal 4 with >= 96 GiB host RAM to cache per-row INT8 DFlash2 weights and dispatch single-pass Metal 4 INT8 MPP GEMM for ncols >= 64 (requires STRATA_METAL_DF2_A10=1; 0 extra bytes when disabled or on < 96 GiB / non-Apple10).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DF2_MMA",
    "backends": [
     "metal"
@@ -24622,6 +24788,39 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Opt-in Apple10 Metal 4 M=17..32 Q8_0 GEMM library with cacheline-padded Split-K counters in Metal DFlash2 drafter (default OFF =0; requires STRATA_METAL_DF2_A10=1). Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DF2_RING_CACHE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dflash2_poly.cpp",
+     "line": 10833,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal DFlash2 prefix KV ring host snapshot cache (default OFF =0; =1 enables on >= 64 GiB unified memory Macs and fails closed with 0 B allocated below 64 GiB).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -26065,6 +26264,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GDN_STEP_ADJOINT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/gdn_step_adjoint.hpp",
+     "line": 48,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 multi-sequence step-verify GDN adjoint routing (default OFF =0; =1/true/on enables; requires STRATA_METAL_GDN_A10_SEQS_ADJOINT=1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GDN_STRIDED",
    "backends": [
     "metal"
@@ -26498,6 +26730,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GR_A10_B32",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gr_a10_b32.cpp",
+     "line": 36,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 Metal 4 atomic-free Split-K=8 TM=32 Gated Residual (HC) path for rows 17..64 on TileQ8_0_K8 weights (off by default; =1 enables on Apple10; requires STRATA_METAL_PLANAR_Q8_K8=1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GR_A10_DOWN_INJ_SIMT_K8",
    "backends": [
     "metal"
@@ -26758,6 +27023,34 @@
    "status": "research",
    "owner": "metal/poly",
    "note": "Apple10 gr_a10 v5 Split-K factor override (accepts 4 or 8; default 8) under STRATA_METAL_GR_A10_V5=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GR_A10_WIDEM",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gr_a10.cpp",
+     "line": 144,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (=1, default OFF) Apple10 wide-M TileQ8_0_K8 gr_a10 kernels: exact-12 single-pass SIMT down+inject (rows==12) and software-pipelined MPP up (rows 9..16) under STRATA_METAL_GR_A10=1.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29363,6 +29656,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_PACK_HEAD_COW_PAR",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 744,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 to parallelize 2-segment CoW V3 NVFP4 QSA attention (2-phase ParallelScope pack_q + run_packed, chunk cap 32, mixed v3/fallback partitioning) and single-dispatch CoW qsa_score_pool in Qwen4::layer_head_pack() on Metal.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PACK_HEAD_NVFP4",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 12923,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 to unlock NVFP4 KV in Qwen4::layer_head_pack() with pk.n > 16 chunking and RAW-safe parallel NVFP4 QSA attention on Metal.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_PARALLEL_WAVES",
    "backends": [
     "metal"
@@ -30773,6 +31132,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_QSA_A10_NVFP4_MPP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qsa_a10_nvfp4_mpp.cpp",
+     "line": 38,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 Metal 4 matmul2d FP16 MPP multi-sequence NVFP4-G16 QSA decode attention (R <= 256 via device-side paired same-sequence descriptors, 1-segment and 2-segment CoW; default OFF =0; requires Apple10 Metal4Mpp and --metal-optimize; allocates 0 GPU bytes when disabled or on non-Apple10).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_QSA_A10_NVFP4_SEQS",
    "backends": [
     "metal"
@@ -30802,6 +31189,39 @@
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in Apple10 0-TGSM 0-barrier multi-sequence NVFP4-G16 QSA decode attention for both 1-segment and 2-segment KV Copy-on-Write (default OFF =0; requires STRATA_METAL_QSA_A10_FAST=1, plus STRATA_METAL_QSA_A10_COW=1 for 2-segment CoW).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_A10_SOLO_COW",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qsa_a10.cpp",
+     "line": 1391,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in 2-segment Q8_0 KV Copy-on-Write support for Apple10 0-TGSM 0-barrier single-sequence QSA decode attention (default OFF =0; requires STRATA_METAL_QSA_A10_FAST=1 and STRATA_METAL_QSA_A10_COW=1).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -31363,6 +31783,39 @@
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in Apple10 Metal 4 single-tile shared-prefix QSA indexer scoring for multi-sequence mini-tree verification (default OFF =0; accepts 1/true/on/yes; requires STRATA_METAL_QSA_DECODE_SHARED_PFX=1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_V3_COW",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 737,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in 2-segment Q8_0/NVFP4 KV Copy-on-Write support for Metal 4 QSA Prefill V3 batched attention (rows > 16; default OFF =0; requires STRATA_METAL_QSA_PREFILL_V3=1).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32948,6 +33401,39 @@
    "status": "opt-in",
    "owner": "metal/engine",
    "note": "[auto] documented for users (docs/MAC.md:272)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_TREE16_ADAPT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/guesses.hpp",
+     "line": 609,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 Metal depth-adaptive Tree16 selector (w0=6, w1=3, w2=2, off_spine=0.75, decay=0.90) + online cost-calibrated 3-bucket {4, 8, 12} controller (default 0 / off). Requires STRATA_METAL_TREE_VERIFY=1 (and STRATA_METAL_TREE_MAX_N=12 to unlock the B=12 bucket).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -45813,6 +46299,34 @@
    "status": "opt-in",
    "owner": "poly-engine",
    "note": "Default OFF (0); set =1 to keep batched DFlash2 verify active during interleaved single-slot prefill pauses.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_BATCH_DF2_SINGLE_IN_PREFILL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 6219,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly-engine",
+   "note": "Default OFF (0); when paired with STRATA_POLY_BATCH_DF2_IN_PREFILL=1, allows a single active decode slot (n_act=1) to use linear batch DFlash2 step_windows() verify during another request's chunked prefill.",
    "retire_after": "",
    "retired_in": ""
   },
