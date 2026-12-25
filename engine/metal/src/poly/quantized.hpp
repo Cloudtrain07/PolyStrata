@@ -58,6 +58,10 @@ bool mm_backend_is_m4() noexcept;
 const char* mm_backend_name();
 /// Test override: -1 = env/auto, 0 = None (scalar), 1 = Metal3Simdgroup, 2 = Metal4Mpp.
 void set_mm_backend_for_test(int mode) noexcept;
+/// Opt-in Metal 3 simdgroup_half8x8 fast path for GemmPrec::F16_BF16 (STRATA_METAL_M3_BF16_F16=1, default OFF).
+bool metal_m3_bf16_f16_enabled() noexcept;
+/// Test override: -1 = env, 0 = off, 1 = on for STRATA_METAL_M3_BF16_F16.
+void set_metal_m3_bf16_f16_for_test(int mode) noexcept;
 /// Concatenated MSL 3.1 source for poly_mm_m3 (block_source() + mm_m3.metal), for runtime dispatch and compile gates.
 const std::string& mm_m3_source();
 /// Mmq::quantize() keeps rows of `cols` values in fp16 and Mmq::mul() multiplies them on the matrix units (mm.metal
@@ -322,8 +326,38 @@ void metal_persistent_wcache_rollback_alloc(void* stream, const void* w, int typ
 DqCacheStats metal_dense_i8_wcache_stats();
 void metal_dense_i8_wcache_reset_stats() noexcept;
 void prewarm_gdn_mpp();
+void prewarm_gdn_wy_m3();
 void prewarm_qsa_mpp();
 void prewarm_gr_mpp();
+/// Opt-in pure Metal 3 (MSL 3.1) chunkwise WY GDN prefill (STRATA_METAL_GDN_WY_M3=1, default OFF).
+bool metal_gdn_wy_m3_enabled() noexcept;
+/// Test hook: mode -1 = env/default, 0 = off, 1 = on for STRATA_METAL_GDN_WY_M3.
+void set_metal_gdn_wy_m3_for_test(int mode) noexcept;
+/// Selected chunkwise WY GDN prefill backend (Metal 4 matmul2d > pure Metal 3 simdgroup > legacy 4-kernel).
+enum class GdnWyBackend : int { Legacy = 0, Metal4Mpp = 1, Metal3Wy = 2 };
+/// Pure routing predicate for Metal 4 gdn_mpp enablement given architecture and STRATA_METAL_GDN_MPP env mode
+/// (mpp_env_mode: -1 = unset/default -> is_apple10, 0 = explicit off, 1 = explicit on).
+inline constexpr bool gdn_mpp_enabled_for(bool is_apple10, int mpp_env_mode) noexcept {
+    return (mpp_env_mode < 0) ? is_apple10 : (mpp_env_mode != 0);
+}
+/// Pure routing predicate for opt-in Metal 3 gdn_wy_m3 fallback: only eligible when Metal 4 gdn_mpp
+/// did not run (unavailable, disabled, or failed workspace init) and gdn_wy_m3 is both enabled and ready.
+inline constexpr bool should_try_gdn_wy_m3(bool gdn_mpp_ran, bool wy_m3_enabled,
+                                           bool wy_m3_ready) noexcept {
+    return !gdn_mpp_ran && wy_m3_enabled && wy_m3_ready;
+}
+/// Pure routing priority selector for chunkwise WY GDN prefill:
+/// Metal 4 matmul2d (gdn_mpp) first -> opt-in Metal 3 simdgroup (gdn_wy_m3) fallback -> legacy 4-kernel fallback.
+inline constexpr GdnWyBackend select_gdn_wy_backend(bool is_apple10, int mpp_env_mode, bool mpp_ready,
+                                                    bool wy_m3_enabled, bool wy_m3_ready) noexcept {
+    const bool mpp_will_run = gdn_mpp_enabled_for(is_apple10, mpp_env_mode) && mpp_ready;
+    if (mpp_will_run) return GdnWyBackend::Metal4Mpp;
+    if (should_try_gdn_wy_m3(mpp_will_run, wy_m3_enabled, wy_m3_ready)) return GdnWyBackend::Metal3Wy;
+    return GdnWyBackend::Legacy;
+}
+/// MSL 3.1 source for gdn_wy_m3.metal (FP32 state and BF16 state variants), for runtime dispatch and compile gates.
+const std::string& gdn_wy_m3_source();
+const std::string& gdn_wy_m3_bf16_source();
 /// Fused residual add (optional) + RMS norm + FP16 output (for Metal prefill paths); falls back when unoptimized.
 /// When y_half is non-null, requires y != nullptr and (n % 4) == 0 so fused and fallback paths share one contract.
 void add_rms_norm_half(float* x, const float* add, const float* w, float* y, void* y_half,

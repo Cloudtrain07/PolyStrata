@@ -873,10 +873,17 @@ int metal_planar_q8_k8_mode() noexcept {
     return kPlanarQ8K8Off;
 }
 
-bool metal_planar_q8_k8_explicit_off() noexcept {
+static bool metal_planar_q8_k8_explicit_set() noexcept {
     const char* raw = std::getenv("STRATA_METAL_PLANAR_Q8_K8");
-    if (!raw || !*raw) return false;
-    return metal_planar_q8_k8_mode() == kPlanarQ8K8Off;
+    return raw != nullptr && *raw != '\0';
+}
+
+bool metal_planar_q8_k8_explicit_off() noexcept {
+    return metal_planar_q8_k8_explicit_set() && metal_planar_q8_k8_mode() == kPlanarQ8K8Off;
+}
+
+bool metal_planar_q8_k8_explicit_on() noexcept {
+    return metal_planar_q8_k8_explicit_set() && metal_planar_q8_k8_mode() != kPlanarQ8K8Off;
 }
 
 bool metal_planar_q8_k8_env_allowed(bool metal_optimize, bool has_dense_requant, bool warn) noexcept {
@@ -2006,6 +2013,10 @@ void planar_q6_n8_gemm_f32_indexed(const void* w_n8, const int32_t* row_ids, int
 namespace metal_detail {
 
 bool verify_planar_pack_a10_pipelines_compile(std::string* err_out) {
+    if (metal_force_m3_enabled()) {
+        if (err_out) *err_out = "skipped (STRATA_METAL_FORCE_M3=1)";
+        return true;
+    }
 #if defined(__APPLE__)
     if (__builtin_available(macOS 26.0, *)) {
         static constexpr const char* kKernels[23] = {

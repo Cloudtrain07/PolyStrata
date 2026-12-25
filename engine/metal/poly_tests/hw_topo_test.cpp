@@ -33,6 +33,8 @@ using namespace strata::poly::metal_detail;
 
 static_assert(noexcept(hw_topo()), "hw_topo() must be noexcept");
 static_assert(noexcept(metal_autotune_enabled()), "metal_autotune_enabled() must be noexcept");
+static_assert(noexcept(metal_force_m3_enabled()), "metal_force_m3_enabled() must be noexcept");
+static_assert(noexcept(set_metal_force_m3_override_for_test(-1)), "set_metal_force_m3_override_for_test() must be noexcept");
 static_assert(noexcept(metal_prefill_fuse_enabled()), "metal_prefill_fuse_enabled() must be noexcept");
 static_assert(noexcept(metal_serve_warmup_enabled()), "metal_serve_warmup_enabled() must be noexcept");
 static_assert(noexcept(metal_tier_defaults(hw_topo(), true)), "metal_tier_defaults() must be noexcept");
@@ -1405,12 +1407,158 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 
+void test_force_m3_env_and_override() {
+    set_metal_force_m3_override_for_test(-1);
+    const int env_tri = parse_optional_bool_env("STRATA_METAL_FORCE_M3");
+    const bool expected_env = (env_tri == 1);
+    CHECK(metal_force_m3_enabled() == expected_env);
+    if (env_tri < 0) {
+        CHECK(!metal_force_m3_enabled());
+    }
+
+    set_metal_force_m3_override_for_test(1);
+    CHECK(metal_force_m3_enabled());
+    set_metal_force_m3_override_for_test(0);
+    CHECK(!metal_force_m3_enabled());
+    set_metal_force_m3_override_for_test(-1);
+    CHECK(metal_force_m3_enabled() == expected_env);
+
+    CHECK(parse_optional_bool_str(nullptr) == -1);
+    CHECK(parse_optional_bool_str("") == -1);
+    for (const char* t : {"1", "on", "ON", "true", "TRUE", "yes", "YES"}) {
+        CHECK(parse_optional_bool_str(t) == 1);
+    }
+    for (const char* f : {"0", "off", "OFF", "false", "FALSE", "no", "NO", "2", "auto"}) {
+        CHECK(parse_optional_bool_str(f) == 0);
+    }
+}
+
+void test_metal3_q8k8_simt_fallback() {
+    const MetalHwTopo orig = hw_topo();
+    {
+        struct ScopeGuard {
+            bool prev_opt = false;
+            bool had_k8 = false;
+            std::string saved_k8;
+
+            ScopeGuard() : prev_opt(strata::gpu::metal::optimize()) {
+                if (const char* v = std::getenv("STRATA_METAL_PLANAR_Q8_K8")) {
+                    had_k8 = true;
+                    saved_k8 = v;
+                }
+            }
+            ~ScopeGuard() {
+                strata::poly::metal_dense_a10_set_override(-1);
+                strata::poly::metal_dense_a10_simt_k8_set_override(-1);
+                set_metal_autotune_override_for_test(-1);
+                set_hw_topo_override_for_test(nullptr);
+                set_mm_backend_for_test(-1);
+                strata::gpu::metal::set_optimize(prev_opt);
+                if (had_k8) setenv("STRATA_METAL_PLANAR_Q8_K8", saved_k8.c_str(), 1);
+                else unsetenv("STRATA_METAL_PLANAR_Q8_K8");
+            }
+        } guard;
+
+        auto make_topo = [](int cores, uint64_t ram_gib, int gen, bool is_a10) {
+            MetalHwTopo t{};
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            t.gpu_gen = gen;
+            t.is_apple10 = is_a10;
+            return t;
+        };
+        const MetalHwTopo m5_pro_64g = make_topo(20, 64, 17, true);
+        const MetalHwTopo m4_16g = make_topo(10, 16, 16, false);
+
+        // (a) metal_planar_q8_k8_explicit_on(): false when unset/empty/off (even when tier default is dense),
+        //     true when explicitly set to any non-off mode.
+        set_hw_topo_override_for_test(&m5_pro_64g);
+        set_metal_autotune_override_for_test(1);
+        unsetenv("STRATA_METAL_PLANAR_Q8_K8");
+        CHECK(!strata::poly::metal_planar_q8_k8_explicit_on());
+        CHECK(strata::poly::metal_planar_q8_k8_mode() == strata::poly::kPlanarQ8K8Dense);
+        setenv("STRATA_METAL_PLANAR_Q8_K8", "", 1);
+        CHECK(!strata::poly::metal_planar_q8_k8_explicit_on());
+        for (const char* off_val : {"0", "off", "false", "no"}) {
+            setenv("STRATA_METAL_PLANAR_Q8_K8", off_val, 1);
+            CHECK(!strata::poly::metal_planar_q8_k8_explicit_on());
+        }
+        for (const char* on_val : {"dense", "1", "all", "hc", "narrow"}) {
+            setenv("STRATA_METAL_PLANAR_Q8_K8", on_val, 1);
+            CHECK(strata::poly::metal_planar_q8_k8_explicit_on());
+        }
+        if (guard.had_k8) setenv("STRATA_METAL_PLANAR_Q8_K8", guard.saved_k8.c_str(), 1);
+        else unsetenv("STRATA_METAL_PLANAR_Q8_K8");
+
+        // (b) Simulated apple10-64g+ + autotune=1 + Metal3Simdgroup + optimize=true:
+        //     dense_a10 is inactive (no COOP_K4); verify all 4 M3 rollback states allocate 0 scratch
+        //     across warm_dense_a10_pipelines(), then verify pure-MSL-3.2 fallback activates when unrolled.
+        const bool env_dense_unset = (parse_optional_bool_env("STRATA_METAL_DENSE_A10") < 0);
+        const bool env_simt_unset = (parse_optional_bool_env("STRATA_METAL_DENSE_A10_SIMT_K8") < 0);
+        unsetenv("STRATA_METAL_PLANAR_Q8_K8");
+        set_hw_topo_override_for_test(&m5_pro_64g);
+        set_metal_autotune_override_for_test(1);
+        set_mm_backend_for_test(int(MmBackend::Metal3Simdgroup));
+        strata::gpu::metal::set_optimize(true);
+        strata::poly::metal_dense_a10_set_override(-1);
+        strata::poly::metal_dense_a10_simt_k8_set_override(-1);
+
+        CHECK(!strata::poly::metal_dense_a10_enabled());
+        if (env_dense_unset && env_simt_unset) {
+            const size_t scratch_before = dense_simt_k8_scratch_allocated_bytes();
+
+            strata::poly::metal_dense_a10_set_override(0);
+            CHECK(!strata::poly::metal_dense_simt_k8_standalone_enabled());
+            strata::poly::warm_dense_a10_pipelines();
+            CHECK(dense_simt_k8_scratch_allocated_bytes() == scratch_before);
+            strata::poly::metal_dense_a10_set_override(-1);
+
+            strata::poly::metal_dense_a10_simt_k8_set_override(0);
+            CHECK(!strata::poly::metal_dense_simt_k8_standalone_enabled());
+            strata::poly::warm_dense_a10_pipelines();
+            CHECK(dense_simt_k8_scratch_allocated_bytes() == scratch_before);
+            strata::poly::metal_dense_a10_simt_k8_set_override(-1);
+
+            set_metal_autotune_override_for_test(0);
+            CHECK(!strata::poly::metal_dense_simt_k8_standalone_enabled());
+            strata::poly::warm_dense_a10_pipelines();
+            CHECK(dense_simt_k8_scratch_allocated_bytes() == scratch_before);
+            set_metal_autotune_override_for_test(1);
+
+            for (const char* no_dense : {"0", "hc"}) {
+                setenv("STRATA_METAL_PLANAR_Q8_K8", no_dense, 1);
+                CHECK(!strata::poly::metal_dense_simt_k8_standalone_enabled());
+                strata::poly::warm_dense_a10_pipelines();
+                CHECK(dense_simt_k8_scratch_allocated_bytes() == scratch_before);
+            }
+            unsetenv("STRATA_METAL_PLANAR_Q8_K8");
+
+            CHECK(strata::poly::metal_dense_simt_k8_standalone_enabled());
+        }
+
+        // (c) Simulated apple9-m4-16g + autotune=1 + Metal3Simdgroup:
+        //     standalone SIMT-K8 stays OFF even with dense_a10 override=1.
+        set_hw_topo_override_for_test(&m4_16g);
+        set_metal_autotune_override_for_test(1);
+        strata::poly::metal_dense_a10_set_override(-1);
+        strata::poly::metal_dense_a10_simt_k8_set_override(-1);
+        if (env_simt_unset) {
+            CHECK(!strata::poly::metal_dense_simt_k8_standalone_enabled());
+            strata::poly::metal_dense_a10_set_override(1);
+            CHECK(!strata::poly::metal_dense_simt_k8_standalone_enabled());
+            strata::poly::metal_dense_a10_set_override(-1);
+        }
+    }
+    CHECK(hw_topo().gpu_cores == orig.gpu_cores);
+}
+
 }  // namespace
 
 int main() {
     test_live_iokit_probe();
     test_closed_form_equations();
     test_autotune_env_and_precedence();
+    test_force_m3_env_and_override();
     test_full_mac_matrix();
     test_gpu_cores_env_parsing();
     test_topo_default_prompt_batch();
@@ -1420,6 +1568,7 @@ int main() {
     test_gate1_tier_defaults_matrix();
     test_apple9_m4_phase4_dynamic_override_and_rollback();
     test_apple10_phase4b_tier_defaults_and_rollback();
+    test_metal3_q8k8_simt_fallback();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;
