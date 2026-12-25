@@ -125,10 +125,11 @@ class Watch(threading.Thread):
             if code == 200 and out.get("hardware"):
                 self.rows.append(out["hardware"])
 
-    def result(self) -> dict:
+    def close(self):
         self.stop.set()
         self.join()
 
+    def result(self) -> dict:
         def of(key, f):
             vals = [r[key] for r in self.rows if isinstance(r.get(key), (int, float))]
             return f(vals) if vals else None
@@ -149,17 +150,20 @@ def run_once(srv: Server, name: str, prompt: str, max_tokens: int) -> dict:
     import urllib.request
     watch = Watch(srv.base, srv.key)
     watch.start()
-    body = {"model": "strata", "messages": [{"role": "user", "content": prompt}], "stream": True,
-            "max_tokens": max_tokens, "temperature": 0}
-    req = urllib.request.Request(srv.base + "/v1/chat/completions", json.dumps(body).encode(), terminal.headers(srv.key))
-    t0, first = time.time(), None
-    with urllib.request.urlopen(req, timeout=7200) as r:
-        for raw in r:
-            line = raw.decode("utf-8", "replace").strip()
-            if line.startswith("data: ") and line != "data: [DONE]" and first is None:
-                d = json.loads(line[6:]).get("choices", [{}])[0].get("delta", {})
-                if d.get("content") or d.get("reasoning_content"):
-                    first = time.time() - t0
+    try:
+        body = {"model": "strata", "messages": [{"role": "user", "content": prompt}], "stream": True,
+                "max_tokens": max_tokens, "temperature": 0}
+        req = urllib.request.Request(srv.base + "/v1/chat/completions", json.dumps(body).encode(), terminal.headers(srv.key))
+        t0, first = time.time(), None
+        with urllib.request.urlopen(req, timeout=7200) as r:
+            for raw in r:
+                line = raw.decode("utf-8", "replace").strip()
+                if line.startswith("data: ") and line != "data: [DONE]" and first is None:
+                    d = json.loads(line[6:]).get("choices", [{}])[0].get("delta", {})
+                    if d.get("content") or d.get("reasoning_content"):
+                        first = time.time() - t0
+    finally:
+        watch.close()
     hw = watch.result()
     code, out = terminal.api(srv.base, "/metrics", None, srv.key)
     rec = (out.get("requests") or [{}])[0] if code == 200 else {}
