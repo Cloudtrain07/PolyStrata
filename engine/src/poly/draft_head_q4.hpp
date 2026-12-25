@@ -132,8 +132,14 @@ inline bool q4_draft_head_indexed_supported(uint32_t type) {
 }
 
 // xq is the Q8_1 activation from the MTP mixer. Float formats use x directly.
+// Supports arbitrary cols >= 1 (tiled in 8-col chunks).
 void q4_draft_head_indexed_gemv(const void* w, uint32_t type, const int32_t* ids, const float* x,
                                 const void* xq, float* y, int width, int count, int cols, void* stream);
+// Opt-in SM80+ Tensor-Core (m16n8k32) fast path for indexed draft head (Q8_0/Q4_K/Q5_K/Q6_K, cols >= 1 tiled in
+// 8-col chunks, width%256==0). Falls back to q4_draft_head_indexed_gemv() per tile on chunk==1, unsupported types,
+// shapes, < SM80, or HIP.
+void q4_draft_head_indexed_gemv_fast(const void* w, uint32_t type, const int32_t* ids, const float* x,
+                                     const void* xq, float* y, int width, int count, int cols, void* stream);
 void q4_draft_head_indexed_float(const void* w, uint32_t type, const int32_t* ids, const float* x,
                                  float* y, int width, int count, int cols, void* stream);
 #endif
@@ -151,7 +157,8 @@ void q4_draft_head_pack(const void* head_src, uint32_t src_type, int n_in, int64
                         const int32_t* vocab_dev, int64_t out_rows, void* dst_q4, void* stream);
 
 /// Multiplies planar Q4_0 draft head `q4_head` (`[n_rows, n_in]`) by `ncols` (`>= 1`) FP32 input rows `x[ncols][n_in]`,
-/// writing `y[ncols][n_rows]` multiplied by `scale`. Uses `act_buf` (sized by `q4_draft_head_act_bytes(n_in, ncols)`).
+/// writing `y[ncols][n_rows]` multiplied by `scale`. Tiles internally in chunks of up to 8 columns, reusing `act_buf`
+/// (sized by `q4_draft_head_act_bytes(n_in, std::min(8, ncols))`).
 void q4_draft_head_gemv(const void* q4_head, const float* x, void* act_buf, float* y, int n_in, int64_t n_rows,
                         int ncols, float scale, void* stream);
 
@@ -168,6 +175,22 @@ void q4_draft_head_gather_rows(const void* src, int64_t row_bytes, const int32_t
 /// Argmax + softmax probability over `logits[0..n-1]`, writing the remapped token id (`vocab_dev ? vocab_dev[at] : at`)
 /// and probability into `*out` (which may be mapped host memory).
 void q4_likeliest_remap(const float* logits, int n, const int32_t* vocab_dev, Likeliest* out, void* stream);
+
+#if !defined(STRATA_GPU_SYCL)
+/// Batched argmax + softmax probability over `rows` contiguous logit vectors `logits[0..rows-1][0..n-1]`,
+/// writing the remapped token ids (`vocab_dev ? vocab_dev[at] : at`) and probabilities into `out[0..rows-1]`
+/// in a single kernel launch.
+void q4_likeliest_remap_batch(const float* logits, int n, int rows, const int32_t* vocab_dev, Likeliest* out,
+                               void* stream);
+#else
+inline void q4_likeliest_remap_batch(const float* logits, int n, int rows, const int32_t* vocab_dev, Likeliest* out,
+                                      void* stream) {
+    if (rows <= 0) return;
+    for (int r = 0; r < rows; ++r) {
+        q4_likeliest_remap(logits + (size_t) r * (size_t) n, n, vocab_dev, out + r, stream);
+    }
+}
+#endif
 
 #endif  // !STRATA_GPU_METAL
 

@@ -93,7 +93,7 @@ protected:
     void check_draft_block() override;
     void load_drafter() override;
 #if !defined(STRATA_GPU_METAL)
-    void curated_head(float* logits, int rows);
+    void curated_head(float* logits, int rows, bool fast_tc = false);
 #endif
     void load_block_drafter() override;
     bool own_blocks() const override { return df2_ != nullptr || dmtp_ != nullptr; }
@@ -206,6 +206,8 @@ protected:
                       const PolyCommitPath* paths = nullptr) override;
     void on_abandon_step() override;
     void on_drop_recordings() override;
+    size_t arch_graph_count() const noexcept override;
+    void clear_arch_graphs() override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
     bool can_record(int n) const override;
@@ -332,11 +334,16 @@ protected:
     bool has_cow_prefix(uint64_t id) const override;
     size_t cow_prefix_bytes(uint64_t id) const override;
     void release_cow_prefix(uint64_t id) override;
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
     bool supports_kv_cow_prefix() const override;
     int64_t kv_cow_idx_block() const override;
     int64_t kv_cow_min_len() const override;
     void sync_kv_stream_for_cow() override;
+#if !defined(STRATA_GPU_METAL)
+    void on_kv_cow_changed() override;
+#endif
+#endif
+#if defined(STRATA_GPU_METAL)
     bool export_kv_cow_row_spans(uint64_t id, int64_t at, size_t piece_rows,
                                  std::vector<KvCowRawSpan>& out,
                                  std::vector<uint8_t>& aux_out) const override;
@@ -388,7 +395,7 @@ protected:
                (whole_rec_ || step_parallel_wave_active(n)) && !mtp_chain_rec_ && !bell_ && all_cached() &&
                !opt_.dump && !basinkv_on() && snap_bits_ == 0 && !gelu_ && !(situ_beta_ > 0.f) &&
                sh_fo_ != nullptr && sg_ != nullptr && n >= 1 && n <= 31;
-#elif defined(STRATA_USE_HIP)
+#elif defined(STRATA_USE_HIP) || !defined(STRATA_GPU_SYCL)
         return whole_rec_ && !mtp_chain_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 &&
                n < moe_stage_min_rows();
 #else
@@ -514,7 +521,9 @@ private:
         int seg_idx = -1;
         int gdn_ro_idx = -1;
         int qsa_ro_idx = -1;
-#if defined(STRATA_GPU_METAL)
+        size_t slab_codes_off = 0;    ///< byte offset of k_codes inside kv_codes_slab_
+        size_t slab_scales_off = 0;   ///< uint16_t element offset of k_scales inside kv_scales_slab_
+#if defined(STRATA_POLY_HAS_KV_COW)
         size_t kc_buf_idx = SIZE_MAX;
         size_t ks_buf_idx = SIZE_MAX;
         size_t vc_buf_idx = SIZE_MAX;
@@ -638,6 +647,9 @@ private:
         if (kv_cow_pfx_ || !kv_cow_slabs_.empty()) return false;
         return hk_cache() > 0 && kv_ring_alloc() > 0 && hk_format() && opt_.kv_format != KvFmt::kQ4_0;
 #else
+#if defined(STRATA_POLY_HAS_KV_COW)
+        if (kv_cow_pfx_ || !kv_cow_slabs_.empty()) return false;
+#endif
         return hk_cache() > 0 && kv_ring_alloc() > 0 && hk_format();
 #endif
     }
@@ -648,6 +660,9 @@ private:
         if (kv_cow_pfx_ || !kv_cow_slabs_.empty()) return false;
         return hk_cache() > 0 && kv_ring() > 0 && hk_format() && opt_.kv_format != KvFmt::kQ4_0;
 #else
+#if defined(STRATA_POLY_HAS_KV_COW)
+        if (kv_cow_pfx_ || !kv_cow_slabs_.empty()) return false;
+#endif
         return hk_cache() > 0 && kv_ring() > 0 && hk_format();
 #endif
     }
@@ -829,16 +844,24 @@ private:
     void idx_store_pool_raw(const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring, void* idx_pool,
                             int idx_block, int64_t pos, int64_t turn0, int rows,
                             const long long* at = nullptr, const int32_t* block_axes = nullptr
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
                             , int32_t pfx_blocks = 0
 #endif
                             ) const;
     void qsa_score_pool(const float* idx_q, const void* pool_base, float* score, int score_stride,
                         int max_blocks, int idx_block, int64_t pos, int rows, const long long* at = nullptr
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
                         , const QsaKv2Seg* pfx = nullptr, bool uniform_committed = false
 #endif
                         ) const;
+#if defined(STRATA_POLY_HAS_KV_COW)
+    static bool kv_cow_env_enabled() noexcept;
+    bool kv_cow_env_on_ = kv_cow_env_enabled();
+    bool kv_cow_eligible_at_alloc() const noexcept;
+    int64_t uniform_qsa_idx_block() const noexcept;
+    QsaKv2Seg kv2seg_of(int seq, const CacheSlot& S) const noexcept;
+    static const QsaKv2Seg* kv2seg_ptr(const QsaKv2Seg& seg) noexcept { return seg.pfx_len > 0 ? &seg : nullptr; }
+#endif
 #if defined(STRATA_GPU_METAL)
     static bool metal_idx_pool_fp16_enabled() noexcept;
     static bool metal_kv_cold_interleave_enabled() noexcept;
@@ -846,17 +869,16 @@ private:
     static bool metal_mtp_chain_enabled() noexcept;
     static int metal_mtp_chain_k() noexcept;
     static bool metal_df2_fuse_next_enabled() noexcept;
-    static bool kv_cow_env_enabled() noexcept;
     static int metal_kv_cold_io_threads() noexcept;
     static bool metal_qsa_hk_qkv_overlap_enabled() noexcept;
-    bool kv_cow_eligible_at_alloc() const noexcept;
-    int64_t uniform_qsa_idx_block() const noexcept;
-    QsaKv2Seg kv2seg_of(int seq, const CacheSlot& S) const noexcept;
-    static const QsaKv2Seg* kv2seg_ptr(const QsaKv2Seg& seg) noexcept { return seg.pfx_len > 0 ? &seg : nullptr; }
     void drop_qwen4_metal_graphs();
 #elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     static bool cuda_gdn_state_bf16_enabled() noexcept;
     float* ensure_gdn_mma_f32_s();
+#endif
+    static bool cuda_draft_graph_enabled() noexcept;
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
+    void drop_draft_rows_graphs();
 #endif
 
     std::vector<Block> blocks_;
@@ -883,6 +905,10 @@ private:
     size_t kv_rs_ = 0;
     int8_t* kv_codes_slab_ = nullptr;    ///< the Q8_0 ring==0 slab of all layers' codes (kv_rs_ bytes a row)
     uint16_t* kv_scales_slab_ = nullptr; ///< its matching scales slab
+#if defined(STRATA_POLY_HAS_KV_COW)
+    size_t kv_codes_slab_buf_idx_ = SIZE_MAX;
+    size_t kv_scales_slab_buf_idx_ = SIZE_MAX;
+#endif
     size_t extra_bytes_ = 0;
     size_t ple_extra_off_ = 0;
     size_t ple_logical_off_ = 0;
@@ -1336,7 +1362,6 @@ private:
     bool mtp_drew_stochastic_ = false;
     int64_t mtp_logits_rows_ = 0;
     bool mega_graph_ = false;
-    void* d_tok_embd_ = nullptr;
     int32_t* h_tok_one_ = nullptr;
     int32_t* d_tok_one_ = nullptr;
     void* ev_mega_verify_ = nullptr;
@@ -1353,6 +1378,7 @@ private:
 #elif !defined(STRATA_GPU_SYCL)
     bool step_multi_seg_max_room_ok(int R) const noexcept;
 #endif
+    void sync_seg_slots_table();
 #endif
     bool ro_verify_en_ = true;
     bool ro_verify_explicit_ = false;
@@ -1422,19 +1448,22 @@ private:
     int32_t* d_ple_ctx_ = nullptr;
     int32_t* h_ple_ctx_ = nullptr;
 
-    // GPU-chained MTP (STRATA_METAL_MTP_CHAIN=1) + graph-captured draft_rows_of()
+    // GPU-chained MTP (STRATA_METAL_MTP_CHAIN=1)
     int32_t* d_mtp_tok_ = nullptr;
     Likeliest* d_mtp_block_ = nullptr;
     long long* d_mtp_at_ = nullptr;
     std::map<std::vector<int>, void*> mtp_chain_graphs_;
-    std::map<std::vector<int>, void*> draft_rows_graphs_;
-    std::map<void*, uint64_t> draft_rows_graph_used_;
-    uint64_t draft_rows_graph_clock_ = 0;
     int mtp_chain_n_ = 0;
     int64_t mtp_chain_pos_ = -1;
     int mtp_chain_bound_ = -1;
     int64_t dmtp_slice_rows_ = 0;
     int64_t df2_slice_rows_ = 0;
+#endif
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
+    // Graph-captured draft_rows_of() cache (Metal STRATA_METAL_MTP_CHAIN=1, CUDA STRATA_POLY_CUDA_DRAFT_GRAPH=1)
+    std::map<std::vector<int>, void*> draft_rows_graphs_;
+    std::map<void*, uint64_t> draft_rows_graph_used_;
+    uint64_t draft_rows_graph_clock_ = 0;
 #endif
     bool mtp_chain_rec_ = false;
 

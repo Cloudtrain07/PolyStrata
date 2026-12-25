@@ -21,6 +21,8 @@
 #include "cpu_experts.hpp"
 #include "cuda_agg_defer_save.hpp"
 #include "cuda_moe_agg.hpp"
+#include "cuda_step_r64.hpp"
+#include "gpu_topk.hpp"
 #include "host_res_alloc.hpp"
 #include "metal_balanced_budget.hpp"
 #if defined(STRATA_GPU_METAL)
@@ -35,6 +37,14 @@
 #include "strata/poly/vram_budget.hpp"
 #include "wddm_hysteresis.hpp"
 #include "wide_cap.hpp"
+
+#if !defined(STRATA_POLY_HAS_KV_COW)
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+                                  !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && \
+                                  !defined(__HIPCC__) && !defined(STRATA_NO_GPU))
+#define STRATA_POLY_HAS_KV_COW 1
+#endif
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -492,7 +502,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 59;
+constexpr uint32_t kPolyEngineAbiRev = 60;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -863,6 +873,15 @@ public:
             eval_picks_keep_logits_ = keep_logits;
         }
     }
+    /// Opt-in CUDA GPU exact top-64 logits selection fast path (STRATA_POLY_GPU_TOPK=1, default OFF).
+    /// Leaves compact TopKRow structs in pinned host memory in place of full-vocab FP32 D2H, with
+    /// transparent single-row fallback via logits_of_topk() / logits_topk().
+    void step_topk();
+    void eval_topk();
+    const TopKRow* topk_of(int i) const;
+    const TopKRow* topk() const;
+    const float* logits_of_topk(int i) const;
+    const float* logits_topk() const;
     void keep(int n, const PolyCommitPath* path = nullptr);
 
     /// Opt-in AIMD burst lookup verification (STRATA_POLY_LOOKUP_AIMD=1): verifies up to `max_burst_window()`
@@ -1400,8 +1419,8 @@ public:
     /// Opt-in paged BasinKV: promise the blocks that saving rows [0, end) of the bound sequence may take (a pad
     /// of the MTP layer, a tail flush); false when the pool cannot give them. Default: nothing to promise.
     virtual bool prepare_save_rows(int64_t end) { (void) end; return true; }
-    /// Opt-in Metal 2-segment CoW Q8_0 KV prefix slabs (STRATA_METAL_KV_COW=1, default OFF).
-    /// Separate from BasinKV's cow_prefix API above so BasinKV and Metal KV CoW never interfere.
+    /// Opt-in 2-segment CoW KV prefix slabs (Metal: STRATA_METAL_KV_COW=1; CUDA: STRATA_POLY_CUDA_KV_COW=1, default OFF).
+    /// Separate from BasinKV's cow_prefix API above so BasinKV and 2-segment KV CoW never interfere.
     virtual bool supports_kv_cow_prefix() const { return false; }
     virtual int64_t kv_cow_idx_block() const { return 0; }
     virtual int64_t kv_cow_min_len() const { return 0; }
@@ -1526,6 +1545,9 @@ protected:
     }
     virtual void on_abandon_step() {}
     virtual void on_drop_recordings() {}
+    /// Number of architecture-private graphs (outside graphs_/rec_made_) currently held and reclaimable by
+    /// on_drop_recordings().
+    virtual size_t arch_graph_count() const noexcept { return 0; }
     /// Whether the model has a top-level output_norm.weight tensor (false for Qwen4, which uses output_hc_*).
     virtual bool has_output_norm() const { return true; }
     /// Width in floats of one row stored in hn_ for the draft block (n_embd_ by default; hc * n_embd_ for Qwen4).
@@ -2381,7 +2403,7 @@ protected:
     void start_swaps();
     void plan_ahead(Layer& L, int il, bool uncapped = false);
     void run(const int32_t* tokens, int n);
-    bool try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_logits);
+    bool try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_logits, bool topk = false);
     bool try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree,
                                bool keep_logits, const PolyTreeSpec16* tree16 = nullptr);
     bool pick_way(int t);
@@ -2418,6 +2440,10 @@ protected:
     /// metal_autotune_enabled() — enter moe_rows() directly instead of falling through to host-synced Engine::moe(),
     /// while keeping decode windows, batch step(), and block passes at kStageRows (32).
     int moe_stage_min_rows() const;
+    /// True when STRATA_POLY_CUDA_STEP_R64=1 is active on an all-cached single-GPU CUDA engine with >= 32-row room.
+    bool cuda_step_r64_active() const noexcept;
+    /// Exact active row capacity (<= 64) for all-cached single-GPU CUDA step() under STRATA_POLY_CUDA_STEP_R64=1.
+    int cuda_step_r64_cap() const noexcept;
     /// Whether n tokens take layer L's routed experts as a prompt batch, through MMQ (moe_rows()), and not a few at
     /// a time (moe()).
     bool batched(const Layer& L, int n) const;
@@ -2623,7 +2649,23 @@ protected:
         explicit DraftAllocGuard(bool& f, bool on = true) : flag(f), prev(f) { flag = on; }
         ~DraftAllocGuard() { flag = prev; }
     };
-#if defined(STRATA_GPU_METAL)
+    // VRAM mapped onto addresses reserved for the most it can be, a piece at a time (CUDA's virtual memory
+    // management): it grows and shrinks at its end and keeps its address, which recorded launches hold.
+    struct Mapped {
+        unsigned long long base = 0;   ///< a CUdeviceptr
+        size_t reserved = 0, mapped = 0;
+        size_t piece0 = 0;    ///< the piece size an equal-piece cache kept when it was cut to nothing
+        bool equal = false;   ///< its pieces are all of one size even where the other reservations' are not (the expert cache)
+        std::vector<std::pair<unsigned long long, size_t>> pieces;   ///< allocation handles and their bytes, in order
+    };
+    struct Kv : Mapped {
+        size_t bytes = 0;   ///< for every `per` rows
+        int per = 1;
+#if defined(STRATA_POLY_HAS_KV_COW) && !defined(STRATA_GPU_METAL)
+        bool kv_cow = false;
+#endif
+    };
+#if defined(STRATA_POLY_HAS_KV_COW)
     bool alloc_for_kv_cow_ = false;
     struct KvCowAllocGuard {
         bool& flag;
@@ -2649,8 +2691,12 @@ protected:
         int seq_refs = 0;
         std::vector<void*> p;
         std::vector<size_t> cap;
+#if !defined(STRATA_GPU_METAL)
+        std::vector<Kv> vmm_kv;
+#endif
     };
     virtual void sync_kv_stream_for_cow() {}
+    virtual void on_kv_cow_changed() {}
     size_t kv_cow_next_buf_idx() const noexcept { return again_ != SIZE_MAX ? again_ : bufs_.size(); }
     int64_t seq_kv_cow_pfx_len(int s) const noexcept;
     int64_t seq_kv_cow_pfx_blocks(int s) const noexcept;
@@ -2663,20 +2709,6 @@ protected:
     size_t kv_unmapped_bytes(int64_t rows);   // what cover_rows() maps for `rows` rows beyond what is mapped
     /// cover() for rows whose cold blocks are not written here (copy_seq(), a CoW mount): no paged BasinKV promise.
     void cover_pages(int64_t end);
-
-    // VRAM mapped onto addresses reserved for the most it can be, a piece at a time (CUDA's virtual memory
-    // management): it grows and shrinks at its end and keeps its address, which recorded launches hold.
-    struct Mapped {
-        unsigned long long base = 0;   ///< a CUdeviceptr
-        size_t reserved = 0, mapped = 0;
-        size_t piece0 = 0;    ///< the piece size an equal-piece cache kept when it was cut to nothing
-        bool equal = false;   ///< its pieces are all of one size even where the other reservations' are not (the expert cache)
-        std::vector<std::pair<unsigned long long, size_t>> pieces;   ///< allocation handles and their bytes, in order
-    };
-    struct Kv : Mapped {
-        size_t bytes = 0;   ///< for every `per` rows
-        int per = 1;
-    };
     void vmm_reserve(Mapped& m, size_t bytes);
     void vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what);
     size_t wddm_clamp_free_bytes(size_t free_b) const;
@@ -2994,9 +3026,6 @@ protected:
     bool metal_register_nocopy(const void** out_ptr, const uint8_t* ptr, size_t payload_bytes, size_t min_free_bytes,
                                const char* what);
     void metal_unregister_all_nocopy();
-    const void* d_tok_embd_ = nullptr;   ///< zero-copy GPU view of token_embd.weight (STRATA_METAL_GPU_EMBED=1)
-    int32_t* d_tok_ids_ = nullptr;       ///< device token IDs for GPU gather / fused window accept
-    int32_t* h_tok_ids_ = nullptr;       ///< pinned token IDs staging buffer
 #endif
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
     struct SmePrefillEnv {
@@ -3028,6 +3057,11 @@ protected:
     std::vector<SmeExpertJob> sme_jobs_;
 #endif
 #endif
+
+    const void* d_tok_embd_ = nullptr;   ///< GPU token_embd.weight (Metal zero-copy or CUDA MEGA_GRAPH / GPU_EMBED)
+    int32_t* d_tok_ids_ = nullptr;       ///< device token IDs for GPU gather / fused window accept
+    int32_t* h_tok_ids_ = nullptr;       ///< pinned token IDs staging buffer
+    int tok_ids_cap_ = 0;                ///< allocated element capacity of d_tok_ids_ / h_tok_ids_
 
     Options opt_;
     std::unique_ptr<Shards> gg_;
@@ -3187,12 +3221,14 @@ protected:
     void* tail_ = nullptr;        ///< one token's launches from the last layer to the logits, recorded
     void* tail_picks_ = nullptr;  ///< the same, the most likely token in place of the logits (eval_picks())
     void* tail_picks_logits_ = nullptr;   ///< eval_picks(true): materializes logits_ alongside GPU argmax
+    void* tail_topk_ = nullptr;           ///< eval_topk(): GPU exact top-64 in place of full logits D2H
     // A recorded launch cannot be given the position as an argument: it reads it here when it runs.  eval() writes
     // the token's place in the sequence and its rotary position before it replays the layers.
     long long* at_ = nullptr;     ///< on the card: {pos(), turn(pos())}, and the same for a window's later tokens
     long long* h_at_ = nullptr;   ///< pinned (two ping-pong halves of h_at_stride_ elements)
     size_t h_at_stride_ = 0;
     bool recording_ = false;      ///< a layer's launches are being recorded: positions are read from at_
+    bool draft_graph_rec_ = false;  ///< opt-in CUDA draft_rows_of() graph capture (STRATA_POLY_CUDA_DRAFT_GRAPH=1)
     bool recorded_ = false;       ///< took_record()
 
     // geometry
@@ -3328,7 +3364,12 @@ protected:
         int64_t max_rows = 0; ///< row capacity of a growing buffer (0 => opt_.max_context)
 #if defined(STRATA_GPU_METAL)
         size_t capacity = 0; ///< allocated bytes, distinct from the logical context's address range
-        bool kv_cow = false; ///< Q8_0 KV plane / QSA idx_pool eligible for 2-segment CoW prefix freezing
+#endif
+#if defined(STRATA_POLY_HAS_KV_COW)
+#if !defined(STRATA_GPU_METAL)
+        size_t kv_idx = SIZE_MAX; ///< index into kv_ when VMM-backed (SIZE_MAX otherwise)
+#endif
+        bool kv_cow = false; ///< KV plane / QSA idx_pool eligible for 2-segment CoW prefix freezing
 #endif
         bool draft = false; ///< draft-block buffer (il == n_layer_); cleared on undrafted batch->solo recovery
     };
@@ -3339,7 +3380,7 @@ protected:
         std::vector<Kv> kv;
         std::vector<Kv> kv_lazy;
         std::vector<Buf> bufs;
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
         std::shared_ptr<PfxSlab> kv_cow_pfx;
         int64_t kv_cow_pfx_len = 0;
         int64_t kv_cow_pfx_blocks = 0;
@@ -3353,6 +3394,7 @@ protected:
         void* tail = nullptr;
         void* tail_picks = nullptr;
         void* tail_picks_logits = nullptr;
+        void* tail_topk = nullptr;
         // A sequence's own fp16 twin of its int8 caches (Gemma 4's --kv int8), and the halves of it that have
         // VRAM behind them.  The twin is a sequence's: a batch gives every row its own sequence, and the twin is
         // where that sequence's prompt batch reads, so the twin belongs with the sequence's other members.
@@ -3371,18 +3413,23 @@ protected:
     void park_bound();
     void take_bound(int s);
     void hold(int s);   ///< bind() on this card alone
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
     std::shared_ptr<PfxSlab> kv_cow_pfx_;
     int64_t kv_cow_pfx_len_ = 0;
     int64_t kv_cow_pfx_blocks_ = 0;
     std::unordered_map<uint64_t, std::shared_ptr<PfxSlab>> kv_cow_slabs_;
     uint64_t kv_cow_next_id_ = 1;
     size_t kv_cow_live_bytes_ = 0;
+#if defined(STRATA_GPU_METAL)
     int64_t metal_kv_cow_sfx_rows_cap() const noexcept;
     int64_t metal_all_per_rows_cap() const noexcept;
+#else
+    int64_t cuda_kv_rows_cap(bool has_cow, int64_t pfx_len) const noexcept;
+#endif
     void free_kv_cow_slab(PfxSlab& slab) noexcept;
     void detach_bound_kv_cow_pfx() noexcept;
     bool attach_bound_kv_cow_pfx(const std::shared_ptr<PfxSlab>& slab, int64_t pfx_len, int64_t pfx_blocks) noexcept;
+    void materialize_kv_cow_slab(const std::shared_ptr<PfxSlab>& slab, int64_t keep_pos);
     void handle_kv_cow_pos_change(int64_t pos);
     bool validate_kv_cow_bufs(int64_t tail_end, int64_t check_align_at) const noexcept;
     std::shared_ptr<PfxSlab> init_kv_cow_slab(int64_t at, int64_t idx_blk, int64_t backing_rows);
@@ -3455,6 +3502,11 @@ protected:
     bool step_picks_ = false, picks_ = false;            ///< asked for the next step(); what the last one left
     bool eval_picks_ = false;                            ///< asked for the next eval()
     bool step_picks_keep_logits_ = false, eval_picks_keep_logits_ = false, picks_has_logits_ = false;
+    void* d_topk_part_ = nullptr;                         ///< gpu_topk_rows() stage-1 scratch (allocated only when enabled)
+    TopKRow *d_topk_ = nullptr, *h_topk_ = nullptr;       ///< step_topk() / eval_topk() device & pinned host rows
+    int d_topk_rows_ = 0;                                 ///< allocated rows in d_topk_ / h_topk_
+    bool step_topk_ = false, eval_topk_ = false;          ///< requested for next step*() / eval() / window()
+    bool topk_active_ = false, eval_topk_active_ = false; ///< what the last step*()/window() or eval() left in h_topk_
     virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out,
                                float* out_h = nullptr);
     std::vector<int> step_seqs_, step_rows_, step_snap_idx_;   ///< the sequences of the step, row counts, and snap slots

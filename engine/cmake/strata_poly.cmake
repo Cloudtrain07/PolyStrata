@@ -85,6 +85,9 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME poly_guesses_test COMMAND poly_guesses_test)
   add_executable(poly_wide_cap_test src/poly/wide_cap_test.cpp)
   add_test(NAME poly_wide_cap_test COMMAND poly_wide_cap_test)
+  add_executable(poly_cuda_step_r64_test src/poly/cuda_step_r64_test.cpp)
+  target_include_directories(poly_cuda_step_r64_test PRIVATE include src/poly)
+  add_test(NAME poly_cuda_step_r64_test COMMAND poly_cuda_step_r64_test)
   add_executable(poly_kv_restore_clear_test src/poly/kv_restore_clear_test.cpp)
   add_test(NAME poly_kv_restore_clear_test COMMAND poly_kv_restore_clear_test)
   add_executable(kv_compact_refresh_test src/poly/kv_compact_refresh_test.cpp)
@@ -571,9 +574,9 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   # compiled stack usage once before engine.cpp compiles (STRATA_POLY_TRIM_STACK=1).
   add_library(strata_poly_kernels STATIC src/poly/basinkv.cu src/poly/qwen4.cu src/poly/qwen4_qsa_idx_f16.cu
                                          src/poly/qwen4_hostkv.cu src/poly/qwen4_gr_fused.cu
-                                         src/poly/qwen4_lm_head_sm120.cu src/poly/dense_tc.cu src/poly/inkling2.cu
-                                         src/poly/dflash2_poly.cu src/poly/kernels.cu src/poly/kernels_dsv4.cu
-                                         src/poly/wide_mmvq.cu src/poly/nemochonk_kernels.cu)
+                                         src/poly/qwen4_lm_head_sm120.cu src/poly/gpu_topk.cu src/poly/dense_tc.cu
+                                         src/poly/inkling2.cu src/poly/dflash2_poly.cu src/poly/kernels.cu
+                                         src/poly/kernels_dsv4.cu src/poly/wide_mmvq.cu src/poly/nemochonk_kernels.cu)
   if(STRATA_ENABLE_CUDA)
     target_sources(strata_poly_kernels PRIVATE $<TARGET_OBJECTS:strata_poly_fp8_mxfp8_obj>)
   else()
@@ -1125,6 +1128,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                                 ${_strata_gpu_runtime_target})
     add_test(NAME poly_qwen4_lm_head_sm120_test COMMAND poly_qwen4_lm_head_sm120_test)
     set_tests_properties(poly_qwen4_lm_head_sm120_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    # Opt-in CUDA GPU exact top-64 logits selection + Sampler lossless parity & --bench mode
+    add_executable(poly_gpu_topk_test src/poly/gpu_topk_test.cu src/poly/gpu_topk.cu)
+    target_include_directories(poly_gpu_topk_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                          ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                          ${_strata_gpu_include_directories})
+    target_link_libraries(poly_gpu_topk_test PRIVATE ${_strata_gpu_runtime_target})
+    add_test(NAME poly_gpu_topk_test COMMAND poly_gpu_topk_test)
+    set_tests_properties(poly_gpu_topk_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # Poly-owned 2-launch fused MoE grouped kernels (STRATA_POLY_MOE_FUSED=1) vs default moe_card sequence (no model)
   if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)

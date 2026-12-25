@@ -13,6 +13,14 @@
 #include <string>
 #endif
 
+#if !defined(STRATA_POLY_HAS_KV_COW)
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+                                  !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && \
+                                  !defined(__HIPCC__) && !defined(STRATA_NO_GPU))
+#define STRATA_POLY_HAS_KV_COW 1
+#endif
+#endif
+
 namespace strata::poly {
 
 // ---- 1. Fused Gated Residual (Hyper-Connection, arbitrary n_embd, hc, hc_lr) ----
@@ -338,14 +346,14 @@ void q4_ple_conv_res_seqs(const float* conv_in, const float* gated, const float*
 
 // ---- 3. QSA Indexer & Sparse GQA Attention ----
 
-#if defined(STRATA_GPU_METAL)
-/// Immutable read-only prefix plane pointers for 2-segment CoW Q8_0 KV caches (Metal only).
+#if defined(STRATA_POLY_HAS_KV_COW)
+/// Immutable read-only prefix plane pointers for 2-segment CoW Q8_0 KV caches (Metal & CUDA).
 struct Kvq8Pfx {
     const int8_t* codes = nullptr;
     const uint16_t* scales = nullptr;
 };
 
-/// Optional immutable read-only prefix segment descriptor for 2-segment CoW Q8_0/NVFP4 KV/indexer kernels (Metal only).
+/// Optional immutable read-only prefix segment descriptor for 2-segment CoW Q8_0/NVFP4 KV/indexer kernels (Metal & CUDA).
 /// Invariant: pfx_len >= 0, and for QSA layers pfx_len % idx_block == 0 with pfx_blocks = pfx_len / idx_block.
 /// Logical row `cell < pfx_len` reads from `k`/`v` (Q8_0) or `k_nvfp4`/`v_nvfp4` (NVFP4); `cell >= pfx_len` reads
 /// from `sfx` at `cell - pfx_len`.
@@ -360,7 +368,7 @@ struct QsaKv2Seg {
     int32_t pfx_blocks = 0;
 };
 
-/// Metal-only 2-segment-safe variant of `store_q8_at`: reads logical row `row = *at + t`;
+/// 2-segment-safe variant of `store_q8_at`: reads logical row `row = *at + t`;
 /// skips writing when `pfx_len > 0 && row < pfx_len`, otherwise writes `sfx` at `(row - pfx_len)` (or `% ring` if `ring > 0`).
 void store_q8_at_pfx(const float* x, int8_t* codes, uint16_t* scales, int n, const long long* at,
                      int rows, int ring, int64_t pfx_len, void* stream, size_t rs = 0);
@@ -375,7 +383,7 @@ void q4_idx_store_pool(const float* idx_kraw, const float* w_k_norm, float* idx_
                        int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
                        int64_t pos, int64_t turn0, int rows, float eps, void* stream,
                        const long long* at = nullptr, const int32_t* block_axes = nullptr
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
                        , int32_t pfx_blocks = 0
 #endif
                        );
@@ -393,7 +401,7 @@ struct Q4IdxSeqs {
 void q4_idx_store_pool_seqs(const float* idx_kraw, const float* w_k_norm, const Q4IdxSeqs& seqs,
                             const long long* at, int idx_dim, int idx_block, int n_rot, float theta_scale,
                             int sections, int rows, float eps, void* stream
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
                             , const int32_t* pfx_blocks = nullptr
 #endif
                             );
@@ -431,7 +439,7 @@ inline size_t q4_metal_score_floats(int max_context, int n_head, int head_dim, i
 void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int score_stride,
                   int max_blocks, int idx_heads, int idx_dim, int idx_block,
                   int64_t pos, int rows, void* stream, const long long* at = nullptr
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
                   , const QsaKv2Seg* pfx = nullptr, bool uniform_committed = false
 #endif
                   );
@@ -457,7 +465,7 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
                    , const QsaKv2Seg* pfx = nullptr
 #endif
                    );
@@ -1095,7 +1103,8 @@ void q4_qsa_mpp_reset_capture_pin_for_test() noexcept;
 }  // namespace metal_detail
 #else
 /// Test override for STRATA_POLY_GR_FAST (opt-in float4 MoE combine + fence-free GR + Q4_K/Q5_K GR):
-/// -1 = read STRATA_POLY_GR_FAST env / backend default (ON on HIP and low-SM CUDA), 0 = force OFF, 1 = force ON.
+/// -1 = read STRATA_POLY_GR_FAST env / backend default (ON on HIP and low-SM CUDA), 0 = force OFF, 1 = force ON,
+/// 2 = force col32, 3 = force SM80+ Q6_K/Q8_0 GR-up INT8 TC MMA.
 void q4_gr_fast_override(int mode);
 bool q4_gr_fast_enabled() noexcept;
 
@@ -1187,11 +1196,11 @@ void q4_head2_pick_batch(const void* copy, const void* head_q6k, const float* x,
 
 /// Quantize `rows` K and V vectors [rows, n_kv, head_dim] into native NVFP4-G16 KV pools starting at row `pos`
 /// (or wrapped modulo `ring` when `ring > 0`). Per-head stride is head_dim/2 + head_dim/16 bytes (144 B at HD=256).
-/// On Metal, `prefix_len > 0` activates 2-segment CoW suffix addressing: rows `< prefix_len` are skipped and
-/// rows `>= prefix_len` are written to `row - prefix_len` (or `(row - prefix_len) % ring`).
+/// When `prefix_len > 0` (Metal & CUDA), activates 2-segment CoW suffix addressing: rows `< prefix_len` are skipped
+/// and rows `>= prefix_len` are written to `row - prefix_len` (or `(row - prefix_len) % ring`).
 void q4_kv_store_nvfp4(const float* k, const float* v, uint8_t* k_nvfp4, uint8_t* v_nvfp4,
                        int n_kv, int head_dim, int64_t pos, int rows, void* stream, int ring = 0
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
                        , int64_t prefix_len = 0
 #endif
                        );
@@ -1199,7 +1208,7 @@ void q4_kv_store_nvfp4(const float* k, const float* v, uint8_t* k_nvfp4, uint8_t
 /// CUDA Graph / multi-batch variant of q4_kv_store_nvfp4 reading the starting row from device `*at`.
 void q4_kv_store_nvfp4_at(const float* k, const float* v, uint8_t* k_nvfp4, uint8_t* v_nvfp4,
                           int n_kv, int head_dim, const long long* at, int rows, int ring, void* stream
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
                           , int64_t prefix_len = 0
 #endif
                           );
@@ -1211,9 +1220,10 @@ void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* 
                          const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                          float* out, float* part_buf, size_t part_floats,
                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
                          , const QsaKv2Seg* pfx = nullptr
-#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
                          , bool sel_sorted = true
 #endif
                          );
@@ -1277,7 +1287,7 @@ void q4_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nv
                      int dim, int n_head, int n_kv, float scale, void* stream,
                      bool whole = false, const long long* at = nullptr, int room = 0,
                      int ring = 0, float* ml_out = nullptr
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_HAS_KV_COW)
                      , const QsaKv2Seg* pfx = nullptr
 #endif
                      );
@@ -1354,7 +1364,8 @@ bool q4_qsa_pair_nvfp4_enabled() noexcept;
 void q4_qsa_pair_nvfp4_override(int mode) noexcept;
 
 /// Opt-in v3 sparse QSA attention over FP16, Kvq8, or unrotated NVFP4-G16 pools with optional fused sigmoid gate
-/// (`qg != nullptr`) and fused Q8_1 quantization (`q8_out != nullptr`). Returns true if launched, false to fall back.
+/// (`qg != nullptr`) and fused Q8_1 quantization (`q8_out != nullptr`). Supports 2-segment KV CoW (`pfx`) for Q8_0
+/// and NVFP4 prompt prefill (`rows > 16`, `ring == 0`). Returns true if launched, false to fall back.
 /// `sel_sorted`: true (default) when every query's `sel_ids` row is strictly ascending (as emitted by q4_qsa_topk /
 /// q4_qsa_topk_v2); pass false when `sel_ids` was remapped into non-monotonic slots (e.g. host-KV block cache).
 bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
@@ -1362,14 +1373,34 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
                       const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                       float* out, float* part_buf, size_t part_floats,
                       int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
-                      const float* qg = nullptr, void* q8_out = nullptr, int kv_len_hint = 0,
-                      bool sel_sorted = true);
+                      const float* qg = nullptr, void* q8_out = nullptr, int kv_len_hint = 0
+#if defined(STRATA_POLY_HAS_KV_COW)
+                      , const QsaKv2Seg* pfx = nullptr
+#endif
+                      , bool sel_sorted = true);
+#if defined(STRATA_POLY_HAS_KV_COW)
+inline bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                             const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                             const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                             float* out, float* part_buf, size_t part_floats,
+                             int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                             const float* qg, void* q8_out, int kv_len_hint, bool sel_sorted) {
+    return q4_qsa_attend_v3(q, keys, vals, kq8, vq8, k_nvfp4, v_nvfp4, sel_ids, sel_cap, sel_count,
+                            out, part_buf, part_floats, dim, n_head, n_kv, rows, scale, ring, stream,
+                            qg, q8_out, kv_len_hint, nullptr, sel_sorted);
+}
+#endif
 
 /// Opt-in v3 warp-specialized TC dense causal prompt attention directly over unrotated NVFP4-G16 K/V pools
-/// (replaces fattn_nvfp4's FP16 scratch materialization when STRATA_QSA_V3=1, with optional fused gate + Q8_1).
+/// (replaces fattn_nvfp4's FP16 scratch materialization when STRATA_QSA_V3=1, with optional fused gate + Q8_1
+/// and 2-segment KV CoW `pfx`).
 bool q4_fattn_nvfp4_v3(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4, int64_t pos, int n,
                        float* out, int dim, int n_head, int n_kv, float scale, void* stream,
-                       const float* qg = nullptr, void* q8_out = nullptr);
+                       const float* qg = nullptr, void* q8_out = nullptr
+#if defined(STRATA_POLY_HAS_KV_COW)
+                       , const QsaKv2Seg* pfx = nullptr
+#endif
+                       );
 
 // ---- 10. Opt-in CUDA SM80+ NInfer-Style Fused Chunk-16 GDN Prompt Recurrence (STRATA_POLY_GDN_PROMPT=1) ----
 
@@ -1491,14 +1522,21 @@ enum QsaSegKvMode : int {
 /// Per-sequence device descriptor for one attention layer's KV & QSA indexer pools.
 /// Pre-allocated once at load (`Qwen4::on_loaded()`) so CUDA Graph capture requires zero per-step malloc/H2D.
 struct alignas(16) QsaSegSlot {
-    void*   k_primary   = nullptr;   ///< fp16: keys (uint16_t*); q8_0: k_codes (int8_t*); nvfp4: k_nvfp4; q4_0: k_q4
-    void*   v_primary   = nullptr;   ///< fp16: vals (uint16_t*); q8_0: v_codes (int8_t*); nvfp4: v_nvfp4; q4_0: v_q4
-    void*   k_aux       = nullptr;   ///< q8_0 / q4_0: k_scales (uint16_t*); else nullptr
-    void*   v_aux       = nullptr;   ///< q8_0 / q4_0: v_scales (uint16_t*); else nullptr
-    int8_t* k_q8_shadow = nullptr;   ///< q4_0 only: unpacked k_codes (int8_t*) kept coherent with k_q4
-    int8_t* v_q8_shadow = nullptr;   ///< q4_0 only: unpacked v_codes (int8_t*) kept coherent with v_q4
-    float*  idx_pool    = nullptr;   ///< QSA pooled indexer keys [max_blocks, idx_dim] (nullptr if !idx)
-    float*  idx_raw_ring = nullptr;  ///< QSA raw key ring [kIdxRawRing, idx_dim] (nullptr if !idx)
+    void*        k_primary     = nullptr;  ///< fp16: keys (uint16_t*); q8_0: k_codes (int8_t*); nvfp4: k_nvfp4; q4_0: k_q4
+    void*        v_primary     = nullptr;  ///< fp16: vals (uint16_t*); q8_0: v_codes (int8_t*); nvfp4: v_nvfp4; q4_0: v_q4
+    void*        k_aux         = nullptr;  ///< q8_0 / q4_0: k_scales (uint16_t*); else nullptr
+    void*        v_aux         = nullptr;  ///< q8_0 / q4_0: v_scales (uint16_t*); else nullptr
+    int8_t*      k_q8_shadow   = nullptr;  ///< q4_0 only: unpacked k_codes (int8_t*) kept coherent with k_q4
+    int8_t*      v_q8_shadow   = nullptr;  ///< q4_0 only: unpacked v_codes (int8_t*) kept coherent with v_q4
+    float*       idx_pool      = nullptr;  ///< QSA pooled indexer keys [max_blocks, idx_dim] (nullptr if !idx)
+    float*       idx_raw_ring  = nullptr;  ///< QSA raw key ring [kIdxRawRing, idx_dim] (nullptr if !idx)
+    const void*  pfx_k_primary = nullptr;  ///< CoW prefix [0, pfx_len): fp16/q8_0/nvfp4/q4_0 K
+    const void*  pfx_v_primary = nullptr;  ///< CoW prefix [0, pfx_len): fp16/q8_0/nvfp4/q4_0 V
+    const void*  pfx_k_aux     = nullptr;  ///< CoW prefix [0, pfx_len): q8_0/q4_0 K scales
+    const void*  pfx_v_aux     = nullptr;  ///< CoW prefix [0, pfx_len): q8_0/q4_0 V scales
+    const float* pfx_idx_pool  = nullptr;  ///< CoW prefix [0, pfx_blocks): QSA pooled indexer keys
+    int64_t      pfx_len       = 0;        ///< rows [0, pfx_len) in pfx_*; rows >= pfx_len in primary at (r - pfx_len)
+    int32_t      pfx_blocks    = 0;        ///< idx blocks [0, pfx_blocks) in pfx_idx_pool; >= pfx_blocks at (b - pfx_blocks)
 };
 
 static constexpr int kQsaSegMaxRows = 64;
@@ -1521,7 +1559,7 @@ struct Q4StepIndirectMeta {
 
 /// Multi-sequence descriptor for fused GDN decode across concurrent batch slots (1 or 2 rows per seq + optional snap).
 struct Q4GdnSegs {
-    static constexpr int kMax = 32;
+    static constexpr int kMax = 64;
     int    n_segs = 0;
     int    first[kMax] = {};
     int    rows[kMax] = {};
@@ -1530,6 +1568,7 @@ struct Q4GdnSegs {
     float* snap_past[kMax] = {};
     float* snap_state[kMax] = {};
 };
+static_assert(sizeof(Q4GdnSegs) <= 3072, "Q4GdnSegs must fit kernel parameter budget");
 
 /// Returns true when STRATA_POLY_MULTI_SEG_ATTN is active (default ON on CUDA SM80+, =0 rolls back to per-slot loop).
 bool q4_multi_seg_attn_enabled();
@@ -1586,7 +1625,7 @@ bool q4_seg_attend(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_m
                    int kv_mode, bool sparse, int max_kv_cells, int dim, int n_head, int n_kv,
                    size_t q8_rs, int rows, float scale, void* stream,
                    const float* qg = nullptr, void* q8_out = nullptr,
-                   const QsaSegRowMap* d_row_map = nullptr);
+                   const QsaSegRowMap* d_row_map = nullptr, bool any_cow = false);
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 /// CUDA SM80+ Tensor Core / split-K fast path for multi-segment attention (`qwen4_qsa_tc.cu`).
@@ -1597,7 +1636,7 @@ bool q4_seg_attend_tc(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap ro
                       int kv_mode, bool sparse, int max_kv_cells, int dim, int n_head, int n_kv,
                       size_t q8_rs, int rows, float scale, void* stream,
                       const float* qg = nullptr, void* q8_out = nullptr,
-                      const QsaSegRowMap* d_row_map = nullptr);
+                      const QsaSegRowMap* d_row_map = nullptr, bool any_cow = false);
 #endif
 
 /// Generic (arbitrary head_dim / pre-SM80 / HIP) single-launch multi-segment attention fallback.
@@ -1606,9 +1645,9 @@ bool q4_seg_attend_generic(const float* q, const QsaSegSlot* d_slots, QsaSegRowM
                            float* out, int kv_mode, bool sparse, int dim, int n_head, int n_kv,
                            size_t q8_rs, int rows, float scale, void* stream,
                            const float* qg = nullptr, void* q8_out = nullptr,
-                           const QsaSegRowMap* d_row_map = nullptr);
+                           const QsaSegRowMap* d_row_map = nullptr, bool any_cow = false);
 
-/// Fused multi-sequence GDN decode for concurrent batch steps (up to 32 sequences, 1 or 2 rows/seq + optional snap).
+/// Fused multi-sequence GDN decode for concurrent batch steps (up to 64 sequences, 1 or 2 rows/seq + optional snap).
 /// Replaces 2x q4_split_2d + conv4_silu_seqs + gdn_step_seqs_sigmoid + Q8_1 quant (7 launches -> 3 launches).
 void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                               const Q4GdnSegs& segs, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
@@ -1699,6 +1738,16 @@ void q4_ple_conv_res_segs_ro_indirect(const float* conv_in, const float* gated, 
 /// for `--batch-mtp` / multi-draft step graphs (replaces per-row `cudaMemcpyAsync` with baked sequence pointers).
 void q4_scatter_draft_h_indirect(const float* src, const Q4StepIndirectMeta* d_meta, ptrdiff_t hn_off,
                                  size_t dh, int total_rows, void* stream);
+#endif
+#if !defined(STRATA_GPU_SYCL)
+/// True when `tok_type` and `n_embd` are supported by CUDA/HIP `q4_embed_gather`.
+bool q4_embed_gather_supported(uint32_t tok_type, int n_embd) noexcept;
+
+/// GPU token_embd gather + dequantize + optional scale + multi-stream broadcast (CUDA/HIP).
+/// Output layout: `[rows, streams, n_embd]` FP32 (matching Metal's `q4_embed_gather` in `qwen4_ple_mtp.hpp`).
+void q4_embed_gather(const void* tok_embd_dev, uint32_t tok_type, size_t row_bytes, uint64_t n_vocab,
+                     const int32_t* d_tokens, float* out, int n_embd, int streams, int rows, float scale,
+                     void* stream);
 #endif
 #else
 struct Q4MetalKvSeqs {
