@@ -391,6 +391,68 @@ void Mmq::mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows
                                  std::to_string(w_cols) + "] at offsets");
 }
 
+bool Mmq::mul_scatter(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n,
+                      const void* xq, const int32_t* bounds, const int32_t* row_tok, const float* row_w,
+                      int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, void* stream,
+                      const int32_t* from) const {
+#if STRATA_POLY_X2
+    if (w_cols <= 0 || !x2_rows(ggml_type, w_cols) || !w || !row_tok || !row_w || !dst || !xq) return false;
+    if (n <= 0 || total_rows <= 0 || max_rows <= 0 || w_rows <= 0) return true;
+    nvfp4_x2_mul_scatter(w, w_rows, w_cols, stride, n, xq, bounds, row_tok, row_w, total_rows, max_rows, dst, ld_dst,
+                         stream, from);
+    return true;
+#else
+    (void) w;
+    (void) ggml_type;
+    (void) w_rows;
+    (void) w_cols;
+    (void) stride;
+    (void) n;
+    (void) xq;
+    (void) bounds;
+    (void) row_tok;
+    (void) row_w;
+    (void) total_rows;
+    (void) max_rows;
+    (void) dst;
+    (void) ld_dst;
+    (void) stream;
+    (void) from;
+    return false;
+#endif
+}
+
+bool Mmq::mul_at_scatter(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, int n,
+                         const void* xq, const int32_t* bounds, const int32_t* row_tok, const float* row_w,
+                         int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, void* stream,
+                         const int32_t* from) const {
+#if STRATA_POLY_X2
+    if (w_cols <= 0 || !x2_rows(ggml_type, w_cols) || !w || !at || !row_tok || !row_w || !dst || !xq) return false;
+    if (n <= 0 || total_rows <= 0 || max_rows <= 0 || w_rows <= 0) return true;
+    nvfp4_x2_mul_at_scatter(w, at, w_rows, w_cols, n, xq, bounds, row_tok, row_w, total_rows, max_rows, dst, ld_dst,
+                            stream, from);
+    return true;
+#else
+    (void) w;
+    (void) at;
+    (void) ggml_type;
+    (void) w_rows;
+    (void) w_cols;
+    (void) n;
+    (void) xq;
+    (void) bounds;
+    (void) row_tok;
+    (void) row_w;
+    (void) total_rows;
+    (void) max_rows;
+    (void) dst;
+    (void) ld_dst;
+    (void) stream;
+    (void) from;
+    return false;
+#endif
+}
+
 Mmq::Work Mmq::work(int ggml_type, int64_t w_rows, int64_t w_cols, int64_t rows, bool by_ids, int64_t ld_dst) {
     Work w;
     // int8 and FP4: straight to dst's rows
@@ -483,6 +545,38 @@ void Mmq::quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, 
     float* back = (float*) ((char*) xq + halves_bytes(rows, cols));
     to_halves<<<rows_grid(rows), 256, 0, (cudaStream_t) stream>>>(x, ids, (__half*) xq, (int) cols, ld, rows, back);
     ck(cudaGetLastError(), "the rows as halves");
+}
+
+bool Mmq::supports_quantize_slice(int ggml_type, int64_t cols) {
+#if STRATA_POLY_X2
+    return x2_rows(ggml_type, cols);
+#else
+    (void) ggml_type;
+    (void) cols;
+    return false;
+#endif
+}
+
+void Mmq::quantize_slice(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
+                         int64_t pack_rows, int64_t row_offset, int64_t total_rows, void* stream) {
+    if (pack_rows <= 0) return;
+#if STRATA_POLY_X2
+    if (x2_rows(ggml_type, cols)) {
+        nvfp4_x2_quantize_slice(x, ids, xq, cols, ld, pack_rows, row_offset, total_rows, stream);
+        return;
+    }
+#else
+    (void) x;
+    (void) ids;
+    (void) xq;
+    (void) ggml_type;
+    (void) cols;
+    (void) ld;
+    (void) row_offset;
+    (void) total_rows;
+    (void) stream;
+#endif
+    throw std::logic_error("strata-poly prompt product: quantize_slice is not supported for this matrix");
 }
 
 void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,

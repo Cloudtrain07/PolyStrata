@@ -2603,6 +2603,10 @@ bool Mmq::nvfp4(int, int64_t) { return false; }
 bool Mmq::nvfp4_fast() { return false; }
 bool Mmq::swiglu_nvfp4(const float*, void*, int, int, int64_t, float, float, float, const int32_t*, const float*,
                        const float*, void*) { return false; }
+bool Mmq::supports_quantize_slice(int, int64_t) { return false; }
+void Mmq::quantize_slice(const float*, const int32_t*, void*, int, int64_t, int64_t, int64_t, int64_t, int64_t, void*) {
+    throw std::logic_error("SYCL MMQ quantize_slice is not supported");
+}
 
 // The rows as halves (the XMX and dense products' input) at xq_halves_at(); the Q8_1 blocks before them are written
 // only for the integer kernel, from the halves (q8_1_from_halves), by the product that takes it.
@@ -2825,6 +2829,17 @@ void Mmq::mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows
         mmq_launch<t()>(static_cast<const uint8_t*>(w), at, 0, n, static_cast<const block_q8_1*>(xq), bounds, ids, total_rows,
                         bounds ? max_rows : total_rows, dst, ld_dst, int(w_rows), int(w_cols), stream);
     });
+}
+
+bool Mmq::mul_scatter(const void*, int, int64_t, int64_t, size_t, int, const void*, const int32_t*, const int32_t*,
+                      const float*, int64_t, int64_t, float*, int64_t, void*, const int32_t*) const {
+    return false;
+}
+
+bool Mmq::mul_at_scatter(const void*, const int64_t*, int, int64_t, int64_t, int, const void*, const int32_t*,
+                         const int32_t*, const float*, int64_t, int64_t, float*, int64_t, void*,
+                         const int32_t*) const {
+    return false;
 }
 
 // the dense path's halves: the matrix and the rows (none for the experts' products, which go by ids)

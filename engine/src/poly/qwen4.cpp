@@ -134,6 +134,16 @@ bool q4_sycl_defer_gr() {
     return on;
 }
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+// layer_tail() and agg_can_defer_tail() deferred FFN residual write (on unless STRATA_POLY_DEFER_GR=0)
+bool q4_cuda_defer_gr() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_POLY_DEFER_GR");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+#endif
 
 bool q4_align_cache_every_enabled() noexcept {
 #if defined(STRATA_GPU_METAL)
@@ -12463,6 +12473,9 @@ bool Qwen4::agg_can_defer_tail(int il) const {
     if (df2_ && !df2_tap_block_input_ && il < (int) df2_tap_slot_.size() && df2_tap_slot_[(size_t) il] >= 0)
         return false;
     if (opt_.defer_rank >= 0 && can_defer_step(il)) return false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!q4_cuda_defer_gr() || strata::kernels::cvec().covers(il)) return false;
+#endif
     return layers_[(size_t) il].moe && layers_[(size_t) il].mmq &&
            layers_[(size_t) (il + 1)].moe && layers_[(size_t) (il + 1)].mmq;
 }
@@ -12520,7 +12533,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                hip_f16_wmma_enabled() && ((hip_f16_wmma_mask() & 3) == 3) &&
                !recording_ && !rows_of_ && !opt_.dump && !loop_on() && !halves_ && !in_co_read_ &&
                !hc_fp8_active() &&
-               (!in_read_ || all_cached() || calls_.size() <= 1) &&
+               !layer_major_read_ && (!in_read_ || all_cached() || calls_.size() <= 1) &&
                r_ != nullptr && gr_gate_ != nullptr && gr_xn_ != nullptr && gr_lo_ != nullptr &&
                ao_ != nullptr && fo_ != nullptr && dx_ != nullptr && sg_ != nullptr &&
                gr_inj_attn_ != nullptr && gr_inj_ffn_ != nullptr &&
@@ -13694,15 +13707,12 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
 #else
     // Defer FFN residual write into next layer's hc_attn gr_read_after_write (bitwise identical to q4_gr_write +
     // q4_gr_norm, eliminates 39 q4_gr_write launches and 39 full r_ HBM round-trips per pass on both decode & prefill).
-    static const bool cuda_defer_gr = [] {
-        const char* v = std::getenv("STRATA_POLY_DEFER_GR");
-        return !(v && v[0] == '0');
-    }();
+    const bool cuda_defer_gr = q4_cuda_defer_gr();
 #if defined(STRATA_POLY_HIP_F16_WMMA)
     bool hip_tail_done = false;
     if (Q4HipRes16State* st = q4_hip_res16_find(static_cast<const Engine*>(this)); st && st->any_active()) {
         if (st->moe_f16_deferred && st->moe_f16_rows == n) {
-            const bool seq_layers = !recording_ && !halves_ && !in_co_read_ &&
+            const bool seq_layers = !recording_ && !halves_ && !in_co_read_ && !layer_major_read_ &&
                                     (!in_read_ || all_cached() || calls_.size() <= 1) &&
                                     n >= kStageRows;
             const bool can_defer_next =
@@ -13755,7 +13765,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
         !(df2_ && !df2_tap_block_input_ && il < (int) df2_tap_slot_.size() &&
           df2_tap_slot_[(size_t) il] >= 0)) {
         const bool seq_layers = (whole_rec_ && !whole_chunk_end_) ||
-                                (!recording_ && !halves_ && !in_co_read_ &&
+                                (!recording_ && !halves_ && !in_co_read_ && !layer_major_read_ &&
                                  (!in_read_ || all_cached() || calls_.size() <= 1) &&
                                  (n >= kStageRows || !opt_.graphs));
         if (seq_layers) {
@@ -19169,7 +19179,7 @@ void Qwen4::router_scores(const Layer& L, int n) {
                 mmq_ && !prompt_lent_ && !work_lent_ &&
                 n_embd_ == 2048 && hc_ == 4 && hc_lr_ == 256 && hc_dim_ == 8192 &&
                 !recording_ && !rows_of_ && !opt_.dump && !loop_on() && !halves_ && !in_co_read_ &&
-                !hc_fp8_active() && (!in_read_ || all_cached() || calls_.size() <= 1) &&
+                !hc_fp8_active() && !layer_major_read_ && (!in_read_ || all_cached() || calls_.size() <= 1) &&
                 sg_ != nullptr && fo_ != nullptr && dx_ != nullptr &&
                 ((reinterpret_cast<uintptr_t>(fo_) & 15u) == 0u) &&
                 ((reinterpret_cast<uintptr_t>(dx_) & 7u) == 0u);
@@ -19813,7 +19823,7 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
         mmq_ && !prompt_lent_ && !work_lent_ &&
         n_embd_ == 2048 && hc_ == 4 && hc_lr_ == 256 && hc_dim_ == 8192 &&
         !recording_ && !rows_of_ && !opt_.dump && !loop_on() && !halves_ && !in_co_read_ &&
-        !hc_fp8_active() && (!in_read_ || all_cached() || calls_.size() <= 1) &&
+        !hc_fp8_active() && !layer_major_read_ && (!in_read_ || all_cached() || calls_.size() <= 1) &&
         sg_ != nullptr && fo_ != nullptr && dx_ != nullptr &&
         ((reinterpret_cast<uintptr_t>(fo_) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(dx_) & 7u) == 0u)) {
@@ -20954,8 +20964,7 @@ void Qwen4::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
     if (B.has_ple && B.ple_hist && pass <= 0) {
         const size_t ple_n = size_t(ple_hist_len_) * (size_t) hc_dim_;
         const size_t ple_off = gdn_state_bf16_ ? ple_logical_off_ : (size_t) (B.ple_hist - state_);
-        ck(cudaMemcpyAsync(dst + ple_off * sizeof(float), B.ple_hist, ple_n * sizeof(float),
-                           cudaMemcpyDeviceToHost, cs(st_)), "save ple_hist");
+        save_d2h(dst + ple_off * sizeof(float), B.ple_hist, ple_n * sizeof(float), "save ple_hist");
         const int n_prev = ple_ngram_ - 1;
         int32_t prev[8];
         const auto& rg = ple_ring_[(size_t) bound_];
@@ -20971,14 +20980,11 @@ void Qwen4::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
             if (gdn_state_bf16_) {
                 const size_t past_n = size_t(3) * conv_dim_;
                 const size_t s_n = size_t(v_heads_) * s_dim_ * s_dim_;
-                ck(cudaMemcpyAsync(dst + S.logical_past_off * sizeof(float), S.past, past_n * sizeof(float),
-                                   cudaMemcpyDeviceToHost, cs(st_)), "save gdn past");
-                ck(cudaMemcpyAsync(dst + S.logical_s_off * sizeof(float), S.s, s_n * sizeof(uint16_t),
-                                   cudaMemcpyDeviceToHost, cs(st_)), "save gdn state bf16");
+                save_d2h(dst + S.logical_past_off * sizeof(float), S.past, past_n * sizeof(float), "save gdn past");
+                save_d2h(dst + S.logical_s_off * sizeof(float), S.s, s_n * sizeof(uint16_t), "save gdn state bf16");
             } else {
                 const size_t n = size_t(3) * conv_dim_ + size_t(v_heads_) * s_dim_ * s_dim_;
-                ck(cudaMemcpyAsync(dst + (size_t) (S.past - state_) * sizeof(float), S.past, n * sizeof(float),
-                                   cudaMemcpyDeviceToHost, cs(st_)), "save gdn state");
+                save_d2h(dst + (size_t) (S.past - state_) * sizeof(float), S.past, n * sizeof(float), "save gdn state");
             }
         }
         if (!B.gdn && B.idx_block > 0 && S.idx_raw_ring) {
@@ -20990,8 +20996,8 @@ void Qwen4::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
             for (int k = 0; k < tail; ++k) {
                 const int64_t pt = pos - tail + k;
                 const int slot = (int) (pt & (kIdxRawRing - 1));
-                ck(cudaMemcpyAsync(edst + (size_t) k * row_b, S.idx_raw_ring + (size_t) slot * idx_dim_, row_b,
-                                   cudaMemcpyDeviceToHost, cs(st_)), "save idx raw tail");
+                save_d2h(edst + (size_t) k * row_b, S.idx_raw_ring + (size_t) slot * idx_dim_, row_b,
+                         "save idx raw tail");
             }
             if (compact && pos >= B.idx_block) {
                 const int64_t b_last = pos / B.idx_block - 1;
@@ -21011,8 +21017,8 @@ void Qwen4::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
                     b_src = S.idx_pool + (size_t) b_last * idx_dim_;
                 }
                 if (b_src) {
-                    ck(cudaMemcpyAsync(edst + (size_t) (B.idx_block - 1) * row_b, b_src, row_b,
-                                       cudaMemcpyDeviceToHost, cs(st_)), "save compact idx tail block");
+                    save_d2h(edst + (size_t) (B.idx_block - 1) * row_b, b_src, row_b,
+                             "save compact idx tail block");
                 }
             }
         }

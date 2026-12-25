@@ -3024,6 +3024,10 @@ bool Mmq::nvfp4(int,int64_t) { return false; }
 bool Mmq::nvfp4_fast() { return false; }
 bool Mmq::swiglu_nvfp4(const float*, void*, int, int, int64_t, float, float, float, const int32_t*, const float*,
                        const float*, void*) { return false; }
+bool Mmq::supports_quantize_slice(int,int64_t) { return false; }
+void Mmq::quantize_slice(const float*,const int32_t*,void*,int,int64_t,int64_t,int64_t,int64_t,int64_t,void*) {
+    throw std::logic_error("Metal MMQ quantize_slice is not supported");
+}
 namespace {
 bool is_apple9_iq_sg2_type(int type) {
     return type == 16 || type == 17 || type == 18 || type == 19 ||
@@ -3621,6 +3625,14 @@ void Mmq::mul_at(const void* w,const int64_t* at,int type,int64_t nr,int64_t nc,
         throw std::invalid_argument("Metal MMQ mul_at shape");
     if(from && nc%(m3?32:64)!=0) throw std::logic_error("Metal MMQ reads no rows by index");
     mm_mul_launch(w,at,type,nr,nc,0,n,x,bounds,ids,total,max_rows,y,ld,s,from);
+}
+bool Mmq::mul_scatter(const void*,int,int64_t,int64_t,size_t,int,const void*,const int32_t*,const int32_t*,
+                      const float*,int64_t,int64_t,float*,int64_t,void*,const int32_t*) const {
+    return false;
+}
+bool Mmq::mul_at_scatter(const void*,const int64_t*,int,int64_t,int64_t,int,const void*,const int32_t*,const int32_t*,
+                         const float*,int64_t,int64_t,float*,int64_t,void*,const int32_t*) const {
+    return false;
 }
 }
 namespace strata::poly::metal_detail {

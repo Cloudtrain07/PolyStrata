@@ -927,6 +927,13 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                                 ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
       add_test(NAME poly_nvfp4_swiglu_fuse_test COMMAND poly_nvfp4_swiglu_fuse_test)
       set_tests_properties(poly_nvfp4_swiglu_fuse_test PROPERTIES SKIP_RETURN_CODE 77)
+
+      add_executable(poly_nvfp4_down_scatter_test src/poly/nvfp4_down_scatter_test.cu)
+      target_include_directories(poly_nvfp4_down_scatter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                      ${_strata_gpu_include_directories})
+      target_link_libraries(poly_nvfp4_down_scatter_test PRIVATE strata_poly_mmq ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+      add_test(NAME poly_nvfp4_down_scatter_test COMMAND poly_nvfp4_down_scatter_test)
+      set_tests_properties(poly_nvfp4_down_scatter_test PROPERTIES SKIP_RETURN_CODE 77)
     endif()
   endif()
   # a prompt product of each path (the card's, and the BLAS path with STRATA_POLY_PROMPT_BLAS=1) against a double-precision
@@ -1371,6 +1378,17 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                        ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME multi_seg_batch_test COMMAND multi_seg_batch_test)
     set_tests_properties(multi_seg_batch_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    # Opt-in CUDA/HIP Window-Outer 1x embed upload + 0-ULP GPU stream broadcast (STRATA_POLY_CUDA_AGG_EMBED_BCAST=1)
+    add_executable(poly_cuda_agg_embed_bcast_test src/poly/cuda_agg_embed_bcast_test.cu)
+    target_include_directories(poly_cuda_agg_embed_bcast_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                      ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                      ${_strata_gpu_include_directories})
+    target_link_libraries(poly_cuda_agg_embed_bcast_test PRIVATE strata_poly_kernels strata_poly_mmq
+                                                                 ${_strata_poly_upstream_lib} strata_quant
+                                                                 ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME poly_cuda_agg_embed_bcast_test COMMAND poly_cuda_agg_embed_bcast_test)
+    set_tests_properties(poly_cuda_agg_embed_bcast_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
 endif()
 # W1-D WIN_DIRECT
@@ -1415,6 +1433,15 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_bulk_pin_mirror_test src/poly/bulk_pin_mirror_test.cpp)
   target_include_directories(poly_bulk_pin_mirror_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   add_test(NAME poly_bulk_pin_mirror_test COMMAND poly_bulk_pin_mirror_test)
+  add_executable(poly_cuda_moe_agg_test src/poly/cuda_moe_agg_test.cpp)
+  target_include_directories(poly_cuda_moe_agg_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_cuda_moe_agg_test COMMAND poly_cuda_moe_agg_test)
+  add_executable(poly_cuda_agg_defer_save_test src/poly/cuda_agg_defer_save_test.cpp)
+  target_include_directories(poly_cuda_agg_defer_save_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_cuda_agg_defer_save_test COMMAND poly_cuda_agg_defer_save_test)
+  add_executable(poly_nvfp4_down_scatter_policy_test src/poly/nvfp4_down_scatter_policy_test.cpp)
+  target_include_directories(poly_nvfp4_down_scatter_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_nvfp4_down_scatter_policy_test COMMAND poly_nvfp4_down_scatter_policy_test)
 endif()
 
 # Opt-in multi-arch compiler parallelism & Ninja GPU compile job pool (all default 0 / disabled).

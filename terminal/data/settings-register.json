@@ -47248,6 +47248,204 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_AGG_ASYNC_RETURN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 16604,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in async post-prefill expert-cache loan return after STRATA_POLY_CUDA_MOE_AGG=1 (default off; accepts 1/true/on/yes). Skips synchronous finish_async_loan_return(true) in end_read() and Decode-sized Engine::run() (via settle_swaps(false)) so loan_ret_ streams 64-expert batches on up_ while Decode polls finish_async_loan_return(false); freeze_experts_ and all memory/layout mutations always drain synchronously.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_AGG_DEFER_SAVE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cuda_agg_defer_save.hpp",
+     "line": 51,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in deferred save_layer() D2H via 4-slot (2-slot fallback) x 4 MiB D2D snapshot ring carved from the temporary cuda_agg VMM loan and drained on dedicated non-blocking stream save_st_ (1/true/on/yes; default off, CUDA only). Avoids single-Copy-Engine head-of-line stalls on st_ behind cold-expert H2D during cuda_agg prefill without contending on up_, with direct D2H fallback on tight VRAM, unpinned mark destinations, or slot overflow.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_AGG_EMBED_BCAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cuda_moe_agg.hpp",
+     "line": 92,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in CUDA/HIP Window-Outer 1x single-stream CPU embed + 2-slot async H2D + 0-ULP GPU broadcast_streams_f32 (default off; accepts 1/true/on/yes). Eliminates redundant multi-stream CPU memcpy replication and per-pack sync_st(\"embed\") stalls for multi-stream Hyper-Connections models.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_AGG_RING_STAGE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 16598,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in sub-layer ring staging inside existing stage_bytes_ for CUDA/HIP Window-Outer cuda_moe_rows_agg (0/unset=off, 1=3 slots, 2..4=2..4 slots, >4 clamped to 4). Overlaps cold-expert H2D DMA on up_ with GPU MoE compute on st_ across chunks and layer boundaries (0 extra VRAM), unlocks STRATA_POLY_CUDA_AGG_WIN_OUTER up to 20480 tokens, enables per-pack direct NVFP4 x2 quantization into cuda_agg_xq_ (eliminating cuda_agg_xn_), balances Window-Outer partitions, and skips redundant cold-page release syncs when host RAM headroom is plentiful.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 16600,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in stage_map_ widening cap in MiB for single-window cuda_agg prompts when STRATA_POLY_CUDA_AGG_RING_STAGE >= 2 is active (0/unset=off, auto=192 MiB, integer clamped to [64, 1024] MiB). Bounds widen_stage() while enforcing >= stage_narrow_ and >= K * align256(max_exp + kTail + 256) so every MoE layer keeps per_slot >= 1, and switches RingStagePipe plan_ahead() to uncapped mode so all cold experts stream through the K-slot ring with zero overflow.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_AGG_WIN_OUTER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 16602,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in Window-Outer multi-window prefill mode for STRATA_POLY_CUDA_MOE_AGG=1 (0/unset=off, 1=8192 tokens, positive integer clamped to [2048, 16384] by default or [2048, 20480] when STRATA_POLY_CUDA_AGG_RING_STAGE > 0). Eliminates host residual h_res_buf_ PCIe traffic and enables deferred layer_tail across multi-window prefills, with automatic OOM fallback.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_BF16_WIDE_GEMV",
    "backends": [
     "cuda",
@@ -47424,6 +47622,39 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "1: upload per-step sequence/segment metadata (Q4StepIndirectMeta) to device before CUDA Graph replay/capture so whole-step graph wkeys omit rseq[]/rsnap_slot[]/counts[] and batch_mtp_rr stays fixed when cap >= n_act; covers R < kStageRows (31) on origin/main and scales to R <= 64 when wider step graphs are enabled (default OFF; CUDA-only; engine/src/poly/canon_wkey.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_MOE_AGG",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 16597,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in CUDA/HIP large-M token-aggregated MoE prefill (=1 only; default off). Aggregates multi-pack prefill windows up to 4096 tokens using temporary VMM loan/reclaim (cuda_agg_take()/cuda_agg_give()), coarse descending-count grouped INT8/NVFP4 MMA sub-batches, race-free moe_gather_add, and 6-slot monotonic residual ring.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -51772,6 +52003,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_NVFP4_DOWN_SCATTER",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/nvfp4_down_scatter_policy.hpp",
+     "line": 46,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in CUDA Blackwell sm_120 2-stage NVFP4 x2 pipeline (38,912 B SMEM, 2 CTAs/SM) and fused Down-projection weighted atomic scatter-add in cuda_moe_rows_agg() (default OFF; accepts 1/true/on/yes; compiles to false on Metal/SYCL/HIP).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_NVFP4_FAST",
    "backends": [
     "cuda"
@@ -51833,7 +52097,7 @@
    "last_date": "2026-12-24",
    "status": "opt-in",
    "owner": "poly",
-   "note": "Opt-in (default OFF; accepts 1/true/on/yes ASCII case-insensitively): fuse SwiGLU + clamp directly into two-term NVFP4 activation quantization on Blackwell sm_120 (STRATA_PREFILL_NVFP4=w4a4x2), eliminating the FP32 hx_ HBM round-trip between gate/up and down projections (bit-exact 0-ULP vs swiglu_clamp_rows + nvfp4_x2_quantize; engine/src/poly/mmq_nvfp4_x2.cu).",
+   "note": "Opt-in (default OFF; accepts 1/true/on/yes ASCII case-insensitively): fuse SwiGLU + clamp directly into two-term NVFP4 activation quantization on Blackwell sm_120 (STRATA_PREFILL_NVFP4=w4a4x2) in both standard MoE prefill and cuda_moe_rows_agg when active, eliminating the FP32 hx_ HBM round-trip between gate/up and down projections (bit-exact 0-ULP vs swiglu_clamp_rows + nvfp4_x2_quantize; engine/src/poly/mmq_nvfp4_x2.cu).",
    "retire_after": "",
    "retired_in": ""
   },

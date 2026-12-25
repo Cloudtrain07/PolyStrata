@@ -49,6 +49,11 @@ public:
     /// call whole.
     static void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
                          int64_t rows, void* stream);
+    /// True when quantize_slice() can write pack slices directly into a pre-sized total_rows xq buffer (e.g. NVFP4 x2).
+    static bool supports_quantize_slice(int ggml_type, int64_t cols);
+    /// Quantize `pack_rows` rows of x directly into [row_offset, row_offset + pack_rows) of a `total_rows` xq buffer.
+    static void quantize_slice(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
+                               int64_t pack_rows, int64_t row_offset, int64_t total_rows, void* stream);
 
     /// ids values past a matrix's last row that mul() may read: llama.cpp's tiles load the ids of a whole tile of up
     /// to 128 rows, also where the matrix has fewer.  They are read, never used.
@@ -70,6 +75,21 @@ public:
     void mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, int n, const void* xq,
                 const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
                 int64_t ld_dst, void* stream, const int32_t* from = nullptr);
+
+    /// Fused NVFP4 product + weighted atomic scatter-add: multiplies like mul() and atomically adds row r scaled by
+    /// row_w[r] into row row_tok[r] of dst (ld_dst floats a row). Returns false when unsupported on this backend,
+    /// tensor type, shape, or arguments.
+    bool mul_scatter(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
+                     const int32_t* bounds, const int32_t* row_tok, const float* row_w, int64_t total_rows,
+                     int64_t max_rows, float* dst, int64_t ld_dst, void* stream, const int32_t* from = nullptr) const;
+
+    /// Fused NVFP4 product at 64-bit byte offsets `at[0..n-1]` from `w` + weighted atomic scatter-add into row
+    /// row_tok[r] of dst (ld_dst floats a row). Returns false when unsupported on this backend, tensor type, shape,
+    /// or arguments.
+    bool mul_at_scatter(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, int n,
+                        const void* xq, const int32_t* bounds, const int32_t* row_tok, const float* row_w,
+                        int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, void* stream,
+                        const int32_t* from = nullptr) const;
 
 #if defined(STRATA_GPU_SYCL)
     /// mul_swiglu() takes a gate_up matrix of ggml_type [w_rows, w_cols] (gate rows, then as many up rows).
