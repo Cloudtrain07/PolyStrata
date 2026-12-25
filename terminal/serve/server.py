@@ -183,6 +183,7 @@ from serve.server_parts.core import (  # noqa: F401  (moved unchanged, file spli
 from serve.server_parts.end_tokens import (  # noqa: F401  (moved unchanged, file split)
     end_token_ids,
 )
+from serve.server_parts import vision_preencode
 from serve.server_parts.vision_shm import (
     VisionMetaRef,
     VisionMixedRef,
@@ -8881,6 +8882,7 @@ class Vision:
         self.proc = None
         self.stopped = True
         self.lock = threading.Lock()
+        self.frame_store = vision_preencode.FrameStore()
         self.cache: dict[str, tuple[Path, int]] = {}
         self.meta_cache: collections.OrderedDict[str, tuple[int, int, int]] = collections.OrderedDict()
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
@@ -11687,11 +11689,16 @@ class Service:
         )
 
     def _batch_slots_busy(self) -> bool:
-        slot_cv = getattr(self.engine, "slot_cv", None)
-        if slot_cv is not None:
-            with slot_cv:
-                return any(getattr(self.engine, "slot_busy", ()))
-        return any(getattr(self.engine, "slot_busy", ()))
+        engines = getattr(self.engine, "engines", None)
+        for eng in (engines if engines is not None else (self.engine,)):
+            slot_cv = getattr(eng, "slot_cv", None)
+            if slot_cv is not None:
+                with slot_cv:
+                    if any(getattr(eng, "slot_busy", ())):
+                        return True
+            elif any(getattr(eng, "slot_busy", ())):
+                return True
+        return False
 
     @contextlib.contextmanager
     def _hold_batch_ctl(self):
@@ -13491,18 +13498,30 @@ class Service:
         if not self.fifo.acquire(blocking=False):
             return "busy"
         try:
-            if not self.engine.alive():
-                self._release_orphan_encoder()                  # POST /unload gives the card back even when the engine already died (#4352)
-                return "not loaded"
             with self.status_lock:
                 if self.status.get("busy") or self.status.get("queued"):
                     return "busy"
-            if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
+            gate = getattr(self, "gate", None)
+            if gate is not None:
+                with getattr(gate, "_cond", contextlib.nullcontext()):
+                    if gate.users or gate.switching is not None:
+                        return "busy"
+            store = getattr(self.vision, "frame_store", None)
+            if store is not None and not store.worker.acquire(blocking=False):
                 return "busy"
-            self.engine.unload()
-            if self.vision is not None and hasattr(self.vision, "unload"):
-                self.vision.unload()
-            self.vision_held = False
+            try:
+                if not self.engine.alive():
+                    self._release_orphan_encoder()                  # POST /unload gives the card back even when the engine already died (#4352)
+                    return "not loaded"
+                if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
+                    return "busy"
+                self.engine.unload()
+                if self.vision is not None and hasattr(self.vision, "unload"):
+                    self.vision.unload()
+                self.vision_held = False
+            finally:
+                if store is not None:
+                    store.worker.release()
             print(f"[strata] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''}; "
                   "the next request loads it again", flush=True)
             return "unloaded"
@@ -20009,6 +20028,17 @@ def make_handler(svc: Service):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
+                if path == "/v1/vision/preencode":
+                    if not vision_preencode.enabled():
+                        return self._json(404, {"error": {"message": "preencode disabled"}})
+                    model_err = svc.check_model(req)
+                    if model_err is not None:
+                        return self._json(404, {"error": model_err})
+                    owner = vision_preencode.scope(getattr(self, "headers", None) or {})
+                    self.cancel = threading.Event()
+                    self._watch_client(self.cancel)
+                    code, reply = vision_preencode.preencode(svc, owner, req, self.cancel)
+                    return self._json(code, reply)
                 self._ephemeral_skip = None
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     model_err = svc.check_model(req)
@@ -20046,6 +20076,13 @@ def make_handler(svc: Service):
                                                      "the engine again", "type": "server_error"}}
                     self._json(code, body)
                 elif path == "/v1/chat/completions":
+                    headers = getattr(self, "headers", None) or {}
+                    if self._ephemeral_skip is None and vision_preencode._header(headers, "x-skydive-frames") == "1":
+                        if not vision_preencode.enabled() or svc.vision is None:
+                            return self._json(409, {"missingKeys": [], "error": "frame cache unavailable"})
+                        missing = svc.vision.frame_store.hydrate(vision_preencode.scope(headers), req.get("messages"))
+                        if missing:
+                            return self._json(409, {"missingKeys": missing})
                     if decision is not None:
                         self.cancel._strata_decision = decision
                     self._openai(req)
