@@ -11,6 +11,8 @@
 #include "basinkv.hpp"
 #include "demote_reclaim.hpp"
 #include "device_pick.hpp"
+#include "draft_graph_policy.hpp"
+#include "host_ram_guard_policy.hpp"
 #include "nvfp4_down_scatter_policy.hpp"
 #include "nvfp4_swiglu_fuse_policy.hpp"
 #include "ple_global_prefetch.hpp"
@@ -47,7 +49,9 @@
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include "canon_wkey.hpp"
+#include "dense_q8_requant.hpp"
 #include "dense_tc.hpp"
+#include "dense_tc_note_policy.hpp"
 #include "hc_fp8.hpp"
 #include "moe_mxfp8.hpp"
 #include "pinned_upload.hpp"
@@ -10298,7 +10302,17 @@ Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, i
 #endif
     if (dense_ && d.type != kTypeF32 && d.type != kTypeBF16 && !is_custom_mat) mats_.push_back(d);   // (the second pass's)
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (dense_ && dense_tc_) dense_tc_->note((int) d.type, (int) d.n_in, (int) d.n_out);
+    if (dense_ && dense_tc_) {
+        const bool output_wide =
+            output_can_run_wide_dense_tc(opt_.all_logits, opt_.window, opt_.batch, DenseTc::min_rows());
+        const DenseTcNoteAction act = classify_dense_tc_note(
+            name, (int) d.type, output_wide, dense_tc_skip_output_note_enabled());
+        if (act == DenseTcNoteAction::kNoteFull) {
+            dense_tc_->note((int) d.type, (int) d.n_in, (int) d.n_out, /*can_repack_q8_planes=*/true);
+        } else if (act == DenseTcNoteAction::kNoteQ8ActOnly) {
+            dense_tc_->note((int) d.type, (int) d.n_in, (int) d.n_out, /*can_repack_q8_planes=*/false);
+        }
+    }
 #endif
     return d;
 }
@@ -10492,6 +10506,84 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
 #endif
     return d;
 }
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+Dev Engine::upload_hc_fp8_pair(const TensorInfo* t1, const std::string& name1, int64_t n_out1,
+                               const TensorInfo* t2, const std::string& name2, int64_t n_out2, int64_t n_in) {
+    auto validate = [&](const TensorInfo* t, const std::string& name, int64_t n_out) {
+        if (!t) throw std::runtime_error("the GGUF has no tensor " + name);
+        const uint64_t rest = t->elements() / std::max<uint64_t>(t->shape[0], 1);
+        if ((int64_t) t->shape[0] != n_in || (int64_t) rest != n_out)
+            throw std::runtime_error(t->name + " is " + shape_of(*t) + ", expected [" + std::to_string(n_in) + ", " +
+                                     std::to_string(n_out) + "]");
+        if (!hc_fp8::source_type_eligible(t->type) || !(t->type == kTypeF32 || type_converts(t->type)))
+            throw std::runtime_error(t->name + " is not eligible for FP8 HC pair quantization");
+    };
+    if (!hc_fp8_on_ || n_in <= 0 || (n_in % 32) != 0 || n_out1 <= 0 || n_out2 <= 0)
+        throw std::invalid_argument("invalid HC FP8 pair geometry for " + name1 + " + " + name2);
+    validate(t1, name1, n_out1);
+    validate(t2, name2, n_out2);
+
+    const size_t bytes1 = home(*t1).payload(*t1);
+    const size_t bytes2 = home(*t2).payload(*t2);
+    struct Drop {
+        const uint8_t* p;
+        size_t n;
+        ~Drop() {
+            if (p) drop_pages(p, n);
+        }
+    };
+    Drop drop1{dense_ ? (const uint8_t*) home(*t1).data(*t1) : nullptr, bytes1};
+    Drop drop2{dense_ ? (const uint8_t*) home(*t2).data(*t2) : nullptr, bytes2};
+
+    const int64_t n_out = n_out1 + n_out2;
+    const size_t out = hc_fp8::packed_bytes(n_out, n_in);
+    const Dev d{dense_ ? dense_ + dense_at_ : nullptr, hc_fp8::kTypeHcFp8, (int) n_in, (int) n_out, 1.0f};
+    dense_at_ += pad(out) + kTail;
+    if (!dense_) return d;
+    if (dense_at_ > dense_bytes_)
+        throw std::logic_error("the dense arena is too small for " + t1->name + " + " + t2->name);
+
+    std::vector<uint8_t> packed(out, 0);
+    uint8_t* dst_codes = packed.data();
+    float* dst_scales = hc_fp8::weight_scales_mut(packed.data(), n_out, n_in);
+    const size_t chunk_rows = 2048;
+    std::vector<float> f(std::min<size_t>(chunk_rows, (size_t) std::max(n_out1, n_out2)) * (size_t) n_in);
+    Workers pool(std::max(1u, std::thread::hardware_concurrency() / 2));
+
+    auto quantize_into = [&](const TensorInfo* t, int64_t nr_total, size_t bytes, uint8_t* codes_base,
+                             float* scales_base) {
+        const size_t in_row = bytes / (size_t) nr_total;
+        const uint8_t* src = (const uint8_t*) home(*t).data(*t);
+        for (size_t r0 = 0; r0 < (size_t) nr_total; r0 += chunk_rows) {
+            const size_t m = std::min(chunk_rows, (size_t) nr_total - r0);
+            pool.run((int) ((m + 63) / 64), [&](int k) {
+                const size_t a = (size_t) k * 64;
+                const size_t b = std::min(m, a + 64);
+                const size_t nr = b - a;
+                float* fdst = f.data() + a * (size_t) n_in;
+                if (t->type == kTypeF32) {
+                    std::memcpy(fdst, src + (r0 + a) * in_row, nr * in_row);
+                } else {
+                    type_to_floats(t->type, src + (r0 + a) * in_row, fdst, (int64_t) (nr * (size_t) n_in));
+                }
+                hc_fp8::quantize_rows_host(fdst, (int64_t) nr, n_in,
+                                           codes_base + (r0 + a) * (size_t) n_in,
+                                           scales_base + (r0 + a));
+            });
+        }
+    };
+
+    quantize_into(t1, n_out1, bytes1, dst_codes, dst_scales);
+    quantize_into(t2, n_out2, bytes2, dst_codes + (size_t) n_out1 * (size_t) n_in, dst_scales + (size_t) n_out1);
+
+    h2d(d.p, packed.data(), out);
+    hc_fp8_count_ += 2;
+    hc_fp8_orig_bytes_ += bytes1 + bytes2;
+    hc_fp8_packed_bytes_ += out;
+    return d;
+}
+#endif
 
 #if defined(__linux__) && defined(STRATA_USE_HIP)
 // On Linux AMD iGPUs (UMA), release OS page-cache duplicates of tensors already uploaded into HIP VRAM/GTT.
@@ -17450,6 +17542,16 @@ void Engine::load(const Options& o) {
         const char* v = std::getenv("STRATA_POLY_BELL_THREAD");
         bell_thread_ = v && v[0] == '1';
     }
+#if !defined(STRATA_GPU_SYCL)
+    // STRATA_POLY_BELL_PREARM: pre-arm Layer::card=1 on Token 0 under CUDA/HIP doorbell so the whole-pass graph
+    // captures directly without throwaway per-layer graphs; opt-in (=1), default OFF.
+    {
+        const char* v = std::getenv("STRATA_POLY_BELL_PREARM");
+        bell_prearm_ = draft_graph_flag_on(v);
+    }
+#else
+    bell_prearm_ = false;
+#endif
     // STRATA_POLY_ASYNC_RETURN: async post-prefill loan return on up_ with blocking-sync event throttle; default ON on CUDA.
     {
         const char* v = std::getenv("STRATA_POLY_ASYNC_RETURN");
@@ -17483,6 +17585,7 @@ void Engine::load(const Options& o) {
     }
 #else
     bell_multi_ = false;
+    bell_prearm_ = false;
     bell_retain_ = false;
     bell_cap_jobs_ = kBellJobs;
     bell_cap_explicit_ = false;
@@ -19726,11 +19829,15 @@ void Engine::mark_buffers() {
         h_mark_bytes_ = bytes;
     }
     if (h_marks_.size() >= marks_wanted_) return;
+    const size_t total_marks_bytes =
+        (bytes > 0 && marks_wanted_ > SIZE_MAX / bytes) ? SIZE_MAX : (marks_wanted_ * bytes);
+    const size_t min_free =
+        mark_buffer_min_free_floor(host_ram_guard_opt_enabled(), (size_t) host_min_free_bytes_, total_marks_bytes);
     OnCard here(device_, split_);
     while (h_marks_.size() < marks_wanted_) {
         const size_t avail = ram_available();
         const size_t need = (2 * (marks_wanted_ - h_marks_.size()) + 2) * bytes;
-        if (avail <= host_min_free_bytes_ || (avail - host_min_free_bytes_) < need) break;
+        if (avail <= min_free || (avail - min_free) < need) break;
         void* p = nullptr;
         if (cudaMallocHost(&p, bytes) != cudaSuccess) {
             cudaGetLastError();
@@ -20940,19 +21047,30 @@ void Engine::note_host_ram_ok() {
 size_t Engine::shrink_host_ram(size_t target_bytes) {
     if (target_bytes == 0) return 0;
     finish_async_loan_return(true);
+    const bool guard_opt = host_ram_guard_opt_enabled();
+#if defined(STRATA_GPU_METAL)
+    constexpr bool kIsUma = true;
+#else
+    constexpr bool kIsUma = false;
+#endif
+    const size_t held_marks_bytes =
+        (h_mark_bytes_ > 0 && h_marks_.size() > SIZE_MAX / h_mark_bytes_) ? SIZE_MAX : (h_marks_.size() * h_mark_bytes_);
+    const bool drop_marks = should_shrink_drop_marks(guard_opt, kIsUma, target_bytes, held_marks_bytes);
     size_t freed = 0;
     drop_next_gather();
     if (!in_read_) {
         OnCard here(device_, split_);
-        if (!h_marks_.empty() || h_res_buf_.ptr || row_ring_[0] || row_ring_[1]) {
+        if ((drop_marks && !h_marks_.empty()) || h_res_buf_.ptr || row_ring_[0] || row_ring_[1]) {
             sync_st("host RAM shrink");
         }
-        for (uint8_t* p : h_marks_) {
-            freed += h_mark_bytes_;
-            hfree(p);
+        if (drop_marks) {
+            for (uint8_t* p : h_marks_) {
+                freed += h_mark_bytes_;
+                hfree(p);
+            }
+            h_marks_.clear();
+            marks_wanted_ = 0;
         }
-        h_marks_.clear();
-        marks_wanted_ = 0;
         if (h_res_buf_.ptr) {
             freed += h_res_buf_.bytes;
             free_h_res();
@@ -20985,6 +21103,13 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
         }
 #endif
     }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+    constexpr bool kWinNonMetal = true;
+    const size_t phys_now = host_min_free_bytes_ ? ram_available_phys() : 0;
+#else
+    constexpr bool kWinNonMetal = false;
+    const size_t phys_now = 0;
+#endif
     // Stop architecture-owned background mmap warmers and release their mapped pages (e.g. Qwen4 PLE)
     // before evicting hot cold routed experts. Always invoke the hook so an active warmer stops even
     // when temporary scratch buffers already met target_bytes.
@@ -20994,7 +21119,6 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
         // never pagefile commit (ullAvailPageFile). When physical RAM still has headroom above host_min_free_bytes_
         // (only pagefile commit is tight), pass arch_target = 0 so background warmers stop without evicting
         // resident PLE pages right before decode.
-        const size_t phys_now = host_min_free_bytes_ ? ram_available_phys() : 0;
         const bool phys_ok = (host_min_free_bytes_ > 0 && phys_now >= host_min_free_bytes_);
         const size_t arch_target =
             phys_ok ? 0 : (target_bytes == SIZE_MAX ? SIZE_MAX : (freed < target_bytes ? target_bytes - freed : 0));
@@ -21018,9 +21142,11 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
         freed = saturating_add_sz(freed, arch_freed);
 #endif
     }
+    const bool allow_ro_mmap_drop =
+        should_shrink_drop_readonly_mmap(guard_opt, kWinNonMetal, (size_t) host_min_free_bytes_, phys_now);
     const size_t ne = (size_t) n_expert_;
     const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
-    if (cold_lut_mapped_ && freed < target_bytes) {
+    if (allow_ro_mmap_drop && cold_lut_mapped_ && freed < target_bytes) {
         freed += shrink_cold_lut(cold_lut_touched_, cold_lut_preferred_, target_bytes - freed,
             [&](size_t x) { return cold_lut_locked_[x] || (locks_ready && !locked_.empty() && locked_[x]); },
             [&](size_t x) {
@@ -21043,7 +21169,7 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
         if (a.il != b.il) return a.il < b.il;
         return a.e < b.e;
     };
-    if (freed < target_bytes) {
+    if (allow_ro_mmap_drop && freed < target_bytes) {
         if (soft_mmap_) {
             trim_soft_budget(host_min_free_bytes_);
         } else if (!kept_.empty()) {
@@ -21461,8 +21587,12 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
 #else
     const bool skip_dense_tc = recording_;
 #endif
-    if (dense_tc_ && !skip_dense_tc && w1.n_in == w2.n_in &&
-        (any_q8p ? (n >= 32) : (n >= DenseTc::min_rows())) &&
+    const bool any_q8_req =
+        DenseTc::q8_requant_enabled() &&
+        (dense_q8_requant::supported_type((int) w1.type) || dense_q8_requant::supported_type((int) w2.type));
+    const int min_n = any_q8p ? 32 : (any_q8_req ? std::min(DenseTc::min_rows(), DenseTc::q8_requant_min_rows())
+                                                 : DenseTc::min_rows());
+    if (dense_tc_ && !skip_dense_tc && w1.n_in == w2.n_in && n >= min_n &&
         dense_tc_->mul_pair(blas_, (int) w1.type, w1.p, w1.scale, w1.n_out,
                             (int) w2.type, w2.p, w2.scale, w2.n_out,
                             w1.n_in, x, y1, y2, n, st_))
@@ -26204,7 +26334,9 @@ bool Engine::win_prefill_read_ahead_on() const {
     for (const Engine* e = root; e; e = e->next_.get()) {
         if (!e->mapper_done_.load(std::memory_order_acquire)) all_mappers_done = false;
         if (e->host_pages_dropped_) any_pages_dropped = true;
-        const uint64_t ob = (uint64_t) e->outside_bytes_;
+        const uint64_t ob = effective_read_ahead_outside_bytes(host_ram_guard_opt_enabled(),
+                                                               (uint64_t) e->outside_bytes_,
+                                                               (uint64_t) e->pinned_mirror_bytes());
         total_outside = (std::numeric_limits<uint64_t>::max() - total_outside < ob)
                             ? std::numeric_limits<uint64_t>::max()
                             : (total_outside + ob);
@@ -33214,7 +33346,34 @@ void Engine::run(const int32_t* tokens, int n) {
     // microseconds from one layer's recording to the next, four of them a layer.
     // Under STRATA_POLY_FULL_GRAPH=1, pre-arm Layer::card=1 for architectures with guaranteed card routing so
     // token 0 captures the whole-pass graph directly without recording throwaway per-layer graphs.
-    if (full_graph_enabled() && card && replay && !bell_ && card_route_supported()) {
+    // Under STRATA_POLY_BELL_PREARM=1 (opt-in, CUDA/HIP only), also pre-arm Layer::card=1 when bell_ is active
+    // after verifying card_moe(n) populated d_slots_/d_zslots_ and all doorbell buffers are ready.
+    const bool prearm_no_bell = full_graph_enabled() && card && replay && !bell_ && card_route_supported();
+    bool prearm_bell = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    {
+        BellPrearmInputs bp{};
+        bp.bell_prearm_flag = bell_prearm_;
+        bp.card = card;
+        bp.replay = replay;
+        bp.bell = bell_;
+        bp.card_route_supported = card_route_supported();
+        bp.dump = opt_.dump;
+        bp.cuda_or_hip = true;
+        bp.has_slots = d_slots_ != nullptr && d_ids_ != nullptr && d_wts_ != nullptr &&
+                       (block_pass_ || d_use_ != nullptr);
+        bp.has_zslots = d_zslots_ != nullptr && zero_slot_ != nullptr;
+        bp.has_bell = h_bell_ != nullptr && d_bell_seq_ != nullptr && ev_bell_ != nullptr;
+        bp.bell_chunk_ready =
+            bell_chunk_rows_ <= 0 || n <= bell_chunk_rows_ || (h_bell2_ != nullptr && d_bell_seq2_ != nullptr);
+        bp.bell_defer_ready =
+            !bell_defer_ || (h_x_def_[0] != nullptr && h_x_def_[1] != nullptr &&
+                             h_cpu_def_[0] != nullptr && h_cpu_def_[1] != nullptr);
+        bp.has_route_filter = opt_.skip_weight > 0.f || opt_.route_top > 0;
+        prearm_bell = should_prearm_bell_card(bp);
+    }
+#endif
+    if (prearm_no_bell || prearm_bell) {
         for (int il = lo_; il < hi_; ++il) {
             Layer& L = layers_[(size_t) il];
             if (L.moe && L.card == -1 &&

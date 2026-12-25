@@ -1106,6 +1106,11 @@ public:
     bool pool_uncached() const { return pool_uncached_; }
     size_t pool_mib() const { return pool_bytes_ >> 20; }
     double outside_gib() const { return double(outside_bytes_) / double(1ull << 30); }
+    size_t pinned_mirror_bytes() const noexcept {
+        size_t total = 0;
+        for (const MirrorPiece& p : mirror_blocks_) total += p.bytes;
+        return total;
+    }
     bool cold_lut_file_backed() const { return cold_lut_mapped_ != nullptr; }
     bool cold_lut_active() const { return cold_lut_mapped_ || !cold_lut_entries_.empty(); }
     int cold_lut_experts() const { return cold_lut_count_; }
@@ -2146,6 +2151,10 @@ protected:
                float (*fix)(float) = nullptr);
     Dev upload_as(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                   float (*fix)(float));
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    Dev upload_hc_fp8_pair(const TensorInfo* t1, const std::string& name1, int64_t n_out1,
+                           const TensorInfo* t2, const std::string& name2, int64_t n_out2, int64_t n_in);
+#endif
     float global_scale(const TensorInfo& t) const;
     const TensorInfo* tensor(int il, const char* name) const;
     const TensorInfo* tensor_in(const Shards& source, int il, const char* name) const;
@@ -3710,6 +3719,7 @@ protected:
 #if !defined(STRATA_GPU_METAL)
     bool bell_thread_ = false;                    ///< STRATA_POLY_BELL_THREAD=1: answer doorbell rings on bell_aside_ (#688)
 #endif
+    bool bell_prearm_ = false;                    ///< STRATA_POLY_BELL_PREARM=1: pre-arm Layer::card=1 under CUDA/HIP doorbell
     bool bell_counts_ = false;                    ///< a call since follow() last read d_use_ rang: picks to read
     bool bell_pending_ = false;                   ///< a doorbell ring is queued on st_ and awaiting bell_serve() (#419)
     virtual bool bell_on(int n) const;

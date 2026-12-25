@@ -145,11 +145,31 @@ void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, voi
 /// for q4_gr_up_mean_tc; xn may be nullptr (not written).  xq optional; the same bits.
 void q4_gr_norm_rs_quant(float* r, const float* block_out, const float* prev_inject, const float* w_norm,
                          float* rs, float* xn, void* xq, int n_embd, int hc, int rows, float eps, void* stream);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+/// CUDA opt-in fused per-stream RMSNorm + direct prefill_q8 activation plane quantization
+/// (STRATA_POLY_GR_NORM_Q8_FUSED=1): 2-float4 register path (n_embd == 2048), writes rs[rows * hc],
+/// skips writing xn when xn == nullptr, and populates q8_act matching prefill_q8::quantize_f32 bit-for-bit.
+void q4_gr_norm_rs_q8_planes(float* r, const float* block_out, const float* prev_inject, const float* w_norm,
+                             float* rs, float* xn, void* q8_act, int n_embd, int hc, int rows, float eps,
+                             void* stream);
+#endif
 /// The up projection (whole, BF16: wup [hc * n_embd][k]) and the gated stream mean (q4_gr_gate_mean_quant, with xn
 /// recomputed from r, rs and w_norm) in one kernel for a prompt batch (sm_80+ CUDA, hc 4): the gate is never written.
 /// lo: silu's rows in BF16 (the lo_bf16 of the silu calls above).  False, nothing launched, where it does not apply.
 bool q4_gr_up_mean_tc(const uint16_t* lo, const uint16_t* wup, const float* r, const float* rs, const float* w_norm,
                       float* mixed, void* mixed_xq, int n, int n_embd, int hc, int k, void* stream);
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+/// True when STRATA_POLY_CUDA_GR_PREFILL_OPT=1 is set (default OFF).
+/// Enables opt-in CUDA GR prefill fast paths: skipping unused Q8_1 quantization during batched prefill
+/// and using the 2-float4 register path for n_embd == 2048 in q4_gr_norm_kernel.
+bool q4_cuda_gr_prefill_opt_enabled() noexcept;
+/// Test override for STRATA_POLY_CUDA_GR_PREFILL_OPT: -1 = read env (default OFF), 0 = force OFF, 1 = force ON.
+void q4_cuda_gr_prefill_opt_override(int mode) noexcept;
+#else
+inline bool q4_cuda_gr_prefill_opt_enabled() noexcept { return false; }
+inline void q4_cuda_gr_prefill_opt_override(int) noexcept {}
+#endif
 
 // ---- 2. PLE N-gram Engram (blk.1) ----
 
