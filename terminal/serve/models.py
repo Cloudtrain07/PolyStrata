@@ -149,18 +149,22 @@ def describe(config: Path) -> dict | None:
         return None
     args = [str(a) for a in cfg["args"]]
     cwd = Path(cfg.get("cwd") or ROOT)
-    # A hand-set --shard or --ple-gguf overrides the generated paths at startup (server.engine_args).
+    # Use the same overrides for the model files and context as at startup (server.engine_args).
     file_args = user_args.merge(args, user_args.capture(cfg)) if cfg.get("user_args") else args
     model = _arg(file_args, "--model") or _arg(file_args, "--native")
     path = (cwd / model) if model and not Path(model).is_absolute() else Path(model) if model else None
     exe = Path(cfg["exe"]) if Path(cfg["exe"]).is_absolute() else cwd / cfg["exe"]
-    ctx = _arg(args, "--max-context") or _arg(args, "--ctx")
+    ctx = _arg(file_args, "--max-context") or _arg(file_args, "--ctx")
+    try:
+        context = int(ctx) if ctx and ctx.isdigit() else None
+    except ValueError:  # Some digit strings (e.g. superscripts) cannot be read by int().
+        context = None
     e = {
         "id": str(cfg.get("model_name") or Path(config).stem.replace("strata-", "", 1)),
         "config": str(config),
         "display_name": None, "backend": "qwen4exp", "path": str(path) if path else None,
         "quantization": None, "params_total": None, "params_active": None,
-        "context": int(ctx) if ctx and str(ctx).isdigit() else None,
+        "context": context,
         "multimodal": bool(cfg.get("vision")),
         "aliases": _aliases(cfg.get("aliases")),
         "mtp": bool(_arg(args, "--draft-model")) and "--no-draft" not in args,
