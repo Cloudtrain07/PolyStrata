@@ -8901,14 +8901,50 @@ class Vision:
     @staticmethod
     def elastic_ask_mib(cfg: dict, max_tokens: int) -> int:
         """The VRAM the expert cache keeps free for an elastic reader: the config's elastic_mib when the person set one,
-        1,024 MiB on macOS (Metal mmproj-Q8_0 takes ~311-782 MiB, avoiding ~1.2 GiB of unnecessary expert eviction on
-        16/24 GB Macs), else the reader's need at its image limit (strata_control/reader_room.py; 0 = no limit counts
-        as 16,384), never below 2,048.  At the default limit of 1,024 tokens that is 2,048 (1,024 on macOS); at 16,384
-        it is 3,674 (a 2,048 ask left the encoder out of memory for one large picture on an RTX A6000)."""
+        a mmproj-size-aware budget on macOS (floor 1,024 MiB so <=700 MiB Q8_0 projectors stay at 1,024 MiB while
+        larger BF16 projectors such as Qwen4's 902.8 MB mmproj get 1,216 MiB at 1,024 tokens / 1,344 MiB at 2,048
+        tokens, rounded up to 64 MiB), else the reader's need at its image limit (strata_control/reader_room.py; 0 = no
+        limit counts as 16,384), never below 2,048."""
         if cfg.get("elastic_mib"):
             return int(cfg["elastic_mib"])
         if sys.platform == "darwin":
-            return 1024
+            mmproj = cfg.get("mmproj")
+            try:
+                mm_bytes = os.path.getsize(mmproj) if mmproj else 0
+            except (OSError, TypeError):
+                mm_bytes = 0
+            if mm_bytes <= 0:
+                return 1024
+            mm_mib = math.ceil(mm_bytes / (1 << 20))
+            eff_tokens = 16384 if max_tokens <= 0 else int(max_tokens)
+            extra_mib = max(0, math.ceil((eff_tokens - 1024) / 1024.0)) * 128
+            need = mm_mib + 320 + extra_mib
+            rounded = ((need + 63) // 64) * 64
+            return max(1024, rounded)
+        if _cuda_elastic_budget_enabled() and cfg.get("gpu") is True:
+            exe_name = re.split(r"[\\/:]", str(cfg.get("exe") or ""))[-1].lower()
+            q8_expand = os.environ.get("STRATA_VIT_Q8_EXPAND") not in (None, "", "0")
+            if not q8_expand and exe_name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe"):
+                mmproj = cfg.get("mmproj")
+                try:
+                    mm_bytes = os.path.getsize(mmproj) if mmproj else 0
+                except (OSError, TypeError):
+                    mm_bytes = 0
+                mm_mib = math.ceil(mm_bytes / (1 << 20)) if mm_bytes > 0 else 0
+                if mm_mib >= 512:
+                    eff_tokens = 16384 if max_tokens <= 0 else int(max_tokens)
+                    # Measured on CUDA (BF16 861 MiB -> 1,702 MiB @ 1024 tok; Q8_0 586 MiB -> 1,498 MiB @ 1024 tok):
+                    # weights + ~680 MiB CUDA ctx/cuBLAS + ~200 MiB base work buffers + 80 MiB per extra 1K tokens
+                    # (without the dead 1 GiB score buffer when STRATA_VIT_CUDA_FAST=1; otherwise keep legacy cap).
+                    fast_vit = os.environ.get("STRATA_VIT_CUDA_FAST") == "1"
+                    extra_per_1k = 80 if fast_vit else 96
+                    extra_mib = max(0, math.ceil((eff_tokens - 1024) / 1024.0)) * extra_per_1k
+                    if not fast_vit and eff_tokens > 4096:
+                        extra_mib += 1024
+                    need = mm_mib + 680 + 200 + extra_mib
+                    rounded = ((need + 63) // 64) * 64
+                    cap = max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens)))
+                    return min(cap, max(1536, rounded))
         return max(2048, math.ceil(reader_room.reader_needs_mib(max_tokens)))
 
     @staticmethod
@@ -8934,6 +8970,8 @@ class Vision:
             args += ["--max-tokens", str(limit)]
         if cfg.get("min_tokens"):                       # #767: mtmd's image_min_tokens (a hand-edited key)
             args += ["--min-tokens", str(cfg["min_tokens"])]
+        if cfg.get("gpu") and cfg.get("fast_warmup") is True:
+            args.append("--fast-warmup")
         return args
 
     def _ensure_dir(self) -> bool:
@@ -11250,6 +11288,7 @@ class Service:
         self.pin_idle_cond = threading.Condition(self.status_lock)
         self._vision_quiescing = False
         self._vision_quiesce_depth = 0
+        self._vision_deferred_depth = 0
         self._vision_cond = threading.Condition(self.status_lock)
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.offline = False                             # no image URL fetch or MCP subprocess in strict local mode
@@ -12813,15 +12852,16 @@ class Service:
         with self._quiesce_batch(cancel):
             if self.loaded() and not self._engine_has_vram_command():
                 self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
+            vram_out = None
             if not getattr(v, "on_cpu", False) and hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
                 try:
                     base_res = self._engine_reserve()
                     if base_res is None:
                         base_res = self._poly_startup_reserve()
-                    out = self.engine.vram(base_res + v.elastic_mib)
+                    vram_out = self.engine.vram(base_res + v.elastic_mib)
                     self.vision_held = True
                     print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
-                          f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
+                          f"({vram_out.get('expert_cache_mib')} of {vram_out.get('expert_cache_full_mib')} MiB left)", flush=True)
                 except ValueError as e:
                     self.vision_no_shrink = "--vram-elastic" in str(e)     # an engine that never shrinks: not asked again
                     note = "" if self.vision_no_shrink and self.vision_no_shrink_said else f" ({e})"
@@ -12829,7 +12869,14 @@ class Service:
                     self._vision_room_check(v, note)
             elif self.vision_no_shrink:
                 self._vision_room_check(v, "")
-            if self.vision_held:
+            skip_sleep = (
+                os.environ.get("STRATA_VISION_CUDA_FAST_HANDOFF") == "1"
+                and isinstance(vram_out, dict)
+                and isinstance(vram_out.get("vram_free_mib"), (int, float))
+                and not isinstance(vram_out.get("vram_free_mib"), bool)
+                and vram_out["vram_free_mib"] >= v.elastic_mib
+            )
+            if self.vision_held and not skip_sleep:
                 time.sleep(0.2)          # the driver's free-VRAM counter shows the cache's release a moment later
             free0, t0 = self.free_vram_mib(), time.time()
             try:
@@ -12869,6 +12916,13 @@ class Service:
         v = self.vision
         if not (getattr(v, "elastic", False) and getattr(v, "elastic_release_after_encode", False)):
             return
+        telemetry = getattr(self.embeddings, "telemetry", None)
+        with self.status_lock:
+            if isinstance(telemetry, dict) and telemetry.get("deferred_release"):
+                telemetry["deferred_release"] = False
+                self._vision_deferred_depth = max(0, getattr(self, "_vision_deferred_depth", 0) - 1)
+            if getattr(self, "_vision_deferred_depth", 0) > 0:
+                return
         needs_unload = False
         still_alive = False
         try:
@@ -12911,6 +12965,10 @@ class Service:
         has_dangling = (getattr(v, "proc", None) is not None or getattr(v, "_in_shm", None) is not None)
         if not getattr(v, "elastic", False) or not (self.vision_held or v.alive() or has_dangling):
             return "nothing"
+        if not force:
+            with self.status_lock:
+                if getattr(self, "_vision_deferred_depth", 0) > 0:
+                    return "busy"
         ignore_age = force or getattr(v, "elastic_release_after_encode", False)
         if not ignore_age and time.time() - self.last_image_at < v.elastic_idle_s:
             return "busy"
@@ -12918,6 +12976,10 @@ class Service:
             return "busy"
         quiesced = False
         try:
+            if not force:
+                with self.status_lock:
+                    if getattr(self, "_vision_deferred_depth", 0) > 0:
+                        return "busy"
             has_dangling = (getattr(v, "proc", None) is not None or getattr(v, "_in_shm", None) is not None)
             if not (self.vision_held or v.alive() or has_dangling):
                 return "nothing"
@@ -15172,7 +15234,7 @@ class Service:
         finally:
             self._release_held_vision(held_shm, held_temps)
 
-    def _note_unreadable_tool_images(self, messages, cancel=None):
+    def _note_unreadable_tool_images(self, messages, cancel=None, *, release_after: bool = True):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
         Clients resend the whole history every turn, so one unreadable tool picture would fail every later request of
@@ -15265,6 +15327,7 @@ class Service:
                                 telemetry["quiesce_ms"] = telemetry.get("quiesce_ms", 0.0) + (
                                     time.perf_counter() - q_t0
                                 ) * 1000.0
+                            exited_cleanly = False
                             try:
                                 for content, n, src in uncached:
                                     if cancel is not None and cancel.is_set():
@@ -15279,8 +15342,16 @@ class Service:
                                     except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
                                         print(f"[strata] a picture a tool returned was left out of the prompt: {e}", flush=True)
                                         content[n] = {"type": "text", "text": f"[image omitted: {e}]"}
+                                exited_cleanly = True
                             finally:
-                                self._vision_release_after_encode()
+                                if release_after or not exited_cleanly:
+                                    self._vision_release_after_encode()
+                                elif (isinstance(telemetry, dict)
+                                      and getattr(self.vision, "elastic", False)
+                                      and getattr(self.vision, "elastic_release_after_encode", False)):
+                                    telemetry["deferred_release"] = True
+                                    with self.status_lock:
+                                        self._vision_deferred_depth = getattr(self, "_vision_deferred_depth", 0) + 1
             finally:
                 if telemetry is not None:
                     telemetry["vision_ms"] = telemetry.get("vision_ms", 0.0) + (time.perf_counter() - t0) * 1000.0
@@ -15371,6 +15442,30 @@ class Service:
         self.embeddings.telemetry = vision_telemetry
         tool_encoded_keys: set[str] = set()
         self.embeddings.tool_encoded_keys = tool_encoded_keys
+        try:
+            return self._prepare_inner(
+                messages, tools, kwargs, max_new=max_new, force=force, req=req, cancel=cancel,
+                anthropic_req=anthropic_req, cache_marks_out=cache_marks_out,
+                vision_telemetry=vision_telemetry, tool_encoded_keys=tool_encoded_keys,
+            )
+        finally:
+            if vision_telemetry.get("deferred_release"):
+                use_quiesce = not getattr(self.vision, "cpu_only", False)
+                try:
+                    with self._turn():
+                        quiesce_ctx = self._quiesce_batch() if use_quiesce else contextlib.nullcontext()
+                        with quiesce_ctx:
+                            self._vision_release_after_encode()
+                except Exception as e:  # noqa: BLE001 - cleanup must not mask primary prepare error
+                    print(f"[strata] images: deferred post-encode release skipped ({e})", flush=True)
+                finally:
+                    if vision_telemetry.get("deferred_release"):
+                        vision_telemetry["deferred_release"] = False
+                        with self.status_lock:
+                            self._vision_deferred_depth = max(0, getattr(self, "_vision_deferred_depth", 0) - 1)
+
+    def _prepare_inner(self, messages, tools, kwargs, *, max_new, force, req, cancel,
+                       anthropic_req, cache_marks_out, vision_telemetry, tool_encoded_keys):
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
         for message in messages:
             for part in message.get("content", []) if isinstance(message.get("content"), list) else []:
@@ -15389,7 +15484,48 @@ class Service:
                         part.update(type="text", text=f"[image omitted: {why}]")
                     else:
                         part["source"] = str(image)
-        fetched = self._note_unreadable_tool_images(messages, cancel)
+        has_tool_images = any(
+            m.get("role") == "tool" and isinstance(m.get("content"), list)
+            and any(isinstance(part, dict) and part.get("type") == "image" for part in m["content"])
+            for m in messages
+        )
+        has_uncached_non_tool_images = False
+        if (has_tool_images
+                and self.vision is not None
+                and getattr(self.vision, "elastic", False)
+                and getattr(self.vision, "elastic_release_after_encode", False)):
+            probe_ok = self._probe_prefix_supported()
+            for m in messages:
+                content = m.get("content")
+                if m.get("role") == "tool" or not isinstance(content, list):
+                    continue
+                for part in content:
+                    if not isinstance(part, dict) or part.get("type") != "image":
+                        continue
+                    src = part.get("source")
+                    if isinstance(src, str) and src.startswith(("http://", "https://")):
+                        has_uncached_non_tool_images = True
+                        break
+                    try:
+                        cached_hit = (
+                            self.vision.encode_cached_all([src], cancel) is not None
+                            if hasattr(self.vision, "encode_cached_all")
+                            else (hasattr(self.vision, "all_cached") and self.vision.all_cached([src]))
+                        )
+                        if not cached_hit and probe_ok and hasattr(self.vision, "has_meta"):
+                            cached_hit = self.vision.has_meta(src)
+                    except (ValueError, OSError):
+                        cached_hit = False
+                    if not cached_hit:
+                        has_uncached_non_tool_images = True
+                        break
+                if has_uncached_non_tool_images:
+                    break
+        fetched = (
+            self._note_unreadable_tool_images(messages, cancel, release_after=False)
+            if has_uncached_non_tool_images
+            else self._note_unreadable_tool_images(messages, cancel)
+        )
         eng_info = getattr(self.engine, "info", None)
         want_anthropic_marks = (
             anthropic_req is not None
@@ -21218,6 +21354,55 @@ def _darwin_total_ram_bytes() -> int | None:
     return None
 
 
+def _cuda_elastic_budget_enabled() -> bool:
+    """Opt-in flag enabling tighter CUDA elastic vision sizing and 24 GiB strata-poly on-demand coexistence."""
+    return os.environ.get("STRATA_VISION_CUDA_ELASTIC_BUDGET") == "1"
+
+
+def _cuda_visible_devices(cfg: dict) -> tuple[bool, list[str]]:
+    """Effective CUDA_VISIBLE_DEVICES matching child_env precedence (cfg['env'] over os.environ)."""
+    cfg_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+    if "CUDA_VISIBLE_DEVICES" in cfg_env:
+        raw = str(cfg_env["CUDA_VISIBLE_DEVICES"] or "").strip()
+        return True, [t.strip() for t in raw.split(",") if t.strip()]
+    if "CUDA_VISIBLE_DEVICES" in os.environ:
+        raw = str(os.environ.get("CUDA_VISIBLE_DEVICES") or "").strip()
+        return True, [t.strip() for t in raw.split(",") if t.strip()]
+    return False, []
+
+
+def _cuda_gpu_total_mib(cfg: dict) -> int | None:
+    """Total VRAM in MiB of the configured NVIDIA GPU via nvidia-smi, or None when unavailable."""
+    if sys.platform == "darwin":
+        return None
+    try:
+        gpus = gpu_list(cfg)
+        if gpus:
+            selector = str(gpus[0])
+        else:
+            cvd_set, cvd_tokens = _cuda_visible_devices(cfg)
+            if cvd_set:
+                if not cvd_tokens or cvd_tokens[0].lower() in ("-1", "none"):
+                    return None
+                selector = cvd_tokens[0]
+            else:
+                selector = "0"
+        r = subprocess.run(
+            ["nvidia-smi", "-i", selector, "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, stdin=subprocess.DEVNULL, text=True, errors="replace", timeout=5,
+            **windows_no_window_kwargs(),
+        )
+        if r.returncode != 0:
+            return None
+        lines = (r.stdout or "").strip().splitlines()
+        if not lines:
+            return None
+        val = int(round(float(lines[0].strip())))
+        return val if val > 0 else None
+    except Exception:
+        return None
+
+
 def vision_on_demand_by_default(cfg: dict) -> bool:
     """True when this config's GPU reader should start on demand without the config saying so: a GPU reader (vision.gpu) of the NVIDIA
     kind (or AMD's, with its CPU reader) on one GPU, no batch slots, no --kv-grow, no helper caches, and nothing in the vision section that says otherwise;
@@ -21240,6 +21425,25 @@ def vision_on_demand_by_default(cfg: dict) -> bool:
     if backend not in (None, "cuda", "hip"):
         return False
     args = [str(a) for a in (cfg.get("args") or [])]
+    if (
+        _cuda_elastic_budget_enabled()
+        and backend in (None, "cuda")
+        and len(gpu_list(cfg)) <= 1
+        and not vision_reader.shared_memory_nvidia_host()
+        and name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe")
+    ):
+        if cfg.get("replicas") or cfg.get("split_serve"):
+            return False
+        if not gpu_list(cfg):
+            cvd_set, cvd_tokens = _cuda_visible_devices(cfg)
+            if cvd_set and len(cvd_tokens) > 1:
+                return False
+        if any(a.split("=", 1)[0] in ("--peer-device", "--expert-cache-device1", "--expert-cache-device2", "--expert-cache-device3", "--layer-split") for a in args):
+            return False
+        if poly_engine(cfg):
+            total_mib = _cuda_gpu_total_mib(cfg)
+            if total_mib is not None and total_mib <= 25 * 1024:
+                return True
     if len(gpu_list(cfg)) > 1 or parallel_slots(cfg) or any(a in args for a in _ON_DEMAND_NOT_WITH):
         return False
     if backend == "hip":       # AMD: the HIP reader, with the CPU reader setup wrote beside it to read when the card has no room
