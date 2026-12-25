@@ -4,8 +4,10 @@
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
+import json
 import sys
 import tempfile
 import threading
@@ -83,6 +85,21 @@ class Chat(unittest.TestCase):
         self.assertEqual(out.count("model> Hello."), 2)
         self.assertIn("first question", self.asked(self.old))    # the second request carries the first turn
         self.assertIn("second question", self.asked(self.old))
+
+    def test_picture_survives_a_failed_request_until_the_next_success(self):
+        png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+        path = Path(self.dir.name) / "red.png"
+        path.write_bytes(base64.b64decode(png))
+        reply = b'data: {"choices":[{"delta":{"content":"Red."}}]}\n\ndata: [DONE]\n\n'
+        responses = [OSError("offline"), io.BytesIO(reply), io.BytesIO(reply)]
+        with mock.patch("urllib.request.urlopen", side_effect=responses) as post:
+            self.say(f"/image {path}", "first", "retry", "next")
+        first, retry, following = [json.loads(call.args[0].data)["messages"] for call in post.call_args_list]
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + png}}
+        self.assertEqual(first, [{"role": "user", "content": [image, {"type": "text", "text": "first"}]}])
+        self.assertEqual(retry, [{"role": "user", "content": [image, {"type": "text", "text": "retry"}]}])
+        self.assertEqual(following, retry + [{"role": "assistant", "content": "Red."},
+                                             {"role": "user", "content": "next"}])
 
     def test_reset_and_think(self):
         out = self.say("first question", "/reset", "/think low", "/think much", "", "second question", "/quit", "x")

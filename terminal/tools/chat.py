@@ -156,7 +156,6 @@ def chat(base: str, think: str = "medium", max_tokens: int = 4096, key: str = ""
             continue
         if pending:
             messages.append({"role": "user", "content": [*pending, {"type": "text", "text": user}]})
-            pending = []
         else:
             messages.append({"role": "user", "content": user})
         answer, n, t0 = [], 0, time.time()
@@ -188,6 +187,7 @@ def chat(base: str, think: str = "medium", max_tokens: int = 4096, key: str = ""
         dt = time.time() - t0
         print(f"\n{gray}[{n} chunks in {dt:.1f} s]{reset}")
         messages.append({"role": "assistant", "content": "".join(answer)})
+        pending.clear()
 
 
 def main() -> int:
