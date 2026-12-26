@@ -453,6 +453,33 @@ void test_overflow_zero_and_monotonic_edge_cases() {
     CHECK(should_proactive_demote_kv(24576, 28672, 22528, 1024, smax, 0, smax, 0));
 }
 
+void test_should_reactive_demote_on_kvfull() {
+    constexpr int64_t kDemoteRes = 10240;  // 4096 ring + 4 * (1024 cache + 512 bypass)
+
+    // Preconditions: requires staged, not already demoted, not currently promoting.
+    CHECK(!should_reactive_demote_on_kvfull(false, false, false, 8192, 69632, kDemoteRes));
+    CHECK(!should_reactive_demote_on_kvfull(true, true, false, 8192, 69632, kDemoteRes));
+    CHECK(!should_reactive_demote_on_kvfull(true, false, true, 8192, 69632, kDemoteRes));
+
+    // Existing pos > 0 behavior preserved unconditionally when staged & active.
+    CHECK(should_reactive_demote_on_kvfull(true, false, false, 1, 4096, kDemoteRes));
+    CHECK(should_reactive_demote_on_kvfull(true, false, false, 16384, 69632, kDemoteRes));
+
+    // Cold pos == 0: long first read (e.g. 65536 tokens -> 69632 whole rows > 10240 resident) demotes.
+    CHECK(should_reactive_demote_on_kvfull(true, false, false, 0, 69632, kDemoteRes, 0, false));
+    CHECK(should_reactive_demote_on_kvfull(true, false, false, 0, kDemoteRes + 1, kDemoteRes, 0, false));
+
+    // Cold pos == 0: short request (target <= resident) or invalid resident must not demote.
+    CHECK(!should_reactive_demote_on_kvfull(true, false, false, 0, 4096, kDemoteRes, 0, false));
+    CHECK(!should_reactive_demote_on_kvfull(true, false, false, 0, kDemoteRes, kDemoteRes, 0, false));
+    CHECK(!should_reactive_demote_on_kvfull(true, false, false, 0, 69632, 0, 0, false));
+
+    // Cold pos == 0 mid multi-chunk load_rows(): block when !demote_reclaim (prior chunks not copied to host);
+    // allow when demote_reclaim is on (demote_kv_live_rows mirrors [0, load_rows_hi)).
+    CHECK(!should_reactive_demote_on_kvfull(true, false, false, 0, 69632, kDemoteRes, 4096, false));
+    CHECK(should_reactive_demote_on_kvfull(true, false, false, 0, 69632, kDemoteRes, 4096, true));
+}
+
 }  // namespace
 
 int main() {
@@ -462,6 +489,7 @@ int main() {
     test_plan_fallback_demote_layout_preserves_bypass_b2();
     test_should_proactive_demote_kv_b3();
     test_overflow_zero_and_monotonic_edge_cases();
+    test_should_reactive_demote_on_kvfull();
     if (failed != 0) {
         std::fprintf(stderr, "wddm_hysteresis_test: %d checks failed\n", failed);
         return 1;
