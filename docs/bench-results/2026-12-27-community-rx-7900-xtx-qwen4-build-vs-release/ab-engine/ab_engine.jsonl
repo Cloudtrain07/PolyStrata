@@ -1,0 +1,32 @@
+{"round": 0, "arm": "E", "req": "chat0", "decode": 299.5, "prompt": 440.3, "prompt_n": 45, "n": 256, "text": "```python\ndef merge_sorted_lists(list1: list, list2: list) -> list:\n    \"\"\"Merge"}
+{"round": 0, "arm": "E", "req": "chat1", "decode": 233.1, "prompt": 542.9, "prompt_n": 38, "n": 239, "text": "A refrigerator operates on the principle that heat naturally flows from warm to "}
+{"round": 0, "arm": "E", "req": "chat2", "decode": 216.4, "prompt": 573.1, "prompt_n": 40, "n": 256, "text": "1. Set a specific daily time block\u2014even just fifteen minutes\u2014so that consistent "}
+{"round": 0, "arm": "E", "req": "long", "decode": 236.4, "prompt": 5462.8, "prompt_n": 6356, "n": 199, "text": "The list is composed entirely of common English nouns, drawn from a surprisingly"}
+{"round": 0, "arm": "R", "req": "chat0", "decode": 300.3, "prompt": 470.7, "prompt_n": 45, "n": 256, "text": "```python\ndef merge_sorted_lists(list1: list, list2: list) -> list:\n    \"\"\"Merge"}
+{"round": 0, "arm": "R", "req": "chat1", "decode": 236.1, "prompt": 580.2, "prompt_n": 38, "n": 239, "text": "A refrigerator operates on the principle that heat naturally flows from warm to "}
+{"round": 0, "arm": "R", "req": "chat2", "decode": 217.9, "prompt": 617.3, "prompt_n": 40, "n": 256, "text": "1. Set a specific daily time block\u2014even just fifteen minutes\u2014so that consistent "}
+{"round": 0, "arm": "R", "req": "long", "decode": 236.7, "prompt": 5988.3, "prompt_n": 6356, "n": 199, "text": "The list is composed entirely of common English nouns, drawn from a surprisingly"}
+{"round": 1, "arm": "R", "req": "chat0", "decode": 301.2, "prompt": 585.2, "prompt_n": 45, "n": 256, "text": "```python\ndef merge_sorted_lists(list1: list, list2: list) -> list:\n    \"\"\"Merge"}
+{"round": 1, "arm": "R", "req": "chat1", "decode": 234.2, "prompt": 582.8, "prompt_n": 38, "n": 239, "text": "A refrigerator operates on the principle that heat naturally flows from warm to "}
+{"round": 1, "arm": "R", "req": "chat2", "decode": 216.9, "prompt": 612.6, "prompt_n": 40, "n": 256, "text": "1. Set a specific daily time block\u2014even just fifteen minutes\u2014so that consistent "}
+{"round": 1, "arm": "R", "req": "long", "decode": 220.3, "prompt": 5991.7, "prompt_n": 6356, "n": 172, "text": "The list is composed entirely of common English nouns, with no verbs, adjectives"}
+{"round": 1, "arm": "E", "req": "chat0", "decode": 300.7, "prompt": 442.0, "prompt_n": 45, "n": 256, "text": "```python\ndef merge_sorted_lists(list1: list, list2: list) -> list:\n    \"\"\"Merge"}
+{"round": 1, "arm": "E", "req": "chat1", "decode": 235.1, "prompt": 543.6, "prompt_n": 38, "n": 239, "text": "A refrigerator operates on the principle that heat naturally flows from warm to "}
+{"round": 1, "arm": "E", "req": "chat2", "decode": 217.6, "prompt": 572.2, "prompt_n": 40, "n": 256, "text": "1. Set a specific daily time block\u2014even just fifteen minutes\u2014so that consistent "}
+{"round": 1, "arm": "E", "req": "long", "decode": 236.5, "prompt": 5471.8, "prompt_n": 6356, "n": 168, "text": "The list is composed entirely of common English nouns, drawn from a surprisingly"}
+{"round": 2, "arm": "E", "req": "chat0", "decode": 300.8, "prompt": 428.6, "prompt_n": 45, "n": 256, "text": "```python\ndef merge_sorted_lists(list1: list, list2: list) -> list:\n    \"\"\"Merge"}
+{"round": 2, "arm": "E", "req": "chat1", "decode": 236.2, "prompt": 539.0, "prompt_n": 38, "n": 239, "text": "A refrigerator operates on the principle that heat naturally flows from warm to "}
+{"round": 2, "arm": "E", "req": "chat2", "decode": 216.8, "prompt": 565.8, "prompt_n": 40, "n": 256, "text": "1. Set a specific daily time block\u2014even just fifteen minutes\u2014so that consistent "}
+{"round": 2, "arm": "E", "req": "long", "decode": 218.5, "prompt": 5460.5, "prompt_n": 6356, "n": 136, "text": "The list is composed entirely of common English nouns, drawn from a relatively s"}
+{"round": 2, "arm": "R", "req": "chat0", "decode": 299.7, "prompt": 579.9, "prompt_n": 45, "n": 256, "text": "```python\ndef merge_sorted_lists(list1: list, list2: list) -> list:\n    \"\"\"Merge"}
+{"round": 2, "arm": "R", "req": "chat1", "decode": 236.2, "prompt": 572.3, "prompt_n": 38, "n": 239, "text": "A refrigerator operates on the principle that heat naturally flows from warm to "}
+{"round": 2, "arm": "R", "req": "chat2", "decode": 216.2, "prompt": 607.0, "prompt_n": 40, "n": 256, "text": "1. Set a specific daily time block\u2014even just fifteen minutes\u2014so that consistent "}
+{"round": 2, "arm": "R", "req": "long", "decode": 233.8, "prompt": 5967.0, "prompt_n": 6356, "n": 199, "text": "The list is composed entirely of common English nouns, drawn from a surprisingly"}
+{"round": 3, "arm": "R", "req": "chat0", "decode": 299.3, "prompt": 561.1, "prompt_n": 45, "n": 256, "text": "```python\ndef merge_sorted_lists(list1: list, list2: list) -> list:\n    \"\"\"Merge"}
+{"round": 3, "arm": "R", "req": "chat1", "decode": 235.7, "prompt": 581.0, "prompt_n": 38, "n": 239, "text": "A refrigerator operates on the principle that heat naturally flows from warm to "}
+{"round": 3, "arm": "R", "req": "chat2", "decode": 215.8, "prompt": 610.7, "prompt_n": 40, "n": 256, "text": "1. Set a specific daily time block\u2014even just fifteen minutes\u2014so that consistent "}
+{"round": 3, "arm": "R", "req": "long", "decode": 235.2, "prompt": 5954.7, "prompt_n": 6356, "n": 199, "text": "The list is composed entirely of common English nouns, drawn from a surprisingly"}
+{"round": 3, "arm": "E", "req": "chat0", "decode": 300.0, "prompt": 519.0, "prompt_n": 45, "n": 256, "text": "```python\ndef merge_sorted_lists(list1: list, list2: list) -> list:\n    \"\"\"Merge"}
+{"round": 3, "arm": "E", "req": "chat1", "decode": 235.4, "prompt": 542.9, "prompt_n": 38, "n": 239, "text": "A refrigerator operates on the principle that heat naturally flows from warm to "}
+{"round": 3, "arm": "E", "req": "chat2", "decode": 216.4, "prompt": 573.1, "prompt_n": 40, "n": 256, "text": "1. Set a specific daily time block\u2014even just fifteen minutes\u2014so that consistent "}
+{"round": 3, "arm": "E", "req": "long", "decode": 222.8, "prompt": 5451.6, "prompt_n": 6356, "n": 136, "text": "The list is composed entirely of common English nouns, repeated many times over "}
