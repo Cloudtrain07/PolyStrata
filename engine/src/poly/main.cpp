@@ -907,6 +907,7 @@ private:
 
 struct Session;
 uint64_t session_binds(const Engine& engine);
+uint64_t shared_prefix_binds_for(const Engine& engine);
 std::filesystem::path session_path(const std::string& name);
 std::string path_utf8(const std::filesystem::path& p);
 strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t binds, const std::string& file_name,
@@ -1179,7 +1180,7 @@ struct Session {
         : engine(e), eos(std::move(eos_ids)), flags(f),
           ram_policy(std::make_shared<RamPolicy>(min_free_mib_to_bytes(f.min_free_mib))),
           conv_disk_binds(f.conv_cache_dir.empty() ? 0 : session_binds(e)),
-          shared_prefix_binds(f.shared_prefix_dir.empty() ? 0 : session_binds(e)),
+          shared_prefix_binds(f.shared_prefix_dir.empty() ? 0 : shared_prefix_binds_for(e)),
           conv_disk_writer(f.conv_cache_dir.empty() ? nullptr : std::make_shared<ConvWriter>(2, stderr)),
           kept(e, with_floor(e, f, conv_disk_binds, shared_prefix_binds, conv_disk_writer, ram_policy)),
           most(lookup > 0 || e.drafts() ? std::min<int>(e.max_window(), strata::spec::DraftPolicy::kMaxT) : 1),
@@ -1263,7 +1264,7 @@ struct Session {
                 return load_shared_prefix_file(e, sp_binds, path, load);
             };
         }
-        const uint64_t pin_binds = sp_binds ? sp_binds : (cd_binds ? cd_binds : session_binds(e));
+        const uint64_t pin_binds = cd_binds ? cd_binds : session_binds(e);
         o.load_disk_pin = [&e, pin_binds](const std::string& path,
                                           const strata::poly::PrefixStreamLoader& load) {
             return load_shared_prefix_file(e, pin_binds, path, load, /*touch_mtime=*/false, "disk pin",
@@ -3524,12 +3525,13 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
                GenGrammarReq& gram, ThinkBudgetConfig& think_cfg, strata::poly::Decision& decision, int vocab,
                const std::vector<int32_t>* bin_ids = nullptr,
                bool* co_wait = nullptr, bool* no_preempt = nullptr, std::string* req_id = nullptr,
-               bool* commit_end = nullptr) {
+               bool* commit_end = nullptr, bool* is_bg = nullptr) {
     req_cvec = 1;   // a loaded control vector is on unless a request says cvec=0
     if (co_wait) *co_wait = false;
     if (no_preempt) *no_preempt = false;
     if (req_id) req_id->clear();
     if (commit_end) *commit_end = false;
+    if (is_bg) *is_bg = false;
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
     ephemeral = false;
@@ -3661,6 +3663,14 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             if (co_wait) *co_wait = std::atoi(v) != 0;
         } else if (key == "no_preempt") {
             if (no_preempt) *no_preempt = std::atoi(v) != 0;
+        } else if (key == "bg") {
+            if (std::strcmp(v, "0") == 0) {
+                if (is_bg) *is_bg = false;
+            } else if (std::strcmp(v, "1") == 0) {
+                if (is_bg) *is_bg = true;
+            } else {
+                return false;
+            }
         } else if (key == "req_id") {
             if (!strata::poly::is_valid_ttrace_req_id(v)) return false;
             if (req_id) *req_id = v;
@@ -3769,6 +3779,18 @@ uint64_t session_binds(const Engine& engine) {
         b.str("row_fmt", tag);
     if (engine.checkpoint_packed())
         b.str("ckpt_dtype", strata::poly::checkpoint_dtype_name(engine.checkpoint_dtype()));
+    return b.digest();
+}
+
+// Mix opt-in STRATA_POLY_SHARED_PREFIX_BIND (e.g. server.py digest of effort_position / reasoning_effort /
+// chat template) into shared-prefix disk cache binds only. When unset, returns exact session_binds(engine).
+uint64_t shared_prefix_binds_for(const Engine& engine) {
+    const uint64_t base = session_binds(engine);
+    const char* extra = std::getenv("STRATA_POLY_SHARED_PREFIX_BIND");
+    if (!extra || !*extra) return base;
+    strata::core::SessionIdentityBuilder b(0x504f4c5953504249ull);
+    b.u64("base", base);
+    b.str("bind", extra);
     return b.digest();
 }
 
@@ -8395,7 +8417,7 @@ int serve(Session& ss) {
     (void) coalesce_shared_prefix;
     long long ids_n = 0;
     bool text = true, failed = false;
-    bool req_co_wait = false, req_no_preempt = false, piece_was_no_preempt = false;
+    bool req_co_wait = false, req_no_preempt = false, req_is_bg = false, piece_was_no_preempt = false;
     double req_no_preempt_ms = 0.0;
     Clock::time_point piece_t0;
     // The first progress callback of generate() starts a new prefill trace segment.
@@ -8423,19 +8445,23 @@ int serve(Session& ss) {
     };
     const auto set_prefill_piece = [&](int64_t done_unread = 0) {
         const bool is_writing = writing();
+        const bool bg_slice = ss.prefill_slice.bg_slice_active(req_is_bg);
         const bool allow_no_preempt =
-            ss.prefill_slice.allow_no_preempt_piece(req_no_preempt, done_unread, req_no_preempt_ms);
+            !bg_slice && ss.prefill_slice.allow_no_preempt_piece(req_no_preempt, done_unread, req_no_preempt_ms);
         piece_was_no_preempt = is_writing && allow_no_preempt;
         const bool preempt_writing = is_writing && !allow_no_preempt;
         const bool cached = all_cached_now();
         const bool is_dense = engine.total_experts() == 0;
         const bool partial_writing = preempt_writing && ss.prefill_slice.partial_writing_active(cached, is_dense);
-        ss.piece_calls = partial_writing
-                             ? (int) ss.prefill_slice.partial_piece_calls(engine.max_rows(), kPiece, engine.max_read())
-                             : ((preempt_writing || is_dense ||
-                                 (piece_was_no_preempt && ss.prefill_slice.interleave_fair_enabled()))
-                                    ? 1
-                                    : kPiece);
+        ss.piece_calls = bg_slice
+                             ? 1
+                             : (partial_writing
+                                    ? (int) ss.prefill_slice.partial_piece_calls(engine.max_rows(), kPiece,
+                                                                                 engine.max_read())
+                                    : ((preempt_writing || is_dense ||
+                                        (piece_was_no_preempt && ss.prefill_slice.interleave_fair_enabled()))
+                                           ? 1
+                                           : kPiece));
         int64_t pmax = piece_was_no_preempt
                            ? ss.prefill_slice.no_preempt_piece_tokens(done_unread, engine.max_rows())
                            : (partial_writing
@@ -8444,6 +8470,10 @@ int serve(Session& ss) {
                                                                 is_prefill_burst()));
         if (!preempt_writing && !piece_was_no_preempt && is_dense && !slots.empty() && pmax == 0) {
             pmax = std::min<int64_t>(engine.max_rows(), kBatchDenseSoloPieceMax);
+        }
+        if (bg_slice) {
+            const int64_t bg_cap = ss.prefill_slice.bg_chunk_tokens(engine.max_rows());
+            if (bg_cap > 0) pmax = (pmax > 0) ? std::min(pmax, bg_cap) : bg_cap;
         }
         ss.piece_max_tokens = pmax;
     };
@@ -8545,7 +8575,8 @@ int serve(Session& ss) {
         ss.bco_piece_extra_toks = 0;
         const int64_t piece_toks = std::max<int64_t>(0, at - piece_start_at) + extra_co;
         const int64_t done_total = std::max<int64_t>(0, at - resume);
-        if (writing() && !piece_was_no_preempt) {
+        const bool bg_slice_now = ss.prefill_slice.bg_slice_active(req_is_bg);
+        if (writing() && !piece_was_no_preempt && !bg_slice_now) {
             ss.prefill_slice.observe_chunk(piece_toks, piece_ms, engine.max_rows(), cached);
         }
         const Clock::time_point t0 = Clock::now();
@@ -8559,7 +8590,8 @@ int serve(Session& ss) {
         const int prefill_seq = ss.kept.cur_gpu_seq();
         Conversations<Engine>::ScopedProtectGpuSeq protect_prefill(ss.kept, prefill_seq);
         while (writing() &&
-               ss.prefill_slice.should_run_between_decode(req_no_preempt, done_total, req_no_preempt_ms) &&
+               ss.prefill_slice.should_run_between_decode(req_no_preempt && !bg_slice_now, done_total,
+                                                          req_no_preempt_ms) &&
                ss.prefill_slice.decode_burst_continue(burst_steps, ms_since(t0), piece_ms, cached, writing_chunk,
                                                       last_step_ms)) {
             if (burst_steps > 0) drain_bstop_active();
@@ -9342,11 +9374,12 @@ int serve(Session& ss) {
         ThinkBudgetConfig gen_think_cfg;
         req_co_wait = false;
         req_no_preempt = false;
+        req_is_bg = false;
         current_req_id.clear();
         strata::poly::Decision decision;
         if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, req_ephemeral,
                        img_keys, req_cvec, extra_marks, gen_gram, gen_think_cfg, decision, engine.n_vocab(),
-                       &bin_ids, &req_co_wait, &req_no_preempt, &current_req_id, &req_commit_end) ||
+                       &bin_ids, &req_co_wait, &req_no_preempt, &current_req_id, &req_commit_end, &req_is_bg) ||
             ((decision.cache || decision.stable) && (!decision_kv || decision.ids.empty() || req_ephemeral ||
                                 (decision.stable && turn_at != prefix_at) ||
                                 prefix_at < 16 || prefix_at >= (int64_t) ids.size() ||

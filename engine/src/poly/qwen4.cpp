@@ -26273,10 +26273,145 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
             size_t bytes;
         };
         if (cow_active) {
-            // For cow_active, accelerate the Q8_0 interleaved 2-slab layout via the pinned ring;
-            // non-interleaved formats (NVFP4/Q8-flat/FP16) fall through to existing save_2seg/per-slot paths.
+            // For cow_active, accelerate Q8_0 interleaved 2-slab and NVFP4 2-seg layouts via the pinned ring;
+            // other non-interleaved formats (Q8-flat/FP16) fall through to existing per-slot paths.
 #if defined(STRATA_POLY_HAS_KV_COW)
-            if (is_q8_interleaved && kv_codes_slab_buf_idx_ != SIZE_MAX && kv_scales_slab_buf_idx_ != SIZE_MAX) {
+            const auto try_save_cow_idx_pinned = [&]() -> bool {
+                if (!all_qsa_compact()) return false;
+                const int64_t pfx_blks = seq_kv_cow_pfx_blocks(bound_);
+                const size_t f32_key_b = (size_t) idx_dim_ * sizeof(float);
+                bool idx_ok = (pfx_blks <= 0) || (f32_key_b > 0 && (size_t) pfx_blks <= SIZE_MAX / f32_key_b);
+                const size_t pfx_bytes = (pfx_blks > 0 && idx_ok) ? (size_t) pfx_blks * f32_key_b : 0u;
+                std::vector<RowCopySpan> idx_spans;
+                std::vector<ZeroSpan> idx_zeros;
+                size_t idx_off = 0;
+                for (const CacheSlot& S : slots_) {
+                    if (!idx_ok) break;
+                    const Block& B = blocks_[(size_t) S.il];
+                    const auto iv = (pfx_blks > 0 && S.idx_pool_buf_idx != SIZE_MAX)
+                                        ? kv_cow_buf_view(bound_, S.idx_pool_buf_idx)
+                                        : KvCowBufView{};
+                    const void* ip_pfx = iv.pfx;
+                    if ((!has_idx_pool(S) && !ip_pfx) || B.idx_block <= 0) continue;
+                    const auto sp = detail::compact_idx_save_span(first, n, idx_dim_, B.idx_block);
+                    if (sp.slice_bytes == 0 || static_cast<size_t>(n) > SIZE_MAX / sp.slice_bytes) {
+                        idx_ok = false;
+                        break;
+                    }
+                    const size_t slot_b = static_cast<size_t>(n) * sp.slice_bytes;
+                    if (slot_b > SIZE_MAX - idx_off) {
+                        idx_ok = false;
+                        break;
+                    }
+                    if (sp.zero_bytes > 0) idx_zeros.push_back({idx_off, sp.zero_bytes});
+                    if (sp.copy_bytes > 0) {
+                        if (sp.pool_off > SIZE_MAX - sp.copy_bytes ||
+                            sp.dst_off > SIZE_MAX - sp.copy_bytes) {
+                            idx_ok = false;
+                            break;
+                        }
+                        const size_t p0 = sp.pool_off;
+                        const size_t p1 = sp.pool_off + sp.copy_bytes;
+                        if (pfx_blks > 0) {
+                            if (!ip_pfx) {
+                                idx_ok = false;
+                                break;
+                            }
+                            if (p0 < pfx_bytes) {
+                                const size_t b1 = std::min(p1, pfx_bytes) - p0;
+                                idx_spans.push_back({const_cast<uint8_t*>(static_cast<const uint8_t*>(ip_pfx) + p0),
+                                                     idx_off + sp.dst_off, b1});
+                            }
+                            if (p1 > pfx_bytes) {
+                                if (!S.idx_pool || iv.sfx_cap == 0) {
+                                    idx_ok = false;
+                                    break;
+                                }
+                                const size_t q0 = std::max(p0, pfx_bytes);
+                                const size_t sfx_off = q0 - pfx_bytes;
+                                const size_t sfx_len = p1 - q0;
+                                if (sfx_off > iv.sfx_cap || sfx_len > iv.sfx_cap - sfx_off) {
+                                    idx_ok = false;
+                                    break;
+                                }
+                                idx_spans.push_back({(uint8_t*) S.idx_pool + sfx_off,
+                                                     idx_off + sp.dst_off + (q0 - p0), sfx_len});
+                            }
+                        } else {
+                            if (!S.idx_pool) {
+                                idx_ok = false;
+                                break;
+                            }
+                            idx_spans.push_back({(uint8_t*) S.idx_pool + p0,
+                                                 idx_off + sp.dst_off, sp.copy_bytes});
+                        }
+                    }
+                    idx_off += slot_b;
+                }
+                if (idx_ok && !idx_spans.empty() && save_spans_pinned(idx_spans, dst, idx_off)) {
+                    for (const ZeroSpan& z : idx_zeros) std::memset(dst + z.off, 0, z.bytes);
+                    dst += idx_off;
+                    return true;
+                }
+                return false;
+            };
+            if (is_nvfp4) {
+                const int64_t pfx_len = seq_kv_cow_pfx_len(bound_);
+                const int64_t end = first + n;
+                const int64_t m1 = (first < pfx_len) ? (std::min<int64_t>(end, pfx_len) - first) : 0;
+                const int64_t s0 = (end > pfx_len) ? (std::max<int64_t>(first, pfx_len) - pfx_len) : 0;
+                const int64_t m2 = (end > pfx_len) ? (end - std::max<int64_t>(first, pfx_len)) : 0;
+                const size_t row = nvfp4_row_bytes();
+                std::vector<RowCopySpan> spans;
+                spans.reserve(slots_.size() * 4);
+                size_t off = 0;
+                bool layout_ok = row > 0 && m1 >= 0 && m2 >= 0 && m1 + m2 == n &&
+                                 static_cast<size_t>(first) <= SIZE_MAX / row &&
+                                 static_cast<size_t>(m1) <= SIZE_MAX / row &&
+                                 (m2 == 0 || (s0 >= 0 && s0 <= INT64_MAX - m2 &&
+                                              static_cast<size_t>(s0 + m2) <= SIZE_MAX / row));
+                const size_t pfx_off = layout_ok ? static_cast<size_t>(first) * row : 0u;
+                const size_t b1 = layout_ok ? static_cast<size_t>(m1) * row : 0u;
+                const size_t sfx_off = (layout_ok && m2 > 0) ? static_cast<size_t>(s0) * row : 0u;
+                const size_t b2 = (layout_ok && m2 > 0) ? static_cast<size_t>(m2) * row : 0u;
+                const auto push_2seg = [&](const KvCowBufView& v) -> bool {
+                    if (m1 > 0) {
+                        if (!v.pfx || b1 > SIZE_MAX - off) return false;
+                        spans.push_back({const_cast<uint8_t*>(static_cast<const uint8_t*>(v.pfx) + pfx_off), off, b1});
+                        off += b1;
+                    }
+                    if (m2 > 0) {
+                        if (!v.sfx || v.sfx_cap == 0 || sfx_off > v.sfx_cap || b2 > v.sfx_cap - sfx_off ||
+                            b2 > SIZE_MAX - off)
+                            return false;
+                        spans.push_back({const_cast<uint8_t*>(static_cast<const uint8_t*>(v.sfx) + sfx_off), off, b2});
+                        off += b2;
+                    }
+                    return true;
+                };
+                for (const CacheSlot& B : slots_) {
+                    if (!layout_ok) break;
+                    if (B.knv4_buf_idx == SIZE_MAX || B.vnv4_buf_idx == SIZE_MAX) {
+                        if (B.k_nvfp4 || B.v_nvfp4) {
+                            layout_ok = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    const auto knv = kv_cow_buf_view(bound_, B.knv4_buf_idx);
+                    const auto vnv = kv_cow_buf_view(bound_, B.vnv4_buf_idx);
+                    if (!knv.pfx && !knv.sfx) continue;
+                    if (!push_2seg(knv) || !push_2seg(vnv)) {
+                        layout_ok = false;
+                        break;
+                    }
+                }
+                if (layout_ok && !spans.empty() && save_spans_pinned(spans, dst, off)) {
+                    dst += off;
+                    kv_done = true;
+                    if (try_save_cow_idx_pinned()) return;
+                }
+            } else if (is_q8_interleaved && kv_codes_slab_buf_idx_ != SIZE_MAX && kv_scales_slab_buf_idx_ != SIZE_MAX) {
                 const int64_t pfx_len = seq_kv_cow_pfx_len(bound_);
                 const int64_t end = first + n;
                 const int64_t m1 = (first < pfx_len) ? (std::min<int64_t>(end, pfx_len) - first) : 0;
@@ -26346,83 +26481,7 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
                     if (ok) {
                         dst += (size_t) n * (kv_rs_ + ps);
                         kv_done = true;
-                        if (all_qsa_compact()) {
-                            const int64_t pfx_blks = seq_kv_cow_pfx_blocks(bound_);
-                            const size_t f32_key_b = (size_t) idx_dim_ * sizeof(float);
-                            bool idx_ok = (pfx_blks <= 0) || (f32_key_b > 0 && (size_t) pfx_blks <= SIZE_MAX / f32_key_b);
-                            const size_t pfx_bytes = (pfx_blks > 0 && idx_ok) ? (size_t) pfx_blks * f32_key_b : 0u;
-                            std::vector<RowCopySpan> idx_spans;
-                            std::vector<ZeroSpan> idx_zeros;
-                            size_t idx_off = 0;
-                            for (const CacheSlot& S : slots_) {
-                                if (!idx_ok) break;
-                                const Block& B = blocks_[(size_t) S.il];
-                                const auto iv = (pfx_blks > 0 && S.idx_pool_buf_idx != SIZE_MAX)
-                                                    ? kv_cow_buf_view(bound_, S.idx_pool_buf_idx)
-                                                    : KvCowBufView{};
-                                const void* ip_pfx = iv.pfx;
-                                if ((!has_idx_pool(S) && !ip_pfx) || B.idx_block <= 0) continue;
-                                const auto sp = detail::compact_idx_save_span(first, n, idx_dim_, B.idx_block);
-                                if (sp.slice_bytes == 0 || static_cast<size_t>(n) > SIZE_MAX / sp.slice_bytes) {
-                                    idx_ok = false;
-                                    break;
-                                }
-                                const size_t slot_b = static_cast<size_t>(n) * sp.slice_bytes;
-                                if (slot_b > SIZE_MAX - idx_off) {
-                                    idx_ok = false;
-                                    break;
-                                }
-                                if (sp.zero_bytes > 0) idx_zeros.push_back({idx_off, sp.zero_bytes});
-                                if (sp.copy_bytes > 0) {
-                                    if (sp.pool_off > SIZE_MAX - sp.copy_bytes ||
-                                        sp.dst_off > SIZE_MAX - sp.copy_bytes) {
-                                        idx_ok = false;
-                                        break;
-                                    }
-                                    const size_t p0 = sp.pool_off;
-                                    const size_t p1 = sp.pool_off + sp.copy_bytes;
-                                    if (pfx_blks > 0) {
-                                        if (!ip_pfx) {
-                                            idx_ok = false;
-                                            break;
-                                        }
-                                        if (p0 < pfx_bytes) {
-                                            const size_t b1 = std::min(p1, pfx_bytes) - p0;
-                                            idx_spans.push_back({const_cast<uint8_t*>(static_cast<const uint8_t*>(ip_pfx) + p0),
-                                                                 idx_off + sp.dst_off, b1});
-                                        }
-                                        if (p1 > pfx_bytes) {
-                                            if (!S.idx_pool || iv.sfx_cap == 0) {
-                                                idx_ok = false;
-                                                break;
-                                            }
-                                            const size_t q0 = std::max(p0, pfx_bytes);
-                                            const size_t sfx_off = q0 - pfx_bytes;
-                                            const size_t sfx_len = p1 - q0;
-                                            if (sfx_off > iv.sfx_cap || sfx_len > iv.sfx_cap - sfx_off) {
-                                                idx_ok = false;
-                                                break;
-                                            }
-                                            idx_spans.push_back({(uint8_t*) S.idx_pool + sfx_off,
-                                                                 idx_off + sp.dst_off + (q0 - p0), sfx_len});
-                                        }
-                                    } else {
-                                        if (!S.idx_pool) {
-                                            idx_ok = false;
-                                            break;
-                                        }
-                                        idx_spans.push_back({(uint8_t*) S.idx_pool + p0,
-                                                             idx_off + sp.dst_off, sp.copy_bytes});
-                                    }
-                                }
-                                idx_off += slot_b;
-                            }
-                            if (idx_ok && !idx_spans.empty() && save_spans_pinned(idx_spans, dst, idx_off)) {
-                                for (const ZeroSpan& z : idx_zeros) std::memset(dst + z.off, 0, z.bytes);
-                                dst += idx_off;
-                                return;
-                            }
-                        }
+                        if (try_save_cow_idx_pinned()) return;
                     }
                 }
             }
@@ -27659,10 +27718,117 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         };
         if (cow_active) {
             // For cow_active, materialize_bound_kv_cow_prefix() already ran above if first < pfx_len,
-            // so only the suffix slab [first - pfx_len, ...) is ever written here. Non-interleaved formats
-            // fall through to the existing per-slot path.
+            // so only the suffix slab [first - pfx_len, ...) is ever written here. Both Q8_0 interleaved
+            // and NVFP4 use the CUDA pinned staging ring; other formats fall through to per-slot paths.
 #if defined(STRATA_POLY_HAS_KV_COW)
-            if (is_q8_interleaved && kv_codes_slab_buf_idx_ != SIZE_MAX && kv_scales_slab_buf_idx_ != SIZE_MAX) {
+            const auto try_load_cow_idx_pinned = [&]() -> bool {
+                if (!all_qsa_compact()) return false;
+                const int64_t pfx_blks = seq_kv_cow_pfx_blocks(bound_);
+                const size_t f32_key_b = (size_t) idx_dim_ * sizeof(float);
+                bool idx_ok = (pfx_blks <= 0) || (f32_key_b > 0 && (size_t) pfx_blks <= SIZE_MAX / f32_key_b);
+                const size_t pfx_bytes = (pfx_blks > 0 && idx_ok) ? (size_t) pfx_blks * f32_key_b : 0u;
+                std::vector<RowCopySpan> idx_spans;
+                size_t idx_off = 0;
+                for (const CacheSlot& S : slots_) {
+                    if (!idx_ok) break;
+                    const Block& B = blocks_[(size_t) S.il];
+                    const auto iv = (pfx_blks > 0 && S.idx_pool_buf_idx != SIZE_MAX)
+                                        ? kv_cow_buf_view(bound_, S.idx_pool_buf_idx)
+                                        : KvCowBufView{};
+                    const void* ip_pfx = iv.pfx;
+                    if ((!has_idx_pool(S) && !ip_pfx) || B.idx_block <= 0) continue;
+                    const auto sp = detail::compact_idx_load_span(from, first, n, idx_dim_, B.idx_block);
+                    if (sp.slice_bytes == 0 || static_cast<size_t>(count) > SIZE_MAX / sp.slice_bytes) {
+                        idx_ok = false;
+                        break;
+                    }
+                    const size_t slot_b = static_cast<size_t>(count) * sp.slice_bytes;
+                    if (slot_b > SIZE_MAX - idx_off) {
+                        idx_ok = false;
+                        break;
+                    }
+                    if (sp.copy_bytes > 0) {
+                        if (sp.pool_off > SIZE_MAX - sp.copy_bytes ||
+                            sp.dst_off > SIZE_MAX - sp.copy_bytes) {
+                            idx_ok = false;
+                            break;
+                        }
+                        const size_t p0 = sp.pool_off;
+                        const size_t p1 = sp.pool_off + sp.copy_bytes;
+                        if (pfx_blks > 0 && !ip_pfx) {
+                            idx_ok = false;
+                            break;
+                        }
+                        if (p1 > pfx_bytes) {
+                            if (!S.idx_pool || (pfx_blks > 0 && iv.sfx_cap == 0)) {
+                                idx_ok = false;
+                                break;
+                            }
+                            const size_t q0 = std::max(p0, pfx_bytes);
+                            const size_t sfx_off = q0 - pfx_bytes;
+                            const size_t sfx_len = p1 - q0;
+                            if (iv.sfx_cap > 0 && (sfx_off > iv.sfx_cap || sfx_len > iv.sfx_cap - sfx_off)) {
+                                idx_ok = false;
+                                break;
+                            }
+                            idx_spans.push_back({(uint8_t*) S.idx_pool + sfx_off,
+                                                 idx_off + sp.dst_off + (q0 - p0), sfx_len});
+                        }
+                    }
+                    idx_off += slot_b;
+                }
+                if (idx_ok && !idx_spans.empty() && load_spans_pinned(idx_spans, src, idx_off)) {
+                    src += idx_off;
+                    return true;
+                }
+                return false;
+            };
+            if (is_nvfp4) {
+                const int64_t pfx_len = seq_kv_cow_pfx_len(bound_);
+                const int64_t s0 = first - pfx_len;
+                const size_t row = nvfp4_row_bytes();
+                std::vector<RowCopySpan> spans;
+                spans.reserve(slots_.size() * 2);
+                size_t off = 0;
+                bool layout_ok = row > 0 && first >= pfx_len && s0 >= 0 && s0 <= INT64_MAX - n &&
+                                 static_cast<size_t>(s0 + n) <= SIZE_MAX / row &&
+                                 static_cast<size_t>(count) <= SIZE_MAX / row;
+                const size_t sfx_off = layout_ok ? static_cast<size_t>(s0) * row : 0u;
+                const size_t bytes = layout_ok ? static_cast<size_t>(n) * row : 0u;
+                const size_t sk = layout_ok ? static_cast<size_t>(first - from) * row : 0u;
+                const size_t all = layout_ok ? static_cast<size_t>(count) * row : 0u;
+                for (CacheSlot& B : slots_) {
+                    if (!layout_ok) break;
+                    if (B.knv4_buf_idx == SIZE_MAX || B.vnv4_buf_idx == SIZE_MAX) {
+                        if (B.k_nvfp4 || B.v_nvfp4) {
+                            layout_ok = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    const auto knv = kv_cow_buf_view(bound_, B.knv4_buf_idx);
+                    const auto vnv = kv_cow_buf_view(bound_, B.vnv4_buf_idx);
+                    if (!knv.pfx && !knv.sfx) continue;
+                    if (!knv.sfx || !vnv.sfx || knv.sfx_cap == 0 || vnv.sfx_cap == 0 ||
+                        sfx_off > knv.sfx_cap || bytes > knv.sfx_cap - sfx_off ||
+                        sfx_off > vnv.sfx_cap || bytes > vnv.sfx_cap - sfx_off ||
+                        all > SIZE_MAX - off || all > SIZE_MAX - (off + all)) {
+                        layout_ok = false;
+                        break;
+                    }
+                    spans.push_back({const_cast<uint8_t*>(static_cast<const uint8_t*>(knv.sfx) + sfx_off),
+                                     off + sk, bytes});
+                    off += all;
+                    spans.push_back({const_cast<uint8_t*>(static_cast<const uint8_t*>(vnv.sfx) + sfx_off),
+                                     off + sk, bytes});
+                    off += all;
+                }
+                if (layout_ok && !spans.empty() && load_spans_pinned(spans, src, off)) {
+                    src += off;
+                    kv_done = true;
+                    if (try_load_cow_idx_pinned()) return;
+                }
+            } else if (is_q8_interleaved && kv_codes_slab_buf_idx_ != SIZE_MAX && kv_scales_slab_buf_idx_ != SIZE_MAX) {
                 const int64_t pfx_len = seq_kv_cow_pfx_len(bound_);
                 const int64_t s0 = first - pfx_len;
                 const auto cs_view = kv_cow_buf_view(bound_, kv_codes_slab_buf_idx_);
@@ -27715,66 +27881,7 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
                                                             il_layers, src, from, count, first, n, 0, s0)) {
                     src += (size_t) count * (kv_rs_ + ps);
                     kv_done = true;
-                    if (all_qsa_compact()) {
-                        const int64_t pfx_blks = seq_kv_cow_pfx_blocks(bound_);
-                        const size_t f32_key_b = (size_t) idx_dim_ * sizeof(float);
-                        bool idx_ok = (pfx_blks <= 0) || (f32_key_b > 0 && (size_t) pfx_blks <= SIZE_MAX / f32_key_b);
-                        const size_t pfx_bytes = (pfx_blks > 0 && idx_ok) ? (size_t) pfx_blks * f32_key_b : 0u;
-                        std::vector<RowCopySpan> idx_spans;
-                        size_t idx_off = 0;
-                        for (const CacheSlot& S : slots_) {
-                            if (!idx_ok) break;
-                            const Block& B = blocks_[(size_t) S.il];
-                            const auto iv = (pfx_blks > 0 && S.idx_pool_buf_idx != SIZE_MAX)
-                                                ? kv_cow_buf_view(bound_, S.idx_pool_buf_idx)
-                                                : KvCowBufView{};
-                            const void* ip_pfx = iv.pfx;
-                            if ((!has_idx_pool(S) && !ip_pfx) || B.idx_block <= 0) continue;
-                            const auto sp = detail::compact_idx_load_span(from, first, n, idx_dim_, B.idx_block);
-                            if (sp.slice_bytes == 0 || static_cast<size_t>(count) > SIZE_MAX / sp.slice_bytes) {
-                                idx_ok = false;
-                                break;
-                            }
-                            const size_t slot_b = static_cast<size_t>(count) * sp.slice_bytes;
-                            if (slot_b > SIZE_MAX - idx_off) {
-                                idx_ok = false;
-                                break;
-                            }
-                            if (sp.copy_bytes > 0) {
-                                if (sp.pool_off > SIZE_MAX - sp.copy_bytes ||
-                                    sp.dst_off > SIZE_MAX - sp.copy_bytes) {
-                                    idx_ok = false;
-                                    break;
-                                }
-                                const size_t p0 = sp.pool_off;
-                                const size_t p1 = sp.pool_off + sp.copy_bytes;
-                                if (pfx_blks > 0 && !ip_pfx) {
-                                    idx_ok = false;
-                                    break;
-                                }
-                                if (p1 > pfx_bytes) {
-                                    if (!S.idx_pool || (pfx_blks > 0 && iv.sfx_cap == 0)) {
-                                        idx_ok = false;
-                                        break;
-                                    }
-                                    const size_t q0 = std::max(p0, pfx_bytes);
-                                    const size_t sfx_off = q0 - pfx_bytes;
-                                    const size_t sfx_len = p1 - q0;
-                                    if (iv.sfx_cap > 0 && (sfx_off > iv.sfx_cap || sfx_len > iv.sfx_cap - sfx_off)) {
-                                        idx_ok = false;
-                                        break;
-                                    }
-                                    idx_spans.push_back({(uint8_t*) S.idx_pool + sfx_off,
-                                                         idx_off + sp.dst_off + (q0 - p0), sfx_len});
-                                }
-                            }
-                            idx_off += slot_b;
-                        }
-                        if (idx_ok && !idx_spans.empty() && load_spans_pinned(idx_spans, src, idx_off)) {
-                            src += idx_off;
-                            return;
-                        }
-                    }
+                    if (try_load_cow_idx_pinned()) return;
                 }
             }
 #endif

@@ -48530,6 +48530,64 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_BG_PREFILL_CHUNK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 136,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 818
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 820
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 822
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 824
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 826
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 828
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in background prefill slice cap in tokens (0=off; >0 clamped [128, 4096], multiple of 64). Only applies to requests explicitly marked bg=1 so foreground/generic requests stay unchanged.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_BUDGET_EMPIRICAL",
    "backends": [
     "cuda-hip"
@@ -50009,7 +50067,7 @@
    "last_date": null,
    "status": "research",
    "owner": "cuda/poly",
-   "note": "Default OFF (0); set =1/true/on/yes on CUDA to accelerate Qwen4 KV CoW (2-segment interleaved Q8_0 slab) save_card_rows/load_card_rows via the pinned staging row ring (fails closed to legacy paths when disabled or unsupported; engine/src/poly/qwen4.cpp, engine.cpp).",
+   "note": "Default OFF (0); set =1/true/on/yes on CUDA to accelerate Qwen4 KV CoW (2-segment interleaved Q8_0 slab and NVFP4) save_card_rows/load_card_rows via the pinned staging row ring (fails closed to legacy paths when disabled or unsupported; engine/src/poly/qwen4.cpp, engine.cpp).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54869,6 +54927,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_KV_COW_MAX_TAIL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/conversations.hpp",
+     "line": 464,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in max tail tokens past kv_cow_len allowed to reuse an existing KV CoW prefix slab in branch_kv_cow() (default 4096; valid [4096, 131072]).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_LAZY_KV_COMPACT",
    "backends": [
     "cuda-hip"
@@ -57002,6 +57093,39 @@
    "status": "research",
    "owner": "",
    "note": "test only: Inkling 2, every Nth layer recording (CUDA graph) fails as one the card has no VRAM for, so that call runs unrecorded. Like STRATA_POLY_STEP_RECORD_FAIL, which does it for batch-slot step recordings.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_SHARED_PREFIX_BIND",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 3789,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in extra render-mode identity token mixed into shared_prefix_binds only (e.g. effort_position / reasoning_effort / preserve_thinking / chat template SHA-256 digest) to isolate persisted prefix-<hash>.bin namespaces.",
    "retire_after": "",
    "retired_in": ""
   },

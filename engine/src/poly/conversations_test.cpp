@@ -24759,6 +24759,67 @@ void pinned_turn0_prescreenshot_protection_and_state_arena_test() {
               "fit_auto_pins: host-RAM auto-prefix survived VRAM CoW eviction pressure");
         check(fk_cap.slabs.count(cow_a_slab_id) == 0 && fk_cap.kv_cow_total_prefix_bytes() <= (size_t{2} << 20),
               "fit_auto_pins: cow_a GPU slab evicted and total VRAM CoW <= 2 MiB park_vram_mib");
+
+        // 3. Opt-in STRATA_POLY_KV_COW_MAX_TAIL parser defaults to 4096 and clamps [4096, 131072].
+        check(strata::poly::parse_kv_cow_max_tail_env(nullptr) == 4096, "kv_cow_max_tail null -> 4096");
+        check(strata::poly::parse_kv_cow_max_tail_env("") == 4096, "kv_cow_max_tail empty -> 4096");
+        check(strata::poly::parse_kv_cow_max_tail_env("2048") == 4096, "kv_cow_max_tail <4096 -> 4096");
+        check(strata::poly::parse_kv_cow_max_tail_env("8192abc") == 4096, "kv_cow_max_tail junk -> 4096");
+        check(strata::poly::parse_kv_cow_max_tail_env("65536") == 65536, "kv_cow_max_tail 65536");
+        check(strata::poly::parse_kv_cow_max_tail_env("500000") == 131072, "kv_cow_max_tail clamps to 131072");
+
+        // Default cap (4096) rejects reusing cow_len=128 at at=4500 (>4096 delta); opt-in 65536 accepts it.
+        struct FakeKvCowReuse : FakeKvCow {
+            uint64_t capture_kv_cow_prefix(int64_t len, int64_t tail_end, uint8_t* tail_dst) {
+                if (bound_id != 0 && bound_len == len && slabs.count(bound_id)) {
+                    if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+                    ++slabs[bound_id].refs;
+                    ++capture_calls;
+                    at = len;
+                    return bound_id;
+                }
+                return FakeKvCow::capture_kv_cow_prefix(len, tail_end, tail_dst);
+            }
+        };
+        auto make_cow_seq = [&](int64_t cap_opt) {
+            FakeKvCowReuse fk;
+            fk.next_capture_bytes = size_t{1} << 20;
+            CacheOptions o = options(64, 4);
+            o.every = 8192;
+            o.radix_prefix = true;
+            o.park_min = 64;
+            o.park_vram_mib = 128;
+            o.kv_cow_max_tail = cap_opt;
+            Conversations<FakeKvCowReuse> cv(fk, o);
+            const std::vector<int32_t> p1 = text(78001, 5200);
+            (void) cv.resume(p1);
+            cv.extra_marks({128, 4500, 5100});
+            for (int64_t i = 0; i < (int64_t) p1.size(); ++i) {
+                if (i == 128 || i == 4500 || i == 5100) cv.before(i, false);
+                fk.eval(&p1[(size_t) i], 1);
+                cv.read(&p1[(size_t) i], 1);
+            }
+            cv.prompt_was((int64_t) p1.size());
+            // First switch forks at 128 -> captures kv_cow_len = 128.
+            std::vector<int32_t> p2(p1.begin(), p1.begin() + 128);
+            auto tail2 = text(78101, 64);
+            p2.insert(p2.end(), tail2.begin(), tail2.end());
+            const int64_t g2 = cv.resume(p2);
+            check(g2 == 128 && cv.last_resume_trace().kv_cow_hit && fk.capture_calls == 1,
+                  "kv_cow_max_tail setup: initial fork at 128 captures KV-CoW slab");
+            // Switch back to p1 (5100) and fork at 4500 (> 4096 past kv_cow_len=128).
+            const int64_t g1 = cv.resume(p1);
+            check(g1 == 5100, "kv_cow_max_tail setup: restored p1 to 5100");
+            std::vector<int32_t> p3(p1.begin(), p1.begin() + 4500);
+            auto tail3 = text(78201, 64);
+            p3.insert(p3.end(), tail3.begin(), tail3.end());
+            const int64_t g3 = cv.resume(p3);
+            check(g3 == 4500, "kv_cow_max_tail setup: resumed p3 at 4500");
+            return cv.last_resume_trace().kv_cow_hit;
+        };
+        check(!make_cow_seq(4096), "kv_cow_max_tail default 4096 rejects reuse delta=4372");
+        check(!make_cow_seq(2048), "kv_cow_max_tail explicit <4096 clamps to 4096 instead of falling back to env");
+        check(make_cow_seq(65536), "kv_cow_max_tail opt-in 65536 allows reuse delta=4372");
     }
 }
 

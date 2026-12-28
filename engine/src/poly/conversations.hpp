@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -382,7 +383,17 @@ struct CacheOptions {
     uint64_t disk_space_floor_bytes = 4ull << 30;      ///< free space floor kept on disk volume (default 4 GiB)
     bool read_disk_env = true;                         ///< read STRATA_POLY_CONV_DISK_* env vars when disk_dir empty
     int64_t park_vram_mib = -1;                        ///< -1 = auto/env STRATA_PARK_VRAM_MIB; 0 = off; >0 = VRAM CoW/park cap MiB
+    int64_t kv_cow_max_tail = -1;                      ///< -1 = auto/env STRATA_POLY_KV_COW_MAX_TAIL (default 4096)
 };
+
+inline int64_t parse_kv_cow_max_tail_env(const char* raw) noexcept {
+    if (!raw || !*raw) return 4096;
+    char* end = nullptr;
+    errno = 0;
+    const long long val = std::strtoll(raw, &end, 10);
+    if (errno == ERANGE || end == raw || *end != '\0' || val < 4096) return 4096;
+    return std::min<int64_t>(static_cast<int64_t>(val), 131072);
+}
 
 inline int64_t parse_park_vram_mib_env(const char* raw) noexcept {
     if (!raw || !*raw) return -1;
@@ -448,6 +459,9 @@ public:
         seq_owner_[0] = 0;
         effective_park_vram_mib_ =
             o_.park_vram_mib >= 0 ? o_.park_vram_mib : parse_park_vram_mib_env(std::getenv("STRATA_PARK_VRAM_MIB"));
+        effective_kv_cow_max_tail_ =
+            o_.kv_cow_max_tail >= 0 ? std::clamp<int64_t>(o_.kv_cow_max_tail, 4096, 131072)
+                                    : parse_kv_cow_max_tail_env(std::getenv("STRATA_POLY_KV_COW_MAX_TAIL"));
         init_poly_env();
         init_disk_tier();
     }
@@ -8748,7 +8762,7 @@ private:
                 existing_cov = cow_len;
             } else {
                 if (!cow2_has(s.kv_cow_id) || cow2_bound_id() != s.kv_cow_id) return false;
-                if (at < s.kv_cow_len || (at - s.kv_cow_len) > 4096) return false;
+                if (at < s.kv_cow_len || (at - s.kv_cow_len) > effective_kv_cow_max_tail_) return false;
                 cow_len = s.kv_cow_len;
                 if (cow_len <= cow2_min_len() || (cow_len % blk) != 0) return false;
                 existing_cov = cow_len;
@@ -10990,6 +11004,7 @@ private:
     int protected_gpu_seq_ = -1;
     uint64_t next_lock_gen_ = 0;
     int64_t effective_park_vram_mib_ = -1;
+    int64_t effective_kv_cow_max_tail_ = 4096;
 };
 
 }  // namespace strata::poly

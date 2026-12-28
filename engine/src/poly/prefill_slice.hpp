@@ -14,6 +14,7 @@
 #include "cuda_hw_topo.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -52,6 +53,7 @@ struct PrefillSliceConfig {
     bool interleave_fair = false;           // STRATA_POLY_BATCH_INTERLEAVE_FAIR=1 (default 0: opt-in)
     bool auto_large_writing_chunk = false;  // Apple10 STRATA_METAL_PREFILL_A10=1 auto writing chunk (up to 2048)
     int64_t auto_burst_writing_chunk = 0;   // Metal tier default writing chunk under C>=3 / co_wait prefill bursts (0 = off)
+    int64_t bg_prefill_chunk = 0;           // STRATA_POLY_BG_PREFILL_CHUNK (0=off; >0 clamped [128, 4096] mult of 64)
 
     static int64_t round_down_64(int64_t v) { return (v / 64) * 64; }
 
@@ -131,6 +133,12 @@ struct PrefillSliceConfig {
         }
 #endif
         c.interleave_fair = env_truthy("STRATA_POLY_BATCH_INTERLEAVE_FAIR", false);
+        if (const char* v = std::getenv("STRATA_POLY_BG_PREFILL_CHUNK"); v && *v) {
+            char* end = nullptr;
+            errno = 0;
+            const long long x = std::strtoll(v, &end, 10);
+            if (errno != ERANGE && end != v && *end == '\0' && x > 0) c.bg_prefill_chunk = clamp_chunk_64(x, 128, 4096);
+        }
 #if defined(STRATA_GPU_METAL)
         c.auto_large_writing_chunk = metal_detail::metal_prefill_a10_enabled();
         c.auto_burst_writing_chunk =
@@ -170,6 +178,10 @@ public:
             (cfg_.partial_writing_chunk > 0)
                 ? PrefillSliceConfig::clamp_chunk_64(cfg_.partial_writing_chunk, kMinPartialWritingChunk,
                                                      kMaxPartialWritingChunk)
+                : 0;
+        cfg_.bg_prefill_chunk =
+            (cfg_.bg_prefill_chunk > 0)
+                ? PrefillSliceConfig::clamp_chunk_64(cfg_.bg_prefill_chunk, 128, 4096)
                 : 0;
         cur_chunk_ = PrefillSliceConfig::clamp_chunk_64(128, cfg_.min_chunk, cfg_.max_chunk);
     }
@@ -375,6 +387,11 @@ public:
     }
 
     bool interleave_fair_enabled() const noexcept { return cfg_.interleave_fair; }
+    bool bg_slice_active(bool is_bg) const noexcept { return is_bg && cfg_.bg_prefill_chunk > 0; }
+    int64_t bg_chunk_tokens(int64_t max_rows) const noexcept {
+        if (cfg_.bg_prefill_chunk <= 0 || max_rows <= 0) return 0;
+        return PrefillSliceConfig::clamp_chunk_64(std::min(max_rows, cfg_.bg_prefill_chunk), 64, max_rows);
+    }
 
     // Whether a no_preempt prefill request may keep skipping between-piece decode preemption.
     // Default (interleave_fair=false): legacy 4096-token cap only.

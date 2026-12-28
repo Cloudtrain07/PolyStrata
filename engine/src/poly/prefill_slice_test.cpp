@@ -786,6 +786,51 @@ void test_auto_burst_writing_chunk() {
     std::printf("PASS prefill_slice_test (auto_burst_writing_chunk)\n");
 }
 
+void test_bg_prefill_chunk() {
+    {
+        PrefillSliceController off;
+        require(!off.bg_slice_active(false), "default bg_slice_active(false) == false");
+        require(!off.bg_slice_active(true), "default bg_slice_active(true) == false");
+        require(off.bg_chunk_tokens(1024) == 0, "default bg_chunk_tokens == 0");
+    }
+    {
+        PrefillSliceConfig cfg;
+        cfg.bg_prefill_chunk = 500;  // rounds down to 448
+        PrefillSliceController ctl(cfg);
+        require(!ctl.bg_slice_active(false), "fg not sliced by bg_prefill_chunk");
+        require(ctl.bg_slice_active(true), "bg sliced by bg_prefill_chunk");
+        require(ctl.bg_chunk_tokens(1024) == 448, "bg_prefill_chunk rounds down to mult of 64");
+        require(ctl.bg_chunk_tokens(256) == 256, "bg_chunk_tokens clamps to max_rows");
+    }
+    {
+        PrefillSliceConfig lo;
+        lo.bg_prefill_chunk = 16;  // clamps up to 128
+        PrefillSliceController clo(lo);
+        require(clo.bg_chunk_tokens(1024) == 128, "bg_prefill_chunk clamps low to 128");
+
+        PrefillSliceConfig hi;
+        hi.bg_prefill_chunk = 16384;  // clamps down to 4096
+        PrefillSliceController chi(hi);
+        require(chi.bg_chunk_tokens(8192) == 4096, "bg_prefill_chunk clamps high to 4096");
+    }
+#if !defined(_WIN32)
+    {
+        unsetenv("STRATA_POLY_BG_PREFILL_CHUNK");
+        require(PrefillSliceConfig::from_env().bg_prefill_chunk == 0, "unset BG chunk == 0");
+        setenv("STRATA_POLY_BG_PREFILL_CHUNK", "512", 1);
+        require(PrefillSliceConfig::from_env().bg_prefill_chunk == 512, "BG chunk 512");
+        setenv("STRATA_POLY_BG_PREFILL_CHUNK", "0", 1);
+        require(PrefillSliceConfig::from_env().bg_prefill_chunk == 0, "BG chunk 0 off");
+        setenv("STRATA_POLY_BG_PREFILL_CHUNK", "bad", 1);
+        require(PrefillSliceConfig::from_env().bg_prefill_chunk == 0, "BG chunk bad off");
+        setenv("STRATA_POLY_BG_PREFILL_CHUNK", "512abc", 1);
+        require(PrefillSliceConfig::from_env().bg_prefill_chunk == 0, "BG chunk trailing junk off");
+        unsetenv("STRATA_POLY_BG_PREFILL_CHUNK");
+    }
+#endif
+    std::printf("PASS prefill_slice_test (bg_prefill_chunk)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -801,5 +846,6 @@ int main() {
     test_partial_writing_chunk();
     test_batch_interleave_fair();
     test_auto_burst_writing_chunk();
+    test_bg_prefill_chunk();
     return 0;
 }

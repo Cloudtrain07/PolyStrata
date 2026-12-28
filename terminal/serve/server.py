@@ -3553,6 +3553,7 @@ class StrataEngine:
             self.par_counters = {"queued": 0, "queue_wait_s": 0.0}
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
             self.arrivals = collections.deque(maxlen=64)   # monotonic times of the last requests that came for the control lines (STRATA_COALESCE_*)
+            self._bg_arrivals = collections.deque(maxlen=64)   # background-priority arrival times kept separate from foreground burst tracking
             self.ctl_epoch = 0                          # how often the control lines were taken
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
             # cvec batch gate: cvec is one device-wide flag, so requests with different values must not decode at
@@ -4860,6 +4861,13 @@ class StrataEngine:
                     # silence, which a stream of PP lines never allows): the engine read the whole prompt first
                     send_stop()
                     stopped = True
+                elif (
+                    on_quiet is not None
+                    and cur_phase != "decode"
+                    and getattr(self, "_ctl_priority", None) == PRIORITY_BACKGROUND
+                    and self._foreground_waiting()
+                ):
+                    on_quiet()
                 yield None
             elif line.startswith("RESUME "):          # #4636: the reused prefix (the Monitor's Context gauge); read only there
                 try:
@@ -5341,17 +5349,29 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
-    def _tokenizing_active_locked(self) -> int:
-        """Count non-cancelled in-flight tokenizing requests (caller holds self.slot_cv)."""
+    def _tokenizing_active_locked(self, *, lead_priority: str | None = None) -> int:
+        """Count non-cancelled in-flight tokenizing requests compatible with `lead_priority` (caller holds self.slot_cv)."""
         tokens = self.__dict__.get("_tokenizing_tokens")
         if tokens:
-            return sum(1 for t in tokens if not (callable(getattr(t, "is_set", None)) and t.is_set()))
+            n = 0
+            for t in tokens:
+                if callable(getattr(t, "is_set", None)) and t.is_set():
+                    continue
+                if lead_priority is not None:
+                    tp = self._request_priority(t)
+                    if (lead_priority == PRIORITY_BACKGROUND and tp == PRIORITY_FOREGROUND) or (
+                        lead_priority == PRIORITY_FOREGROUND and tp == PRIORITY_BACKGROUND
+                    ):
+                        continue
+                n += 1
+            return n
         return int(getattr(self, "_tokenizing_reqs", 0) or 0)
 
     def _tokenizing_should_wait_locked(self, exclude_token, lead_prefix_sig, *,
                                        allow_shared_prefix: bool = True,
                                        non_shared_budget: int | None = None,
-                                       strict_budget: bool = False) -> bool:
+                                       strict_budget: bool = False,
+                                       lead_priority: str | None = None) -> bool:
         """True if another in-flight tokenizing request could plausibly coalesce with this leader
         (matching 4 KiB prefix signature when `allow_shared_prefix` is True, or short/unknown length
         fitting the non-shared token budget). Caller holds slot_cv."""
@@ -5366,11 +5386,22 @@ class StrataEngine:
             est_cap = max(0, non_shared_budget)
         else:
             est_cap = max(non_shared_budget, int(non_shared_budget * 1.25))
+        def _tok_prio_compat(tok) -> bool:
+            if lead_priority is None:
+                return True
+            tp = self._request_priority(tok)
+            if lead_priority == PRIORITY_BACKGROUND and tp == PRIORITY_FOREGROUND:
+                return False
+            if lead_priority == PRIORITY_FOREGROUND and tp == PRIORITY_BACKGROUND:
+                return False
+            return True
         if isinstance(tokens, dict):
             for tok, meta in tokens.items():
                 if tok is exclude_token:
                     continue
                 if callable(getattr(tok, "is_set", None)) and tok.is_set():
+                    continue
+                if not _tok_prio_compat(tok):
                     continue
                 sig, est_tokens = meta if isinstance(meta, tuple) and len(meta) == 2 else (None, None)
                 if allow_shared_prefix and sig is not None and sig == lead_prefix_sig:
@@ -5383,7 +5414,7 @@ class StrataEngine:
         for tok in tokens:
             if tok is exclude_token:
                 continue
-            if not (callable(getattr(tok, "is_set", None)) and tok.is_set()):
+            if not (callable(getattr(tok, "is_set", None)) and tok.is_set()) and _tok_prio_compat(tok):
                 return True
         return False
 
@@ -5574,7 +5605,10 @@ class StrataEngine:
                 end_tok_lk(cancel)
             self.waiting += 1
             self.wait_lens.append(entry)
-            self.arrivals.append(entry[1])
+            if my_priority == PRIORITY_BACKGROUND:
+                self.__dict__.setdefault("_bg_arrivals", collections.deque(maxlen=64)).append(entry[1])
+            else:
+                self.arrivals.append(entry[1])
             self.slot_cv.notify_all()
         beat = time.monotonic()
         tracker = getattr(cancel, "_strata_progress", None)
@@ -6362,6 +6396,14 @@ class StrataEngine:
         def has_non_shared_room_locked() -> bool:
             return avail_room_locked() > 0
 
+        def _prio_compat(rq) -> bool:
+            rp = self._request_priority(rq)
+            if lead_priority == PRIORITY_BACKGROUND and rp == PRIORITY_FOREGROUND:
+                return False
+            if lead_priority == PRIORITY_FOREGROUND and rp == PRIORITY_BACKGROUND:
+                return False
+            return True
+
         def eligible_waiters_locked() -> tuple[int, int]:
             """Return `(new_eligible, retry_eligible)` waiters in `self.wait_lens` (caller holds slot_cv)."""
             co_ok_slots = self.__dict__.setdefault("slot_co_ok", set())
@@ -6373,7 +6415,7 @@ class StrataEngine:
                 prompt, rq = e[3], e[4]
                 if prompt is None or rq is None or rq is cancel or rq.is_set() or len(prompt) < 32:
                     continue
-                if lead_priority == PRIORITY_BACKGROUND and self._request_priority(rq) == PRIORITY_FOREGROUND:
+                if not _prio_compat(rq):
                     continue
                 if getattr(getattr(rq, "_strata_decision", None), "field", None) is not None:
                     continue
@@ -6390,6 +6432,19 @@ class StrataEngine:
                     new_elig += 1
             return new_elig, retry_elig
 
+        def _compat_waiter_count_locked() -> int:
+            n = 0
+            for e in self.wait_lens:
+                if len(e) <= 4:
+                    n += 1
+                    continue
+                rq = e[4]
+                if rq is None or rq is cancel or rq.is_set():
+                    continue
+                if _prio_compat(rq):
+                    n += 1
+            return n
+
         def has_retry_preslot_locked() -> bool:
             if not (shared_sp or warm_unread):
                 return False
@@ -6399,6 +6454,8 @@ class StrataEngine:
                     continue
                 prompt, rq = e[3], e[4]
                 if prompt is None or rq is None or rq is cancel or rq.is_set() or len(prompt) < 32:
+                    continue
+                if not _prio_compat(rq):
                     continue
                 if getattr(getattr(rq, "_strata_decision", None), "field", None) is not None:
                     continue
@@ -6458,6 +6515,7 @@ class StrataEngine:
                         allow_shared_prefix=allow_sp_tok,
                         non_shared_budget=non_shared_budget,
                         strict_budget=strict_tok_budget,
+                        lead_priority=lead_priority,
                     ):
                         settle_seen = -1
                         self.slot_cv.wait(timeout=rem_tok)
@@ -6494,10 +6552,25 @@ class StrataEngine:
             lead_lcp_cache[key] = (prompt, val)
             return val
 
+        def _has_incompat_waiter_locked() -> bool:
+            return any(
+                len(e) > 4 and e[4] is not None and not e[4].is_set() and not _prio_compat(e[4])
+                for e in self.wait_lens
+            )
+
+        def _prio_arrivals_locked():
+            if lead_priority == PRIORITY_BACKGROUND:
+                return self.__dict__.get("_bg_arrivals") or ()
+            return self.arrivals
+
         def seen() -> int:
             now = time.monotonic()
             with self.slot_cv:
-                return max(sum(1 for t in self.arrivals if now - t <= COALESCE_BURST_MS / 1000.0), 1 + len(self.wait_lens))
+                compat = _compat_waiter_count_locked()
+                if compat == 0 and _has_incompat_waiter_locked():
+                    return 1
+                arr = _prio_arrivals_locked()
+                return max(sum(1 for t in arr if now - t <= COALESCE_BURST_MS / 1000.0), 1 + compat)
 
         def has_shared_waiter() -> bool:
             if not shared_sp or len(lead_prompt) < COALESCE_SHARED_PREFIX_MIN_LCP:
@@ -6510,6 +6583,8 @@ class StrataEngine:
                         continue
                     prompt, rq = e[3], e[4]
                     if prompt is None or rq is None or rq is cancel or rq.is_set():
+                        continue
+                    if not _prio_compat(rq):
                         continue
                     if getattr(getattr(rq, "_strata_decision", None), "field", None) is not None:
                         continue
@@ -6530,7 +6605,18 @@ class StrataEngine:
             return False
 
         recent = seen()
-        if not skip_wait and recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
+        with self.slot_cv:
+            now_probe = time.monotonic()
+            compat_now = _compat_waiter_count_locked()
+            fg_recent = sum(1 for t in _prio_arrivals_locked() if now_probe - t <= COALESCE_BURST_MS / 1000.0)
+            incompat_bg_recent = (
+                lead_priority == PRIORITY_FOREGROUND
+                and any(now_probe - t <= COALESCE_BURST_MS / 1000.0 for t in (self.__dict__.get("_bg_arrivals") or ()))
+            )
+            skip_incompat_probe = (compat_now == 0) and (
+                _has_incompat_waiter_locked() or (incompat_bg_recent and fg_recent <= 1)
+            )
+        if not skip_wait and recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0 and not skip_incompat_probe:
             time.sleep(0.010)                        # (the first request of a burst holds the lines before its neighbours have arrived)
             recent = seen()
         shared_only = False
@@ -6538,8 +6624,11 @@ class StrataEngine:
             if not has_shared_waiter():
                 return 0                             # one or two requests on this engine: a plain read, at most 10 ms lost
             shared_only = True
-        elif not skip_wait and COALESCE_WAIT_MS > 0 and len(self.wait_lens) < want_followers:
-            time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
+        elif not skip_wait and COALESCE_WAIT_MS > 0:
+            with self.slot_cv:
+                need_wait = _compat_waiter_count_locked() < want_followers
+            if need_wait:
+                time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
         shared_min_lcp: int | None = None
         shared_followers_suffix = 0
         non_shared_followers = 0
@@ -6557,6 +6646,8 @@ class StrataEngine:
                             continue
                         prompt, rq = e[3], e[4]
                         if prompt is None or rq is None or rq is cancel or rq.is_set() or len(prompt) < 32:
+                            continue
+                        if not _prio_compat(rq):
                             continue
                         if getattr(getattr(rq, "_strata_decision", None), "field", None) is not None:
                             continue
@@ -6629,6 +6720,8 @@ class StrataEngine:
                 if prompt is None or rq is None or rq is cancel or rq.is_set() or len(prompt) < 32:
                     continue
                 if lead_priority == PRIORITY_BACKGROUND and self._request_priority(rq) == PRIORITY_FOREGROUND:
+                    continue
+                if lead_priority == PRIORITY_FOREGROUND and self._request_priority(rq) == PRIORITY_BACKGROUND:
                     continue
                 # A co-read follower gets final logits only, without intermediate KV marks.
                 if getattr(getattr(rq, "_strata_decision", None), "field", None) is not None:
@@ -7511,6 +7604,30 @@ class StrataEngine:
         remaining = max(0, plen - reused)
         return remaining, remaining
 
+    def _bg_gen_opt(self, priority: str | None) -> str:
+        """Opt-in bg=1 protocol token when STRATA_POLY_BG_PREFILL_CHUNK > 0 and priority is background."""
+        if priority != PRIORITY_BACKGROUND:
+            return ""
+        if getattr(self, "split_engine", False) or getattr(self, "hy4_engine", False):
+            return ""
+        raw = None
+        spawn = getattr(self, "spawn", None)
+        if isinstance(spawn, (tuple, list)) and len(spawn) > 4 and isinstance(spawn[4], dict):
+            raw = spawn[4].get("STRATA_POLY_BG_PREFILL_CHUNK")
+        if raw is None:
+            raw = os.environ.get("STRATA_POLY_BG_PREFILL_CHUNK")
+        if raw is None:
+            return ""
+        # Mirror C++ strtoll(v, &end, 10) with *end == '\0' and errno != ERANGE (int64_t).
+        raw_s = raw if isinstance(raw, str) else str(raw)
+        if not raw_s or raw_s != raw_s.rstrip():
+            return ""
+        s = raw_s.lstrip(" \t\n\r\v\f")
+        if not s or not re.fullmatch(r"[+-]?[0-9]+", s):
+            return ""
+        val = int(s, 10)
+        return " bg=1" if 0 < val <= 0x7FFFFFFFFFFFFFFF else ""
+
     def _shorter_waiting(self, plen: int, live: dict | None = None) -> bool:
         """True when a waiting foreground request (for background) or a much shorter peer warrants BYIELD."""
         priority = getattr(self, "_ctl_priority", None) or PRIORITY_FOREGROUND
@@ -7801,7 +7918,7 @@ class StrataEngine:
                                           and getattr(getattr(cancel, "_strata_decision", None), "field", None) is None)
                         co_wait_on = shared_sp_on or solo_wait_on
                         if co_wait_on:
-                            tok_inflight = self._tokenizing_active_locked()
+                            tok_inflight = self._tokenizing_active_locked(lead_priority=my_priority)
                         elif warm_unread_on:
                             tok_inflight = 1 if self._tokenizing_should_wait_locked(
                                 cancel,
@@ -7809,6 +7926,7 @@ class StrataEngine:
                                 allow_shared_prefix=(len(prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP),
                                 non_shared_budget=(COALESCE_TOKENS if len(prompt) <= COALESCE_TOKENS else 0),
                                 strict_budget=True,
+                                lead_priority=my_priority,
                             ) else 0
                         else:
                             tok_inflight = 0
@@ -7822,7 +7940,7 @@ class StrataEngine:
                             while (not any(self.slot_busy) and self.waiting == 0
                                    and not getattr(self, "wait_lens", ())
                                    and getattr(self, "ctl_waiters", 0) == 0
-                                   and self._tokenizing_active_locked() == 0
+                                   and self._tokenizing_active_locked(lead_priority=my_priority) == 0
                                    and not cancel.is_set()):
                                 rem_co = co_until - time.monotonic()
                                 if rem_co <= 0:
@@ -7831,7 +7949,7 @@ class StrataEngine:
                             queued_peer = (any(self.slot_busy) or self.waiting > 0
                                            or bool(getattr(self, "wait_lens", ()))
                                            or getattr(self, "ctl_waiters", 0) > 0)
-                            alone = not queued_peer and self._tokenizing_active_locked() == 0
+                            alone = not queued_peer and self._tokenizing_active_locked(lead_priority=my_priority) == 0
                             # Skip _coalesce's burst sleep when a peer is already queued (avoid double-sleep) or
                             # the full wait elapsed. When woken early solely because a peer started tokenizing
                             # (nothing queued yet), keep _coalesce's burst wait so the rest of the burst can gather.
@@ -7850,8 +7968,9 @@ class StrataEngine:
                     # Reset only while holding self.ctl so concurrent arrivals cannot clobber an active prefill.
                     self.progress, self.progress_ms, self.reused = None, 0, 0
                     self.prefill_tok_s_mean = None
-                    self._send_gen("GEN", left, f"{leg_keys()}{pf}", prompt, embeddings=embeddings,
-                                   payload_bytes=prompt_bytes)
+                    solo_bg_opt = "" if embeddings else self._bg_gen_opt(my_priority)
+                    self._send_gen("GEN", left, f"{leg_keys()}{pf}{solo_bg_opt}", prompt,
+                                   embeddings=embeddings, payload_bytes=prompt_bytes)
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -8570,6 +8689,7 @@ class StrataEngine:
                     if cancel.is_set():
                         return
                     wave_opts = ""
+                    bg_opt = "" if embeddings else self._bg_gen_opt(my_priority)
                     wave_n = StrataEngine._coalesce_wave_size_for(self)
                     if wave_n >= 2 and not embeddings:
                         with self.slot_cv:
@@ -8581,6 +8701,11 @@ class StrataEngine:
                                 for e in self.wait_lens:
                                     rq = e[4] if len(e) > 4 else None
                                     if rq is None or rq is cancel or rq.is_set():
+                                        continue
+                                    rq_prio = self._request_priority(rq)
+                                    if (my_priority == PRIORITY_FOREGROUND and rq_prio == PRIORITY_BACKGROUND) or (
+                                        my_priority == PRIORITY_BACKGROUND and rq_prio == PRIORITY_FOREGROUND
+                                    ):
                                         continue
                                     if getattr(rq, "_strata_preslot", None) is None:
                                         unprefilled_waiters += 1
@@ -8594,7 +8719,7 @@ class StrataEngine:
                             need_co_wait = fresh_co_ok or unprefilled_waiters > 0
                         if need_co_wait:
                             wave_opts += " co_wait=1"
-                        if other_slot_busy and not co_confirmed and not out:
+                        if other_slot_busy and not co_confirmed and not out and not bg_opt:
                             max_lcp = max((self._lcp_len(prompt, h) for h in held_snap), default=0)
                             est_uncached = (
                                 max(0, len(prompt) - max_lcp)
@@ -8603,6 +8728,8 @@ class StrataEngine:
                             )
                             if est_uncached <= 4096:
                                 wave_opts += " no_preempt=1"
+                    if bg_opt:
+                        wave_opts += bg_opt
                     self._send_gen("BGEN", left, f"{leg_keys()}{pf}" if embeddings else f"{leg_keys()}{pf}{sr}{wave_opts}",
                                    prompt, embeddings=embeddings, slot=slot, payload_bytes=prompt_bytes)
                     if deadline is not None:
@@ -11855,32 +11982,13 @@ def _is_qwen4_effort_config(cfg: dict, exe: str | None = None, tok=None) -> bool
     )
 
 
-def parse_qwen4_same_prefix(cfg: dict | None = None, environ=None) -> bool:
-    """Resolve opt-in Qwen4 same-prefix dual-mode KV/GDN sharing.
-
-    Precedence: config JSON `"qwen4_same_prefix"` > `STRATA_QWEN4_SAME_PREFIX` env var > default `False`.
-    """
-    if isinstance(cfg, dict) and "qwen4_same_prefix" in cfg:
-        raw_cfg = cfg["qwen4_same_prefix"]
-        if not isinstance(raw_cfg, bool):
-            raise ValueError(f'"qwen4_same_prefix" must be true or false, not {raw_cfg!r}')
-        return raw_cfg
-    env_map = os.environ if environ is None else environ
-    raw_env = env_map.get("STRATA_QWEN4_SAME_PREFIX")
-    if raw_env is not None:
-        return str(raw_env).strip().lower() in ("1", "true", "yes", "on")
-    return False
-
-
 def effective_effort_position(cfg: dict, exe: str | None = None, tok=None) -> str:
-    """Resolve "effort_position" ("start" | "end"): defaults to "start" everywhere; Qwen4 uses "start" (#913)
-    unless opt-in `qwen4_same_prefix` / `STRATA_QWEN4_SAME_PREFIX=1` is active (while other families keep #458)."""
+    """Resolve "effort_position" ("start" | "end"): defaults to "start" everywhere; Qwen4 always uses
+    "start" (#913), while other families keep the opt-in "end" setting (#458)."""
     pos = cfg.get("effort_position")
     if pos is not None and pos not in ("start", "end"):
         raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
-    if _is_qwen4_effort_config(cfg, exe, tok):
-        return "end" if (parse_qwen4_same_prefix(cfg) and pos != "start") else "start"
-    if pos is None:
+    if pos is None or _is_qwen4_effort_config(cfg, exe, tok):
         return "start"
     return pos
 
@@ -11893,7 +12001,7 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     pos = effective_effort_position(cfg, exe, tok)
     if pos == "start":
         return None
-    if _is_poly_binary(cfg, exe) or _is_qwen4_effort_config(cfg, exe, tok):
+    if _is_poly_binary(cfg, exe):
         return None
     if tok is None:
         return None
@@ -11921,11 +12029,6 @@ def resolve_effort_end(cfg: dict, exe: str, tok, *, announce: bool = True) -> tu
     if pos == "start":
         if _is_qwen4_effort_config(cfg, exe, tok) and cfg.get("effort_position") == "end" and announce:
             print('[strata] effort_position "end" is ignored for Qwen4 (using "start", #913)', flush=True)
-        return False, None
-    if _is_qwen4_effort_config(cfg, exe, tok):
-        if announce:
-            print("[strata] qwen4_same_prefix: locking Message 0 effort to low for off/low and closing "
-                  "</think> at prompt end so Reflex and Arbiter share the KV/GDN prefix", flush=True)
         return False, None
     if _is_poly_binary(cfg, exe):
         if announce:
@@ -12764,6 +12867,53 @@ def hip_auto_devices(cfg: dict, env: dict) -> list[int] | None:
 # src/core/arch_defaults.cpp, generate.cpp, metal window.cpp.  Nothing here sets them.)
 
 
+def shared_prefix_bind_token(cfg: dict) -> str | None:
+    """Deterministic prompt-render identity hash for shared-prefix disk files (strictly opt-in).
+
+    Only activates when STRATA_POLY_SHARED_PREFIX_BIND=auto is explicitly set (or cfg opts in via
+    "shared_prefix_bind": "auto") AND shared_prefix_dir is configured, keeping default child environment byte-identical.
+    """
+    if not poly_engine(cfg):
+        return None
+    try:
+        sp_dir = configured_shared_prefix_dir(cfg)
+    except ValueError:
+        return None
+    if not sp_dir:
+        return None
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        eff_pos = effective_effort_position(cfg)
+    except ValueError:
+        eff_pos = str(cfg.get("effort_position") or "start")
+    pt_raw = cfg.get("preserve_thinking")
+    eff_preserve = pt_raw if isinstance(pt_raw, bool) else bool(is_qwen4_cfg(cfg))
+    h.update(f"effort_position={eff_pos}\n".encode("utf-8"))
+    h.update(f"reasoning_effort={cfg.get('reasoning_effort') or ''}\n".encode("utf-8"))
+    h.update(f"preserve_thinking={int(eff_preserve)}\n".encode("utf-8"))
+    tok_dir = cfg.get("tokenizer")
+    tpl_path = None
+    if isinstance(tok_dir, str) and tok_dir:
+        cand = Path(tok_dir)
+        if not cand.is_absolute():
+            cand = Path(cfg.get("cwd") or ".") / cand
+        if (cand / "chat_template.jinja").is_file():
+            tpl_path = cand / "chat_template.jinja"
+    if tpl_path is None:
+        fallback = ROOT / "serve/chat_template.jinja"
+        if fallback.is_file():
+            tpl_path = fallback
+    if tpl_path is not None:
+        try:
+            h.update(b"template_sha256=")
+            h.update(hashlib.sha256(tpl_path.read_bytes()).hexdigest().encode("ascii"))
+            h.update(b"\n")
+        except OSError:
+            pass
+    return h.hexdigest()[:32]
+
+
 def child_env(cfg: dict, *, offline: bool = False) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
@@ -12789,6 +12939,14 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
     if cfg.get("trace_events") is False:             # strata-poly also checks the environment directly
         env.pop("STRATA_TRACE_EVENTS", None)
     configure_conv_disk_env(env, cfg)                # opt-in async conversation disk-tier env vars (W1-E)
+    if env.get("STRATA_POLY_SHARED_PREFIX_BIND") == "auto" or (
+        "STRATA_POLY_SHARED_PREFIX_BIND" not in env and cfg.get("shared_prefix_bind") == "auto"
+    ):
+        sp_bind = shared_prefix_bind_token(cfg)
+        if sp_bind:
+            env["STRATA_POLY_SHARED_PREFIX_BIND"] = sp_bind
+        else:
+            env.pop("STRATA_POLY_SHARED_PREFIX_BIND", None)
     if poly_engine(cfg) and poly_state_arena_opted_in(cfg) and not gpu_all_off(cfg):
         sa_vram, sa_unified = _poly_state_arena_budgets(cfg)
         configure_poly_state_arena_env(env, cfg, vram_mib=sa_vram, unified_ram_mib=sa_unified)
@@ -13192,7 +13350,6 @@ class Service:
         # the cached conversation
         self._effort_end = False
         self._effort_tail_ids: tuple[int, ...] = ()
-        self._qwen4_same_prefix: bool | None = None
         self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
         self.config_path = None                         # #564: the run config the web page's Settings view edits
         self.config_lock = threading.Lock()
@@ -14145,23 +14302,10 @@ class Service:
             return ["low", "medium", "high", "max"]             # (medium is written as high: _render)
         return None
 
-    @property
-    def qwen4_same_prefix(self) -> bool:
-        explicit = getattr(self, "_qwen4_same_prefix", None)
-        if explicit is not None:
-            return bool(explicit)
-        return parse_qwen4_same_prefix()
-
-    @qwen4_same_prefix.setter
-    def qwen4_same_prefix(self, value: bool | None) -> None:
-        self._qwen4_same_prefix = None if value is None else bool(value)
-
     def effective_effort_position(self) -> str:
         """Effective prompt placement of reasoning_effort ('start' | 'end') for the loaded model."""
-        if self.hy4:
+        if self.hy4 or self.qwen4:
             return "start"
-        if self.qwen4:
-            return "end" if self.qwen4_same_prefix else "start"
         if self.call_format == "inkling":
             return "end"
         return "end" if (self.effort_end and self.call_format == "function") else "start"
@@ -16646,22 +16790,9 @@ class Service:
             self._tpl_cache_put(self._render_inc_cache, (n_msg, eff_key), (_freeze_val(filtered), raw))
         return raw + INK_TEXT_OPEN if (off and bool(kwargs.get("add_generation_prompt", True))) else raw
 
-    def _qwen4_same_prefix_off(self, kw: dict) -> bool:
-        return bool(
-            self.qwen4
-            and self.qwen4_same_prefix
-            and (
-                kw.get("enable_thinking") is False
-                or str(kw.get("reasoning_effort") or "").strip().lower() in ("off", "none")
-            )
-        )
-
     def _render_qwen_cached(self, messages, tools, kw: dict, agp: bool) -> str:
         filtered = _filter_empty_turns(messages)
         kw_no_agp = {k: v for k, v in kw.items() if k != "add_generation_prompt"}
-        same_prefix_off = self._qwen4_same_prefix_off(kw_no_agp)
-        if same_prefix_off:
-            kw_no_agp = {**kw_no_agp, "enable_thinking": True, "reasoning_effort": "low"}
         tools_key = _freeze_val(tools) if tools else ()
         preserve = (kw_no_agp.get("preserve_thinking") is not False) if self.qwen4 else bool(kw_no_agp.get("preserve_thinking"))
         # Only cache immutable prefix when preserve_thinking is explicitly present or not using template default True
@@ -16719,8 +16850,6 @@ class Service:
                     self._tpl_cache_put(self._render_inc_cache, (n_msg, cache_key), (_freeze_val(filtered), prompt))
                 elif gen_suffix and prompt.endswith(gen_suffix):
                     self._tpl_cache_put(self._render_inc_cache, (n_msg, cache_key), (_freeze_val(filtered), prompt[:-len(gen_suffix)]))
-        if same_prefix_off and agp and not prompt.endswith("</think>"):
-            prompt += "</think>"
         return prompt
 
     def _preserve_thinking_default_kw(self) -> dict[str, bool]:
@@ -16751,22 +16880,17 @@ class Service:
             return self.template.render(messages, tools=tools, **hy4_dialect.template_kwargs(kwargs))
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none")
-        same_prefix_off = bool(self.qwen4 and self.qwen4_same_prefix and off)
         # said either way: Gemma's template thinks only when told to, the others unless told not to.  The config's
         # preserve_thinking is the default; a request's chat_template_kwargs can still override it.
-        if same_prefix_off:
-            kwargs = {**self.template_tokens, **self._preserve_thinking_default_kw(), **kwargs,
-                      "enable_thinking": True, "reasoning_effort": "low"}
-        else:
-            kwargs = {**self.template_tokens, **self._preserve_thinking_default_kw(), **kwargs,
-                      "enable_thinking": not off}
-            if off:
-                if self.call_format == "mistral":
-                    kwargs["reasoning_effort"] = "low"
-                else:
-                    kwargs.pop("reasoning_effort", None)
-            elif self.qwen4 and kwargs.get("reasoning_effort") == "medium":
-                kwargs["reasoning_effort"] = "high"
+        kwargs = {**self.template_tokens, **self._preserve_thinking_default_kw(), **kwargs,
+                  "enable_thinking": not off}
+        if off:
+            if self.call_format == "mistral":
+                kwargs["reasoning_effort"] = "low"
+            else:
+                kwargs.pop("reasoning_effort", None)
+        elif self.qwen4 and kwargs.get("reasoning_effort") == "medium":
+            kwargs["reasoning_effort"] = "high"
         if self.openai_tools and tools:   # their templates read a tool as OpenAI sends it (_read_tokenizer())
             tools = [{"type": "function", "function": t} for t in tools]
         if self.call_format == "inkling":
@@ -16783,15 +16907,11 @@ class Service:
             and (not getattr(self.template, "_has_add_vision_id", False) or not kwargs.get("add_vision_id"))
         )
         if self.qwen4 or not self.effort_end or self.call_format != "function" or (not off and effort in (None, "", "xhigh", "high")):
-            agp = bool(kwargs.get("add_generation_prompt", True))
             if qwen_inc_ok:
-                prompt = self._render_qwen_cached(messages, tools, kwargs, agp)
-            else:
-                prompt = self.template.render(messages, tools=tools, **kwargs)
-                if self.call_format == "gemma" and agp:
-                    return gemma_model_turn(prompt, not off)
-            if same_prefix_off:
-                return prompt + "</think>" if (agp and not prompt.endswith("</think>")) else prompt
+                return self._render_qwen_cached(messages, tools, kwargs, bool(kwargs.get("add_generation_prompt", True)))
+            prompt = self.template.render(messages, tools=tools, **kwargs)
+            if self.call_format == "gemma" and bool(kwargs.get("add_generation_prompt", True)):
+                return gemma_model_turn(prompt, not off)
             # GLM's template has no switch for thinking and always ends on an open <think>: closing it at once is
             # the empty thinking block the template itself writes into the history
             return prompt + "</think>" if off and prompt.endswith("<think>") else prompt
@@ -17176,8 +17296,8 @@ class Service:
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
         exact_key = (self._prompt_cache_scope(), _freeze_val(messages), _freeze_val(tools), _freeze_val(kwargs),
-                     bool(self.effort_end and not self.qwen4), bool(self.qwen4 and self.qwen4_same_prefix),
-                     bool(self.preserve_thinking), bool(getattr(self, "preserve_thinking_configured", False)))
+                     bool(self.effort_end and not self.qwen4), bool(self.preserve_thinking),
+                     bool(getattr(self, "preserve_thinking_configured", False)))
         hit_ids = None
         hit_sig = None
         with self._prompt_cache_lock:
@@ -18353,9 +18473,6 @@ class Service:
             kw = hy4_dialect.template_kwargs(kwargs)
         elif effort_at_end:
             kw = {**self.template_tokens, **self._preserve_thinking_default_kw(), **kw}
-        elif self.qwen4 and self.qwen4_same_prefix and off:
-            kw = {**self.template_tokens, **self._preserve_thinking_default_kw(), **kw,
-                  "enable_thinking": True, "reasoning_effort": "low"}
         else:
             kw = {**self.template_tokens, **self._preserve_thinking_default_kw(), **kw,
                   "enable_thinking": not off}
@@ -22792,8 +22909,9 @@ def make_handler(svc: Service):
                 return True
             try:
                 ip = ipaddress.ip_address(host)
-                if ip.ipv4_mapped is not None:
-                    ip = ip.ipv4_mapped
+                mapped = getattr(ip, "ipv4_mapped", None)
+                if mapped is not None:
+                    ip = mapped
                 return bool(ip.is_loopback)
             except ValueError:
                 return False
@@ -24431,7 +24549,6 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "model_arch": "qwen4exp" if cfg.get("arch") == "qwen4exp" else (
             None if poly_engine(cfg) else cfg.get("arch") or "qwen4exp"),
         "answer_room": cfg.get("answer_room") is not False,                 # 0.1.45: see ANSWER_ROOM_MIN_CAP
-        "qwen4_same_prefix": parse_qwen4_same_prefix(cfg) and cfg.get("effort_position") != "start",
     }
 
 

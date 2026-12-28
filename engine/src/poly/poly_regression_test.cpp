@@ -2547,114 +2547,124 @@ void test_cuda_cow_pinned_ring_and_pinned_park(const fs::path& tmp_dir) {
         }
     };
 
-    // 1. STRATA_POLY_CUDA_COW_PINNED_RING=1 parity on 4-QSA Q8_0 KV_COW (save crossing pfx_len, full/sub-slice load,
-    //    dev_row_base==0 boundary, and materialize on first < pfx_len).
-    bool cow_ring_ok = false;
-    try {
-        ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
-        ScopedEnv env_cidx("STRATA_POLY_COMPACT_IDX_SAVE", "1");
-        ScopedEnv env_ring("STRATA_POLY_PINNED_ROW_RING", "1");
-        ScopedEnv env_cow_ring_off("STRATA_POLY_CUDA_COW_PINNED_RING", "0");
-        ScopedEnv env_cow("STRATA_POLY_CUDA_KV_COW", "1");
+    // 1. STRATA_POLY_CUDA_COW_PINNED_RING=1 parity on 4-QSA Q8_0 and (SM80+) NVFP4 KV_COW (save crossing pfx_len,
+    //    full/sub-slice load, dev_row_base==0 boundary, and materialize on first < pfx_len).
+    int cow_dev = 0, cow_major = 0;
+    const bool cow_sm80_ok =
+        cudaGetDevice(&cow_dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&cow_major, cudaDevAttrComputeCapabilityMajor, cow_dev) == cudaSuccess &&
+        cow_major >= 8;
+    for (const KvFmt fmt : {KvFmt::kQ8_0, KvFmt::kNvfp4}) {
+        if (fmt == KvFmt::kNvfp4 && !cow_sm80_ok) continue;
+        const char* fmt_name = (fmt == KvFmt::kNvfp4) ? "NVFP4" : "Q8_0";
+        bool cow_ring_ok = false;
+        try {
+            ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+            ScopedEnv env_cidx("STRATA_POLY_COMPACT_IDX_SAVE", "1");
+            ScopedEnv env_ring("STRATA_POLY_PINNED_ROW_RING", "1");
+            ScopedEnv env_cow_ring_off("STRATA_POLY_CUDA_COW_PINNED_RING", "0");
+            ScopedEnv env_cow("STRATA_POLY_CUDA_KV_COW", "1");
 
-        Options o;
-        o.model = model_path.string();
-        o.max_context = 128;
-        o.prompt_batch = 32;
-        o.threads = 2;
-        o.draft = false;
-        o.graphs = false;
-        o.kv_grow = true;
-        o.batch = 2;
-        o.kv_format = KvFmt::kQ8_0;
-        o.gpu_experts = true;
-        o.freeze_experts = true;
-        o.cpu_share = 0.0f;
-        auto eng = Engine::open(o);
-        if (!eng->supports_kv_cow_prefix()) throw std::runtime_error("KV CoW not enabled");
-        PinnedRowRingTestAccess::set_stage_override(*eng, 4096u);
+            Options o;
+            o.model = model_path.string();
+            o.max_context = 128;
+            o.prompt_batch = 32;
+            o.threads = 2;
+            o.draft = false;
+            o.graphs = false;
+            o.kv_grow = true;
+            o.batch = 2;
+            o.kv_format = fmt;
+            o.gpu_experts = true;
+            o.freeze_experts = true;
+            o.cpu_share = 0.0f;
+            auto eng = Engine::open(o);
+            if (!eng->supports_kv_cow_prefix()) throw std::runtime_error("KV CoW not enabled");
+            PinnedRowRingTestAccess::set_stage_override(*eng, 4096u);
 
-        constexpr int64_t kPfx = 24;
-        constexpr int64_t kTotal = 38;
-        std::vector<int32_t> prompt((size_t) kTotal), alt_prompt((size_t) kTotal);
-        for (int64_t i = 0; i < kTotal; ++i) {
-            prompt[(size_t) i] = (int32_t) ((i * 7 + 3) % 60 + 1);
-            alt_prompt[(size_t) i] = (int32_t) ((i * 13 + 29) % 60 + 1);
-        }
-        eng->bind(0);
-        eval_all(*eng, prompt);
-        std::vector<uint8_t> state_ref(eng->state_bytes());
-        eng->save_state(state_ref.data());
-        const uint64_t slab_id = eng->capture_kv_cow_prefix_keep_live(kPfx);
-        if (slab_id == 0 || eng->kv_cow_bound_len() != kPfx) throw std::runtime_error("capture_kv_cow_prefix failed");
-
-        const size_t rb = eng->row_bytes();
-        auto cmp_save = [&](int64_t first, int64_t n, std::vector<uint8_t>& out_ring) -> bool {
-            std::vector<uint8_t> leg((size_t) n * rb, 0xCCu);
-            out_ring.assign((size_t) n * rb, 0xDDu);
-            eng->save_rows(first, n, leg.data());
-            {
-                ScopedEnv on("STRATA_POLY_CUDA_COW_PINNED_RING", "1");
-                eng->save_rows(first, n, out_ring.data());
+            constexpr int64_t kPfx = 24;
+            constexpr int64_t kTotal = 38;
+            std::vector<int32_t> prompt((size_t) kTotal), alt_prompt((size_t) kTotal);
+            for (int64_t i = 0; i < kTotal; ++i) {
+                prompt[(size_t) i] = (int32_t) ((i * 7 + 3) % 60 + 1);
+                alt_prompt[(size_t) i] = (int32_t) ((i * 13 + 29) % 60 + 1);
             }
-            return std::memcmp(leg.data(), out_ring.data(), leg.size()) == 0;
-        };
-        std::vector<uint8_t> full_ring, cross_ring, sfx_ring, pfx_ring, tiny_ring;
-        const bool saves_ok = cmp_save(0, kTotal, full_ring) &&
-                              cmp_save(8, 26, cross_ring) &&
-                              cmp_save(kPfx, kTotal - kPfx, sfx_ring) &&
-                              cmp_save(0, 20, pfx_ring) &&
-                              cmp_save(0, 2, tiny_ring);
+            eng->bind(0);
+            eval_all(*eng, prompt);
+            std::vector<uint8_t> state_ref(eng->state_bytes());
+            eng->save_state(state_ref.data());
+            const uint64_t slab_id = eng->capture_kv_cow_prefix_keep_live(kPfx);
+            if (slab_id == 0 || eng->kv_cow_bound_len() != kPfx) throw std::runtime_error("capture_kv_cow_prefix failed");
 
-        // Reference logits via legacy load_rows on suffix [kPfx, kTotal).
-        const int seq0 = 0;
-        const int32_t dec_tok = 19;
-        eng->bind(1);
-        eval_all(*eng, alt_prompt);
-        std::vector<uint8_t> alt_rows((size_t) kTotal * rb);
-        eng->save_rows(0, kTotal, alt_rows.data());
-        eng->bind(0);
-        eng->step(&seq0, &dec_tok, 1);
-        const std::vector<float> ref_logits(eng->logits_of(0), eng->logits_of(0) + eng->n_vocab());
+            const size_t rb = eng->row_bytes();
+            auto cmp_save = [&](int64_t first, int64_t n, std::vector<uint8_t>& out_ring) -> bool {
+                std::vector<uint8_t> leg((size_t) n * rb, 0xCCu);
+                out_ring.assign((size_t) n * rb, 0xDDu);
+                eng->save_rows(first, n, leg.data());
+                {
+                    ScopedEnv on("STRATA_POLY_CUDA_COW_PINNED_RING", "1");
+                    eng->save_rows(first, n, out_ring.data());
+                }
+                return std::memcmp(leg.data(), out_ring.data(), leg.size()) == 0;
+            };
+            std::vector<uint8_t> full_ring, cross_ring, sfx_ring, pfx_ring, tiny_ring;
+            const bool saves_ok = cmp_save(0, kTotal, full_ring) &&
+                                  cmp_save(8, 26, cross_ring) &&
+                                  cmp_save(kPfx, kTotal - kPfx, sfx_ring) &&
+                                  cmp_save(0, 20, pfx_ring) &&
+                                  cmp_save(0, 2, tiny_ring);
 
-        auto check_load_exact = [&](const char* what, const std::vector<uint8_t>& src,
-                                    int64_t from, int64_t count, int64_t first, int64_t n,
-                                    bool expect_still_cow) -> bool {
-            eng->load_rows(alt_rows.data(), 0, kTotal, first, n);
-            {
-                ScopedEnv on("STRATA_POLY_CUDA_COW_PINNED_RING", "1");
-                eng->load_rows(src.data(), from, count, first, n);
-            }
-            if (expect_still_cow && eng->kv_cow_bound_id() != slab_id) {
-                std::fprintf(stderr, "  COW pinned ring %s lost CoW binding\n", what);
-                return false;
-            }
-            std::vector<uint8_t> rb_buf((size_t) kTotal * rb);
-            eng->save_rows(0, kTotal, rb_buf.data());
-            if (std::memcmp(rb_buf.data(), full_ring.data(), full_ring.size()) != 0) {
-                std::fprintf(stderr, "  COW pinned ring %s bytes mismatch\n", what);
-                return false;
-            }
-            eng->load_state(state_ref.data(), kTotal);
+            // Reference logits via legacy load_rows on suffix [kPfx, kTotal).
+            const int seq0 = 0;
+            const int32_t dec_tok = 19;
+            eng->bind(1);
+            eval_all(*eng, alt_prompt);
+            std::vector<uint8_t> alt_rows((size_t) kTotal * rb);
+            eng->save_rows(0, kTotal, alt_rows.data());
+            eng->bind(0);
             eng->step(&seq0, &dec_tok, 1);
-            if (std::memcmp(eng->logits_of(0), ref_logits.data(), (size_t) eng->n_vocab() * sizeof(float)) != 0) {
-                std::fprintf(stderr, "  COW pinned ring %s logits mismatch\n", what);
-                return false;
-            }
-            return true;
-        };
-        const bool loads_ok =
-            check_load_exact("sfx_dev0", full_ring, 0, kTotal, kPfx, kTotal - kPfx, true) &&
-            check_load_exact("sfx_partial", cross_ring, 8, 26, 26, 8, true) &&
-            check_load_exact("sfx_only_buf", sfx_ring, kPfx, kTotal - kPfx, kPfx, kTotal - kPfx, true) &&
-            check_load_exact("materialize_below_pfx", full_ring, 0, kTotal, 10, kTotal - 10, false);
+            const std::vector<float> ref_logits(eng->logits_of(0), eng->logits_of(0) + eng->n_vocab());
 
-        cow_ring_ok = saves_ok && loads_ok;
-    } catch (const std::exception& e) {
-        std::fprintf(stderr, "  CUDA COW pinned ring test threw: %s\n", e.what());
+            auto check_load_exact = [&](const char* what, const std::vector<uint8_t>& src,
+                                        int64_t from, int64_t count, int64_t first, int64_t n,
+                                        bool expect_still_cow) -> bool {
+                eng->load_rows(alt_rows.data(), 0, kTotal, first, n);
+                {
+                    ScopedEnv on("STRATA_POLY_CUDA_COW_PINNED_RING", "1");
+                    eng->load_rows(src.data(), from, count, first, n);
+                }
+                if (expect_still_cow && eng->kv_cow_bound_id() != slab_id) {
+                    std::fprintf(stderr, "  COW pinned ring %s (%s) lost CoW binding\n", fmt_name, what);
+                    return false;
+                }
+                std::vector<uint8_t> rb_buf((size_t) kTotal * rb);
+                eng->save_rows(0, kTotal, rb_buf.data());
+                if (std::memcmp(rb_buf.data(), full_ring.data(), full_ring.size()) != 0) {
+                    std::fprintf(stderr, "  COW pinned ring %s (%s) bytes mismatch\n", fmt_name, what);
+                    return false;
+                }
+                eng->load_state(state_ref.data(), kTotal);
+                eng->step(&seq0, &dec_tok, 1);
+                if (std::memcmp(eng->logits_of(0), ref_logits.data(), (size_t) eng->n_vocab() * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "  COW pinned ring %s (%s) logits mismatch\n", fmt_name, what);
+                    return false;
+                }
+                return true;
+            };
+            const bool loads_ok =
+                check_load_exact("sfx_dev0", full_ring, 0, kTotal, kPfx, kTotal - kPfx, true) &&
+                check_load_exact("sfx_partial", cross_ring, 8, 26, 26, 8, true) &&
+                check_load_exact("sfx_only_buf", sfx_ring, kPfx, kTotal - kPfx, kPfx, kTotal - kPfx, true) &&
+                check_load_exact("materialize_below_pfx", full_ring, 0, kTotal, 10, kTotal - 10, false);
+
+            cow_ring_ok = saves_ok && loads_ok;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  CUDA COW pinned ring (%s) test threw: %s\n", fmt_name, e.what());
+        }
+        const std::string cow_label = std::string("CUDA COW pinned ring: 4-QSA ") + fmt_name +
+                                      " cross-pfx save, full/partial/dev0 load, and materialize 0-bit exact";
+        expect(cow_ring_ok, cow_label.c_str());
     }
-    expect(cow_ring_ok,
-           "CUDA COW pinned ring: 4-QSA Q8_0 cross-pfx save, full/partial/dev0 load, and materialize 0-bit exact");
 
     // 2. STRATA_POLY_CUDA_PINNED_PARK=1 parity for BOTH default COMPACT_IDX_SAVE=0 (full-block idx_pool)
     //    AND COMPACT_IDX_SAVE=1 (compact slice idx_pool), across nocow and cow_active at non-aligned length

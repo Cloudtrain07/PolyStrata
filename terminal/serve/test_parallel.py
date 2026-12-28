@@ -4223,6 +4223,138 @@ class ParallelPriorityPreemptionTests(FakeEngineCase):
         self.assertTrue(any(line.startswith("YIELD ") for line in log_lines), f"expected BYIELD on BGEN bg1: {log_lines}")
         self.assertFalse(any(self.engine.slot_busy))
 
+    def test_opt_in_bg_prefill_chunk_opt_and_pp_yield_probe(self):
+        self.start(4, more=["--batch-mtp"])
+        old = os.environ.pop("STRATA_POLY_BG_PREFILL_CHUNK", None)
+        try:
+            self.assertEqual(self.engine._bg_gen_opt("background"), "")
+            self.assertEqual(self.engine._bg_gen_opt("foreground"), "")
+            os.environ["STRATA_POLY_BG_PREFILL_CHUNK"] = "512"
+            self.assertEqual(self.engine._bg_gen_opt("background"), " bg=1")
+            self.assertEqual(self.engine._bg_gen_opt("foreground"), "")
+            os.environ["STRATA_POLY_BG_PREFILL_CHUNK"] = "0"
+            self.assertEqual(self.engine._bg_gen_opt("background"), "")
+            os.environ["STRATA_POLY_BG_PREFILL_CHUNK"] = "bad"
+            self.assertEqual(self.engine._bg_gen_opt("background"), "")
+            # Strict C++ strtoll parity: reject trailing whitespace, underscores, non-ASCII digits, and int64 overflow.
+            for bad_val in ("512 ", "512abc", "512_000", "99999999999999999999999999", "-512", ""):
+                os.environ["STRATA_POLY_BG_PREFILL_CHUNK"] = bad_val
+                self.assertEqual(self.engine._bg_gen_opt("background"), "", f"must reject {bad_val!r}")
+            os.environ["STRATA_POLY_BG_PREFILL_CHUNK"] = " 512"
+            self.assertEqual(self.engine._bg_gen_opt("background"), " bg=1")
+        finally:
+            if old is None:
+                os.environ.pop("STRATA_POLY_BG_PREFILL_CHUNK", None)
+            else:
+                os.environ["STRATA_POLY_BG_PREFILL_CHUNK"] = old
+
+        # PP line invokes on_quiet immediately when priority=background and a foreground waiter is queued.
+        import queue as _q
+        import threading as _th
+        from serve.server import PRIORITY_BACKGROUND, PRIORITY_FOREGROUND
+        lq = _q.Queue()
+        lq.put("PP 512 4096 40.0 12000.0")
+        lq.put("DONE 1 1 0 0 0 0 0 0 0")
+        called = []
+        self.engine._ctl_mode = "solo"
+        self.engine._ctl_priority = PRIORITY_BACKGROUND
+        with self.engine.slot_cv:
+            self.engine._fg_admitting = 1
+        try:
+            gen = self.engine._control(
+                _th.Event(), lambda _t: None, on_quiet=lambda: called.append(1), lines_q=lq, phase="prefill"
+            )
+            list(gen)
+            self.assertEqual(called, [1])
+            # Foreground request does NOT fire on_quiet on PP lines.
+            called.clear()
+            lq.put("PP 512 4096 40.0 12000.0")
+            lq.put("DONE 1 1 0 0 0 0 0 0 0")
+            self.engine._ctl_priority = PRIORITY_FOREGROUND
+            list(
+                self.engine._control(
+                    _th.Event(), lambda _t: None, on_quiet=lambda: called.append(1), lines_q=lq, phase="prefill"
+                )
+            )
+            self.assertEqual(called, [])
+        finally:
+            with self.engine.slot_cv:
+                self.engine._fg_admitting = 0
+            self.engine._ctl_priority = None
+
+    def test_foreground_lead_never_coalesces_background_follower(self):
+        self.start(4, more=["--batch-mtp"])
+        import collections
+        from serve import server as S
+        from serve.server import PRIORITY_BACKGROUND, PRIORITY_FOREGROUND
+        fg_cancel = threading.Event()
+        fg_cancel._strata_priority = PRIORITY_FOREGROUND
+        bg_cancel = threading.Event()
+        bg_cancel._strata_priority = PRIORITY_BACKGROUND
+        shared = list(range(10, 1210))
+        fg_prompt = shared + [2001, 2002, 2003]
+        bg_prompt = shared + list(range(3000, 13000))
+        now = time.monotonic()
+        with self.engine.slot_cv:
+            self.engine.wait_lens.append((len(bg_prompt), now, 1, bg_prompt, bg_cancel))
+            self.engine.arrivals.extend([now, now, now])
+        try:
+            # 1) With COALESCE_WAIT_MS > 0, non-empty arrivals, and BG-only waiter: neither 10ms probe nor COALESCE_WAIT_MS sleep fires.
+            with mock.patch.object(S, "COALESCE_WAIT_MS", 200):
+                t0 = time.monotonic()
+                picked = self.engine._coalesce(fg_cancel, fg_prompt, skip_wait=False)
+                elapsed = time.monotonic() - t0
+            self.assertEqual(picked, 0, "FG lead must never coalesce heavy BG follower into its BGEN pass")
+            self.assertLess(elapsed, 0.05, f"FG lead slept unexpectedly ({elapsed:.3f}s) for BG waiter")
+            self.assertIsNone(getattr(bg_cancel, "_strata_preslot", None))
+
+            # 2) Empty wait_lens + recent BG arrivals in _bg_arrivals + 1 FG arrival: no 10ms probe or COALESCE_WAIT_MS sleep.
+            with self.engine.slot_cv:
+                self.engine.wait_lens.clear()
+                self.engine.arrivals.clear()
+                self.engine.arrivals.append(now)
+                bg_arr = self.engine.__dict__.setdefault("_bg_arrivals", collections.deque(maxlen=64))
+                bg_arr.clear()
+                bg_arr.extend([now, now, now])
+            with mock.patch.object(S, "COALESCE_WAIT_MS", 200):
+                t0 = time.monotonic()
+                picked2 = self.engine._coalesce(fg_cancel, fg_prompt, skip_wait=False)
+                elapsed2 = time.monotonic() - t0
+            self.assertEqual(picked2, 0)
+            self.assertLess(elapsed2, 0.05, f"FG lead slept unexpectedly ({elapsed2:.3f}s) for BG arrivals")
+
+            # 3) In-flight tokenizing BG request does not stall an FG lead in _tokenizing_should_wait_locked or _tokenizing_active_locked.
+            fg_cancel._strata_prefix_sig = "sig-shared"
+            self.engine.begin_tokenizing(bg_cancel, prefix_sig="sig-shared", est_tokens=128)
+            try:
+                with self.engine.slot_cv:
+                    self.assertEqual(self.engine._tokenizing_active_locked(lead_priority=PRIORITY_FOREGROUND), 0)
+                    self.assertEqual(self.engine._tokenizing_active_locked(lead_priority=PRIORITY_BACKGROUND), 1)
+                    self.assertFalse(
+                        self.engine._tokenizing_should_wait_locked(
+                            fg_cancel, "sig-shared",
+                            allow_shared_prefix=True, non_shared_budget=4096,
+                            lead_priority=PRIORITY_FOREGROUND,
+                        )
+                    )
+            finally:
+                self.engine.end_tokenizing(bg_cancel)
+            # Also verify spawn[4] env lookup overrides os.environ in _bg_gen_opt.
+            old_spawn = getattr(self.engine, "spawn", None)
+            try:
+                self.engine.spawn = ("", [], None, None, {"STRATA_POLY_BG_PREFILL_CHUNK": "512"})
+                self.assertEqual(self.engine._bg_gen_opt(PRIORITY_BACKGROUND), " bg=1")
+                self.engine.spawn = ("", [], None, None, {"STRATA_POLY_BG_PREFILL_CHUNK": "0"})
+                self.assertEqual(self.engine._bg_gen_opt(PRIORITY_BACKGROUND), "")
+            finally:
+                self.engine.spawn = old_spawn
+        finally:
+            with self.engine.slot_cv:
+                self.engine.wait_lens.clear()
+                self.engine.arrivals.clear()
+                if hasattr(self.engine, "_bg_arrivals"):
+                    self.engine._bg_arrivals.clear()
+
     def test_concurrent_background_streams_foreground_ttft_overhead_and_completion(self):
         fg_prompt = "fg " * 550  # ~1650 bytes -> ~500ms unloaded baseline TTFT in FAKE_BATCH
 
