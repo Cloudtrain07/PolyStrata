@@ -22,6 +22,7 @@
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
 #include "cuda_agg_defer_save.hpp"
+#include "cuda_batch_mtp_policy.hpp"
 #include "cuda_moe_agg.hpp"
 #include "cuda_step_r64.hpp"
 #include "gpu_topk.hpp"
@@ -490,6 +491,9 @@ struct Layer {
     /// mlock / pool paths must skip exp_owned_mem layers (MADV_DONTNEED on anonymous heap memory zeros it on Linux).
     bool exp_owned_mem = false;
     std::vector<uint8_t> exp_owned;
+    const uint8_t* all_slot0 = nullptr;       ///< base pointer for d_all_slot_at (GPU MoE grouper NVFP4 prefill)
+    int64_t* d_all_slot_at = nullptr;         ///< device 64-bit offsets from all_slot0 indexed by expert_id [0..n_expert_)
+    std::vector<uint8_t*> h_all_slot_snap;    ///< exact L.slot snapshot mirrored by d_all_slot_at
 #if defined(STRATA_GPU_METAL)
     void** metal_d_slots = nullptr;    ///< per-layer expert pointer table (n_expert_ entries) for narrow Metal indirect residency
 #endif
@@ -1249,6 +1253,8 @@ public:
     /// Resolve effective Metal prompt_batch from options, small-RAM cap, hw_topo, and STRATA_METAL_AUTOTUNE.
     static int resolve_metal_prompt_batch(const Options& opt, size_t small_ram_cap) noexcept;
 #endif
+    /// Resolve effective CUDA prompt_batch from options, tier default_prompt_batch, and STRATA_CUDA_AUTOTUNE.
+    static int resolve_cuda_prompt_batch(const Options& opt, int auto_pb, bool autotune_on) noexcept;
     static constexpr int kBatchBlockRing = 1024;            ///< per-seq ring rows when --batch > 0 combines with --kv-block-cache
     static constexpr int kPrefillBiasMinTokens = 32;        ///< matches runtime.hpp's kStageRows
     static constexpr int kPrefillBiasMaxTokens = 1048576;   ///< upper bound for --prefill-cache-bias-max (0 = unlimited)
@@ -1445,10 +1451,20 @@ public:
     bool steps_guesses() const;
     /// Whether step_multi() / keep_step_multi() supports native chained multi-way MTP on this engine.
     bool steps_multi_mtp() const;
-    /// Active native batch MTP chain depth (1 = default legacy k=1; 2..3 = opt-in Metal chained multi-way MTP).
+    /// Active native batch MTP chain depth (1 = default legacy k=1; 2..3 = opt-in Metal/CUDA chained multi-way MTP).
     int batch_mtp_chain_k() const;
-    /// Cumulative probability cutoff for chained batch MTP hops j >= 1 (0.0 disables pruning; default 0.35).
-    float batch_mtp_chain_min_prob() const noexcept { return metal_batch_mtp_min_prob_; }
+    /// Per-concurrency chained MTP draft depth (2..3) under `row_budget`, or 0 to stay on legacy K=1 step().
+    int batch_mtp_chain_k_for(int active_slots, int row_budget) const noexcept;
+    /// Cumulative probability cutoff for chained batch MTP hops j >= 1 (0.0 disables pruning; Metal default 0.35, CUDA default 0.0).
+    float batch_mtp_chain_min_prob() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        return cuda_batch_mtp_min_prob_;
+#else
+        return metal_batch_mtp_min_prob_;
+#endif
+    }
+    static int parse_batch_mtp_chain_k_env(const char* raw) noexcept;
+    static float parse_batch_mtp_min_prob_env(const char* raw, float default_val) noexcept;
     static int parse_metal_batch_mtp_k_env(const char* raw) noexcept;
     static float parse_metal_batch_mtp_min_prob_env(const char* raw) noexcept;
     static int prune_batch_mtp_chain_probs(const float* probs, int max_depth, float min_cum_prob) noexcept;
@@ -1733,6 +1749,9 @@ protected:
     /// Drops all recordings except device-indirect step graphs (`kIndirectWkeySentinel`), which read KV slab
     /// pointers through the in-place `d_seg_slots_` table and stay valid across KV CoW transitions.
     void drop_non_indirect_recordings();
+    /// Drops only recordings that may bake per-sequence `Seq::state` / `hn_` pointers (preserves both
+    /// indirect `step_passes_` graphs and non-state-baking architecture graphs such as `draft_rows_graphs_`).
+    void drop_state_baking_recordings();
     virtual void on_before_step(const int* seqs, int n) {
         (void) seqs;
         (void) n;
@@ -1769,6 +1788,8 @@ protected:
     /// Number of architecture-private graphs (outside graphs_/rec_made_) currently held and reclaimable by
     /// on_drop_recordings().
     virtual size_t arch_graph_count() const noexcept { return 0; }
+    /// Number of architecture-private graphs that may bake per-sequence `Seq::state` / `hn_` pointers.
+    virtual size_t arch_state_graph_count() const noexcept { return arch_graph_count(); }
     /// Append architecture-specific startup dispatch path states for TTRACE dispatch_summary.
     virtual void collect_arch_dispatch_paths(std::vector<DispatchPathState>& paths) const;
     /// Whether the model has a top-level output_norm.weight tensor (false for Qwen4, which uses output_hc_*).
@@ -2262,6 +2283,10 @@ protected:
     /// Opt-in CUDA device-indirect whole-step graph metadata (STRATA_POLY_CUDA_INDIRECT_GRAPH=1).
     /// When eligible, `prepare_step_indirect_meta()` uploads per-step row->seq & segment state/snap tables to device
     /// memory before whole-step capture/replay so `wkey` omits `rseq[]`/`rsnap_slot[]`/`counts[]`.
+    /// Architecture-level precondition check (independent of post-cache tier defaults).
+    virtual bool supports_step_indirect_meta() const noexcept { return false; }
+    /// Notification fired right after `seqs_[seq].state` is swapped with a zero-copy rollback buffer in `keep_step()`.
+    virtual void on_seq_state_swapped(int seq) noexcept { (void) seq; }
     virtual bool step_indirect_meta_eligible(int R, bool is_multi_or_ro_tree) const noexcept {
         (void) R;
         (void) is_multi_or_ro_tree;
@@ -2327,6 +2352,15 @@ protected:
     size_t snap_elem_bytes() const { return snap_dtype_ == SnapDtype::kF32 ? sizeof(float) : sizeof(uint16_t); }
     void* snap_ptr(void* base, size_t elem_off) const {
         return base ? static_cast<uint8_t*>(base) + elem_off * snap_elem_bytes() : nullptr;
+    }
+    float* step_snap_slot_ptr(int slot) const noexcept {
+        if (slot < 0) return nullptr;
+        if (step_snap_zero_copy_) {
+            return static_cast<size_t>(slot) < step_snap_ptrs_.size() ? step_snap_ptrs_[static_cast<size_t>(slot)]
+                                                                      : nullptr;
+        }
+        return step_snap_ ? static_cast<float*>(snap_ptr(step_snap_, static_cast<size_t>(slot) * snap_stride_))
+                          : nullptr;
     }
     void save_snap(void* dst, const float* src, size_t n);
     void restore_snap(float* dst, const void* src, size_t n);
@@ -2399,6 +2433,7 @@ protected:
     void load_moe(int il, bool shared = true);
     void alloc();
     void ensure_gpu_topk_buffers();
+    void ensure_nvfp4_grp_buffers();
     void shared_scratch();
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
     virtual void draft_rows(const int32_t* tokens, int first, int n);
@@ -2728,6 +2763,7 @@ protected:
     bool step_replay(std::map<std::vector<int>, void*>& in, const std::vector<int>& key, const std::function<void()>& work);
     void* record_step(const std::function<void()>& work);
     void trim_step_graphs(size_t keep, bool all);
+    void invalidate_all_slot_at() noexcept;
     void moe_rows(Layer& L, int il, int n);
     struct StageStatsDelta {
         int64_t htod_bytes = 0;
@@ -2874,6 +2910,8 @@ protected:
     int room(int n) const;
     int room_key(int n) const;
     void* dmalloc(size_t bytes, const char* what);
+    /// Non-throwing VRAM allocation tracked in dev_allocs_; clears CUDA error and returns nullptr on OOM.
+    void* try_dmalloc(size_t bytes);
     /// `live`: memory that the card and the host read and write while a kernel runs (the doorbell): on HIP
     /// coherent (hipHostMallocCoherent), so the card never reads it from a cache; on CUDA all pinned memory is.
     void* hmalloc(size_t bytes, const char* what, bool live = false);
@@ -3150,7 +3188,10 @@ protected:
     void settle_swaps(bool drain_loan = true);
     bool st_is_capturing() const;
     void quiesce_swaps_for_capture();
+    void drop_non_indirect_recordings_impl(bool state_baking_only);
     virtual void clear_arch_graphs() {}
+    /// Clears only architecture-private graphs that may bake per-sequence `Seq::state` / `hn_` pointers.
+    virtual void clear_arch_state_graphs() { clear_arch_graphs(); }
     /// Additional external reserve requested above the startup reserve via VRAM <mib>.
     /// Propagated into balanced Metal's small_cap (process-local) and > 24 GiB pre-launch host_reserve
     /// without double-deducting an already-resident external process on system-wide host availability.
@@ -3792,8 +3833,12 @@ protected:
     bool tree16_request_allowed_ = true; ///< per-request gate: false for T>0, active grammar, Leviathan, or OOM fallback
     PolyTreeSpec cur_tree_{};    ///< host copy of active B<=8 tree topology during window()
     PolyTreeSpec16 cur_tree16_{}; ///< host copy of active B<=16 tree topology during window()
-    // step() with guesses: shared rollback buffer (aliased with snap_ when both are present)
+    // step() with guesses: shared rollback buffer (aliased with snap_ when both are present),
+    // or per-slot state-sized buffers owned by dev_ when step_snap_zero_copy_ is enabled.
     float* step_snap_ = nullptr;
+    bool step_snap_zero_copy_ = false;
+    std::vector<float*> step_snap_ptrs_;
+    float* bf16_tc_r128_scratch_ = nullptr;   ///< per-Engine Split-K FP32 scratch when STRATA_POLY_CUDA_BF16_TC_R128=1
     float* step_h_ = nullptr;           ///< draft_many() and keep_step(): the rows' model outputs, gathered
     int step_h_rows_ = 0;               ///< allocated rows in step_h_
     float* step_chain_h_ = nullptr;     ///< draft_many_chain(): per-hop post-block hidden states for continuing seqs
@@ -3823,6 +3868,8 @@ protected:
     bool step_multi_has_mtp_ = false;                          ///< pending step_multi() captured native MTP hn_ / step_tok_
     int metal_batch_mtp_k_ = 1;                                ///< STRATA_METAL_BATCH_MTP_K (1 = default legacy; 2..3 = chained)
     float metal_batch_mtp_min_prob_ = 0.35f;                   ///< STRATA_METAL_BATCH_MTP_MIN_PROB (0.0 disables pruning)
+    poly::CudaBatchMtpConfig cuda_batch_mtp_cfg_{};            ///< STRATA_CUDA_BATCH_MTP_K (kOff = default; kFixed 2|3 or kAuto)
+    float cuda_batch_mtp_min_prob_ = 0.0f;                     ///< STRATA_CUDA_BATCH_MTP_MIN_PROB (0.0 = uniform fixed K)
     std::vector<int32_t> step_tok_;            ///< step() tokens/guesses, step_multi() native MTP tokens, or step_windows() flat verified tokens
     std::vector<int> step_win_tok_off_;        ///< step_windows() prefix offsets into step_tok_ per sequence
     std::vector<int64_t> step_win_pos0_;       ///< step_windows() starting pos_ per sequence
@@ -4037,6 +4084,8 @@ protected:
     bool bell_pending() const noexcept { return bell_pending_; }
     /// Drain any pending doorbell rings on st_ before synchronizing the compute stream (#419).
     void sync_st(const char* what);
+    /// Record ev_hr_ on st_ after queuing a host->device copy from h_r_/h_at_/h_tok_ids_ slot 0.
+    void mark_hr_copy();
     // Where a token alone routes on the card (the doorbell), rows the host takes are routed there too (route_card(),
     // step_ids_): the host's route() need not round the gates like the card's.  The first: whether a token alone is
     // routed on the card at all; the second: whether layer L is (moe_card() would find its kernels).
@@ -4382,6 +4431,13 @@ protected:
     void pool_drain();
 #endif
     int64_t *d_slot_at_ = nullptr, *h_slot_at_ = nullptr;   ///< the cached experts' offsets, VRAM and pinned
+    int64_t* d_all_slot_at_pool_ = nullptr;  ///< contiguous [layers_.size() * n_expert_] pool for Layer::d_all_slot_at
+    size_t all_slot_at_pool_layers_ = 0;     ///< layer capacity of d_all_slot_at_pool_
+    bool all_slot_at_pool_dirty_ = true;     ///< true until d_all_slot_at_pool_ is batch-uploaded (reset in invalidate)
+    int32_t* d_moe_grp_offsets_ = nullptr;   ///< GPU MoE grouper scratch: n_expert_ atomic scatter cursors
+    uint32_t* d_moe_grp_tiles_ = nullptr;    ///< GPU MoE grouper scratch: flattened (e << 16) | ty tile plan
+    int32_t* d_moe_grp_ntiles_ = nullptr;    ///< GPU MoE grouper scratch: 1 int32 tile count
+    size_t moe_grp_tiles_cap_ = 0;           ///< allocated element capacity of d_moe_grp_tiles_
     uint32_t *d_f16_tiles_ = nullptr, *h_f16_tiles_ = nullptr;   ///< HIP F16 WMMA MoE tile descriptors (g | (tb << 16))
     int f16_tiles_cap_ = 0;
     int hip_xn_f16_rows_ = 0;            ///< >0 iff mqx_[0..rows*hip_xn_f16_stride_) holds valid F16 copy of xn_

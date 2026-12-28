@@ -94,9 +94,11 @@ public:
         if (mode > 0) return true;
         return !is_windows || all_experts_cached;
     }
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
+    int step_multi_max_rows() const override;
+#endif
 #if defined(STRATA_GPU_METAL)
     bool batch_df2_active() const override;
-    int step_multi_max_rows() const override;
     void draft_batch_slots(const int* seqs, const int32_t* anchors, int n, int max_drafts,
                            int32_t* out_toks, float* out_probs) override;
     static bool metal_gpu_ple_enabled() noexcept;
@@ -242,8 +244,10 @@ protected:
     void on_abandon_step() override;
     void on_drop_recordings() override;
     size_t arch_graph_count() const noexcept override;
+    size_t arch_state_graph_count() const noexcept override;
     void collect_arch_dispatch_paths(std::vector<DispatchPathState>& paths) const override;
     void clear_arch_graphs() override;
+    void clear_arch_state_graphs() override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
     bool can_record(int n) const override;
@@ -460,6 +464,8 @@ protected:
     int tail_key(int il, int n) const override;
     bool step_wkey_uses_max_room(int R) const override;
     int step_wkey_gdn_mode_key() const override;
+    bool supports_step_indirect_meta() const noexcept override;
+    void on_seq_state_swapped(int seq) noexcept override;
     bool step_indirect_meta_eligible(int R, bool is_multi_or_ro_tree) const noexcept override;
     bool prepare_step_indirect_meta(const Row* rows, int R) override;
     void clear_step_indirect_meta() noexcept override;
@@ -1493,11 +1499,25 @@ private:
     int gdn_ro_count_ = 0;
     int gdn_ro_max_rows_ = 0;
     bool batch_ro_step_logged_ = false;
+    void refresh_gdn_ro_ptrs();
     float* gdn_ro_buf_ = nullptr;
     Q4GdnRoLayer* d_gdn_ro_ = nullptr;
     std::vector<Q4GdnRoLayer> h_gdn_ro_;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    struct GdnRoOff {
+        size_t past_off = 0;
+        size_t state_off = 0;
+    };
+    Q4GdnRoLayer* gdn_ro_host_pin_ = nullptr;
+    size_t gdn_ro_host_pin_cap_ = 0;
+    std::vector<GdnRoOff> gdn_ro_offs_;
+    bool gdn_ro_ptrs_dirty_ = false;
+    bool gdn_ro_upload_pending_ = false;
+#endif
 #if defined(STRATA_GPU_METAL)
     std::vector<Q4GdnRoSeqLayer> h_gdn_ro_seq_;
+#endif
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
     bool ro_verify_seqs_active(int total_rows) const override;
     void commit_ro_verify_seqs(const int* seqs, const int* first, const int* keep, int n_seqs) override;
 #endif
@@ -1608,10 +1628,25 @@ private:
 #else
     static constexpr int kBatchRoMaxRows = 31;   ///< strictly < kStageRows (32) for whole-step CUDA graph capture
 #endif
+    bool cuda_chain_mtp_ro_needed() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        return cuda_batch_mtp_cfg_.enabled() && opt_.batch > 0 && batch_mtp_enabled() && draft_ && block_layer_ &&
+               !block_guess_ && !own_blocks() && opt_.draft_model.empty() && !next_ && !split_ && !Engine::pass_ &&
+               !loop_on() && !opt_.basinkv && kv_ring() == 0 && s_dim_ == 128;
+#else
+        return false;
+#endif
+    }
     int batch_ro_max_rows() const noexcept {
 #if defined(STRATA_USE_HIP)
         return kBatchRoMaxRows;
 #elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (cuda_chain_mtp_ro_needed() && !supports_batch_df2()) {
+            const int eff_rows = (rows_ > 0) ? rows_ : 64;
+            const int want =
+                poly::cuda_batch_mtp_alloc_rows(cuda_batch_mtp_cfg_, opt_.batch, eff_rows);
+            return std::max(1, std::min(eff_rows, want));
+        }
         const int wide_slots = poly::cuda_batch_df2_wide_slots();
         if (wide_slots <= 0) return kBatchRoMaxRows;
         if (df2_ && !df2_->wide_batch_supported()) return kBatchRoMaxRows;

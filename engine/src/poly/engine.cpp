@@ -2339,6 +2339,19 @@ void* Engine::dmalloc(size_t bytes, const char* what) {
     return p;
 }
 
+void* Engine::try_dmalloc(size_t bytes) {
+    void* p = nullptr;
+    const size_t alloc_bytes = std::max<size_t>(bytes, 256);
+    const cudaError_t e = cudaMalloc(&p, alloc_bytes);
+    if (e != cudaSuccess || !p) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    dev_allocs_.push_back(p);
+    track_dev_alloc(p, alloc_bytes);
+    return p;
+}
+
 void Engine::track_dev_alloc(void* ptr, size_t bytes) {
     if (!ptr || bytes == 0) return;
     auto [it, inserted] = dev_alloc_sizes_.emplace(ptr, bytes);
@@ -7147,6 +7160,16 @@ int64_t Engine::metal_kv_cow_sfx_grow_step() noexcept {
 #endif
 }
 
+namespace {
+struct AgainGuard {
+    size_t& again;
+    explicit AgainGuard(size_t& a) noexcept : again(a) { again = 0; }
+    ~AgainGuard() noexcept { again = SIZE_MAX; }
+    AgainGuard(const AgainGuard&) = delete;
+    AgainGuard& operator=(const AgainGuard&) = delete;
+};
+}  // namespace
+
 #if defined(STRATA_POLY_HAS_KV_COW)
 int64_t Engine::seq_kv_cow_pfx_len(int s) const noexcept {
     if (s < 0 || s >= (int) seqs_.size()) return 0;
@@ -7350,16 +7373,6 @@ bool Engine::attach_bound_kv_cow_pfx(const std::shared_ptr<PfxSlab>& slab,
     }
     return true;
 }
-
-namespace {
-struct AgainGuard {
-    size_t& again;
-    explicit AgainGuard(size_t& a) noexcept : again(a) { again = 0; }
-    ~AgainGuard() noexcept { again = SIZE_MAX; }
-    AgainGuard(const AgainGuard&) = delete;
-    AgainGuard& operator=(const AgainGuard&) = delete;
-};
-}  // namespace
 
 void Engine::materialize_kv_cow_slab(const std::shared_ptr<PfxSlab>& slab_in, int64_t keep_pos) {
     if (!slab_in) return;
@@ -9467,7 +9480,16 @@ void Engine::drop_all_recordings() {
 }
 
 void Engine::drop_non_indirect_recordings() {
+    drop_non_indirect_recordings_impl(/*state_baking_only=*/false);
+}
+
+void Engine::drop_state_baking_recordings() {
+    drop_non_indirect_recordings_impl(/*state_baking_only=*/true);
+}
+
+void Engine::drop_non_indirect_recordings_impl(bool state_baking_only) {
 #if defined(STRATA_GPU_SYCL)
+    (void) state_baking_only;
     drop_all_recordings();
 #elif !defined(STRATA_GPU_METAL)
     std::vector<void*> preserved;
@@ -9495,7 +9517,8 @@ void Engine::drop_non_indirect_recordings() {
         }
     }
 
-    bool has_non_indirect = !graphs_all_preserved || (arch_graph_count() > 0) ||
+    const size_t arch_cnt = state_baking_only ? arch_state_graph_count() : arch_graph_count();
+    bool has_non_indirect = !graphs_all_preserved || (arch_cnt > 0) ||
                             !passes_.empty() || !pass_used_.empty() ||
                             !full_eval_passes_.empty() || !full_window_passes_.empty() ||
                             tail_ != nullptr || tail_picks_ != nullptr ||
@@ -9527,7 +9550,7 @@ void Engine::drop_non_indirect_recordings() {
     }
 
     finish_async_loan_return(true);
-    ck(cudaDeviceSynchronize(), "dropping non-indirect recordings");
+    ck(cudaDeviceSynchronize(), state_baking_only ? "dropping state-baking recordings" : "dropping non-indirect recordings");
     std::vector<void*> kept_graphs;
     kept_graphs.reserve(preserved.size());
     for (void* g : graphs_) {
@@ -9539,7 +9562,8 @@ void Engine::drop_non_indirect_recordings() {
         }
     }
     graphs_ = std::move(kept_graphs);
-    clear_arch_graphs();
+    if (state_baking_only) clear_arch_state_graphs();
+    else clear_arch_graphs();
     for (Layer& l : layers_) {
         l.heads.clear();
         l.shared.clear();
@@ -9585,6 +9609,8 @@ void Engine::drop_non_indirect_recordings() {
     }
     if (preserved.empty()) recorded_ = false;
     full_graph_synced_ = false;
+#else
+    (void) state_baking_only;
 #endif
 }
 
@@ -19002,6 +19028,7 @@ void Engine::load(const Options& o) {
     // Only the root (non-split-child) engine owns an entry on the active CUDA tier owner stack.
     // RAII guard rolls back this owner's registration if Engine::load() throws before completing.
     const bool cuda_tier_is_root = !(split_ && (workers_ != nullptr || lo_ > 0));
+    bool early_pb_promoted = false;
     struct CudaTierRollbackGuard {
         const void* owner = nullptr;
         bool armed = false;
@@ -19229,10 +19256,14 @@ void Engine::load(const Options& o) {
         const bool has_expert_cap = (expert_cap_ >= 0);
         const bool allow_early_mtp_q8 = opt_.gpu_experts && !opt_.dump && !has_expert_cap && has_expert_count;
         const bool is_multi_gpu = cuda_detail::is_cuda_multi_gpu(split_, opt_.expert_gpu);
+        const auto early_d = cuda_detail::cuda_tier_defaults_early(topo, is_multi_gpu, partial_cache_expected,
+                                                                   autotune, allow_early_mtp_q8,
+                                                                   cuda_detail::cuda_win8g_low_ram_enabled());
         cuda_tier_guard.arm(this, owns_cuda_tier_defaults_);
-        cuda_detail::register_cuda_tier_owner(
-            this, cuda_detail::cuda_tier_defaults_early(topo, is_multi_gpu, partial_cache_expected, autotune,
-                                                        allow_early_mtp_q8, cuda_detail::cuda_win8g_low_ram_enabled()));
+        cuda_detail::register_cuda_tier_owner(this, early_d);
+        const int prev_pb = opt_.prompt_batch;
+        opt_.prompt_batch = resolve_cuda_prompt_batch(opt_, early_d.default_prompt_batch, autotune);
+        early_pb_promoted = (opt_.prompt_batch != prev_pb);
         demote_reclaim_ = resolve_demote_reclaim_enabled();
     }
 #endif
@@ -19459,6 +19490,14 @@ void Engine::load(const Options& o) {
     // Validate STRATA_METAL_SME_LONG eagerly at load so bad env values fail fast.
     (void) read_sme_prefill_env();
 #endif
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    cuda_batch_mtp_cfg_ =
+        poly::resolve_cuda_batch_mtp_config(std::getenv("STRATA_CUDA_BATCH_MTP_K"), cuda_detail::cuda_autotune_enabled());
+    cuda_batch_mtp_min_prob_ =
+        cuda_batch_mtp_cfg_.enabled()
+            ? parse_batch_mtp_min_prob_env(std::getenv("STRATA_CUDA_BATCH_MTP_MIN_PROB"), 0.0f)
+            : 0.0f;
 #endif
     // STRATA_POLY_STAGE_NEXT=1: --stage-next 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_NEXT"); v && *v) opt_.stage_next = v[0] != '0';
@@ -20165,6 +20204,11 @@ void Engine::load(const Options& o) {
         if (autotune) cuda_detail::reconcile_latched_idx_pool_fp16_tc(final_d, latched_idx_pool_fp16_tc());
         cuda_tier_guard.arm(this, owns_cuda_tier_defaults_);
         cuda_detail::register_cuda_tier_owner(this, final_d);
+        if (cuda_tier_is_root && early_pb_promoted && final_d.default_prompt_batch == 0) {
+            std::fprintf(stderr,
+                         "strata-poly: CUDA autotune note: early-latched prompt_batch=%d retained after falling back to baseline\n",
+                         opt_.prompt_batch);
+        }
         on_cuda_tier_defaults_settled();
         demote_reclaim_ = resolve_demote_reclaim_enabled();
 #if !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
@@ -20191,6 +20235,7 @@ void Engine::load(const Options& o) {
         cuda_agg_async_return_ = resolve_cuda_agg_async_return();
         bell_prearm_ = resolve_bell_prearm_enabled();
         ensure_gpu_topk_buffers();
+        ensure_nvfp4_grp_buffers();
         if (!d_slot_at_ && !h_slot_at_ && n_moe_ > 0 && mmq_ && n_expert_ > 0 &&
             moe_iq3s_tc::enabled() && moe_iq3s_tc::device_supported()) {
             const size_t slot_at_n = (size_t) n_expert_;
@@ -21318,6 +21363,46 @@ void Engine::ensure_gpu_topk_buffers() {
 #endif
 }
 
+void Engine::ensure_nvfp4_grp_buffers() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (!mmq_ || n_moe_ <= 0 || n_expert_ < 1 || n_expert_ > 512 || layers_.empty() || rows_ <= 0 || n_used_ <= 0 ||
+        !nvfp4_gpu_group_enabled()) {
+        return;
+    }
+    bool has_nvfp4_moe = false;
+    for (const Layer& L : layers_) {
+        if (L.moe && !L.mixed() && Mmq::nvfp4((int) L.gu_type, n_embd_) && Mmq::nvfp4((int) L.d_type, n_ff_exp_)) {
+            has_nvfp4_moe = true;
+            break;
+        }
+    }
+    if (!has_nvfp4_moe) return;
+    if (!d_all_slot_at_pool_) {
+        const size_t n_pool_layers = layers_.size();
+        d_all_slot_at_pool_ = (int64_t*) try_dmalloc(n_pool_layers * (size_t) n_expert_ * sizeof(int64_t));
+        if (d_all_slot_at_pool_) {
+            all_slot_at_pool_layers_ = n_pool_layers;
+            all_slot_at_pool_dirty_ = true;
+        }
+    }
+    const size_t cap = (size_t) rows_ * (size_t) n_used_;
+    const size_t cap_tiles = (size_t) n_expert_ + (cap + 63u) / 64u;
+    if (!d_moe_grp_offsets_ || !d_moe_grp_tiles_ || !d_moe_grp_ntiles_ || moe_grp_tiles_cap_ < cap_tiles) {
+        const auto align256 = [](size_t x) noexcept { return (x + 255u) / 256u * 256u; };
+        const size_t off_bytes = align256((size_t) n_expert_ * sizeof(int32_t));
+        const size_t tile_bytes = align256(cap_tiles * sizeof(uint32_t));
+        const size_t total_grp_bytes = off_bytes + tile_bytes + 256u;
+        uint8_t* const grp_base = (uint8_t*) try_dmalloc(total_grp_bytes);
+        if (grp_base) {
+            d_moe_grp_offsets_ = (int32_t*) grp_base;
+            d_moe_grp_tiles_ = (uint32_t*) (grp_base + off_bytes);
+            d_moe_grp_ntiles_ = (int32_t*) (grp_base + off_bytes + tile_bytes);
+            moe_grp_tiles_cap_ = cap_tiles;
+        }
+    }
+#endif
+}
+
 void Engine::shared_scratch() {
     const size_t n = (size_t) buf_rows_, e = n * n_embd_;
     const size_t ff = n * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
@@ -21447,7 +21532,45 @@ void Engine::alloc() {
     const size_t step_slots = (size_t) step_snap_slots_;
     const size_t total_snap_slots = std::max(win_slots, step_slots);
     snap_alloc_bytes_ = 0;
-    if (total_snap_slots > 0 && (rec_dev_n_ > 0 || win_slots > 0)) {
+    bf16_tc_r128_scratch_ = nullptr;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (poly::cuda_bf16_tc_r128_enabled()) {
+        bf16_tc_r128_scratch_ = (float*) dmalloc(
+            poly::kBf16TcR128ScratchFloats * sizeof(float), "bf16 tc r128 scratch");
+    }
+#endif
+    step_snap_zero_copy_ = false;
+    step_snap_ptrs_.clear();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    // Note: cuda_indirect_graph_enabled() settles after fill_expert_cache() (post-alloc), so allocate the
+    // per-slot state-sized rollback pool here only for indirect-capable architectures/modes and gate live
+    // pointer swaps on supports_step_indirect_meta() && cuda_indirect_graph_enabled() at step_with()/keep_step().
+    if (poly::cuda_gdn_zero_copy_snap_enabled() && snap_dtype_ == SnapDtype::kF32 && !split_ && !next_ && !opt_.dump &&
+        step_snap_slots_ > 0 && rec_dev_n_ > 0 && supports_step_indirect_meta()) {
+        step_snap_zero_copy_ = true;
+    }
+#endif
+    if (step_snap_zero_copy_) {
+        if (win_slots > 0) {
+            const size_t win_bytes = win_slots * snap_stride_ * snap_eb;
+            snap_ = (float*) dmalloc(win_bytes, "the recurrent state");
+            snap_alloc_bytes_ += win_bytes;
+        }
+        step_snap_ptrs_.resize(step_slots, nullptr);
+        const size_t slot_bytes = state_floats * sizeof(float);
+        for (size_t sl = 0; sl < step_slots; ++sl) {
+            float* p = (float*) dmalloc(slot_bytes, "the recurrent state");
+            ck(cudaMemset(p, 0, state_dev_n_ * sizeof(float)), "the recurrent state");
+            step_snap_ptrs_[sl] = p;
+        }
+        step_snap_ = step_snap_ptrs_[0];
+        snap_alloc_bytes_ += step_slots * slot_bytes;
+        std::fprintf(stderr,
+                     "strata-poly: STRATA_POLY_CUDA_GDN_ZERO_COPY_SNAP=1: %zu zero-copy state-swap slots (%.1f MiB)\n",
+                     step_slots, (double) (step_slots * slot_bytes) / 1048576.0);
+    } else if (total_snap_slots > 0 && (rec_dev_n_ > 0 || win_slots > 0)) {
         const size_t bytes = total_snap_slots * snap_stride_ * snap_eb;
         float* shared_snap = (float*) dmalloc(bytes, "the recurrent state");
         snap_alloc_bytes_ = bytes;
@@ -21476,10 +21599,20 @@ void Engine::alloc() {
 #else
     constexpr int metal_chain_mtp_rows = 0;
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    const int cuda_chain_mtp_rows =
+        (cuda_batch_mtp_cfg_.enabled() && step_ro_verify_supported() && use_batch_mtp && !block_guess_ &&
+         opt_.draft_model.empty() && !opt_.basinkv &&
+         !(opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context) && !next_ && !split_ && !pass_)
+            ? poly::cuda_batch_mtp_alloc_rows(cuda_batch_mtp_cfg_, opt_.batch, rows_)
+            : 0;
+#else
+    constexpr int cuda_chain_mtp_rows = 0;
+#endif
     if (use_batch_mtp) {
-        step_h_rows_ = std::max(2 * (opt_.batch + 1), metal_chain_mtp_rows);
+        step_h_rows_ = std::max({2 * (opt_.batch + 1), metal_chain_mtp_rows, cuda_chain_mtp_rows});
         step_h_ = (float*) dmalloc((size_t) step_h_rows_ * dh * sizeof(float), "scratch");
-        if (metal_chain_mtp_rows > 0) {
+        if (metal_chain_mtp_rows > 0 || cuda_chain_mtp_rows > 0) {
             step_chain_h_ = (float*) dmalloc(size_t(opt_.batch + 1) * dh * sizeof(float), "scratch");
         }
         h_guesses_ = (Likeliest*) hmalloc(size_t(opt_.batch + 1) * sizeof(Likeliest), "pinned memory");
@@ -21509,7 +21642,8 @@ void Engine::alloc() {
 #endif
     const size_t logit_rows =
         (size_t) std::max({opt_.window, tree16_window_cap(), (use_batch_mtp ? 2 : 1) * (opt_.batch + 1), bw_cap,
-                           min_logit_rows, metal_multi_rows, bdf2_rows, widem_rows, cuda_wide_rows});
+                           min_logit_rows, metal_multi_rows, bdf2_rows, widem_rows, cuda_wide_rows,
+                           cuda_chain_mtp_rows});
     wlogits_rows_ = (int) logit_rows;
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
@@ -21606,10 +21740,10 @@ void Engine::alloc() {
 #ifdef STRATA_VMM_NO_PROMPT_LEND
     const bool lends = false;
 #else
-    const bool lends = vmm_ && !split_ && std::max({opt_.window, most_step, bdf2_rows}) < kStageRows;
+    const bool lends = vmm_ && !split_ && std::max({opt_.window, most_step, bdf2_rows, cuda_chain_mtp_rows}) < kStageRows;
 #endif
     two_scratch_ = scratch_layouts() && mmq_ && vmm_ && !split_ && rows_ >= kStageRows &&
-                   std::max({opt_.window, most_step, bdf2_rows}) < kStageRows && lends;
+                   std::max({opt_.window, most_step, bdf2_rows, cuda_chain_mtp_rows}) < kStageRows && lends;
     if (two_scratch_) {
         buf_rows_ = kStageRows - 1;
         scratch_at_ = 0;
@@ -21670,7 +21804,7 @@ void Engine::alloc() {
 #else
     const int ro_at = ro_verify_supported() ? std::max(16, custom_burst_cap()) : 1;
     const size_t at_rows = (size_t) std::max({opt_.window, most_step, (bell_multi_ && bells()) ? kBellMaxRows : 1,
-                                              ro_at, bdf2_rows, cuda_wide_rows});
+                                              ro_at, bdf2_rows, cuda_wide_rows, cuda_chain_mtp_rows});
 #endif
     at_ = (long long*) dmalloc(at_rows * 2 * sizeof(long long), "scratch");
     h_at_stride_ = at_rows * 2;
@@ -21695,7 +21829,7 @@ void Engine::alloc() {
 
     if (mmq_) {
         const size_t rr = n * n_used_,
-                     tab = (3 * rr + 3 * (size_t) n_expert_ + 3 + kClasses * ((size_t) n_expert_ + 1) +
+                     tab = (4 * rr + 3 * (size_t) n_expert_ + 3 + kClasses * ((size_t) n_expert_ + 1) +
                             2 * kMaxStagedTiles * (2 * (size_t) n_expert_ + 2)) * sizeof(int32_t);
         // What the products take beside their arguments (Mmq::work(): mmq_own.cu's FP16 and BLAS paths): the
         // experts', whose rows go by ids, and lin()'s, with the quantized matrices upload() kept, the output's only
@@ -21721,14 +21855,14 @@ void Engine::alloc() {
             }
             take(L.d_type, n_embd_, n_ff_exp_, (int64_t) rr, true, n_embd_);
         }
-        const int max_step_rows = std::max({opt_.window, most_step, bdf2_rows});
+        const int max_step_rows = std::max({opt_.window, most_step, bdf2_rows, cuda_chain_mtp_rows});
         const bool wide_steps =
             max_step_rows >= kStageRows || (opt_.all_logits && min_logit_rows >= kStageRows);
         for (const Dev& d : mats_)
             if (d.n_in <= q_max && (d.p != output_.p || wide_steps)) {
                 const int output_work_rows =
                     d.p == output_.p && std::max(opt_.window, most_step) < kStageRows
-                        ? std::max(opt_.all_logits ? min_logit_rows : 0, bdf2_rows)
+                        ? std::max({opt_.all_logits ? min_logit_rows : 0, bdf2_rows, cuda_chain_mtp_rows})
                         : rows_;
                 take(d.type, d.n_out, d.n_in, output_work_rows, false, d.n_out);
             }
@@ -22015,6 +22149,7 @@ void Engine::alloc() {
             }
 #endif
         }
+        ensure_nvfp4_grp_buffers();
         if (mmq_) mmq_->mirror(tab_, h_tab_, tab);   // the bounds moe_rows() hands mul() are in tab_, written from h_tab_
         // the ids of the gate and up products, with Mmq::kIdsTail behind the call's last row (d_place, the down
         // products' ids, has the rest of tab_ behind it)
@@ -23891,6 +24026,11 @@ int Engine::resolve_metal_prompt_batch(const Options& opt, size_t small_ram_cap)
 }
 #endif
 
+int Engine::resolve_cuda_prompt_batch(const Options& opt, int auto_pb, bool autotune_on) noexcept {
+    return cuda_detail::resolve_cuda_prompt_batch_value(
+        opt.prompt_batch, opt.prompt_batch_explicit, opt.dump, opt.max_context, auto_pb, autotune_on);
+}
+
 bool Engine::has_reclaimable_mapped_cold_experts() const {
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL)
     if (all_cached() || !mirror_of_.empty() || pool_ || bounded_pinned_ || cold_lut_active()) return false;
@@ -25401,7 +25541,12 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         (dense_q8_requant::supported_type((int) w1.type) || dense_q8_requant::supported_type((int) w2.type));
     const int min_n = any_q8p ? 32 : (any_q8_req ? std::min(DenseTc::min_rows(), DenseTc::q8_requant_min_rows())
                                                  : DenseTc::min_rows());
-    if (dense_tc_ && !skip_dense_tc && w1.n_in == w2.n_in && n >= min_n &&
+    const bool bf16_r128_step =
+        w1.type == kTypeBF16 && w2.type == kTypeBF16 && w1.n_in == w2.n_in && w1.scale == 1.0f && w2.scale == 1.0f &&
+        in_step_ && n >= poly::kBf16TcR128MinRows && n <= poly::kBf16TcR128MaxRows &&
+        poly::cuda_bf16_tc_r128_enabled() &&
+        poly::cuda_bf16_tc_r128_fit(w1.p, w2.p, x, w1.n_in, w1.n_out, w2.n_out, n);
+    if (dense_tc_ && !skip_dense_tc && !bf16_r128_step && w1.n_in == w2.n_in && n >= min_n &&
         dense_tc_->mul_pair(blas_, (int) w1.type, w1.p, w1.scale, w1.n_out,
                             (int) w2.type, w2.p, w2.scale, w2.n_out,
                             w1.n_in, x, y1, y2, n, st_))
@@ -25436,6 +25581,13 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
     }
 #else
 #if !defined(STRATA_GPU_SYCL)
+    if (w1.type == kTypeBF16 && w2.type == kTypeBF16 && w1.n_in == w2.n_in && w1.scale == 1.0f && w2.scale == 1.0f &&
+        n >= poly::kBf16TcR128MinRows && n <= poly::kBf16TcR128MaxRows &&
+        poly::cuda_bf16_tc_r128_enabled() && (skip_dense_tc || !dense_tc_ || n < kStageRows || bf16_r128_step) &&
+        poly::try_cuda_bf16_tc_decode_r128((const uint16_t*) w1.p, (const uint16_t*) w2.p, x, y1, y2, w1.n_in, w1.n_out,
+                                           w2.n_out, n, st_, bf16_tc_r128_scratch_,
+                                           bf16_tc_r128_scratch_ ? poly::kBf16TcR128ScratchFloats : 0u))
+        return;
     if (w1.type == kTypeBF16 && w2.type == kTypeBF16 && w1.n_in == w2.n_in && w1.scale == 1.0f && w2.scale == 1.0f &&
         n >= poly::kBf16TcDecodeMinRows && n <= poly::kBf16TcDecodeMaxRows &&
         poly::cuda_bf16_tc_decode_enabled() && (recording_ || !dense_tc_ || n < kStageRows) &&
@@ -25882,8 +26034,20 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
 #else
     const bool skip_dense_tc = recording_;
 #endif
-    if (dense_tc_ && !skip_dense_tc && (rows_per_x == 0 || rows_per_x == w.n_out) &&
+    const bool bf16_r128_step =
+        w.type == kTypeBF16 && w.scale == 1.0f && (rows_per_x == 0 || rows_per_x == w.n_out) &&
+        in_step_ && n >= poly::kBf16TcR128MinRows && n <= poly::kBf16TcR128MaxRows &&
+        poly::cuda_bf16_tc_r128_enabled() &&
+        poly::cuda_bf16_tc_r128_fit(w.p, nullptr, x, w.n_in, w.n_out, 0, n);
+    if (dense_tc_ && !skip_dense_tc && !bf16_r128_step && (rows_per_x == 0 || rows_per_x == w.n_out) &&
         dense_tc_->mul(blas_, (int) w.type, w.p, w.n_in, w.n_out, x, y, n, st_))
+        return;
+    if (w.type == kTypeBF16 && w.scale == 1.0f && (rows_per_x == 0 || rows_per_x == w.n_out) &&
+        n >= poly::kBf16TcR128MinRows && n <= poly::kBf16TcR128MaxRows &&
+        poly::cuda_bf16_tc_r128_enabled() &&
+        poly::try_cuda_bf16_tc_decode_r128((const uint16_t*) w.p, nullptr, x, y, nullptr, w.n_in, w.n_out, 0, n, st_,
+                                           bf16_tc_r128_scratch_,
+                                           bf16_tc_r128_scratch_ ? poly::kBf16TcR128ScratchFloats : 0u))
         return;
     if (w.type == kTypeBF16 && w.scale == 1.0f && (rows_per_x == 0 || rows_per_x == w.n_out) &&
         n >= poly::kBf16TcDecodeMinRows && n <= poly::kBf16TcDecodeMaxRows &&
@@ -26444,6 +26608,13 @@ int Engine::card_rows() const {
 #if !defined(STRATA_USE_HIP)
     if (poly::cuda_step_rmax_limit() > kCudaStepR64MaxRows && opt_.batch > 0 && !split_ && !next_) {
         base = std::max(base, std::min({rows_, poly::cuda_step_rmax_limit(), (opt_.batch + 1) * 4}) * n_used_);
+    }
+    if (cuda_batch_mtp_cfg_.enabled() && step_ro_verify_supported() && opt_.batch > 0 && batch_mtp_enabled() &&
+        draft_ && !block_guess_ && opt_.draft_model.empty() && !opt_.basinkv &&
+        !(opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context) && !next_ && !split_ && !pass_) {
+        const int chain_rows =
+            poly::cuda_batch_mtp_alloc_rows(cuda_batch_mtp_cfg_, opt_.batch, rows_);
+        if (chain_rows > 0) base = std::max(base, chain_rows * n_used_);
     }
 #endif
 #endif
@@ -28675,6 +28846,7 @@ bool Engine::card_moe(int n) {
         }
         if (mirrored) h2d(d_far_, h_far_.data(), h_far_.size() * sizeof(void*));
         sync_st("expert slots");
+        invalidate_all_slot_at();
         slots_moved();
 #if defined(STRATA_GPU_METAL)
         ck(gpu::metal::register_indirect(d_slots_, h_slots_.data(), h_slots_.size()), "expert dependencies");
@@ -29981,6 +30153,16 @@ void Engine::sync_st(const char* what) {
     if (st_) ck(cudaStreamSynchronize(cs(st_)), what);
 }
 
+void Engine::mark_hr_copy() {
+    if (!ev_hr_) {
+        cudaEvent_t ev = nullptr;
+        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+        ev_hr_ = ev;
+    }
+    ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
+    hr_slot_ = 0;
+}
+
 void Engine::sync_stream(const char* what) {
     OnCard here(device_, split_);
     sync_st(what);
@@ -30194,6 +30376,7 @@ void Engine::sync_prefill_bias() {
         for (size_t e = 0; e < nslot; ++e)
             next_mask[il * ne + e] = (uint8_t) (L.slot[e] != nullptr);
     }
+    invalidate_all_slot_at();
     slots_moved();
     prefill_slot_mask_ = std::move(next_mask);
 }
@@ -32592,6 +32775,14 @@ void Engine::next_copy(int il, int j) {
     next_up_il_ = j;
 }
 
+void Engine::invalidate_all_slot_at() noexcept {
+    all_slot_at_pool_dirty_ = true;
+    for (Layer& LL : layers_) {
+        LL.all_slot0 = nullptr;
+        LL.h_all_slot_snap.clear();
+    }
+}
+
 void Engine::moe_rows(Layer& L, int il, int n) {
     finish_async_loan_return(true);
     if (prompt_lent_ || work_lent_)
@@ -32668,13 +32859,14 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 #endif
     // The layer's tables.  tok and place: a row's token, and its place among that token's experts.  bounds: each
     // expert's first row.  rel: the same for the experts of a staging round, counted from the round's first row.
-    // w: the weight of each place.
+    // w: the weight of each place.  row_w: the down-scaled weight in grouped-row order for fused NVFP4 scatter-add.
     int32_t* tok = h_tab_;
     int32_t* place = tok + cap;
     int32_t* bounds = place + cap;
     int32_t* rel = bounds + n_expert_ + 1;
     float* w = (float*) (rel + 2 * n_expert_ + 2);
-    int32_t* cb = (int32_t*) (w + cap);   // per class: the cached experts' first rows, in the order of the slots
+    float* row_w = w + cap;
+    int32_t* cb = (int32_t*) (row_w + cap);   // per class: the cached experts' first rows, in the order of the slots
     // STRATA_POLY_STAGED_TILES: per size class and round, the staged experts' first rows (tb), and the same counted
     // from the round's first row (tb + n_tile * tile_row)
     int32_t* tb = cb + kClasses * ((size_t) n_expert_ + 1);
@@ -32686,6 +32878,208 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // Routed on the card, a batch hands the host its picks: the host took longer to route a batch of 1,024 tokens
     // than the card took for its experts.
     const bool on_card = route_card(il, n, d_ids_, d_wts_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    {
+        const int gt = (int) L.gu_type, dt = (int) L.d_type;
+        const int64_t ff = n_ff_exp_, ff2 = 2 * ff;
+        const bool guard = half_sum_guard_ && Mmq::half_sums(dt);
+        const bool gpu_pruned = (opt_.gpu_route_top > 0 || opt_.gpu_skip_weight > 0.f);
+        const ExpertScales es = expert_scales(L, d_ex_);
+        const bool needs_ex = (es.gate != nullptr || es.up != nullptr);
+        int32_t* const d_tok_w = tab_;
+        int32_t* const d_place_w = d_tok_w ? (d_tok_w + cap) : nullptr;
+        int32_t* const d_bounds_w = d_place_w ? (d_place_w + cap) : nullptr;
+        int32_t* const d_rel_w = d_bounds_w ? (d_bounds_w + n_expert_ + 1) : nullptr;
+        float* const d_w_w = d_rel_w ? (float*) (d_rel_w + 2 * n_expert_ + 2) : nullptr;
+        float* const d_row_w_w = d_w_w ? (d_w_w + cap) : nullptr;
+        const bool has_tab_ptrs = (tab_ != nullptr && d_bounds_w != nullptr && d_tok_w != nullptr &&
+                                   d_row_w_w != nullptr && gu_ != nullptr && ((uintptr_t) gu_ % 16 == 0) &&
+                                   mq_ != nullptr && mq2_ != nullptr && ((uintptr_t) mq2_ % 4 == 0) &&
+                                   (!needs_ex || d_ex_ != nullptr) &&
+                                   (L.h_s_down.empty() || L.s_down.p != nullptr) &&
+                                   d_ids_ != nullptr && d_wts_ != nullptr && n_ff_exp_ > 0);
+        const bool grp_pre = nvfp4_gpu_group_eligible(
+            nvfp4_gpu_group_enabled(), nvfp4_down_scatter_enabled(), nvfp4_swiglu_fuse_enabled(), Mmq::nvfp4_fast(),
+            all_cached(), on_card, opt_.dump, pool_ != nullptr, L.mixed(), gelu_, situ_beta_, pbias, L.mxfp8_slots,
+            moe_sum_later(n), gpu_pruned, recording_, n_expert_, rr, cap, fo_ != nullptr, has_tab_ptrs, guard,
+            Mmq::nvfp4(gt, n_embd_), Mmq::nvfp4(dt, ff), Mmq::reads_by_index(gt, n_embd_), /*slots_valid=*/true);
+        if (grp_pre && (int) L.slot.size() == n_expert_) {
+            const auto snap_matches = [&](const Layer& LL) noexcept {
+                return LL.d_all_slot_at != nullptr && LL.all_slot0 != nullptr &&
+                       LL.h_all_slot_snap.size() == (size_t) n_expert_ &&
+                       std::memcmp(LL.h_all_slot_snap.data(), LL.slot.data(),
+                                   (size_t) n_expert_ * sizeof(uint8_t*)) == 0;
+            };
+            bool slots_valid = snap_matches(L);
+            if (!slots_valid && L.gu2() % 16 == 0) {
+                if (!d_all_slot_at_pool_ && !layers_.empty() && il >= 0 && (size_t) il < layers_.size()) {
+                    // Non-throwing fallback if not already pre-allocated during load().
+                    const size_t n_pool_layers = layers_.size();
+                    d_all_slot_at_pool_ =
+                        (int64_t*) try_dmalloc(n_pool_layers * (size_t) n_expert_ * sizeof(int64_t));
+                    if (d_all_slot_at_pool_) {
+                        all_slot_at_pool_layers_ = n_pool_layers;
+                        all_slot_at_pool_dirty_ = true;
+                    }
+                }
+                if (d_all_slot_at_pool_ && all_slot_at_pool_dirty_ &&
+                    all_slot_at_pool_layers_ == layers_.size() && il >= 0 && (size_t) il < layers_.size()) {
+                    // Batch-upload all resident MoE layers' slot offsets in one H2D transfer, committing layer
+                    // snapshots only after h2d() succeeds so a failed transfer never leaves stale metadata.
+                    const size_t n_pool_layers = all_slot_at_pool_layers_;
+                    std::vector<int64_t> all_offs(n_pool_layers * (size_t) n_expert_, 0);
+                    std::vector<std::pair<size_t, const uint8_t*>> staged;
+                    staged.reserve(n_pool_layers);
+                    for (size_t jl = 0; jl < n_pool_layers; ++jl) {
+                        const Layer& LL = layers_[jl];
+                        if (!LL.moe || (int) LL.slot.size() != n_expert_ || (LL.gu2() % 16 != 0)) continue;
+                        const uint8_t* s0 = nullptr;
+                        bool ok = true;
+                        for (int e = 0; e < n_expert_; ++e) {
+                            const uint8_t* p = LL.slot[(size_t) e];
+                            if (!p || ((uintptr_t) p % 16 != 0)) {
+                                ok = false;
+                                break;
+                            }
+                            if (!s0 || (uintptr_t) p < (uintptr_t) s0) s0 = p;
+                        }
+                        if (!ok || !s0) continue;
+                        const uintptr_t base_a = (uintptr_t) s0;
+                        int64_t* const dst_off = all_offs.data() + jl * (size_t) n_expert_;
+                        for (int e = 0; e < n_expert_; ++e) {
+                            const uintptr_t delta = (uintptr_t) LL.slot[(size_t) e] - base_a;
+                            if (delta > (uintptr_t) INT64_MAX || (delta % 16 != 0)) {
+                                ok = false;
+                                break;
+                            }
+                            dst_off[e] = (int64_t) delta;
+                        }
+                        if (ok) staged.emplace_back(jl, s0);
+                    }
+                    if (!staged.empty()) {
+                        h2d(d_all_slot_at_pool_, all_offs.data(), all_offs.size() * sizeof(int64_t));
+                        for (const auto& [jl, s0] : staged) {
+                            Layer& LL = layers_[jl];
+                            LL.d_all_slot_at = d_all_slot_at_pool_ + jl * (size_t) n_expert_;
+                            LL.all_slot0 = s0;
+                            LL.h_all_slot_snap = LL.slot;
+                        }
+                    }
+                    all_slot_at_pool_dirty_ = false;
+                    slots_valid = snap_matches(L);
+                }
+                if (!slots_valid) {
+                    const uint8_t* s0 = nullptr;
+                    bool ok = true;
+                    for (int e = 0; e < n_expert_; ++e) {
+                        const uint8_t* p = L.slot[(size_t) e];
+                        if (!p || ((uintptr_t) p % 16 != 0)) {
+                            ok = false;
+                            break;
+                        }
+                        if (!s0 || (uintptr_t) p < (uintptr_t) s0) s0 = p;
+                    }
+                    if (ok && s0 != nullptr) {
+                        std::vector<int64_t> offs((size_t) n_expert_);
+                        const uintptr_t base_a = (uintptr_t) s0;
+                        for (int e = 0; e < n_expert_; ++e) {
+                            const uintptr_t delta = (uintptr_t) L.slot[(size_t) e] - base_a;
+                            if (delta > (uintptr_t) INT64_MAX || (delta % 16 != 0)) {
+                                ok = false;
+                                break;
+                            }
+                            offs[(size_t) e] = (int64_t) delta;
+                        }
+                        if (ok) {
+                            int64_t* dst_at = L.d_all_slot_at;
+                            if (!dst_at) {
+                                if (d_all_slot_at_pool_ && il >= 0 && (size_t) il < all_slot_at_pool_layers_) {
+                                    dst_at = d_all_slot_at_pool_ + (size_t) il * (size_t) n_expert_;
+                                } else {
+                                    dst_at = (int64_t*) try_dmalloc((size_t) n_expert_ * sizeof(int64_t));
+                                }
+                            }
+                            if (dst_at) {
+                                h2d(dst_at, offs.data(), (size_t) n_expert_ * sizeof(int64_t));
+                                L.d_all_slot_at = dst_at;
+                                L.all_slot0 = s0;
+                                L.h_all_slot_snap = L.slot;
+                                slots_valid = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (slots_valid) {
+                const size_t cap_tiles = (size_t) n_expert_ + (cap + 63u) / 64u;
+                if (!d_moe_grp_offsets_ || !d_moe_grp_tiles_ || !d_moe_grp_ntiles_ ||
+                    moe_grp_tiles_cap_ < cap_tiles) {
+                    const auto align256 = [](size_t x) noexcept { return (x + 255u) / 256u * 256u; };
+                    const size_t off_bytes = align256((size_t) n_expert_ * sizeof(int32_t));
+                    const size_t tile_bytes = align256(cap_tiles * sizeof(uint32_t));
+                    const size_t total_grp_bytes = off_bytes + tile_bytes + 256u;
+                    uint8_t* const grp_base = (uint8_t*) try_dmalloc(total_grp_bytes);
+                    if (grp_base) {
+                        d_moe_grp_offsets_ = (int32_t*) grp_base;
+                        d_moe_grp_tiles_ = (uint32_t*) (grp_base + off_bytes);
+                        d_moe_grp_ntiles_ = (int32_t*) (grp_base + off_bytes + tile_bytes);
+                        moe_grp_tiles_cap_ = cap_tiles;
+                    }
+                }
+                const int max_tiles = std::min(rr, n_expert_ + (rr + 63) / 64);
+                if (d_moe_grp_offsets_ && d_moe_grp_tiles_ && d_moe_grp_ntiles_ &&
+                    max_tiles > 0 && max_tiles <= 65535 && (size_t) max_tiles <= moe_grp_tiles_cap_) {
+                    const bool use_flat_swiglu =
+                        (ff > 0 && (ff % 64) == 0 && hx_ != nullptr && ((uintptr_t) hx_ % 16 == 0));
+                    moe_shared(L, il, n);
+                    ProfNExpertScope prof_moe_scope(n_expert_, n_used_, n);
+                    const float* const d_s_down = (!L.h_s_down.empty() && L.s_down.p) ? fp(L.s_down) : nullptr;
+                    if (!Mmq::nvfp4_group_route(d_ids_, d_wts_, d_s_down, n_expert_, n_used_, n, d_bounds_w,
+                                                d_moe_grp_offsets_, d_tok_w, d_row_w_w,
+                                                (!use_flat_swiglu && needs_ex) ? d_ex_ : nullptr, d_moe_grp_tiles_,
+                                                d_moe_grp_ntiles_, max_tiles, st_)) {
+                        throw std::logic_error("moe_rows: nvfp4_group_route failed for eligible NVFP4 layer");
+                    }
+                    Mmq::quantize(xn_, nullptr, mq_, gt, n_embd_, n_embd_, n, st_);
+                    const float limit = clamp_exp_[(size_t) il];
+                    if (use_flat_swiglu) {
+                        if (!mmq_->mul_at_flat_swiglu(L.all_slot0, L.d_all_slot_at, gt, ff, n_embd_, mq_, d_bounds_w,
+                                                      d_moe_grp_tiles_, d_moe_grp_ntiles_, max_tiles, n, hx_, ff, limit,
+                                                      1.0f, 1.0f, es.gate, es.up, st_, d_tok_w)) {
+                            throw std::logic_error(
+                                "moe_rows: mul_at_flat_swiglu failed for eligible NVFP4 GU+SwiGLU projection");
+                        }
+                        Mmq::quantize(hx_, nullptr, mq2_, dt, ff, ff, rr, st_);
+                    } else {
+                        if (!mmq_->mul_at_flat(L.all_slot0, L.d_all_slot_at, gt, ff2, n_embd_, mq_, d_bounds_w,
+                                               d_moe_grp_tiles_, d_moe_grp_ntiles_, max_tiles, nullptr, n, gu_, ff2,
+                                               st_, d_tok_w)) {
+                            throw std::logic_error("moe_rows: mul_at_flat failed for eligible NVFP4 GU projection");
+                        }
+                        if (!Mmq::swiglu_nvfp4(gu_, mq2_, dt, n_ff_exp_, rr, limit, 1.0f, 1.0f,
+                                               needs_ex ? d_ex_ : nullptr, es.gate, es.up, st_)) {
+                            throw std::logic_error("moe_rows: swiglu_nvfp4 failed for eligible NVFP4 layer");
+                        }
+                    }
+                    if (!mmq_->mul_at_scatter_flat(L.all_slot0 + L.gu2(), L.d_all_slot_at, dt, n_embd_, ff, mq2_,
+                                                   d_bounds_w, d_moe_grp_tiles_, d_moe_grp_ntiles_, max_tiles, d_tok_w,
+                                                   d_row_w_w, rr, fo_, n_embd_, st_, nullptr)) {
+                        throw std::logic_error(
+                            "moe_rows: mul_at_scatter_flat failed for eligible NVFP4 down projection");
+                    }
+                    stats_.batch_cached += rr;
+                    stats_.gpu_experts += rr;
+                    if (ev_free_) ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");
+                    if (!ring && opt_.stage_ring && ev_slot_free_[0] && ev_slot_free_[1]) {
+                        ck(cudaEventRecord((cudaEvent_t) ev_slot_free_[0], cs(st_)), "expert staging");
+                        ck(cudaEventRecord((cudaEvent_t) ev_slot_free_[1], cs(st_)), "expert staging");
+                    }
+                    return;
+                }
+            }
+        }
+    }
+#endif
 #if defined(STRATA_GPU_METAL)
     bool shared_done = false;
     if (all_cached() && on_card && d_slots_ && !opt_.dump && !L.mixed() && !gelu_ && situ_beta_ <= 0.f &&
@@ -33012,7 +33406,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const int32_t* d_bounds = d_place + cap;
     const int32_t* d_rel = d_bounds + n_expert_ + 1;
     const float* d_w = (const float*) (d_rel + 2 * n_expert_ + 2);
-    const int32_t* d_cb = (const int32_t*) (d_w + cap);
+    const float* d_row_w = d_w + cap;
+    const int32_t* d_cb = (const int32_t*) (d_row_w + cap);
     const int32_t* d_tb = d_cb + kClasses * cb_row;
 
     // A token's routing is a softmax over every expert and a search for the largest few.  On one thread it was
@@ -33242,6 +33637,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         const int row = first_[e]++;
         tok[row] = i / n_used_;
         place[row] = i;
+        row_w[row] = w[i];
         h_ex_[row] = (int32_t) e;
     }
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
@@ -33314,7 +33710,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         b[n_chan] = at;
     }
     const size_t n_tab =
-        3 * cap + 3 * (size_t) n_expert_ + 3 + kClasses * cb_row + 2 * n_tile * tile_row * (n_tile > 1);
+        4 * cap + 3 * (size_t) n_expert_ + 3 + kClasses * cb_row + 2 * n_tile * tile_row * (n_tile > 1);
     const int n_ex = (es.gate || es.up) && rg > 0 ? rg : 0;
     // A read of several calls copies each layer's experts outside the cache ahead (up_), and a copy of the tables
     // would wait behind them: there a kernel reads them from pinned memory.  A call alone keeps the copy.
@@ -33506,6 +33902,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             g0 = g1;
         }
     };
+    const bool use_nvfp4_scatter = nvfp4_moe_rows_scatter_eligible(
+        nvfp4_down_scatter_enabled(), by_at, guard, n_cpu, prefill_pruned, rg, rc, L.mixed(),
+        moe_sum_later(n), Mmq::nvfp4(dt, ff), fo_ != nullptr);
+    [[maybe_unused]] bool nvfp4_scatter_done = false;
     int holds = -1;   // the round in the buffer when this call is done
     // The card's part.  With the CPU's beside it, the rows of its experts' places are left at nothing.
     const auto card = [&] {
@@ -33737,16 +34137,36 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 iq3s_tc_dn_done = moe_iq3s_tc::run_dn(iq3s_tc_args, st_, /*plan_groups=*/!iq3s_tc_gu_done);
             }
 #endif
-            if (!iq3s_tc_dn_done) each_class_at([&](int g0, int m, int most) {
+            if (!iq3s_tc_dn_done) {
+                if (use_nvfp4_scatter) {
+                    each_class_at([&](int g0, int m, int most) {
 #if defined(STRATA_GPU_METAL)
-                const uint8_t* w_dn_at = metal_slab_at ? nullptr : (slot0 + gu2);
-                const int dn_at_off = metal_slab_at ? (n_cached + g0) : g0;
+                        const uint8_t* w_dn_at = metal_slab_at ? nullptr : (slot0 + gu2);
+                        const int dn_at_off = metal_slab_at ? (n_cached + g0) : g0;
 #else
-                const uint8_t* w_dn_at = slot0 + gu2;
-                const int dn_at_off = g0;
+                        const uint8_t* w_dn_at = slot0 + gu2;
+                        const int dn_at_off = g0;
 #endif
-                mul_at(w_dn_at, dn_at_off, g0, dt, n_embd_, ff, m, mq2_, d_place, rc, most, dx_, n_embd_, nullptr);
-            });
+                        if (!mmq_->mul_at_scatter(w_dn_at, d_slot_at_ + dn_at_off, dt, n_embd_, ff, m, mq2_,
+                                                  d_bounds + g0, d_tok, d_row_w, rc, most, fo_, n_embd_, st_, nullptr))
+                            throw std::logic_error(
+                                "moe_rows: mul_at_scatter failed for eligible NVFP4 down projection");
+                    });
+                    nvfp4_scatter_done = true;
+                } else {
+                    each_class_at([&](int g0, int m, int most) {
+#if defined(STRATA_GPU_METAL)
+                        const uint8_t* w_dn_at = metal_slab_at ? nullptr : (slot0 + gu2);
+                        const int dn_at_off = metal_slab_at ? (n_cached + g0) : g0;
+#else
+                        const uint8_t* w_dn_at = slot0 + gu2;
+                        const int dn_at_off = g0;
+#endif
+                        mul_at(w_dn_at, dn_at_off, g0, dt, n_embd_, ff, m, mq2_, d_place, rc, most, dx_, n_embd_,
+                               nullptr);
+                    });
+                }
+            }
         } else {
             for (const Run& r : runs_) {
 #if defined(STRATA_GPU_SYCL)
@@ -34265,7 +34685,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
     }
 #else
-    moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
+    if (!nvfp4_scatter_done) moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
 #endif
     if (n_cpu > 0) moe_add(n);
     if (ahead && holds >= 0) {
@@ -37392,8 +37812,33 @@ void Engine::run(const int32_t* tokens, int n) {
     cover(pos_ + n);
     graph_room();
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    bool gpu_embed_eligible = !pass_ && d_tok_embd_ && d_tok_ids_ && h_tok_ids_ && n <= tok_ids_cap_ &&
+                              q4_embed_gather_supported(tok_type_, n_embd_);
+    if (gpu_embed_eligible) {
+        for (int t = 0; t < n; ++t) {
+            if (image_at(pos_ + t)) {
+                gpu_embed_eligible = false;
+                break;
+            }
+            if (tokens[t] < 0 || tokens[t] >= n_vocab_)
+                throw std::runtime_error("a token id is outside the vocabulary");
+        }
+    }
+    // During all-cached CUDA Engine::read() chunks with GPU embed gather, run() never touches h_r_, h_cpu_,
+    // or h_at_ (replay == false && !tree_verify_), and begin_step()/prepare_ple() synchronizes h_ple_emb_ via
+    // ev_ple_/ev_ple_used_. Waiting only on ev_hr_ before overwriting h_tok_ids_ overlaps CPU setup with the
+    // previous chunk's tail GPU layers with zero numerical change.
+    const bool skip_run_sync =
+        in_read_ && all_cached() && !pass_ && !next_ && !split_ && !opt_.dump && n_swap_ == 0 &&
+        !block_pass_ && n >= kStageRows && !windowed_ && !ro_verify_ && !tree_verify_ && !tree16_verify_ &&
+        in_pass_mark_row_ == 0 && gpu_embed_eligible;
+    if (!skip_run_sync) sync_st("eval");
+#else
     // h_r_ and h_cpu_ may still be the source of the previous call's copies
     sync_st("eval");
+#endif
     moe_left_ = false;
     moe_left_scale_ = nullptr;
     reset_call_state();
@@ -37432,15 +37877,6 @@ void Engine::run(const int32_t* tokens, int n) {
     }
     tok_ = tokens;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
-    const auto mark_hr_copy = [&] {
-        if (!ev_hr_) {
-            cudaEvent_t ev = nullptr;
-            ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
-            ev_hr_ = ev;
-        }
-        ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
-        hr_slot_ = 0;
-    };
 #if defined(STRATA_GPU_METAL)
     bool used_gpu_embed = false;
     if (!pass_ && d_tok_embd_ && d_tok_ids_) {
@@ -37469,6 +37905,17 @@ void Engine::run(const int32_t* tokens, int n) {
         }
     }
     if (!used_gpu_embed) {
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (gpu_embed_eligible) {
+        if (skip_run_sync && ev_hr_) ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
+        std::memcpy(h_tok_ids_, tokens, (size_t) n * sizeof(int32_t));
+        ck(cudaMemcpyAsync(d_tok_ids_, h_tok_ids_, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
+           "token ids");
+        mark_hr_copy();
+        q4_embed_gather(d_tok_embd_, tok_type_, tok_row_, (uint64_t) n_vocab_, d_tok_ids_, r_, n_embd_,
+                        streams(), n, embed_scale(), st_);
+    } else {
 #endif
     if (pass_)   // a later card: the card before it left the rows
         std::memcpy(h_r_, pass_ + (size_t) (pos_ - pass_at_) * r_row, (size_t) n * r_row * sizeof(float));
@@ -37479,7 +37926,8 @@ void Engine::run(const int32_t* tokens, int n) {
     // Callers like keep(), burst_keep(), and eval(..., want_logits=false) invoke draft_rows() -> draft_input()
     // immediately after run() without sync_st(); record ev_hr_ so the next host write to h_r_ waits for this copy.
     mark_hr_copy();
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+                                  !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__))
     }
 #endif
     carry_in(pos_ - pass_at_, n);
@@ -38364,12 +38812,33 @@ bool Engine::steps_multi_mtp() const {
 int Engine::batch_mtp_chain_k() const {
 #if defined(STRATA_GPU_METAL)
     return steps_multi_mtp() ? std::clamp(metal_batch_mtp_k_, 1, 3) : 1;
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (!steps_multi_mtp() || !cuda_batch_mtp_cfg_.enabled()) return 1;
+    return cuda_batch_mtp_cfg_.mode == poly::CudaBatchMtpMode::kAuto
+               ? 3
+               : std::clamp(cuda_batch_mtp_cfg_.fixed_k, 1, 3);
 #else
     return 1;
 #endif
 }
 
-int Engine::parse_metal_batch_mtp_k_env(const char* raw) noexcept {
+int Engine::batch_mtp_chain_k_for(int active_slots, int row_budget) const noexcept {
+#if defined(STRATA_GPU_METAL)
+    if (!steps_multi_mtp() || active_slots < 1 || active_slots > 16 || row_budget < active_slots) return 0;
+    const int k = std::min(batch_mtp_chain_k(), std::max(0, (row_budget / active_slots) - 1));
+    return k >= 2 ? k : 0;
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    return steps_multi_mtp()
+               ? poly::compute_cuda_batch_mtp_k(cuda_batch_mtp_cfg_, active_slots, row_budget)
+               : 0;
+#else
+    (void) active_slots;
+    (void) row_budget;
+    return 0;
+#endif
+}
+
+int Engine::parse_batch_mtp_chain_k_env(const char* raw) noexcept {
     if (!raw) return 1;
     while (*raw && std::isspace((unsigned char) *raw)) ++raw;
     if (!*raw) return 1;
@@ -38384,18 +38853,26 @@ int Engine::parse_metal_batch_mtp_k_env(const char* raw) noexcept {
     return (int) std::clamp<long>(v, 1L, 3L);
 }
 
-float Engine::parse_metal_batch_mtp_min_prob_env(const char* raw) noexcept {
-    constexpr float kDefault = 0.35f;
-    if (!raw) return kDefault;
+float Engine::parse_batch_mtp_min_prob_env(const char* raw, float default_val) noexcept {
+    const float def = std::isfinite(default_val) ? std::clamp(default_val, 0.0f, 1.0f) : 0.0f;
+    if (!raw) return def;
     while (*raw && std::isspace((unsigned char) *raw)) ++raw;
-    if (!*raw) return kDefault;
+    if (!*raw) return def;
     char* end = nullptr;
     errno = 0;
     const float v = std::strtof(raw, &end);
-    if (end == raw) return kDefault;
+    if (end == raw) return def;
     while (*end && std::isspace((unsigned char) *end)) ++end;
-    if (*end != '\0' || !std::isfinite(v)) return kDefault;
+    if (*end != '\0' || !std::isfinite(v)) return def;
     return std::clamp(v, 0.0f, 1.0f);
+}
+
+int Engine::parse_metal_batch_mtp_k_env(const char* raw) noexcept {
+    return parse_batch_mtp_chain_k_env(raw);
+}
+
+float Engine::parse_metal_batch_mtp_min_prob_env(const char* raw) noexcept {
+    return parse_batch_mtp_min_prob_env(raw, 0.35f);
 }
 
 int Engine::prune_batch_mtp_chain_probs(const float* probs, int max_depth, float min_cum_prob) noexcept {
@@ -38952,6 +39429,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
             std::memcpy(h_tok_ids_, rtok.data(), (size_t) R * sizeof(int32_t));
             ck(cudaMemcpyAsync(d_tok_ids_, h_tok_ids_, (size_t) R * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
                "token ids");
+            mark_hr_copy();
 #if defined(STRATA_GPU_METAL)
         }
 #endif
@@ -39303,7 +39781,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     struct RoVerifyOff {
         bool& on;
         ~RoVerifyOff() { on = false; }
-    } ro_off{ro_verify_};
+    } ro_off{ro_verify_}, step_ro_off{step_ro_verify_};
     struct StepLaunchGuard {
         const int*& s;
         int& n;
@@ -39387,7 +39865,11 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             throw std::logic_error("step_multi: rows exceed multi-seq RO verify capacity");
         }
         on_before_step_multi();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        step_ro_verify_ = true;
+#else
         ro_verify_ = true;
+#endif
     }
     on_before_step(seqs, n, is_multi || any_guess);
     struct StepTapAbortGuard {
@@ -39561,8 +40043,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             }
             at.push_back(pos_ + j);
             const bool take_snap = (j == 0 && slot >= 0);
-            rsnap.push_back(take_snap ? static_cast<float*>(snap_ptr(step_snap_, (size_t) slot * snap_stride_))
-                                      : nullptr);
+            rsnap.push_back(take_snap ? step_snap_slot_ptr(slot) : nullptr);
             rsnap_slot.push_back(take_snap ? slot : -1);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
             if (use_canon_wkey) rcow.push_back(seq_cow);
@@ -39636,6 +40117,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             std::memcpy(h_tok_ids_, rtok.data(), (size_t) R * sizeof(int32_t));
             ck(cudaMemcpyAsync(d_tok_ids_, h_tok_ids_, (size_t) R * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
                "token ids");
+            mark_hr_copy();
 #if defined(STRATA_GPU_METAL)
         }
 #endif
@@ -39813,6 +40295,13 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
 #else
     const bool allow_split_whole = split_whole_step_enabled();
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const bool zero_copy_swap_active =
+        step_snap_zero_copy_ && supports_step_indirect_meta() && poly::cuda_indirect_graph_enabled();
+#else
+    constexpr bool zero_copy_swap_active = false;
+#endif
     bool whole = split_stage_whole_step_eligible(replay, card, batch_heads(), next_ != nullptr, allow_split_whole);
     for (int il = lo_; il < hi_ && whole; ++il) {
         const Layer& L = layers_[(size_t) il];
@@ -39837,12 +40326,17 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             }
         } indirect_guard{*this, false};
         bool use_indirect_wkey = false;
-        if (step_indirect_meta_eligible(R, is_multi || ro_verify_) &&
+        if (step_indirect_meta_eligible(R, ro_verify_ || (is_multi && !step_ro_verify_)) &&
             prepare_step_indirect_meta(rows.data(), R)) {
             indirect_guard.active = true;
             use_indirect_wkey = true;
         }
-        if (use_indirect_wkey) {
+        if (zero_copy_swap_active && !use_indirect_wkey) {
+            whole = false;
+        }
+        if (!whole) {
+            // Zero-copy state swaps require indirect graph metadata so step_passes_ never bakes Seq::state pointers.
+        } else if (use_indirect_wkey) {
             int max_rk = 0;
             for (int i = 0; i < R; ++i) {
                 pos_ = at[(size_t) i];
@@ -40186,6 +40680,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             out_done[0] = out_done[1] = true;
         }
 #else
+        if (whole) {
         const auto whole_work = [&] {
                 struct Whole {
                     bool& on;
@@ -40257,6 +40752,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             stats_.gpu_experts += layers_[(size_t) il].moe ? R * n_used_ : 0;
         if (!next_) out_done[0] = out_done[1] = true;
         if (bell_) bell_serve();
+        }
 #endif
     }
     bool direct_bell = false;
@@ -40290,7 +40786,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     while (mid < R && mid > 0 && rseq[(size_t) mid] == rseq[(size_t) mid - 1]) ++mid;
     // (not where the tails take the rows: a half's tail is recorded by its place in the buffers, not by sequence;
     //  nor when --consensus-bias is active on real decode rows, so all R rows share one C_forced set as on GPU)
-    const bool can_halve = !whole && !direct_bell && !defer_call && !ro_verify_ && !step_captures_taps() && halves_mode != 0 && !card && batch_heads() && !tail_by_rows() &&
+    const bool can_halve = !whole && !direct_bell && !defer_call && !ro_verify_ && !step_ro_verify_ && !step_captures_taps() && halves_mode != 0 && !card && batch_heads() && !tail_by_rows() &&
                            !all_cached() && !(opt_.consensus_bias > 0.f && !in_step_guesses_) && mid > 0 && mid < R && !batched(layers_[(size_t) first_moe_layer()], R);
     const bool timed_step_way = can_halve && halves_mode < 0 && R >= 2 && R < 4 && !next_;
     const bool prev_recorded = std::exchange(recorded_, false);
@@ -40323,7 +40819,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             pos_ = keep;
             rows_of_ = rows.data() + r0;
             n_rows_of_ = m;
-            if (replay && L.fixed) {
+            if (replay && L.fixed && !zero_copy_swap_active) {
                 void*& made = L.rows_heads[hkey];
                 if (!made) made = record([&] { layer_head(L, il, m); });
                 if (made) {
@@ -40462,7 +40958,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
 #if defined(STRATA_GPU_METAL)
             const bool rec_layer_head = replay && L.fixed && !is_multi;
 #else
-            const bool rec_layer_head = replay && L.fixed;
+            const bool rec_layer_head = replay && L.fixed && !zero_copy_swap_active;
 #endif
             if (rec_layer_head && tail_by_rows()) {
                 step_replay(L.rows_heads, key, [&] { layer_head(L, il, R); });
@@ -40665,13 +41161,8 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
         step_first_ = std::move(multi_first);
         step_pos0_ = std::move(multi_pos0);
         step_snap_idx_.clear();
-        if (is_multi_mtp) {
-            step_tok_ = std::move(rtok);
-            step_multi_has_mtp_ = true;
-        } else {
-            step_tok_.clear();
-            step_multi_has_mtp_ = false;
-        }
+        step_tok_ = std::move(rtok);
+        step_multi_has_mtp_ = is_multi_mtp;
         step_multi_ro_verify_ = true;
         use(home);
         step_tap_abort.settled = true;
@@ -40952,6 +41443,14 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
     Q4ShiftHnTable shift_tbl{};
     int shift_n = 0;
 #endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const bool zero_copy_swap_active =
+        step_snap_zero_copy_ && supports_step_indirect_meta() && poly::cuda_indirect_graph_enabled();
+#else
+    constexpr bool zero_copy_swap_active = false;
+#endif
+    bool any_zero_copy_swapped = false;
     for (size_t i = 0; i < step_seqs_.size(); ++i) {
         const int k = kept[i], m = step_rows_[i];
         if (m == 2) {
@@ -40959,25 +41458,46 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
             if (k == 2) ++gate_accepted;
         }
         hold(step_seqs_[i]);
+        float* const old_state = state_;
         // a guess that was wrong: the state after the sequence's first row, which that row left
         if (k < m && rec_dev_n_ > 0) {
             const int slot = i < step_snap_idx_.size() ? step_snap_idx_[i] : -1;
             if (slot < 0) throw std::logic_error("keep_step: missing rollback snapshot slot");
-            restore_snap(state_, snap_ptr(step_snap_, (size_t) slot * snap_stride_), rec_dev_n_);
+            if (zero_copy_swap_active) {
+                if ((size_t) slot >= step_snap_ptrs_.size() || !step_snap_ptrs_[(size_t) slot])
+                    throw std::logic_error("keep_step: invalid zero-copy rollback snapshot slot");
+                float* const new_state = step_snap_ptrs_[(size_t) slot];
+                step_snap_ptrs_[(size_t) slot] = old_state;
+                if (slot == 0) step_snap_ = step_snap_ptrs_[0];
+                state_ = new_state;
+                seqs_[(size_t) bound_].state = new_state;
+                on_seq_state_swapped(bound_);
+                if (draft_) hn_ = new_state + rec_dev_n_;
+                {
+                    AgainGuard again_guard(again_);
+                    TakeBoundGuard g(in_take_bound_);
+                    alloc_caches();
+                }
+                any_zero_copy_swapped = true;
+            } else {
+                restore_snap(state_, step_snap_slot_ptr(slot), rec_dev_n_);
+            }
         }
         if (k < m) on_keep_truncate(pos_ + k, k, m);
         on_after_keep(pos_ + k);
         // the output the next token pairs with
         if (draft_) {
+            float* const hn_src = (old_state + rec_dev_n_) + (size_t) k * dh;
+            float* const hn_dst = hn_;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
             if (fuse_hn_shift) {
-                shift_tbl.src[shift_n] = hn_ + (size_t) k * dh;
-                shift_tbl.dst[shift_n] = hn_;
+                shift_tbl.src[shift_n] = hn_src;
+                shift_tbl.dst[shift_n] = hn_dst;
                 ++shift_n;
             } else
 #endif
             {
-                copy2(hn_ + (size_t) k * dh, hn_, (int) dh, nullptr, nullptr, 0, st_);
+                copy2(hn_src, hn_dst, (int) dh, nullptr, nullptr, 0, st_);
             }
         }
         pos_ += k;
@@ -40988,6 +41508,7 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     if (shift_n > 0) q4_shift_hn_ptrs(shift_tbl, dh, shift_n, st_);
 #endif
+    if (any_zero_copy_swapped) drop_state_baking_recordings();
     step_seqs_.clear();
     step_snap_idx_.clear();
     if (!next_ && !split_ && effective_batch_mtp_mode() == BatchMtpMode::kAuto && gate_offered > 0) {
@@ -41038,8 +41559,44 @@ void Engine::keep_step_multi(const int* kept) {
         std::vector<int32_t> toks;
         rows.reserve((size_t) cap);
         toks.reserve((size_t) cap);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        std::vector<const float*> gather_srcs;
+        gather_srcs.reserve((size_t) cap);
+#endif
         const auto flush_draft_rows = [&] {
             if (rows.empty()) return;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            const int n_rows = (int) gather_srcs.size();
+            if (poly::cuda_draft_rows_graph_enabled()) {
+                const int max_chunk = std::min({kQsaSegMaxRows, cap, std::max(1, buf_rows_ / 2)});
+                for (int off = 0; off < n_rows;) {
+                    int chunk_n = poly::next_keep_multi_draft_chunk(n_rows - off);
+                    if (chunk_n > max_chunk) chunk_n = poly::next_keep_multi_draft_chunk(max_chunk);
+                    if (chunk_n <= 0) chunk_n = std::min(max_chunk, n_rows - off);
+                    Q4PtrTable tbl{};
+                    for (int r = 0; r < chunk_n; ++r) tbl.ptr[r] = gather_srcs[(size_t) (off + r)];
+                    q4_gather_step_h_ptrs(tbl, step_h_, dh, chunk_n, st_);
+                    draft_rows_of(rows.data() + off, toks.data() + off, chunk_n, nullptr);
+                    off += chunk_n;
+                }
+                gather_srcs.clear();
+                rows.clear();
+                toks.clear();
+                return;
+            }
+            if (n_rows <= kQsaSegMaxRows) {
+                Q4PtrTable tbl{};
+                for (int r = 0; r < n_rows; ++r) tbl.ptr[r] = gather_srcs[(size_t) r];
+                q4_gather_step_h_ptrs(tbl, step_h_, dh, n_rows, st_);
+            } else {
+                for (int r = 0; r < n_rows; ++r) {
+                    ck(cudaMemcpyAsync(step_h_ + (size_t) r * dh, gather_srcs[(size_t) r], dh * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, cs(st_)),
+                       "keep_step_multi");
+                }
+            }
+            gather_srcs.clear();
+#endif
             draft_rows_of(rows.data(), toks.data(), (int) rows.size(), nullptr);
             rows.clear();
             toks.clear();
@@ -41055,9 +41612,13 @@ void Engine::keep_step_multi(const int* kept) {
             const int32_t* t = step_tok_.data() + first;
             const int j0 = (ahead_pos_ == pos_ && t[0] == ahead_tok_) ? 1 : 0;
             for (int j = j0; j < k; ++j) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+                gather_srcs.push_back(hn_ + (size_t) j * dh);
+#else
                 ck(cudaMemcpyAsync(step_h_ + rows.size() * dh, hn_ + (size_t) j * dh, dh * sizeof(float),
                                    cudaMemcpyDeviceToDevice, cs(st_)),
                    "keep_step_multi");
+#endif
                 rows.push_back({step_seqs_[(size_t) i], pos_ + j});
                 toks.push_back(t[j]);
                 if ((int) rows.size() == cap) flush_draft_rows();
@@ -41066,6 +41627,10 @@ void Engine::keep_step_multi(const int* kept) {
         flush_draft_rows();
     }
     int gate_offered = 0, gate_accepted = 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    Q4ShiftHnTable shift_tbl{};
+    int shift_n = 0;
+#endif
     for (int i = 0; i < n_seqs; ++i) {
         const int k = kept[i], m = step_rows_[(size_t) i];
         if (has_mtp && m > 1) {
@@ -41075,12 +41640,26 @@ void Engine::keep_step_multi(const int* kept) {
         hold(step_seqs_[(size_t) i]);
         if (k < m) on_keep_truncate(pos_ + k, k, m);
         on_after_keep(pos_ + k);
-        if (has_mtp) copy2(hn_ + (size_t) k * dh, hn_, (int) dh, nullptr, nullptr, 0, st_);
+        if (has_mtp) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            if (shift_n < kQsaSegMaxRows) {
+                shift_tbl.src[shift_n] = hn_ + (size_t) k * dh;
+                shift_tbl.dst[shift_n] = hn_;
+                ++shift_n;
+            } else
+#endif
+            {
+                copy2(hn_ + (size_t) k * dh, hn_, (int) dh, nullptr, nullptr, 0, st_);
+            }
+        }
         pos_ += k;
         draft_pos_ = pos_;
         ahead_pos_ = -1;
         stats_.tokens += k;
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (shift_n > 0) q4_shift_hn_ptrs(shift_tbl, dh, shift_n, st_);
+#endif
     step_seqs_.clear();
     step_rows_.clear();
     step_first_.clear();
@@ -41908,6 +42487,43 @@ void Engine::draft_many_chain(const int* seqs, const int32_t* tokens, int n, int
             for (size_t r = 0; r < rows.size(); ++r) d_seqs[r] = rows[r].seq;
             reserve_cold_all_with_reclaim(d_seqs.data(), ones.data(), (int) d_seqs.size(), /*protect_seq=*/-1);
         }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        const bool gather_j0 = (j == 0) && rows.size() <= (size_t) kQsaSegMaxRows;
+        bool contig_chain = (j >= 1);
+        if (contig_chain) {
+            for (size_t r = 0; r < rows.size(); ++r) {
+                if (cur[r].prev_slot != (int) r) {
+                    contig_chain = false;
+                    break;
+                }
+            }
+        }
+        Q4PtrTable gather_tbl{};
+        for (size_t r = 0; r < rows.size(); ++r) {
+            hold(rows[r].seq);
+            try {
+                cover_pages(rows[r].pos + 1);
+            } catch (const KvFull&) {
+                end_read(/*allow_refill=*/false);
+                hold(rows[r].seq);
+                cover_pages(rows[r].pos + 1);
+            }
+            if (gather_j0) {
+                gather_tbl.ptr[r] = hn_;
+            } else if (!contig_chain) {
+                const float* src_h = (j == 0) ? hn_ : (step_chain_h_ + (size_t) cur[r].prev_slot * dh);
+                ck(cudaMemcpyAsync(step_h_ + r * dh, src_h, dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+                   "draft_chain");
+            }
+        }
+        if (gather_j0) {
+            q4_gather_step_h_ptrs(gather_tbl, step_h_, dh, (int) rows.size(), st_);
+        } else if (contig_chain) {
+            ck(cudaMemcpyAsync(step_h_, step_chain_h_, rows.size() * dh * sizeof(float), cudaMemcpyDeviceToDevice,
+                               cs(st_)),
+               "draft_chain");
+        }
+#else
         for (size_t r = 0; r < rows.size(); ++r) {
             hold(rows[r].seq);
             try {
@@ -41921,6 +42537,7 @@ void Engine::draft_many_chain(const int* seqs, const int32_t* tokens, int n, int
             ck(cudaMemcpyAsync(step_h_ + r * dh, src_h, dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
                "draft_chain");
         }
+#endif
         float* const out_h = (j + 1 < max_depth) ? step_chain_h_ : nullptr;
         draft_rows_of(rows.data(), toks.data(), (int) rows.size(), h_guesses_, out_h);
         sync_st("draft_chain");
