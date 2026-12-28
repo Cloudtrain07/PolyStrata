@@ -1870,6 +1870,14 @@ struct Session {
         bool fused_last_done = false;
         bool bco_split_fired = false;
         bool bco_folded_done = false;
+        // Pause background .bcs park writes across short warm-tail continuations (<= 512 unread tokens after a
+        // warm resume/room switch) so background SSD writes never contend with warm-tail cold-expert reads.
+        // Long cold prefills (unread > 512) let background writes drain freely.
+        const int64_t warm_tail_unread = n - r.resume;
+        auto warm_tail_disk_pause =
+            (r.resume > 0 && warm_tail_unread > 0 && warm_tail_unread <= 512)
+                ? kept.pause_disk_writes_guard()
+                : Conversations<Engine>::ScopedDiskWritePause{};
         if (r.resume == n && !co_read.empty() && !stop.load()) {
             if (bco_multi_wave_gen) {
                 if (!drain_co_read_waves(ids.data(), r.resume)) {
@@ -2104,6 +2112,7 @@ struct Session {
         }
         const bool cancelled = std::strcmp(r.finish, "cancel") == 0;
         finish_read(/*allow_refill=*/!cancelled && !stop.load() && g_sig_quit == 0);
+        warm_tail_disk_pause.release();
         if (fused_last_done && !cancelled && !stop.load() && g_sig_quit == 0) {
             kept.after_prompt(n, engine.logits(), (size_t) engine.n_vocab());
         } else if (bco_folded_done && !cancelled && !stop.load() && g_sig_quit == 0) {
@@ -8288,6 +8297,15 @@ int serve(Session& ss) {
     // preempt promptly, while leaving --batch 0 and all MoE models (including Metal all-cached
     // --moe-agg and partial-cache layer-major streaming) untouched.
     constexpr int64_t kBatchDenseSoloPieceMax = 512;
+    const auto active_decode_slots = [&]() -> int {
+        int n = 0;
+        for (const Slot& sl : slots)
+            if (sl.active) ++n;
+        return n;
+    };
+    const auto is_prefill_burst = [&]() -> bool {
+        return engine.total_experts() > 0 && (req_co_wait || active_decode_slots() >= 2);
+    };
     const auto set_prefill_piece = [&](int64_t done_unread = 0) {
         const bool is_writing = writing();
         const bool allow_no_preempt =
@@ -8307,7 +8325,8 @@ int serve(Session& ss) {
                            ? ss.prefill_slice.no_preempt_piece_tokens(done_unread, engine.max_rows())
                            : (partial_writing
                                   ? ss.prefill_slice.partial_writing_tokens(engine.max_rows(), engine.max_read(), kPiece)
-                                  : ss.prefill_slice.next_chunk(engine.max_rows(), preempt_writing, cached));
+                                  : ss.prefill_slice.next_chunk(engine.max_rows(), preempt_writing, cached,
+                                                                is_prefill_burst()));
         if (!preempt_writing && !piece_was_no_preempt && is_dense && !slots.empty() && pmax == 0) {
             pmax = std::min<int64_t>(engine.max_rows(), kBatchDenseSoloPieceMax);
         }
@@ -8420,7 +8439,8 @@ int serve(Session& ss) {
         double last_step_ms = 0.0;
         const int64_t writing_chunk = ss.piece_max_tokens > 0
                                           ? ss.piece_max_tokens
-                                          : ss.prefill_slice.next_chunk(engine.max_rows(), writing(), cached);
+                                          : ss.prefill_slice.next_chunk(engine.max_rows(), writing(), cached,
+                                                                        is_prefill_burst());
         const int prefill_seq = ss.kept.cur_gpu_seq();
         Conversations<Engine>::ScopedProtectGpuSeq protect_prefill(ss.kept, prefill_seq);
         while (writing() &&
@@ -9569,7 +9589,9 @@ int serve(Session& ss) {
                             const bool bco_multi_wave_active = strata::poly::bco_multi_wave_admissible(mw_p);
                             const int64_t co_row_budget =
                                 bco_multi_wave_active
-                                    ? strata::poly::bco_multi_wave_max_total_rows(engine.max_read())
+                                    ? strata::poly::bco_multi_wave_max_total_rows(
+                                          engine.max_read(),
+                                          strata::poly::bco_multi_wave_effective_waves(engine.max_read()))
                                     : (int64_t) engine.max_read();
                             const int64_t lead_rem = std::max<int64_t>(0, n - 1 - fork_pos);
                             const int64_t stage2_first_most = std::min<int64_t>(first_most, bco_split_planned_first_most);
@@ -12122,6 +12144,7 @@ int main(int argc, char** argv) {
 #endif
     Options o;
     CacheFlags cache;
+    bool prompt_cache_explicit = false;
     bool prompt_cache_every_explicit = false;
 #if defined(STRATA_GPU_METAL) && defined(__APPLE__) && defined(__aarch64__)
     // Set the default before option parsing so an explicit floor, including zero, always wins.
@@ -12747,7 +12770,10 @@ int main(int argc, char** argv) {
         else if (a == "--stage-next") o.stage_next = std::atoi(val()) != 0;
         else if (a == "--stage-read-mib") o.stage_read_mib = std::atoi(val());
         else if (a == "--cpu-share") o.cpu_share = (float) std::atof(val());
-        else if (a == "--prompt-cache") cache.o.checkpoints = std::atoi(val());
+        else if (a == "--prompt-cache") {
+            cache.o.checkpoints = std::atoi(val());
+            prompt_cache_explicit = true;
+        }
         else if (a == "--prompt-cache-every") {
             cache.o.every = std::atoll(val());
             prompt_cache_every_explicit = true;
@@ -13133,6 +13159,14 @@ int main(int argc, char** argv) {
         cache.o.every = strata::poly::align_cache_every_for_max_rows(
             cache.o.every, engine.max_rows(), prompt_cache_every_explicit,
             strata::poly::PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", align_cache_every_default));
+#if defined(STRATA_GPU_METAL)
+        const int radix_checkpoints_min_default =
+            o.metal_optimize ? strata::poly::metal_detail::metal_tier_defaults_now().radix_checkpoints_min : 0;
+#else
+        const int radix_checkpoints_min_default = 0;
+#endif
+        cache.o.checkpoints = strata::poly::align_radix_checkpoints(
+            cache.o.checkpoints, prompt_cache_explicit, cache.o.radix_prefix, radix_checkpoints_min_default);
         if (engine.sequences() <= 1 || !want_serve) {
             cache.o.gpu_resident_max = 1;
         } else if (cache.gpu_resident_slots >= 1) {
