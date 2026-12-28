@@ -49484,6 +49484,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_BATCH_DF2_WIDE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/batch_df2_policy.hpp",
+     "line": 99,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "cuda/poly",
+   "note": "Default OFF (0); opt-in CUDA SM80+ graphed wide batched DFlash2 (single-launch batched BF16 TC attention, device-indirect fused ctx+block CUDA Graph keyed by (n_items, nd, total_ctx), single-launch Q8_1 head quantization, dynamic BatchSlotsWork sizing). Set =1/true/on/yes for 16 slots / 64 RO rows, or integer 8..64 for up to 64 slots and min(256, max(64, slots*4)) RO rows. Always OFF on HIP/Metal/SYCL.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_BF16_TC_DECODE",
    "backends": [
     "cuda"
@@ -50221,6 +50254,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_MOE_NVFP4",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/moe_nvfp4_sm120.cu",
+     "line": 1334,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1/true/on/yes: Opt-in Blackwell sm_120a grouped MoE-NVFP4 decode and batch operators inside moe_card() (R=1 256T fused FP32-activation GEMV, R=2..5 grouped FP32-activation GEMV, R=6..32 64x16 and R=33..256 64x32 single-stream m16n8k64 W4A4x2 Tensor Core with rr <= 2048; default OFF with 0 B extra VRAM; always inactive on HIP/Metal/SYCL/<sm_120; engine/src/poly/moe_nvfp4_sm120.cu).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_MOE_Q3_OPT",
    "backends": [
     "cuda"
@@ -50404,6 +50470,39 @@
    "status": "rollback",
    "owner": "poly",
    "note": "CUDA R=32..64 all-cached single-GPU step() decode scaling (requires wide-row companion kernels; auto-excluded if any partner env is explicitly 0 or --dump is active). Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_STEP_RMAX",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cuda_step_r64.hpp",
+     "line": 176,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "64",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in CUDA wide decode step batch row ceiling (default unset/0/off -> 64 with 0 B extra VRAM and byte-identical baseline execution; set 128 or 256 to unlock 1-pass wide q8_planes GEMM, GR MMA, and device-indirect R=65..256 decode graphs on single-GPU CUDA; always 64 on HIP/Metal/SYCL).",
    "retire_after": "",
    "retired_in": ""
   },

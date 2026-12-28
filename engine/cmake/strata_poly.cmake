@@ -535,6 +535,13 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       set_target_properties(strata_poly_nvfp4_x2 PROPERTIES CUDA_ARCHITECTURES "${_strata_poly_fp4_archs}")
       target_sources(strata_poly_mmq PRIVATE $<TARGET_OBJECTS:strata_poly_nvfp4_x2>)
       target_compile_definitions(strata_poly_mmq PRIVATE STRATA_POLY_X2=1)
+
+      add_library(strata_poly_moe_nvfp4_sm120 OBJECT src/poly/moe_nvfp4_sm120.cu)
+      set_target_properties(strata_poly_moe_nvfp4_sm120 PROPERTIES CUDA_ARCHITECTURES "${_strata_poly_fp4_archs}")
+      target_include_directories(strata_poly_moe_nvfp4_sm120 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+      target_compile_definitions(strata_poly_moe_nvfp4_sm120 PRIVATE STRATA_POLY_MOE_NVFP4_SM120=1)
+      target_sources(strata_poly_mmq PRIVATE $<TARGET_OBJECTS:strata_poly_moe_nvfp4_sm120>)
+      target_compile_definitions(strata_poly_mmq PUBLIC STRATA_POLY_MOE_NVFP4_SM120=1)
     endif()
   endif()
 
@@ -1031,6 +1038,13 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       add_test(NAME poly_nvfp4_x2_fast_test COMMAND poly_nvfp4_x2_fast_test)
       set_tests_properties(poly_nvfp4_x2_fast_test PROPERTIES SKIP_RETURN_CODE 77)
 
+      add_executable(poly_moe_nvfp4_sm120_test src/poly/moe_nvfp4_sm120_test.cu)
+      target_include_directories(poly_moe_nvfp4_sm120_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                   ${_strata_gpu_include_directories})
+      target_link_libraries(poly_moe_nvfp4_sm120_test PRIVATE strata_poly_mmq ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+      add_test(NAME poly_moe_nvfp4_sm120_test COMMAND poly_moe_nvfp4_sm120_test)
+      set_tests_properties(poly_moe_nvfp4_sm120_test PROPERTIES SKIP_RETURN_CODE 77)
+
       add_executable(poly_nvfp4_swiglu_fuse_test src/poly/nvfp4_swiglu_fuse_test.cu)
       target_include_directories(poly_nvfp4_swiglu_fuse_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                                      ${_strata_gpu_include_directories})
@@ -1481,6 +1495,16 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_test(NAME qwen4_gr_planes_mma_test COMMAND qwen4_gr_planes_mma_test)
     set_tests_properties(qwen4_gr_planes_mma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+    # Opt-in CUDA R=128/256 batch width & 1-pass wide Q8/GR/indirect-meta GPU parity + CUDA Graph test
+    add_executable(poly_cuda_step_rmax_test src/poly/cuda_step_rmax_test.cu)
+    target_include_directories(poly_cuda_step_rmax_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                ${_strata_gpu_include_directories})
+    target_link_libraries(poly_cuda_step_rmax_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib}
+                                                           ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME poly_cuda_step_rmax_test COMMAND poly_cuda_step_rmax_test)
+    set_tests_properties(poly_cuda_step_rmax_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
     add_executable(dense_q8_requant_test src/poly/dense_q8_requant_test.cu)
     target_include_directories(dense_q8_requant_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                              ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
@@ -1535,6 +1559,17 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                  ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME moe_mxfp8_test COMMAND moe_mxfp8_test)
     set_tests_properties(moe_mxfp8_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    # Opt-in CUDA SM80+ graphed wide batched DFlash2 parity, dynamic VRAM & zero-recapture graph test
+    add_executable(poly_dflash2_batch_wide_test src/poly/dflash2_batch_wide_test.cu)
+    target_include_directories(poly_dflash2_batch_wide_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                    ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                    ${_strata_gpu_include_directories})
+    target_link_libraries(poly_dflash2_batch_wide_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib}
+                                                               strata_quant ${_strata_gpu_blas_target}
+                                                               ${_strata_gpu_runtime_target} Threads::Threads)
+    add_test(NAME poly_dflash2_batch_wide_test COMMAND poly_dflash2_batch_wide_test)
+    set_tests_properties(poly_dflash2_batch_wide_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
     # W2-C Deliverable 2: Layer-split elastic KV, startup per-card ceilings, split adaptive swaps, & pinned MTP bounce
     add_executable(split_elastic_test src/poly/split_elastic_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/nemochonk.cpp
@@ -1671,6 +1706,7 @@ set(_strata_poly_gpu_targets
   strata_poly_mmq
   strata_poly_mmq_mxfp4
   strata_poly_nvfp4_x2
+  strata_poly_moe_nvfp4_sm120
   strata_poly_moe_grouped
   strata_poly_qwen4_opt
   strata_poly_qsa_tc_obj
