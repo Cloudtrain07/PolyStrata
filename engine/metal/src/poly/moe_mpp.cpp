@@ -700,10 +700,13 @@ bool metal_moe_mpp_tg_subbatch(const MoeMppTgSubbatchParams& p) {
     uint64_t active_dn = 0;
     for (int j = 0; j < p.m_sub; ++j) {
         if (p.h_gu_ptrs[j]) {
+            metal_planar_moe_n16_guard("metal_moe_mpp_tg_subbatch(gate)", p.gu_type, p.h_gu_ptrs[j]);
+            metal_planar_moe_n16_guard("metal_moe_mpp_tg_subbatch(up)", p.gu_type, p.h_gu_ptrs[j] + p.up_off);
             uniq_gu.push_back(p.h_gu_ptrs[j]);
             ++active_gu;
         }
         if (p.h_dn_ptrs[j]) {
+            metal_planar_moe_n16_guard("metal_moe_mpp_tg_subbatch(down)", p.d_type, p.h_dn_ptrs[j] + p.down_off);
             uniq_dn.push_back(p.h_dn_ptrs[j] + p.down_off);
             ++active_dn;
         }
@@ -953,6 +956,9 @@ bool metal_moe_mpp_run(const void* const* table, int gu_type, int d_type,
     if (!table || !xn || !ids || (!use_combine && !dx) || n <= 0 || n_used <= 0 || n_expert <= 0 || n_expert > 1024)
         return false;
     metal_planar_q6_n8_guard_table("metal_moe_mpp_run", d_type, table, down_off, n_expert, nullptr);
+    metal_planar_moe_n16_guard_table("metal_moe_mpp_run", gu_type, table, 0ULL, n_expert, nullptr);
+    metal_planar_moe_n16_guard_table("metal_moe_mpp_run", gu_type, table, up_off, n_expert, nullptr);
+    metal_planar_moe_n16_guard_table("metal_moe_mpp_run", d_type, table, down_off, n_expert, nullptr);
     if (n_embd <= 0 || (n_embd % 32) != 0 || n_ff <= 0 || (n_ff % 16) != 0) return false;
     if (!metal_detail::mpp_k4_type_supported(gu_type) || !metal_detail::mpp_k4_type_supported(d_type)) return false;
     const auto* gi = quant::type_info(gu_type);
@@ -988,6 +994,9 @@ bool metal_moe_mpp_verify_run(const void* const* table, int gu_type, int d_type,
     if (!gpu::metal::optimize() || !metal_detail::coop_k4() || !metal_detail::moe_mpp_ready()) return false;
     if (!table || !xn || !ids || !dx || n_used <= 0 || n_expert <= 0 || n_expert > 1024) return false;
     metal_planar_q6_n8_guard_table("metal_moe_mpp_verify_run", d_type, table, down_off, n_expert, nullptr);
+    metal_planar_moe_n16_guard_table("metal_moe_mpp_verify_run", gu_type, table, 0ULL, n_expert, nullptr);
+    metal_planar_moe_n16_guard_table("metal_moe_mpp_verify_run", gu_type, table, up_off, n_expert, nullptr);
+    metal_planar_moe_n16_guard_table("metal_moe_mpp_verify_run", d_type, table, down_off, n_expert, nullptr);
     if (n_embd <= 0 || (n_embd % 32) != 0 || n_ff <= 0 || (n_ff % 16) != 0) return false;
     if (!metal_detail::mpp_k4_type_supported(gu_type) || !metal_detail::mpp_k4_type_supported(d_type)) return false;
     const auto* gi = quant::type_info(gu_type);
