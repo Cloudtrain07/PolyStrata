@@ -4702,7 +4702,7 @@ int serve(Session& ss) {
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 vram_vision_return=1 "
                 "batch_slots=%d slot_cache=%d co_read=%d co_wave=1 sessions=1 cache_flush=1 vision_shm=1 probe_prefix=1 bin_tok=1 logit_bias=1%s think_budget=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
-                "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
+                "shared_prefix_mib=%lld shared_prefix_slots=%d prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 prefill_commit_end=1 cold_expert_prefetch=0 ple_direct=%d req_id=1 engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
                 (total_experts == 0 || cached_experts >= total_experts) ? 1 : 0,
@@ -4712,7 +4712,8 @@ int serve(Session& ss) {
                 !slots.empty() ? 1 : 0, !slots.empty() && engine.co_reads() ? 1 : 0,
                 decision_kv ? " decision=1 decision_kv=1 decision_stable=1" : (decision_enabled ? " decision=1" : ""),
                 (long long) ss.kept.pinned_tokens(),
-                ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
+                ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_slots,
+                ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
                 !ss.shared_prefix_dir.empty() ? 1 : 0, ss.flags.o.radix_prefix ? 1 : 0,
                 engine.prefill_cache_bias(), engine.prefill_cache_bias_max(), engine.prefill_prefetch() ? 1 : 0,
                 ss.grammar_engine ? 1 : 0, ss.grammar_engine ? 1 : 0, engine.stage_fit() ? 1 : 0, engine.moe_agg() ? 1 : 0,
@@ -8414,7 +8415,7 @@ int serve(Session& ss) {
     const auto is_prefill_burst = [&]() -> bool {
         return engine.total_experts() > 0 && (req_co_wait || active_decode_slots() >= 2);
     };
-    const auto set_prefill_piece = [&](int64_t done_unread = 0) {
+    const auto set_prefill_piece = [&](int64_t done_unread = 0, int64_t ctx_pos = 0) {
         const bool is_writing = writing();
         const bool bg_slice = ss.prefill_slice.bg_slice_active(req_is_bg);
         const bool allow_no_preempt =
@@ -8434,11 +8435,11 @@ int serve(Session& ss) {
                                            ? 1
                                            : kPiece));
         int64_t pmax = piece_was_no_preempt
-                           ? ss.prefill_slice.no_preempt_piece_tokens(done_unread, engine.max_rows())
+                           ? ss.prefill_slice.no_preempt_piece_tokens(done_unread, engine.max_rows(), cached)
                            : (partial_writing
                                   ? ss.prefill_slice.partial_writing_tokens(engine.max_rows(), engine.max_read(), kPiece)
                                   : ss.prefill_slice.next_chunk(engine.max_rows(), preempt_writing, cached,
-                                                                is_prefill_burst()));
+                                                                is_prefill_burst(), ctx_pos));
         if (!preempt_writing && !piece_was_no_preempt && is_dense && !slots.empty() && pmax == 0) {
             pmax = std::min<int64_t>(engine.max_rows(), kBatchDenseSoloPieceMax);
         }
@@ -8548,7 +8549,7 @@ int serve(Session& ss) {
         const int64_t done_total = std::max<int64_t>(0, at - resume);
         const bool bg_slice_now = ss.prefill_slice.bg_slice_active(req_is_bg);
         if (writing() && !piece_was_no_preempt && !bg_slice_now) {
-            ss.prefill_slice.observe_chunk(piece_toks, piece_ms, engine.max_rows(), cached);
+            ss.prefill_slice.observe_chunk(piece_toks, piece_ms, engine.max_rows(), cached, at);
         }
         const Clock::time_point t0 = Clock::now();
         bool traced_between = false;
@@ -8557,7 +8558,7 @@ int serve(Session& ss) {
         const int64_t writing_chunk = ss.piece_max_tokens > 0
                                           ? ss.piece_max_tokens
                                           : ss.prefill_slice.next_chunk(engine.max_rows(), writing(), cached,
-                                                                        is_prefill_burst());
+                                                                        is_prefill_burst(), at);
         const int prefill_seq = ss.kept.cur_gpu_seq();
         Conversations<Engine>::ScopedProtectGpuSeq protect_prefill(ss.kept, prefill_seq);
         while (writing() &&
@@ -8590,7 +8591,7 @@ int serve(Session& ss) {
             ss.maybe_shrink_host_ram(false);
         }
         ss.maybe_shrink_host_ram(false);
-        set_prefill_piece(done_total);
+        set_prefill_piece(done_total, at);
         if (traced_between) {
             flush_batch_decode_window(true);
             flush_solo_df2_decode_window(true);
@@ -9673,13 +9674,21 @@ int serve(Session& ss) {
                             mw_p.prefill_only = req_prefill_only;
                             mw_p.ephemeral = req_ephemeral;
                             mw_p.no_preempt = req_no_preempt;
-                            const bool bco_multi_wave_active = strata::poly::bco_multi_wave_admissible(mw_p);
-                            const int64_t co_row_budget =
-                                bco_multi_wave_active
+                            const bool mw_eligible = strata::poly::bco_multi_wave_admissible(mw_p);
+                            const int64_t mw_budget =
+                                mw_eligible
                                     ? strata::poly::bco_multi_wave_max_total_rows(
                                           engine.max_read(),
                                           strata::poly::bco_multi_wave_effective_waves(engine.max_read()))
                                     : (int64_t) engine.max_read();
+                            const bool bco_fair_capped =
+                                ss.prefill_slice.bco_row_budget(mw_budget, first_most, writing(),
+                                                                piece_was_no_preempt) < mw_budget;
+                            const bool bco_multi_wave_active = !bco_fair_capped && mw_eligible;
+                            const int64_t raw_co_budget =
+                                bco_multi_wave_active ? mw_budget : (int64_t) engine.max_read();
+                            const int64_t co_row_budget = ss.prefill_slice.bco_row_budget(
+                                raw_co_budget, first_most, writing(), piece_was_no_preempt);
                             const int64_t lead_rem = std::max<int64_t>(0, n - 1 - fork_pos);
                             const int64_t stage2_first_most = std::min<int64_t>(first_most, bco_split_planned_first_most);
                             const int64_t lead_first_m = is_split_stage
@@ -9969,6 +9978,9 @@ int serve(Session& ss) {
                         }
                     }
                     on_resumed = [&](int64_t lead_resumed) {
+                        if (lead_resumed > 0 && ss.prefill_slice.config().ul_min_chunk > 0) {
+                            set_prefill_piece(0, lead_resumed);
+                        }
                         if (!engine.basinkv_paged()) {
                             bco_split_planned_first_most = INT64_MAX;
                             if (bco_cold_prefix_split_enabled() && !req_prefill_only && !req_ephemeral &&
@@ -10030,6 +10042,8 @@ int serve(Session& ss) {
                                 : INT64_MAX;
                         const int64_t lead_first_m = std::min<int64_t>(
                             {std::max<int64_t>(0, n - 1 - lead_resumed), (int64_t) engine.max_read(), first_most});
+                        const int64_t paged_co_budget = ss.prefill_slice.bco_row_budget(
+                            (int64_t) engine.max_read(), first_most, writing(), piece_was_no_preempt);
                         int64_t co_rows = lead_first_m;
                         for (const CoReq& c : co_set) {
                             if (c.slot == admit || slots[(size_t) c.slot].active ||
@@ -10042,7 +10056,7 @@ int serve(Session& ss) {
                             while (lcp < lim && ids[(size_t) lcp] == c.ids[(size_t) lcp]) ++lcp;
                             if (lead_resumed > 0 && lcp == lead_resumed && (int64_t) c.ids.size() >= lead_resumed + 1) {
                                 const int64_t suffix_n = (int64_t) c.ids.size() - lead_resumed - 1;
-                                if (co_rows + suffix_n > engine.max_read()) continue;
+                                if (co_rows + suffix_n > paged_co_budget) continue;
                                 const int dst_seq = alloc_bco_seq(c);
                                 if (dst_seq < 0) continue;
                                 struct SlotGuard {
@@ -10110,7 +10124,7 @@ int serve(Session& ss) {
                                 slot_guard.active = false;
                             } else {
                                 const int64_t full_n = (int64_t) c.ids.size() - 1;
-                                if (full_n < 1 || co_rows + full_n > engine.max_read()) continue;
+                                if (full_n < 1 || co_rows + full_n > paged_co_budget) continue;
                                 const int dst_seq = alloc_bco_seq(c);
                                 if (dst_seq < 0) continue;
                                 struct SlotGuard {
@@ -10261,6 +10275,7 @@ int serve(Session& ss) {
                             pp_prev_at = at;
                             piece_start_at = at;
                             piece_t0 = Clock::now();
+                            if (at > 0 && ss.prefill_slice.config().ul_min_chunk > 0) set_prefill_piece(0, at);
                             if (ss.trace_events) {
                                 pp_prev_at = at;
                                 pp_prev_st = engine.stats();
@@ -11834,6 +11849,7 @@ void usage() {
                  "  --pin-cache-mib N      RAM limit in MiB for named pinned prefixes (default 0 = unlimited)\n"
                  "  --shared-prefix-mib N  --serve: RAM/spill budget in MiB for automatically captured shared prefixes\n"
                  "                         across single-seq and --batch requests (default 0 = off)\n"
+                 "  --shared-prefix-slots N --serve: max automatically captured shared prefixes kept (1..256, default 4)\n"
                  "  --shared-prefix-dir DIR --serve: persistent disk cache directory for auto-captured shared prefixes\n"
                  "                         (requires --shared-prefix-mib > 0; lazy reload on restart; default off)\n"
                  "  --radix-prefix         --serve: opt-in dynamic Radix fork-point checkpointing, hot-node shared-prefix\n"
@@ -12339,6 +12355,19 @@ int main(int argc, char** argv) {
                 return 2;
             }
             cache.o.auto_prefix_mib = x;
+        }
+        else if (a == "--shared-prefix-slots" || a.rfind("--shared-prefix-slots=", 0) == 0) {
+            constexpr size_t kSlotsEqLen = sizeof("--shared-prefix-slots=") - 1;
+            const char* raw = (a == "--shared-prefix-slots") ? val() : (a.c_str() + kSlotsEqLen);
+            char* end = nullptr;
+            errno = 0;
+            const long long x = std::strtoll(raw, &end, 10);
+            if (raw[0] == '\0' || std::isspace((unsigned char) raw[0]) || errno != 0 || end == raw || *end != '\0' ||
+                x < 1 || x > 256) {
+                std::fprintf(stderr, "strata-poly: --shared-prefix-slots %s: expected an integer in 1..256\n", raw);
+                return 2;
+            }
+            cache.o.auto_prefix_slots = (int) x;
         }
         else if (a == "--shared-prefix-dir") cache.shared_prefix_dir = val();
         else if (a == "--radix-prefix") cache.o.radix_prefix = true;
