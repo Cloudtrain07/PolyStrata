@@ -263,6 +263,75 @@ class SharedPrefixPersistTests(unittest.TestCase):
             self.assertEqual(st2["last_event"], "captured")
             self.assertEqual(st2["last_tokens"], 1024)
 
+    def test_shared_prefix_bind_token_isolates_render_modes(self):
+        from serve.server import child_env, shared_prefix_bind_token
+
+        with tempfile.TemporaryDirectory() as d:
+            tpl = Path(d) / "chat_template.jinja"
+            tpl.write_text("{{ messages[0].content }}", encoding="utf-8")
+            base = {
+                "exe": "strata-poly",
+                "args": ["--model", "m.gguf"],
+                "shared_prefix_mib": 256,
+                "shared_prefix_dir": d,
+                "tokenizer": d,
+                "effort_position": "start",
+                "reasoning_effort": "low",
+                "preserve_thinking": False,
+            }
+            # Default without explicit opt-in NEVER injects STRATA_POLY_SHARED_PREFIX_BIND (even with shared_prefix_dir set).
+            no_sp = {k: v for k, v in base.items() if k != "shared_prefix_dir"}
+            self.assertIsNone(shared_prefix_bind_token(no_sp))
+            self.assertNotIn("STRATA_POLY_SHARED_PREFIX_BIND", child_env(no_sp))
+            self.assertNotIn("STRATA_POLY_SHARED_PREFIX_BIND", child_env(base))
+            # Literal "auto" in env is popped when token cannot be resolved (no shared_prefix_dir or non-poly engine).
+            self.assertNotIn(
+                "STRATA_POLY_SHARED_PREFIX_BIND",
+                child_env({**no_sp, "env": {"STRATA_POLY_SHARED_PREFIX_BIND": "auto"}}),
+            )
+            # Non-poly engines never receive it and pop literal "auto".
+            self.assertIsNone(shared_prefix_bind_token({**base, "exe": "strata"}))
+            self.assertNotIn("STRATA_POLY_SHARED_PREFIX_BIND", child_env({**base, "exe": "strata", "shared_prefix_bind": "auto"}))
+            self.assertNotIn(
+                "STRATA_POLY_SHARED_PREFIX_BIND",
+                child_env({**base, "exe": "strata", "env": {"STRATA_POLY_SHARED_PREFIX_BIND": "auto"}}),
+            )
+
+            t_base = shared_prefix_bind_token(base)
+            self.assertIsNotNone(t_base)
+            self.assertEqual(len(t_base), 32)
+            # Normalized defaults: omitted effort_position == "start"; omitted preserve_thinking == False (non-Qwen4) / True (Qwen4).
+            omitted = {k: v for k, v in base.items() if k not in ("effort_position", "preserve_thinking")}
+            self.assertEqual(shared_prefix_bind_token(omitted), t_base)
+            q4 = {**omitted, "arch": "qwen4exp", "model_name": "qwen4-35b-a3b"}
+            self.assertEqual(
+                shared_prefix_bind_token(q4),
+                shared_prefix_bind_token({**q4, "effort_position": "end", "preserve_thinking": True}),
+            )
+            self.assertNotEqual(
+                shared_prefix_bind_token(q4),
+                shared_prefix_bind_token({**q4, "preserve_thinking": False}),
+            )
+            # Opt-in via cfg["shared_prefix_bind"]="auto" or env STRATA_POLY_SHARED_PREFIX_BIND=auto resolves to digest.
+            self.assertEqual(child_env({**base, "shared_prefix_bind": "auto"})["STRATA_POLY_SHARED_PREFIX_BIND"], t_base)
+            self.assertEqual(
+                child_env({**base, "env": {"STRATA_POLY_SHARED_PREFIX_BIND": "auto"}})["STRATA_POLY_SHARED_PREFIX_BIND"],
+                t_base,
+            )
+            # Explicit non-auto env value passes through unchanged.
+            self.assertEqual(
+                child_env({**base, "env": {"STRATA_POLY_SHARED_PREFIX_BIND": "custom-1"}})[
+                    "STRATA_POLY_SHARED_PREFIX_BIND"
+                ],
+                "custom-1",
+            )
+            # Toggling effort_position (non-Qwen4) / reasoning_effort / preserve_thinking / template changes bind.
+            self.assertNotEqual(t_base, shared_prefix_bind_token({**base, "effort_position": "end"}))
+            self.assertNotEqual(t_base, shared_prefix_bind_token({**base, "reasoning_effort": "high"}))
+            self.assertNotEqual(t_base, shared_prefix_bind_token({**base, "preserve_thinking": True}))
+            tpl.write_text("{{ messages[0].content }} v2", encoding="utf-8")
+            self.assertNotEqual(t_base, shared_prefix_bind_token(base))
+
 
 if __name__ == "__main__":
     unittest.main()

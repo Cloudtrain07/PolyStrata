@@ -163,6 +163,82 @@ void test_flag_parser() {
     check(parse_cuda_agg_async_return_env("yes"), "async_return 'yes' -> true");
     check(parse_cuda_agg_async_return_env("YES"), "async_return 'YES' -> true");
 
+    // STRATA_POLY_CUDA_AGG_ASYNC_STAGE strict ASCII case-insensitive parser (default OFF)
+    using strata::poly::cuda_agg_ring_can_kick_async;
+    using strata::poly::parse_cuda_agg_async_stage_env;
+    check(!parse_cuda_agg_async_stage_env(nullptr), "async_stage nullptr -> false");
+    check(!parse_cuda_agg_async_stage_env(""), "async_stage empty -> false");
+    check(!parse_cuda_agg_async_stage_env("0"), "async_stage '0' -> false");
+    check(!parse_cuda_agg_async_stage_env("false"), "async_stage 'false' -> false");
+    check(!parse_cuda_agg_async_stage_env("off"), "async_stage 'off' -> false");
+    check(!parse_cuda_agg_async_stage_env("no"), "async_stage 'no' -> false");
+    check(!parse_cuda_agg_async_stage_env("2"), "async_stage '2' -> false");
+    check(!parse_cuda_agg_async_stage_env(" 1"), "async_stage ' 1' -> false");
+    check(parse_cuda_agg_async_stage_env("1"), "async_stage '1' -> true");
+    check(parse_cuda_agg_async_stage_env("true"), "async_stage 'true' -> true");
+    check(parse_cuda_agg_async_stage_env("TRUE"), "async_stage 'TRUE' -> true");
+    check(parse_cuda_agg_async_stage_env("on"), "async_stage 'on' -> true");
+    check(parse_cuda_agg_async_stage_env("Yes"), "async_stage 'Yes' -> true");
+    check(parse_cuda_agg_async_stage_env("yes"), "async_stage 'yes' -> true");
+
+    // STRATA_POLY_CUDA_AGG_BCO strict ASCII case-insensitive parser + runtime env helper (default OFF)
+    using strata::poly::cuda_agg_bco_enabled;
+    using strata::poly::parse_cuda_agg_bco_env;
+    static_assert(!parse_cuda_agg_bco_env(nullptr), "cuda_agg_bco nullptr constexpr false");
+    static_assert(!parse_cuda_agg_bco_env("0"), "cuda_agg_bco '0' constexpr false");
+    static_assert(parse_cuda_agg_bco_env("1"), "cuda_agg_bco '1' constexpr true");
+    check(!parse_cuda_agg_bco_env(nullptr), "cuda_agg_bco nullptr -> false");
+    check(!parse_cuda_agg_bco_env(""), "cuda_agg_bco empty -> false");
+    check(!parse_cuda_agg_bco_env("0"), "cuda_agg_bco '0' -> false");
+    check(!parse_cuda_agg_bco_env("false"), "cuda_agg_bco 'false' -> false");
+    check(!parse_cuda_agg_bco_env("off"), "cuda_agg_bco 'off' -> false");
+    check(!parse_cuda_agg_bco_env("no"), "cuda_agg_bco 'no' -> false");
+    check(!parse_cuda_agg_bco_env("2"), "cuda_agg_bco '2' -> false");
+    check(!parse_cuda_agg_bco_env(" 1"), "cuda_agg_bco ' 1' -> false");
+    check(!parse_cuda_agg_bco_env("1 "), "cuda_agg_bco '1 ' -> false");
+    check(parse_cuda_agg_bco_env("1"), "cuda_agg_bco '1' -> true");
+    check(parse_cuda_agg_bco_env("true"), "cuda_agg_bco 'true' -> true");
+    check(parse_cuda_agg_bco_env("TRUE"), "cuda_agg_bco 'TRUE' -> true");
+    check(parse_cuda_agg_bco_env("on"), "cuda_agg_bco 'on' -> true");
+    check(parse_cuda_agg_bco_env("ON"), "cuda_agg_bco 'ON' -> true");
+    check(parse_cuda_agg_bco_env("yes"), "cuda_agg_bco 'yes' -> true");
+    check(parse_cuda_agg_bco_env("Yes"), "cuda_agg_bco 'Yes' -> true");
+
+    // Construct env key indirectly so tools/settings_register.py attributes only cuda_moe_agg.hpp.
+    const std::string bco_key = std::string("STRATA_POLY_") + "CUDA_AGG_BCO";
+    const auto set_bco_env = [&](const char* v) -> bool {
+#ifdef _WIN32
+        return _putenv_s(bco_key.c_str(), v ? v : "") == 0;
+#else
+        return v ? (setenv(bco_key.c_str(), v, 1) == 0) : (unsetenv(bco_key.c_str()) == 0);
+#endif
+    };
+    const char* orig_bco_raw = std::getenv(bco_key.c_str());
+    const bool had_orig_bco = (orig_bco_raw != nullptr);
+    const std::string orig_bco_val = had_orig_bco ? std::string(orig_bco_raw) : std::string();
+    check(set_bco_env(nullptr) && !cuda_agg_bco_enabled(), "cuda_agg_bco unset -> false (default OFF)");
+    check(set_bco_env("") && !cuda_agg_bco_enabled(), "cuda_agg_bco '' -> false");
+    check(set_bco_env("0") && !cuda_agg_bco_enabled(), "cuda_agg_bco '0' -> false");
+    check(set_bco_env("off") && !cuda_agg_bco_enabled(), "cuda_agg_bco 'off' -> false");
+    check(set_bco_env("1") && (cuda_agg_bco_enabled() == kExpectCudaHipBcast),
+          "cuda_agg_bco '1' -> true on CUDA/HIP, false on Metal/SYCL");
+    check(set_bco_env("TRUE") && (cuda_agg_bco_enabled() == kExpectCudaHipBcast),
+          "cuda_agg_bco 'TRUE' -> true on CUDA/HIP, false on Metal/SYCL");
+    check(set_bco_env("0") && !cuda_agg_bco_enabled(), "cuda_agg_bco reset '0' -> false");
+    (void) set_bco_env(had_orig_bco ? orig_bco_val.c_str() : nullptr);
+
+    // RingStagePipe async lookahead gate: all 8 combinations of (eligible, pending, in_flight < cap)
+    check(cuda_agg_ring_can_kick_async(true, false, 0, 2), "can_kick: eligible & idle & 0<2 -> true");
+    check(cuda_agg_ring_can_kick_async(true, false, 1, 2), "can_kick: eligible & idle & 1<2 -> true");
+    check(!cuda_agg_ring_can_kick_async(true, false, 2, 2), "can_kick: eligible & idle & 2==2 -> false");
+    check(!cuda_agg_ring_can_kick_async(true, false, 3, 2), "can_kick: eligible & idle & 3>2 -> false");
+    check(!cuda_agg_ring_can_kick_async(true, true, 0, 2), "can_kick: eligible & pending & 0<2 -> false");
+    check(!cuda_agg_ring_can_kick_async(true, true, 2, 2), "can_kick: eligible & pending & 2==2 -> false");
+    check(!cuda_agg_ring_can_kick_async(false, false, 0, 2), "can_kick: ineligible & idle & 0<2 -> false");
+    check(!cuda_agg_ring_can_kick_async(false, false, 2, 2), "can_kick: ineligible & idle & 2==2 -> false");
+    check(!cuda_agg_ring_can_kick_async(false, true, 0, 2), "can_kick: ineligible & pending & 0<2 -> false");
+    check(!cuda_agg_ring_can_kick_async(false, true, 2, 2), "can_kick: ineligible & pending & 2==2 -> false");
+
     // STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB parser (0/unset=off, auto=192, [64, 1024] MiB clamped)
     using strata::poly::kCudaAggRingStageCapAutoMib;
     using strata::poly::kCudaAggRingStageCapMaxMib;
@@ -646,6 +722,46 @@ void test_balanced_window_partitioning() {
             mx_p = std::max(mx_p, w.p1 - w.p0);
         }
         check(mn_p == 3 && mx_p == 4, "13x512 max_packs=4 balanced 3..4 packs per window");
+    }
+
+    // Multi-sequence BCO locality cases @ max_window=17408:
+    // - 2x8K (8 + 8 = 16 packs of 1024 -> 16384 <= 17408) shares 1 single window across both sequences.
+    // - 2x32K Wave 1 (17 + 17 = 34 packs of 1024 -> 34816) splits cleanly at [0, 17) and [17, 34).
+    // - 2x32K Wave 2 (16x1024+164 + 16x1024+263 = 33195) splits cleanly at [0, 17) and [17, 34).
+    // - 2x10K (10 + 10 = 20 packs of 1024 -> 20480) splits cleanly at [0, 10) and [10, 20).
+    {
+        const int max_p = std::max(kCudaAggMaxPacksPerWin, (17408 + 255) / 256);
+        {
+            std::vector<int> pm(16, 1024);
+            const auto wins = verify_balanced(pm, 17408, max_p, "BCO 2x8K @ 17408 -> 1 shared window");
+            check(wins.size() == 1 && wins[0].p0 == 0 && wins[0].p1 == 16 && wins[0].tokens == 16384,
+                  "BCO 2x8K @ 17408 fits in 1 shared window");
+        }
+        {
+            std::vector<int> pm(34, 1024);
+            const auto wins = verify_balanced(pm, 17408, max_p, "BCO 2x32K Wave 1 (17+17) @ 17408 -> 2 windows");
+            check(wins.size() == 2 && wins[0].p0 == 0 && wins[0].p1 == 17 && wins[0].tokens == 17408 &&
+                      wins[1].p0 == 17 && wins[1].p1 == 34 && wins[1].tokens == 17408,
+                  "BCO 2x32K Wave 1 splits cleanly on exact seq boundary [0,17) and [17,34)");
+        }
+        {
+            std::vector<int> pm;
+            pm.insert(pm.end(), 16, 1024);
+            pm.push_back(164);  // seq 0: 16548
+            pm.insert(pm.end(), 16, 1024);
+            pm.push_back(263);  // seq 1: 16647
+            const auto wins = verify_balanced(pm, 17408, max_p, "BCO 2x32K Wave 2 @ 17408 -> 2 windows");
+            check(wins.size() == 2 && wins[0].p0 == 0 && wins[0].p1 == 17 && wins[0].tokens == 16548 &&
+                      wins[1].p0 == 17 && wins[1].p1 == 34 && wins[1].tokens == 16647,
+                  "BCO 2x32K Wave 2 splits cleanly on exact seq boundary [0,17) and [17,34)");
+        }
+        {
+            std::vector<int> pm(20, 1024);
+            const auto wins = verify_balanced(pm, 17408, max_p, "BCO 2x10K (10+10) @ 17408 -> 2 windows");
+            check(wins.size() == 2 && wins[0].p0 == 0 && wins[0].p1 == 10 && wins[0].tokens == 10240 &&
+                      wins[1].p0 == 10 && wins[1].p1 == 20 && wins[1].tokens == 10240,
+                  "BCO 2x10K splits cleanly on exact seq boundary [0,10) and [10,20)");
+        }
     }
 
     // Zero-token packs edge cases
@@ -1188,12 +1304,27 @@ void test_ring_stage_cap_and_async_return_policy() {
     //      skips synchronous drain so loan_ret_ streams on up_ while settle_swaps(false) only drains swap_st_.
     check(!cuda_agg_end_read_drains_loan_ret(/*reclaimed=*/false, false, false),
           "end_read drain: not reclaimed -> false");
+    check(!cuda_agg_end_read_drains_loan_ret(/*reclaimed=*/false, /*opt=*/true, /*freeze=*/false,
+                                             /*force_sync_drain=*/true),
+          "end_read drain: not reclaimed with force_sync_drain -> false");
     check(cuda_agg_end_read_drains_loan_ret(/*reclaimed=*/true, /*opt=*/false, /*freeze=*/false),
           "end_read drain: default OFF -> true");
     check(cuda_agg_end_read_drains_loan_ret(/*reclaimed=*/true, /*opt=*/true, /*freeze=*/true),
           "end_read drain: freeze_experts overrides opt-in -> true");
     check(!cuda_agg_end_read_drains_loan_ret(/*reclaimed=*/true, /*opt=*/true, /*freeze=*/false),
-          "end_read drain: opt-in & !freeze -> false");
+          "end_read drain: opt-in & !freeze (default force_sync_drain=false) -> false");
+    check(!cuda_agg_end_read_drains_loan_ret(/*reclaimed=*/true, /*opt=*/true, /*freeze=*/false,
+                                             /*force_sync_drain=*/false),
+          "end_read drain: single-window non-demoted opt-in keeps async return -> false");
+    check(cuda_agg_end_read_drains_loan_ret(/*reclaimed=*/true, /*opt=*/true, /*freeze=*/false,
+                                            /*force_sync_drain=*/true),
+          "end_read drain: multi-window or already-demoted opt-in forces sync drain -> true");
+    static_assert(!cuda_agg_end_read_drains_loan_ret(false, true, false, true),
+                  "constexpr: unreclaimed never drains even with force_sync_drain");
+    static_assert(!cuda_agg_end_read_drains_loan_ret(true, true, false, false),
+                  "constexpr: single-window opt-in stays async");
+    static_assert(cuda_agg_end_read_drains_loan_ret(true, true, false, true),
+                  "constexpr: force_sync_drain forces synchronous drain");
 
     constexpr int kMinStageRows = 64;
     for (int n : {1, 2, 4, 8, 16, 63, 64, 128, 1024}) {
@@ -1356,6 +1487,48 @@ void test_residency_policy() {
     }
 }
 
+void test_ring_stage_unpinned_eligibility() {
+    using strata::poly::cuda_agg_ring_cap_multi_window_eligible;
+    using strata::poly::cuda_agg_ring_stage_eligible;
+
+    // 1. Exhaustive 8-state 3D truth table for cuda_agg_ring_stage_eligible.
+    static_assert(cuda_agg_ring_stage_eligible(true, false, false));
+    static_assert(cuda_agg_ring_stage_eligible(false, true, true));
+    static_assert(!cuda_agg_ring_stage_eligible(false, true, false));
+    static_assert(!cuda_agg_ring_stage_eligible(false, false, true));
+    for (int pin = 0; pin <= 1; ++pin) {
+        for (int async_opt = 0; async_opt <= 1; ++async_opt) {
+            for (int aside = 0; aside <= 1; ++aside) {
+                const bool expected = (pin != 0) || ((async_opt != 0) && (aside != 0));
+                check(cuda_agg_ring_stage_eligible(pin != 0, async_opt != 0, aside != 0) == expected,
+                      "cuda_agg_ring_stage_eligible 3D truth table");
+            }
+        }
+    }
+
+    // 2. Exhaustive truth table for cuda_agg_ring_cap_multi_window_eligible across n_wins in {0, 1, 2, 4, 8}
+    //    and want_win_outer in {false, true} (Case B !want_win_outer must never cap multi-window stage_bytes_).
+    static_assert(!cuda_agg_ring_cap_multi_window_eligible(false, true, 0, true));
+    static_assert(cuda_agg_ring_cap_multi_window_eligible(true, false, 1, false));
+    static_assert(cuda_agg_ring_cap_multi_window_eligible(true, false, 1, true));
+    static_assert(!cuda_agg_ring_cap_multi_window_eligible(true, false, 4, true));
+    static_assert(!cuda_agg_ring_cap_multi_window_eligible(true, true, 4, true));
+    static_assert(!cuda_agg_ring_cap_multi_window_eligible(false, false, 4, true));
+    static_assert(!cuda_agg_ring_cap_multi_window_eligible(false, true, 4, false));
+    static_assert(cuda_agg_ring_cap_multi_window_eligible(false, true, 4, true));
+    for (int pin = 0; pin <= 1; ++pin) {
+        for (int async_opt = 0; async_opt <= 1; ++async_opt) {
+            for (int wo = 0; wo <= 1; ++wo) {
+                for (size_t n_wins : {size_t(0), size_t(1), size_t(2), size_t(4), size_t(8)}) {
+                    const bool expected = (n_wins == 1) || (n_wins > 1 && wo != 0 && pin == 0 && async_opt != 0);
+                    check(cuda_agg_ring_cap_multi_window_eligible(pin != 0, async_opt != 0, n_wins, wo != 0) == expected,
+                          "cuda_agg_ring_cap_multi_window_eligible 4D truth table");
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1369,6 +1542,7 @@ int main() {
     test_vram_layout_alignment();
     test_ring_stage_cap_and_async_return_policy();
     test_residency_policy();
+    test_ring_stage_unpinned_eligibility();
     std::printf("poly_cuda_moe_agg_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

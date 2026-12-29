@@ -3,6 +3,7 @@
 
 #include "batch_budget.hpp"
 #include "batch_df2_policy.hpp"
+#include "batch_step_policy.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -83,6 +84,58 @@ void test_min_decode_seqs_truth_table() {
     CHECK(batch_df2_min_decode_seqs(7, true, true) == 1u);
     CHECK(batch_df2_min_decode_seqs(7, true, false) == 2u);
     CHECK(batch_df2_min_decode_seqs(7, false, true) == 2u);
+}
+
+void test_batch_mini_tree_can_try() {
+    using strata::poly::batch_mini_tree_can_try;
+    using strata::poly::kBatchMiniTreeMaxRows;
+
+    static_assert(kBatchMiniTreeMaxRows == 24);
+
+    // Disabled tree_mode or empty draft_seqs -> always false.
+    CHECK(!batch_mini_tree_can_try(false, 4, 4, 4, 24));
+    CHECK(!batch_mini_tree_can_try(false, 4, 4, 4, 256));
+    CHECK(!batch_mini_tree_can_try(true, 4, 0, 4, 24));
+    CHECK(!batch_mini_tree_can_try(true, 4, 0, 2, 64));
+
+    // tree_m outside [4, 6] -> always false.
+    CHECK(!batch_mini_tree_can_try(true, 0, 2, 2, 24));
+    CHECK(!batch_mini_tree_can_try(true, 3, 2, 2, 24));
+    CHECK(!batch_mini_tree_can_try(true, 7, 2, 2, 256));
+
+    // n_act boundaries with tree_m = 4:
+    // n_act = 1 -> false; n_act = 2..6 -> true (preserves C=2..6); n_act = 7..16 -> false (stops C=8/16 starvation).
+    for (int r_cap : {24, 64, 256}) {
+        CHECK(!batch_mini_tree_can_try(true, 4, 1, 1, r_cap));
+        for (size_t n_act = 2; n_act <= 6; ++n_act) {
+            CHECK(batch_mini_tree_can_try(true, 4, n_act, n_act, r_cap));
+            CHECK(batch_mini_tree_can_try(true, 4, 1, n_act, r_cap));
+        }
+        for (size_t n_act = 7; n_act <= 16; ++n_act) {
+            CHECK(!batch_mini_tree_can_try(true, 4, n_act, n_act, r_cap));
+        }
+        CHECK(!batch_mini_tree_can_try(true, 4, 17, 17, r_cap));
+    }
+
+    // tree_m = 5: n_act <= 4 fits (20 <= 24), n_act >= 5 overflows (25 > 24).
+    CHECK(batch_mini_tree_can_try(true, 5, 4, 4, 24));
+    CHECK(batch_mini_tree_can_try(true, 5, 4, 4, 64));
+    CHECK(!batch_mini_tree_can_try(true, 5, 5, 5, 24));
+    CHECK(!batch_mini_tree_can_try(true, 5, 5, 5, 256));
+
+    // tree_m = 6: n_act <= 4 fits (24 <= 24), n_act >= 5 overflows (30 > 24).
+    CHECK(batch_mini_tree_can_try(true, 6, 4, 4, 24));
+    CHECK(batch_mini_tree_can_try(true, 6, 4, 4, 256));
+    CHECK(!batch_mini_tree_can_try(true, 6, 5, 5, 24));
+    CHECK(!batch_mini_tree_can_try(true, 6, 5, 5, 64));
+
+    // Tight r_cap below kBatchMiniTreeMaxRows (24) and non-positive caps.
+    CHECK(batch_mini_tree_can_try(true, 4, 4, 4, 16));
+    CHECK(!batch_mini_tree_can_try(true, 4, 4, 4, 15));
+    CHECK(batch_mini_tree_can_try(true, 4, 2, 2, 8));
+    CHECK(!batch_mini_tree_can_try(true, 4, 2, 2, 7));
+    CHECK(!batch_mini_tree_can_try(true, 4, 2, 2, 0));
+    CHECK(!batch_mini_tree_can_try(true, 4, 2, 2, -1));
 }
 
 void test_single_lane_allocator_and_models() {
@@ -276,13 +329,256 @@ void test_n_act_transitions_and_nd_tracker() {
     CHECK(tracker.active_cap() == 0);
 }
 
+void test_empirical_mode_policy_and_transitions() {
+    using strata::poly::BatchBudgetAllocator;
+    using strata::poly::BatchDraftCapTracker;
+    using strata::poly::BudgetPlan;
+    using strata::poly::ConcaveStepCostModel;
+    using strata::poly::LaneDraftInput;
+    using strata::poly::MultiLaneDepthCalibrator;
+    using strata::poly::empirical_next_adjacent_probe_r;
+    using strata::poly::metal_step_r256_effective_r_cap;
+
+    constexpr int kBlkCap = 8;
+    constexpr int kMaxD = kBlkCap - 1;
+    const float probs_hi[kMaxD] = {0.92f, 0.88f, 0.85f, 0.80f, 0.75f, 0.70f, 0.65f};
+
+    // Default-OFF invariant and preserved n_act <= 16 -> 64 cap under step_r256.
+    ConcaveStepCostModel cost(256, 8, 256, 64);
+    CHECK(!cost.empirical_mode());
+    CHECK(metal_step_r256_effective_r_cap(true, 16, 256) == 64);
+    CHECK(metal_step_r256_effective_r_cap(true, 1, 256) == 64);
+    CHECK(metal_step_r256_effective_r_cap(true, 16, 48) == 48);
+    CHECK(metal_step_r256_effective_r_cap(true, 17, 256) == 256);
+    CHECK(metal_step_r256_effective_r_cap(true, 64, 256) == 256);
+    CHECK(metal_step_r256_effective_r_cap(false, 16, 256) == 256);
+
+    cost.set_empirical_mode(true);
+    CHECK(cost.empirical_mode());
+
+    MultiLaneDepthCalibrator cal;
+    BatchBudgetAllocator alloc;
+    BatchDraftCapTracker tracker;
+
+    // Single-lane safety under empirical mode across Stage 0 / Stage 1 / Stage 2,
+    // including probe_force_max=true and attempted_mask blacklisting.
+    LaneDraftInput solo{probs_hi, kMaxD, 64, 4096, kBlkCap, false};
+    const BudgetPlan p0 = alloc.allocate(&solo, 1, 8, cost, cal, false, 2.0, false, true);
+    CHECK(p0.n_lanes == 1 && p0.total_rows >= 1 && p0.total_rows <= 8);
+    CHECK(std::isfinite(p0.expected_ms) && p0.expected_ms > 0.0);
+    CHECK(empirical_next_adjacent_probe_r(cost, p0.total_rows, 1, 8, 0u) == 0);
+
+    cost.observe_step(p0.total_rows, 11.0, 2.0, false);
+    CHECK(cost.has_observations() && !cost.has_fitted());
+    // Single lane with r_cap=8 stays within bucket 0 (16), so no higher or lower bucket probe.
+    CHECK(empirical_next_adjacent_probe_r(cost, p0.total_rows, 1, 8, 0u) == 0);
+
+    const BudgetPlan p1 = alloc.allocate(&solo, 1, 8, cost, cal, false, 2.0, false, true);
+    CHECK(p1.n_lanes == 1 && p1.total_rows >= 1 && p1.total_rows <= 8);
+    CHECK(std::isfinite(p1.expected_tps_per_ms) && p1.expected_tps_per_ms > 0.0);
+    const BudgetPlan p1_probe = alloc.allocate(&solo, 1, 8, cost, cal, false, 2.0, false, true, true);
+    CHECK(p1_probe.n_lanes == 1 && p1_probe.total_rows == 8);
+
+    // n_act transition 1 -> 16 -> 64 -> 1: reset() preserves empirical_mode_ == true and resets probes cleanly.
+    size_t last_n_act = 1;
+    int last_chosen_r = p1.total_rows;
+    uint32_t probed_mask = 0u;
+    for (size_t n_act : {size_t(16), size_t(64), size_t(1)}) {
+        if (n_act != last_n_act) {
+            cost.reset();
+            tracker.reset();
+            last_chosen_r = 0;
+            probed_mask = 0u;
+            last_n_act = n_act;
+        }
+        CHECK(cost.empirical_mode());
+        CHECK(!cost.has_observations());
+        CHECK(cost.fresh_distinct_count() == 0);
+
+        const int r_cap = metal_step_r256_effective_r_cap(true, (int) n_act, 256);
+        std::vector<LaneDraftInput> lanes(n_act, LaneDraftInput{probs_hi, kMaxD, 64, 4096, kBlkCap, false});
+        const int probe_r_cap = std::min(r_cap, (int) n_act * kBlkCap);
+
+        const BudgetPlan plan = alloc.allocate(
+            lanes.data(), (int) n_act, r_cap, cost, cal, false, 4.0, (n_act >= 2), true);
+        CHECK(plan.n_lanes == (int) n_act);
+        CHECK(plan.total_rows >= (int) n_act && plan.total_rows <= probe_r_cap);
+        last_chosen_r = plan.total_rows;
+
+        cost.observe_step(plan.total_rows, 20.0 + 0.25 * (double) plan.total_rows, 4.0, false);
+        CHECK(cost.fresh_distinct_count() == 1);
+        const int next_p = empirical_next_adjacent_probe_r(cost, last_chosen_r, (int) n_act, probe_r_cap, probed_mask);
+        if (n_act == 16) {
+            CHECK(r_cap == 64);
+            CHECK(next_p == 48);
+            probed_mask |= (1u << static_cast<unsigned>(ConcaveStepCostModel::empirical_bucket_index(next_p)));
+            CHECK(empirical_next_adjacent_probe_r(cost, last_chosen_r, (int) n_act, probe_r_cap, probed_mask) == 0);
+            cost.observe_step(next_p, 18.0 + 0.25 * (double) next_p, 4.0, false);
+            CHECK(cost.fresh_distinct_count() == 2);
+            CHECK(empirical_next_adjacent_probe_r(cost, next_p, (int) n_act, probe_r_cap, 0u) == 0);
+        } else if (n_act == 64) {
+            CHECK(r_cap == 256);
+            CHECK(next_p == 192);
+            probed_mask |= (1u << static_cast<unsigned>(ConcaveStepCostModel::empirical_bucket_index(next_p)));
+            CHECK(empirical_next_adjacent_probe_r(cost, last_chosen_r, (int) n_act, probe_r_cap, probed_mask) == 0);
+            cost.observe_step(next_p, 18.0 + 0.25 * (double) next_p, 4.0, false);
+            CHECK(cost.fresh_distinct_count() == 2);
+            CHECK(empirical_next_adjacent_probe_r(cost, next_p, (int) n_act, probe_r_cap, 0u) == 0);
+        } else {
+            CHECK(next_p == 0);
+        }
+    }
+}
+
+void test_batch_step_needs_keep_policy() {
+    using strata::poly::batch_mtp_draft_attempted;
+    using strata::poly::batch_step_needs_keep;
+
+    // Compile-time full truth table for batch_step_needs_keep(batch_df2, guessing, draft_attempted).
+    static_assert(!batch_step_needs_keep(false, false, false));
+    static_assert(!batch_step_needs_keep(false, false, true));
+    static_assert(!batch_step_needs_keep(false, true, false));
+    static_assert(batch_step_needs_keep(false, true, true));
+    static_assert(batch_step_needs_keep(true, false, false));
+    static_assert(batch_step_needs_keep(true, false, true));
+    static_assert(batch_step_needs_keep(true, true, false));
+    static_assert(batch_step_needs_keep(true, true, true));
+
+    // C >= 32 (e.g. 64x4K --batch-mtp): row_budget == 0 -> cap == 0 -> no draft attempted -> skip keep_step().
+    CHECK(!batch_mtp_draft_attempted(/*chain_mtp_no_drafts=*/false, /*cap=*/0, /*draft_seqs_count=*/0u));
+    CHECK(!batch_mtp_draft_attempted(/*chain_mtp_no_drafts=*/false, /*cap=*/0, /*draft_seqs_count=*/8u));
+    CHECK(!batch_mtp_draft_attempted(/*chain_mtp_no_drafts=*/false, /*cap=*/-1, /*draft_seqs_count=*/8u));
+    CHECK(!batch_step_needs_keep(/*batch_df2=*/false, /*guessing=*/true,
+                                 batch_mtp_draft_attempted(false, 0, 0u)));
+
+    // C < 32 (cap > 0), but every active slot is stopping / at max_new / at max_context / think_budget-blocked.
+    CHECK(!batch_mtp_draft_attempted(/*chain_mtp_no_drafts=*/false, /*cap=*/8, /*draft_seqs_count=*/0u));
+    CHECK(!batch_step_needs_keep(/*batch_df2=*/false, /*guessing=*/true,
+                                 batch_mtp_draft_attempted(false, 8, 0u)));
+
+    // C < 32 (cap > 0) with >= 1 eligible slot: draft_many() ran -> keep_step() MUST run even if all guesses
+    // become -1 (e.g. grammar prunes every draft to -1, BatchMtpMode::kAuto skips, or 1-step draft_pos_ heal
+    // after draining from C >= 32 to C < 32).
+    const bool attempted_c24 = batch_mtp_draft_attempted(/*chain_mtp_no_drafts=*/false, /*cap=*/8, /*draft_seqs_count=*/8u);
+    CHECK(attempted_c24);
+    CHECK(batch_step_needs_keep(/*batch_df2=*/false, /*guessing=*/true, attempted_c24));
+
+    // Metal batch-mtp-chain fallback (chain_mtp_no_drafts == true at C <= 16): draft_many_chain() already ran
+    // on this step and produced 0 drafts -> keep_step() stays active so draft_pos_ heals without deadlocking.
+    CHECK(batch_mtp_draft_attempted(/*chain_mtp_no_drafts=*/true, /*cap=*/0, /*draft_seqs_count=*/0u));
+    CHECK(batch_mtp_draft_attempted(/*chain_mtp_no_drafts=*/true, /*cap=*/8, /*draft_seqs_count=*/0u));
+    CHECK(batch_step_needs_keep(/*batch_df2=*/false, /*guessing=*/true,
+                                batch_mtp_draft_attempted(true, 8, 0u)));
+
+    // batch_df2 == true always settles via keep_step(); guessing == false never does.
+    CHECK(batch_step_needs_keep(/*batch_df2=*/true, /*guessing=*/false, /*draft_attempted=*/false));
+    CHECK(batch_step_needs_keep(/*batch_df2=*/true, /*guessing=*/true, /*draft_attempted=*/false));
+    CHECK(!batch_step_needs_keep(/*batch_df2=*/false, /*guessing=*/false, /*draft_attempted=*/true));
+    CHECK(!batch_step_needs_keep(/*batch_df2=*/false, /*guessing=*/false, /*draft_attempted=*/false));
+
+    // Concurrency drain sequence: C=64 -> C=32 -> C=24 (1-step heal) -> C=24 (grammar prunes all) -> C=24 (final tok).
+    struct StepCase {
+        int cap;
+        size_t draft_seqs_count;
+        bool chain_no_drafts;
+        bool expect_keep;
+    };
+    const StepCase seq[] = {
+        {0, 0u, false, false},   // C=64: skip deadweight keep_step()
+        {0, 0u, false, false},   // C=32: skip deadweight keep_step()
+        {8, 8u, false, true},    // C=24 first step: draft_many() runs (all -1 from draft_pos_ gap), keep_step() heals
+        {8, 8u, false, true},    // C=24 grammar prunes all drafts to -1: keep_step() preserves ahead_pos_/draft_pos_
+        {8, 0u, false, false},   // C=24 all slots ending on this token: skip keep_step()
+    };
+    for (const auto& sc : seq) {
+        const bool da = batch_mtp_draft_attempted(sc.chain_no_drafts, sc.cap, sc.draft_seqs_count);
+        CHECK(batch_step_needs_keep(/*batch_df2=*/false, /*guessing=*/true, da) == sc.expect_keep);
+    }
+}
+
+void test_cuda_batch_df2_wide_policy() {
+    using strata::poly::cuda_batch_df2_wide_enabled;
+    using strata::poly::cuda_batch_df2_wide_override;
+    using strata::poly::cuda_batch_df2_wide_ro_rows;
+    using strata::poly::cuda_batch_df2_wide_slots;
+    using strata::poly::parse_cuda_batch_df2_wide_env;
+
+    CHECK(parse_cuda_batch_df2_wide_env(nullptr) == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("0") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("00") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("off") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("OFF") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("false") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("FALSE") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("no") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("NO") == 0);
+
+    CHECK(parse_cuda_batch_df2_wide_env("1") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("true") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("TRUE") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("on") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("ON") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("yes") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("YES") == 16);
+
+    CHECK(parse_cuda_batch_df2_wide_env("2") == 8);
+    CHECK(parse_cuda_batch_df2_wide_env("8") == 8);
+    CHECK(parse_cuda_batch_df2_wide_env("12") == 12);
+    CHECK(parse_cuda_batch_df2_wide_env("16") == 16);
+    CHECK(parse_cuda_batch_df2_wide_env("32") == 32);
+    CHECK(parse_cuda_batch_df2_wide_env("64") == 64);
+    CHECK(parse_cuda_batch_df2_wide_env("65") == 64);
+    CHECK(parse_cuda_batch_df2_wide_env("128") == 64);
+
+    CHECK(parse_cuda_batch_df2_wide_env("-1") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("+16") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env(" 16") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("16 ") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("16x") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("abc") == 0);
+    CHECK(parse_cuda_batch_df2_wide_env("999999999999999999") == 0);
+
+    CHECK(cuda_batch_df2_wide_ro_rows(0) == 31);
+    CHECK(cuda_batch_df2_wide_ro_rows(8) == 64);
+    CHECK(cuda_batch_df2_wide_ro_rows(16) == 64);
+    CHECK(cuda_batch_df2_wide_ro_rows(24) == 96);
+    CHECK(cuda_batch_df2_wide_ro_rows(32) == 128);
+    CHECK(cuda_batch_df2_wide_ro_rows(64) == 256);
+
+    cuda_batch_df2_wide_override(0);
+    CHECK(cuda_batch_df2_wide_slots() == 0);
+    CHECK(!cuda_batch_df2_wide_enabled());
+
+    cuda_batch_df2_wide_override(16);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    CHECK(cuda_batch_df2_wide_slots() == 16);
+    CHECK(cuda_batch_df2_wide_enabled());
+    cuda_batch_df2_wide_override(64);
+    CHECK(cuda_batch_df2_wide_slots() == 64);
+    cuda_batch_df2_wide_override(100);
+    CHECK(cuda_batch_df2_wide_slots() == 64);
+    cuda_batch_df2_wide_override(4);
+    CHECK(cuda_batch_df2_wide_slots() == 8);
+#else
+    CHECK(cuda_batch_df2_wide_slots() == 0);
+    CHECK(!cuda_batch_df2_wide_enabled());
+#endif
+    cuda_batch_df2_wide_override(-1);
+}
+
 }  // namespace
 
 int main() {
     test_env_truthy();
     test_min_decode_seqs_truth_table();
+    test_batch_mini_tree_can_try();
     test_single_lane_allocator_and_models();
     test_n_act_transitions_and_nd_tracker();
+    test_empirical_mode_policy_and_transitions();
+    test_batch_step_needs_keep_policy();
+    test_cuda_batch_df2_wide_policy();
     if (g_fail != 0) {
         std::fprintf(stderr, "batch_df2_policy_test: FAILED (%d failures, %d passed)\n", g_fail, g_pass);
         return 1;

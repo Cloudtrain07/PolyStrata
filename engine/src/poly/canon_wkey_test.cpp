@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <vector>
 
 using strata::poly::append_canon_step_wkey;
@@ -499,23 +500,80 @@ void test_indirect_draft_rows_env_and_gkey() {
     CHECK(!parse_cuda_draft_rows_graph_env(" 1"));
     CHECK(parse_cuda_draft_rows_graph_env("1"));
 
-    // Decoupled from default-ON cuda_indirect_graph (sm120-96g 0-env):
-    // when STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH is unset/off, MUST remain OFF even when indirect_graph_on == true!
+    // 2-arg backward compatibility (default tier_default = false):
+    // when STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH is unset/off, stays OFF even when indirect_graph_on == true.
     CHECK(!resolve_cuda_draft_rows_graph_enabled(nullptr, /*indirect_graph_on=*/true));
     CHECK(!resolve_cuda_draft_rows_graph_enabled("", /*indirect_graph_on=*/true));
     CHECK(!resolve_cuda_draft_rows_graph_enabled("0", /*indirect_graph_on=*/true));
     // Requires cuda_indirect_graph_enabled() as prerequisite even when env == "1".
     CHECK(!resolve_cuda_draft_rows_graph_enabled("1", /*indirect_graph_on=*/false));
-    // Active ONLY when BOTH STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=1 AND indirect_graph_on == true.
+    // Active when BOTH STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=1 AND indirect_graph_on == true.
     CHECK(resolve_cuda_draft_rows_graph_enabled("1", /*indirect_graph_on=*/true));
+
+    // 3-arg tri-state with tier_default == true (verified sm120-96g-linux):
+    CHECK(resolve_cuda_draft_rows_graph_enabled(nullptr, /*indirect_graph_on=*/true, /*tier_default=*/true));
+    CHECK(resolve_cuda_draft_rows_graph_enabled("", /*indirect_graph_on=*/true, /*tier_default=*/true));
+    CHECK(!resolve_cuda_draft_rows_graph_enabled("0", /*indirect_graph_on=*/true, /*tier_default=*/true));
+    CHECK(!resolve_cuda_draft_rows_graph_enabled("false", /*indirect_graph_on=*/true, /*tier_default=*/true));
+    CHECK(!resolve_cuda_draft_rows_graph_enabled("true", /*indirect_graph_on=*/true, /*tier_default=*/true));
+    CHECK(resolve_cuda_draft_rows_graph_enabled("1", /*indirect_graph_on=*/true, /*tier_default=*/true));
+    // Prerequisite indirect_graph_on == false always overrides both tier_default and explicit env.
+    CHECK(!resolve_cuda_draft_rows_graph_enabled(nullptr, /*indirect_graph_on=*/false, /*tier_default=*/true));
+    CHECK(!resolve_cuda_draft_rows_graph_enabled("1", /*indirect_graph_on=*/false, /*tier_default=*/true));
+    CHECK(!resolve_cuda_draft_rows_graph_enabled(nullptr, /*indirect_graph_on=*/true, /*tier_default=*/false));
+    CHECK(resolve_cuda_draft_rows_graph_enabled("1", /*indirect_graph_on=*/true, /*tier_default=*/false));
 
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || \
     defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
-    CHECK(!cuda_draft_rows_graph_enabled());
+    {
+        strata::poly::cuda_detail::CudaTierDefaults d{};
+        d.cuda_indirect_graph = true;
+        d.cuda_draft_rows_graph = true;
+        strata::poly::cuda_detail::set_active_cuda_tier_defaults(d);
+        CHECK(!cuda_draft_rows_graph_enabled());
+        strata::poly::cuda_detail::reset_active_cuda_tier_defaults();
+    }
 #else
-    // Without STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=1 in the process env, live getter stays OFF (0-env default-OFF).
+    // Baseline tier stays OFF when STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH is not "1".
     const char* raw_dr = std::getenv("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH");
     if (!parse_cuda_draft_rows_graph_env(raw_dr)) CHECK(!cuda_draft_rows_graph_enabled());
+
+    // Live tri-state and zero stale static caching across active tier and env changes.
+    if (strata::poly::cuda_indirect_graph_env_state() < 0) {
+        auto set_env_local = [](const char* k, const char* v) {
+#if defined(_WIN32)
+            _putenv_s(k, v ? v : "");
+#else
+            if (v) setenv(k, v, 1);
+            else unsetenv(k);
+#endif
+        };
+        const bool had_prev = (raw_dr != nullptr);
+        const std::string prev = had_prev ? std::string(raw_dr) : std::string();
+        set_env_local("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", nullptr);
+
+        strata::poly::cuda_detail::CudaTierDefaults d{};
+        d.cuda_indirect_graph = true;
+        d.cuda_draft_rows_graph = true;
+        strata::poly::cuda_detail::set_active_cuda_tier_defaults(d);
+        CHECK(cuda_draft_rows_graph_enabled());
+        set_env_local("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", "0");
+        CHECK(!cuda_draft_rows_graph_enabled());
+        set_env_local("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", "1");
+        CHECK(cuda_draft_rows_graph_enabled());
+        set_env_local("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", nullptr);
+        CHECK(cuda_draft_rows_graph_enabled());
+
+        d.cuda_indirect_graph = false;
+        strata::poly::cuda_detail::set_active_cuda_tier_defaults(d);
+        CHECK(!cuda_draft_rows_graph_enabled());
+        set_env_local("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", "1");
+        CHECK(!cuda_draft_rows_graph_enabled());
+
+        strata::poly::cuda_detail::reset_active_cuda_tier_defaults();
+        if (had_prev) set_env_local("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", prev.c_str());
+        else set_env_local("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH", nullptr);
+    }
 #endif
 
     // Store-only mode (out == nullptr): mode=2, 5 ints, completely independent of rows[i].seq,
@@ -585,6 +643,87 @@ void test_indirect_draft_rows_env_and_gkey() {
     }
 }
 
+void test_gdn_zero_copy_snap_env_and_ro_refresh() {
+    using strata::poly::cuda_gdn_zero_copy_snap_enabled;
+    using strata::poly::cuda_gdn_zero_copy_snap_override;
+    using strata::poly::gdn_ro_refresh_needed;
+    using strata::poly::parse_cuda_gdn_zero_copy_snap_env;
+    using strata::poly::rebuild_gdn_ro_table;
+
+    // Exact "1" parser checks
+    CHECK(!parse_cuda_gdn_zero_copy_snap_env(nullptr));
+    CHECK(!parse_cuda_gdn_zero_copy_snap_env(""));
+    CHECK(!parse_cuda_gdn_zero_copy_snap_env("0"));
+    CHECK(!parse_cuda_gdn_zero_copy_snap_env("1 "));
+    CHECK(!parse_cuda_gdn_zero_copy_snap_env(" 1"));
+    CHECK(!parse_cuda_gdn_zero_copy_snap_env("10"));
+    CHECK(!parse_cuda_gdn_zero_copy_snap_env("true"));
+    CHECK(!parse_cuda_gdn_zero_copy_snap_env("yes"));
+    CHECK(parse_cuda_gdn_zero_copy_snap_env("1"));
+
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || \
+    defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    CHECK(!cuda_gdn_zero_copy_snap_enabled());
+    cuda_gdn_zero_copy_snap_override(1);
+    CHECK(!cuda_gdn_zero_copy_snap_enabled());
+    cuda_gdn_zero_copy_snap_override(-1);
+#else
+    constexpr const char* kZcEnv = "STRATA_POLY_CUDA_GDN_ZERO_COPY_SNAP";
+    const char* raw_zc = std::getenv(kZcEnv);
+    CHECK(cuda_gdn_zero_copy_snap_enabled() == parse_cuda_gdn_zero_copy_snap_env(raw_zc));
+    cuda_gdn_zero_copy_snap_override(1);
+    CHECK(cuda_gdn_zero_copy_snap_enabled());
+    cuda_gdn_zero_copy_snap_override(0);
+    CHECK(!cuda_gdn_zero_copy_snap_enabled());
+    cuda_gdn_zero_copy_snap_override(-1);
+#endif
+
+    // Dirty-refresh guard checks (never refreshes when clean, missing table, or capturing/recording)
+    CHECK(!gdn_ro_refresh_needed(/*dirty=*/false, true, 30, false, false));
+    CHECK(!gdn_ro_refresh_needed(true, /*has_table=*/false, 30, false, false));
+    CHECK(!gdn_ro_refresh_needed(true, true, /*layer_count=*/0, false, false));
+    CHECK(!gdn_ro_refresh_needed(true, true, 30, /*recording=*/true, false));
+    CHECK(!gdn_ro_refresh_needed(true, true, 30, false, /*capturing=*/true));
+    CHECK(gdn_ro_refresh_needed(true, true, 30, false, false));
+
+    // Table pointer rebuild after a zero-copy sequence state swap
+    struct FakeRoLayer {
+        float* past;
+        float* state;
+        float* raw_qkv;
+        float* qkv;
+    };
+    struct FakeOff {
+        size_t past_off;
+        size_t state_off;
+    };
+    float buf_s0[64]{}, buf_s1[64]{}, buf_s2[64]{}, buf_snap[64]{};
+    float stash0[4]{}, stash1[4]{};
+    const FakeRoLayer base[2] = {
+        {buf_s0 + 2, buf_s0 + 10, stash0 + 0, stash0 + 2},
+        {buf_s0 + 20, buf_s0 + 30, stash1 + 0, stash1 + 2},
+    };
+    const FakeOff offs[2] = {{2u, 10u}, {20u, 30u}};
+    float* seq_bases[3] = {buf_s0, buf_s1, buf_s2};
+    FakeRoLayer out[6]{};
+
+    rebuild_gdn_ro_table(out, base, offs, 2, seq_bases, 3);
+    CHECK(out[2].past == buf_s1 + 2 && out[2].state == buf_s1 + 10);
+    CHECK(out[3].past == buf_s1 + 20 && out[3].state == buf_s1 + 30);
+
+    // Swap seq 1 to buf_snap and rebuild: seq 1 updates, seq 0/2 and stash pointers stay exact.
+    seq_bases[1] = buf_snap;
+    rebuild_gdn_ro_table(out, base, offs, 2, seq_bases, 3);
+    CHECK(out[0].past == buf_s0 + 2 && out[0].state == buf_s0 + 10);
+    CHECK(out[1].past == buf_s0 + 20 && out[1].state == buf_s0 + 30);
+    CHECK(out[2].past == buf_snap + 2 && out[2].state == buf_snap + 10);
+    CHECK(out[3].past == buf_snap + 20 && out[3].state == buf_snap + 30);
+    CHECK(out[4].past == buf_s2 + 2 && out[4].state == buf_s2 + 10);
+    CHECK(out[5].past == buf_s2 + 20 && out[5].state == buf_s2 + 30);
+    CHECK(out[2].raw_qkv == stash0 + 0 && out[2].qkv == stash0 + 2);
+    CHECK(out[3].raw_qkv == stash1 + 0 && out[3].qkv == stash1 + 2);
+}
+
 }  // namespace
 
 int main() {
@@ -596,6 +735,7 @@ int main() {
     test_disjointness_from_legacy_and_between_modes();
     test_indirect_env_and_wkey();
     test_indirect_draft_rows_env_and_gkey();
+    test_gdn_zero_copy_snap_env_and_ro_refresh();
     if (failures > 0) {
         std::fprintf(stderr, "canon_wkey_test: %d failure(s)\n", failures);
         return 1;

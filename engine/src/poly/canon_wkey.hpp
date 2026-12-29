@@ -9,6 +9,7 @@
 
 #include "cuda_hw_topo.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -89,26 +90,29 @@ inline bool parse_cuda_draft_rows_graph_env(const char* raw) noexcept {
     return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
 }
 
-/// Pure resolver for opt-in STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH (strictly Default-OFF):
-/// requires both explicit STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=1 and cuda_indirect_graph_enabled() as prerequisite.
+/// Pure tri-state resolver for STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH:
+/// requires `indirect_graph_on` prerequisite; when `draft_rows_env` is non-empty, explicit `"1"` enables
+/// and any other non-empty string disables; when unset/empty, falls back to `tier_default`.
 inline bool resolve_cuda_draft_rows_graph_enabled(const char* draft_rows_env,
-                                                  bool indirect_graph_on) noexcept {
-    return indirect_graph_on && parse_cuda_draft_rows_graph_env(draft_rows_env);
+                                                  bool indirect_graph_on,
+                                                  bool tier_default = false) noexcept {
+    if (!indirect_graph_on) return false;
+    if (draft_rows_env && *draft_rows_env) return parse_cuda_draft_rows_graph_env(draft_rows_env);
+    return tier_default;
 }
 
-/// Opt-in CUDA indirect draft_rows_of() graph cache + fused keep_step() copy kernels.
-/// Strictly Default-OFF on all tiers (including sm120-96g 0-env where cuda_indirect_graph is default-ON);
-/// requires both STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=1 and cuda_indirect_graph_enabled().
+/// CUDA indirect draft_rows_of() graph cache + fused keep_step() copy kernels.
+/// Default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; opt-in on other tiers.
+/// Requires cuda_indirect_graph_enabled() prerequisite; explicit STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH=0/1 overrides live.
 inline bool cuda_draft_rows_graph_enabled() noexcept {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || \
     defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
     return false;
 #else
-    static const bool env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
-    return resolve_cuda_draft_rows_graph_enabled(env ? "1" : "0", cuda_indirect_graph_enabled());
+    const char* v = std::getenv("STRATA_POLY_CUDA_DRAFT_ROWS_GRAPH");
+    return resolve_cuda_draft_rows_graph_enabled(
+        (v && *v) ? v : nullptr, cuda_indirect_graph_enabled(),
+        cuda_detail::active_cuda_tier_defaults().cuda_draft_rows_graph);
 #endif
 }
 
@@ -224,6 +228,69 @@ inline void append_canon_win_wkey(std::vector<int>& wkey,
     for (int i = 0; i < n; ++i) {
         wkey.push_back(seqs[i]);
         wkey.push_back(counts[i]);
+    }
+}
+
+/// Parses STRATA_POLY_CUDA_GDN_ZERO_COPY_SNAP: active iff the string is exact "1".
+inline constexpr bool parse_cuda_gdn_zero_copy_snap_env(const char* raw) noexcept {
+    return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+}
+
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || \
+    defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+inline bool cuda_gdn_zero_copy_snap_enabled() noexcept { return false; }
+inline void cuda_gdn_zero_copy_snap_override(int) noexcept {}
+#else
+namespace detail {
+inline std::atomic<int>& cuda_gdn_zero_copy_snap_override_ref() noexcept {
+    static std::atomic<int> ov{-1};
+    return ov;
+}
+}  // namespace detail
+
+/// True on CUDA when STRATA_POLY_CUDA_GDN_ZERO_COPY_SNAP=1 (strictly opt-in, default false).
+/// Swaps GDN recurrent state pointers on keep_step() rollback instead of copying D2D.
+inline bool cuda_gdn_zero_copy_snap_enabled() noexcept {
+    const int ov = detail::cuda_gdn_zero_copy_snap_override_ref().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env = []() noexcept {
+        return parse_cuda_gdn_zero_copy_snap_env(std::getenv("STRATA_POLY_CUDA_GDN_ZERO_COPY_SNAP"));
+    }();
+    return env;
+}
+
+/// Test override for STRATA_POLY_CUDA_GDN_ZERO_COPY_SNAP: -1 = read env, 0 = force OFF, 1 = force ON.
+inline void cuda_gdn_zero_copy_snap_override(int mode) noexcept {
+    detail::cuda_gdn_zero_copy_snap_override_ref().store(mode, std::memory_order_relaxed);
+}
+#endif
+
+/// Pure guard deciding whether `Qwen4::refresh_gdn_ro_ptrs()` should rebuild and re-upload `d_gdn_ro_` now.
+inline constexpr bool gdn_ro_refresh_needed(bool dirty,
+                                            bool has_table,
+                                            int layer_count,
+                                            bool recording,
+                                            bool capturing) noexcept {
+    return dirty && has_table && layer_count > 0 && !recording && !capturing;
+}
+
+/// Rebuilds the `[n_seq, n_layers]` RO-verify layer descriptor table from invariant `state_`-relative offsets
+/// (`offs[i].past_off`, `offs[i].state_off`) and each sequence's current live state base pointer `seq_bases[s]`.
+template <class Layer, class Off>
+inline void rebuild_gdn_ro_table(Layer* dst,
+                                 const Layer* base_layers,
+                                 const Off* offs,
+                                 int n_layers,
+                                 float* const* seq_bases,
+                                 int n_seq) noexcept {
+    for (int s = 0; s < n_seq; ++s) {
+        float* const base = seq_bases[s];
+        for (int i = 0; i < n_layers; ++i) {
+            Layer rl = base_layers[i];
+            rl.past = base + offs[i].past_off;
+            rl.state = base + offs[i].state_off;
+            dst[static_cast<size_t>(s) * static_cast<size_t>(n_layers) + static_cast<size_t>(i)] = rl;
+        }
     }
 }
 

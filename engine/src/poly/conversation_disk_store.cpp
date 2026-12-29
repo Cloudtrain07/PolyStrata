@@ -54,6 +54,8 @@ enum SectionKind : uint32_t {
     kSecState = 5,
     kSecBlockRows = 6,
     kSecTailSpan = 7,
+    kSecBlockKvInterleaved = 8,
+    kSecBlockIdxF16 = 9,
 };
 
 struct Header {
@@ -568,7 +570,8 @@ bool hash_srcs(const Srcs& srcs, DiskAlignedBuf& stage, std::vector<uint64_t>& h
 
 bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<uint64_t>* known_hashes,
                      DiskAlignedBuf& stage, uint64_t& out_file_bytes, std::string& error,
-                     const std::function<void()>& progress, int chunk_delay_ms) {
+                     const std::function<void()>& progress, int chunk_delay_ms,
+                     const std::function<void()>& pause_check = {}) {
     std::memcpy(h.magic, kMagic, sizeof kMagic);
     h.version = kDiskStoreFormat;
     h.header_bytes = (uint32_t) kDiskAlign;
@@ -609,6 +612,7 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
     bool copied = true;
     for (const auto& s : srcs) {
         for (uint64_t from = 0; ok && from < s.s.bytes; from += kDiskWriteChunk) {
+            if (pause_check) pause_check();
             const uint64_t n = std::min(kDiskWriteChunk, s.s.bytes - from);
             const uint64_t len = align_up(n, kDiskAlign);
             if (!s.copy(from, stage.data(), n)) {
@@ -639,6 +643,7 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
     h.header_hash = disk_store_hash(&h, sizeof h, 7);
 
     if (ok) {
+        if (pause_check) pause_check();
         DiskAlignedBuf meta((size_t) payload_at);
         ok = static_cast<bool>(meta);
         if (ok) {
@@ -650,6 +655,7 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
         }
     }
 
+    if (ok && pause_check) pause_check();
     file.whole = ok && sync_native(file.fd);
     close_native(file.fd);
     if (!file.whole) {
@@ -755,7 +761,7 @@ enum class ReadStatus { kDone, kFault, kStopped };
 
 ReadStatus read_parts(const std::vector<ReadSource>& files, const std::vector<ReadPart>& parts,
                       uint64_t& bytes_read, std::string& error, size_t& bad_file,
-                      std::vector<std::unique_ptr<DiskAlignedBuf>>& bufs) {
+                      const std::function<void(int, const std::function<void(int, DiskAlignedBuf&)>&)>& dispatch) {
     struct Piece {
         const ReadPart* part;
         uint64_t from;
@@ -778,10 +784,6 @@ ReadStatus read_parts(const std::vector<ReadSource>& files, const std::vector<Re
     std::mutex emu;
 
     const int n_threads = (int) std::min<size_t>(kReaders, std::max<size_t>(1, pieces.size()));
-    while ((int) bufs.size() < n_threads) bufs.push_back(std::make_unique<DiskAlignedBuf>(kDiskReadChunk));
-    for (int t = 0; t < n_threads; ++t) {
-        if (!*bufs[(size_t) t]) bufs[(size_t) t] = std::make_unique<DiskAlignedBuf>(kDiskReadChunk);
-    }
 
     auto fail = [&](const char* why, size_t file_idx) {
         failed.store(true, std::memory_order_relaxed);
@@ -793,8 +795,7 @@ ReadStatus read_parts(const std::vector<ReadSource>& files, const std::vector<Re
         }
     };
 
-    auto work = [&](int tid) {
-        DiskAlignedBuf& buf = *bufs[(size_t) tid];
+    auto work = [&](int /*tid*/, DiskAlignedBuf& buf) {
         if (!buf) {
             fail("no read buffer", SIZE_MAX);
             return;
@@ -830,11 +831,7 @@ ReadStatus read_parts(const std::vector<ReadSource>& files, const std::vector<Re
         }
     };
 
-    std::vector<std::thread> pool;
-    pool.reserve((size_t) (n_threads - 1));
-    for (int t = 1; t < n_threads; ++t) pool.emplace_back(work, t);
-    work(0);
-    for (auto& t : pool) t.join();
+    dispatch(n_threads, work);
     bytes_read += got.load(std::memory_order_relaxed);
     if (!failed.load(std::memory_order_relaxed)) return ReadStatus::kDone;
     return fault.load(std::memory_order_relaxed) ? ReadStatus::kFault : ReadStatus::kStopped;
@@ -875,10 +872,23 @@ std::vector<size_t> select_checkpoints(const std::vector<DiskCheckpointSnapshot>
 
 bool checkpoints_valid(const DiskConversationSnapshot& snap) {
     if (snap.tokens.empty() || snap.row_bytes == 0 || snap.state_bytes == 0) return false;
+    const bool has_split_meta = snap.kv_block_bytes > 0 || snap.idx_block_bytes > 0;
+    if (has_split_meta) {
+        if (snap.kv_block_bytes == 0 || snap.idx_block_bytes == 0 || snap.kv_cold_layers <= 0 ||
+            snap.kv_cold_row_stride == 0) {
+            return false;
+        }
+        uint64_t layer_bytes = 0, expect_kv = 0;
+        if (!mul_u64((uint64_t) kDiskBlockCells, snap.kv_cold_row_stride, layer_bytes) ||
+            !mul_u64((uint64_t) snap.kv_cold_layers, layer_bytes, expect_kv) || expect_kv != snap.kv_block_bytes) {
+            return false;
+        }
+    }
     const int64_t n = (int64_t) snap.tokens.size();
     int64_t prev = 0;
     for (const auto& c : snap.checkpoints) {
-        if (c.pos <= prev || c.pos > n || c.state.size != snap.state_bytes || !c.state.read) return false;
+        if (c.pos <= prev || c.pos > n) return false;
+        if (c.existing_key == 0 && (c.state.size != snap.state_bytes || !c.state.read)) return false;
         prev = c.pos;
     }
     const bool has_end_cp = !snap.checkpoints.empty() && snap.checkpoints.back().pos == n;
@@ -888,7 +898,15 @@ bool checkpoints_valid(const DiskConversationSnapshot& snap) {
         if (blk.block_index != (int64_t) i) return false;
         if ((blk.block_index + 1) * kDiskBlockCells > n) return false;
         if (blk.existing_key == 0) {
-            if (blk.data.size != (uint64_t) kDiskBlockCells * snap.row_bytes || !blk.data.read) return false;
+            if (blk.is_split_kv_idx()) {
+                if (!has_split_meta || blk.kv_data.size != snap.kv_block_bytes ||
+                    blk.idx_data.size != snap.idx_block_bytes) {
+                    return false;
+                }
+            } else {
+                if (has_split_meta) return false;
+                if (blk.data.size != (uint64_t) kDiskBlockCells * snap.row_bytes || !blk.data.read) return false;
+            }
         }
     }
     for (const auto& sp : snap.tail_spans) {
@@ -1178,15 +1196,64 @@ DiskByteSource DiskByteSource::from_vector(std::shared_ptr<const std::vector<uin
     return s;
 }
 
+DiskByteSource DiskByteSource::from_mounted_kv(const MountedKvBlock& mb, int n_layers, uint64_t block_layer_bytes) {
+    DiskByteSource s;
+#if !defined(_WIN32)
+    if (mb.fd < 0 || n_layers <= 0 || block_layer_bytes == 0 || mb.base_offset < 0 || mb.layer_stride < 0 ||
+        (uint64_t) mb.layer_stride < block_layer_bytes) {
+        return s;
+    }
+    uint64_t total = 0;
+    if (!mul_u64((uint64_t) n_layers, block_layer_bytes, total)) return s;
+    s.size = total;
+    s.owner = mb.lease;
+    const int fd = mb.fd;
+    const int64_t base_offset = mb.base_offset;
+    const int64_t layer_stride = mb.layer_stride;
+    std::shared_ptr<const void> lease = mb.lease;
+    s.read = [fd, base_offset, layer_stride, block_layer_bytes, total, lease = std::move(lease)](
+                 uint64_t off, uint8_t* dst, uint64_t len) -> bool {
+        (void) lease;
+        if (len == 0) return true;
+        if (!dst || off > total || len > total - off) return false;
+        uint64_t done = 0;
+        while (done < len) {
+            const uint64_t cur = off + done;
+            const uint64_t layer = cur / block_layer_bytes;
+            const uint64_t in_layer = cur % block_layer_bytes;
+            const uint64_t chunk = std::min(len - done, block_layer_bytes - in_layer);
+            const uint64_t file_off = (uint64_t) base_offset + layer * (uint64_t) layer_stride + in_layer;
+            if (!pread_all_native(fd, dst + done, chunk, file_off)) return false;
+            done += chunk;
+        }
+        return true;
+    };
+#else
+    (void) mb;
+    (void) n_layers;
+    (void) block_layer_bytes;
+#endif
+    return s;
+}
+
 uint64_t DiskConversationSnapshot::estimated_bytes() const {
     uint64_t total = kDiskAlign * 4 + tokens.size() * sizeof(int32_t);
     const auto kept = select_checkpoints(checkpoints);
-    for (size_t idx : kept) total += align_up(checkpoints[idx].state.size, kDiskAlign) + kDiskAlign * 3;
+    for (size_t idx : kept) {
+        const uint64_t sz = checkpoints[idx].existing_key != 0 ? state_bytes : checkpoints[idx].state.size;
+        total += align_up(sz, kDiskAlign) + kDiskAlign * 3;
+    }
     const bool has_end = !checkpoints.empty() && checkpoints.back().pos == (int64_t) tokens.size();
     if (!has_end) total += align_up(live_state.size, kDiskAlign);
+    const bool split_blocks = kv_block_bytes > 0 && idx_block_bytes > 0;
     for (const auto& b : blocks) {
-        total += align_up((uint64_t) kDiskBlockCells * row_bytes, kDiskAlign) + kDiskAlign * 3;
-        (void) b;
+        if (split_blocks || b.is_split_kv_idx()) {
+            const uint64_t kv_sz = b.kv_data.size > 0 ? b.kv_data.size : kv_block_bytes;
+            const uint64_t idx_sz = b.idx_data.size > 0 ? b.idx_data.size : idx_block_bytes;
+            total += align_up(kv_sz, kDiskAlign) + align_up(idx_sz, kDiskAlign) + kDiskAlign * 3;
+        } else {
+            total += align_up((uint64_t) kDiskBlockCells * row_bytes, kDiskAlign) + kDiskAlign * 3;
+        }
     }
     for (const auto& sp : tail_spans) total += align_up(sp.data.size, kDiskAlign);
     return total;
@@ -1194,16 +1261,51 @@ uint64_t DiskConversationSnapshot::estimated_bytes() const {
 
 uint64_t DiskConversationSnapshot::resident_ram_bytes() const {
     uint64_t total = tokens.size() * sizeof(int32_t);
-    for (const auto& c : checkpoints) total += c.state.size;
+    for (const auto& c : checkpoints) {
+        if (c.existing_key == 0) total += c.state.size;
+    }
     total += live_state.size;
     for (const auto& b : blocks) {
-        if (b.existing_key == 0) total += b.data.size;
+        if (b.existing_key == 0) {
+            if (b.is_split_kv_idx()) {
+                if (b.kv_is_ram_resident) total += b.kv_data.size;
+                total += b.idx_data.size;
+            } else {
+                total += b.data.size;
+            }
+        }
     }
     for (const auto& sp : tail_spans) total += sp.data.size;
     return total;
 }
 
-// ------------------------------------------------------------------------------------------------ Entry / Job
+// ------------------------------------------------------------------------------------------------ Entry / Job / Lease
+
+struct DiskConversationStore::LeaseControl {
+    std::mutex mu;
+    DiskConversationStore* store = nullptr;
+};
+
+struct DiskConversationStore::DiskMountedLease {
+    std::shared_ptr<LeaseControl> ctrl;
+    std::vector<std::unique_ptr<ReadFileGuard>> fds;
+    std::vector<std::string> reading_names;
+
+    ~DiskMountedLease() noexcept {
+        for (auto& rf : fds) {
+            if (rf) rf->close();
+        }
+        fds.clear();
+        if (!ctrl || reading_names.empty()) return;
+        std::lock_guard<std::mutex> clk(ctrl->mu);
+        if (ctrl->store) {
+            try {
+                ctrl->store->release_reading_names(reading_names);
+            } catch (...) {
+            }
+        }
+    }
+};
 
 struct DiskConversationStore::Job {
     DiskConversationSnapshot snap;
@@ -1211,7 +1313,8 @@ struct DiskConversationStore::Job {
     uint64_t key = 0;
     uint64_t est_bytes = 0;
     uint64_t ram_bytes = 0;
-    std::vector<std::string> pre_held;   // existing_key blocks pinned in parts_ during put()
+    uint64_t detached_temp_disk_bytes = 0;
+    std::vector<std::string> pre_held;   // existing_key blocks/states pinned in parts_ during put()
     std::vector<std::string> held;       // part files held while writing
     std::vector<uint64_t> block_keys;
     std::vector<uint64_t> check_keys;
@@ -1238,19 +1341,237 @@ struct DiskConversationStore::Entry {
 
 // ------------------------------------------------------------------------------------------------ open / close
 
-DiskConversationStore::DiskConversationStore() = default;
+DiskConversationStore::DiskConversationStore() {
+    lease_ctrl_ = std::make_shared<LeaseControl>();
+    lease_ctrl_->store = this;
+}
 
 DiskConversationStore::~DiskConversationStore() { close(); }
 
 void DiskConversationStore::close() {
-    if (!open_.load(std::memory_order_acquire) && !thread_.joinable()) return;
+    if (open_.load(std::memory_order_acquire) || thread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        {
+            std::lock_guard<std::mutex> plk(pause_mu_);
+            stop_requested_.store(true, std::memory_order_release);
+        }
+        pause_cv_.notify_all();
+        cv_.notify_all();
+        if (thread_.joinable()) thread_.join();
+        open_.store(false, std::memory_order_release);
+    }
+    stop_read_pool();
+    std::shared_ptr<LeaseControl> lc;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        stop_ = true;
+        lc = lease_ctrl_;
     }
-    cv_.notify_all();
-    if (thread_.joinable()) thread_.join();
-    open_.store(false, std::memory_order_release);
+    if (lc) {
+        std::lock_guard<std::mutex> clk(lc->mu);
+        lc->store = nullptr;
+    }
+}
+
+void DiskConversationStore::release_reading_names(const std::vector<std::string>& names) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const std::string& rn : names) {
+        auto it = reading_.find(rn);
+        if (it != reading_.end() && --it->second <= 0) reading_.erase(it);
+    }
+    unlink_unread_locked();
+    if (queue_.empty() && !busy_) gc_locked(0);
+}
+
+uint64_t DiskConversationStore::pending_disk_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    uint64_t total = 0;
+    if (!add_u64(queue_est_disk_bytes_, writing_est_disk_bytes_, total)) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    uint64_t detached = 0;
+    if (!add_u64(queue_detached_disk_bytes_, writing_detached_disk_bytes_, detached) ||
+        !add_u64(total, detached, total)) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return total;
+}
+
+void DiskConversationStore::pause_writes() {
+    std::lock_guard<std::mutex> lk(pause_mu_);
+    write_pause_count_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void DiskConversationStore::resume_writes() {
+    bool wake = false;
+    {
+        std::lock_guard<std::mutex> lk(pause_mu_);
+        const int prev = write_pause_count_.fetch_sub(1, std::memory_order_acq_rel);
+        if (prev <= 1) {
+            if (prev < 1) write_pause_count_.store(0, std::memory_order_release);
+            wake = true;
+        }
+    }
+    if (wake) pause_cv_.notify_all();
+}
+
+void DiskConversationStore::wait_if_writes_paused() {
+    if (write_pause_count_.load(std::memory_order_acquire) <= 0 ||
+        stop_requested_.load(std::memory_order_acquire) ||
+        direct_waiting_atomic_.load(std::memory_order_acquire) > 0) {
+        return;
+    }
+    std::unique_lock<std::mutex> lk(pause_mu_);
+    pause_cv_.wait(lk, [&] {
+        return write_pause_count_.load(std::memory_order_acquire) <= 0 ||
+               stop_requested_.load(std::memory_order_acquire) ||
+               direct_waiting_atomic_.load(std::memory_order_acquire) > 0;
+    });
+}
+
+void DiskConversationStore::reader_worker(int tid) {
+    uint64_t seen_gen = 0;
+    for (;;) {
+        const std::function<void(int)>* fn = nullptr;
+        {
+            std::unique_lock<std::mutex> lk(read_pool_.mu);
+            read_pool_.cv_work.wait(lk, [&] {
+                return read_pool_.stop ||
+                       (read_pool_.generation != seen_gen && tid <= read_pool_.active_workers);
+            });
+            if (read_pool_.stop &&
+                !(read_pool_.generation != seen_gen && tid <= read_pool_.active_workers)) {
+                return;
+            }
+            seen_gen = read_pool_.generation;
+            fn = read_pool_.task;
+        }
+        if (fn) {
+            try {
+                (*fn)(tid);
+            } catch (...) {
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(read_pool_.mu);
+            if (--read_pool_.remaining_workers == 0) {
+                read_pool_.cv_done.notify_all();
+            }
+        }
+    }
+}
+
+void DiskConversationStore::stop_read_pool() {
+    std::vector<std::thread> to_join;
+    {
+        std::unique_lock<std::mutex> lk(read_pool_.mu);
+        read_pool_.cv_done.wait(lk, [&] { return !read_pool_.busy; });
+        read_pool_.stop = true;
+        to_join.swap(read_pool_.workers);
+        read_pool_.started = false;
+    }
+    read_pool_.cv_work.notify_all();
+    for (auto& t : to_join) {
+        if (t.joinable()) t.join();
+    }
+    {
+        std::lock_guard<std::mutex> lk(read_pool_.mu);
+        read_pool_.stop = false;
+        read_pool_.generation = 0;
+        read_pool_.active_workers = 0;
+        read_pool_.remaining_workers = 0;
+        read_pool_.task = nullptr;
+    }
+}
+
+void DiskConversationStore::run_read_workers(int n_threads,
+                                             const std::function<void(int, DiskAlignedBuf&)>& work) {
+    bool owns_pool = false;
+    {
+        std::lock_guard<std::mutex> lk(read_pool_.mu);
+        if (!read_pool_.stop && !read_pool_.busy) {
+            read_pool_.busy = true;
+            owns_pool = true;
+        }
+    }
+    if (!owns_pool) {
+        // Concurrent second reader (or shutdown): run safely inline on caller thread without deadlock or thread burst.
+        DiskAlignedBuf local_buf(kDiskReadChunk);
+        work(0, local_buf);
+        return;
+    }
+
+    struct PoolReleaseGuard {
+        ReadPool& pool;
+        ~PoolReleaseGuard() noexcept {
+            {
+                std::lock_guard<std::mutex> lk(pool.mu);
+                pool.busy = false;
+            }
+            pool.cv_done.notify_all();
+        }
+    } release_guard{read_pool_};
+
+    while ((int) read_pool_.bufs.size() < n_threads) {
+        read_pool_.bufs.push_back(std::make_unique<DiskAlignedBuf>(kDiskReadChunk));
+    }
+    for (int t = 0; t < n_threads; ++t) {
+        if (!*read_pool_.bufs[(size_t) t]) {
+            read_pool_.bufs[(size_t) t] = std::make_unique<DiskAlignedBuf>(kDiskReadChunk);
+        }
+    }
+
+    if (n_threads <= 1) {
+        work(0, *read_pool_.bufs[0]);
+        return;
+    }
+
+    int active = 0;
+    {
+        std::lock_guard<std::mutex> lk(read_pool_.mu);
+        if (!read_pool_.started && !read_pool_.stop) {
+            read_pool_.workers.reserve((size_t) (kReaders - 1));
+            for (int tid = (int) read_pool_.workers.size() + 1; tid < kReaders; ++tid) {
+                try {
+                    read_pool_.workers.emplace_back([this, tid] { reader_worker(tid); });
+                } catch (...) {
+                    break;
+                }
+            }
+            if ((int) read_pool_.workers.size() == kReaders - 1) {
+                read_pool_.started = true;
+            }
+        }
+        active = std::min<int>(n_threads - 1, (int) read_pool_.workers.size());
+    }
+    if (active <= 0) {
+        work(0, *read_pool_.bufs[0]);
+        return;
+    }
+
+    std::function<void(int)> thunk = [&](int tid) { work(tid, *read_pool_.bufs[(size_t) tid]); };
+    {
+        std::lock_guard<std::mutex> lk(read_pool_.mu);
+        read_pool_.task = &thunk;
+        read_pool_.active_workers = active;
+        read_pool_.remaining_workers = active;
+        ++read_pool_.generation;
+    }
+    read_pool_.cv_work.notify_all();
+
+    struct WorkerWaitGuard {
+        ReadPool& pool;
+        ~WorkerWaitGuard() noexcept {
+            std::unique_lock<std::mutex> lk(pool.mu);
+            pool.cv_done.wait(lk, [&] { return pool.remaining_workers == 0; });
+            pool.active_workers = 0;
+            pool.task = nullptr;
+        }
+    } wait_guard{read_pool_};
+
+    thunk(0);
 }
 
 void DiskConversationStore::log_warn(const char* fmt, ...) const {
@@ -1319,6 +1640,24 @@ bool DiskConversationStore::open(const DiskStoreOptions& opts, std::string& erro
             p.bytes = f.bytes;
             p.mtime = f.mtime;
             p.is_block = (nk == NameKind::kBlock);
+            p.is_split_kv_idx = false;
+            if (p.is_block && f.bytes >= kDiskAlign) {
+                ReadFileGuard brf(path);
+                Header bh{};
+                std::vector<Section> btab;
+                std::vector<uint64_t> bhashes;
+                std::string bwhy;
+                if (brf.ok() && read_index(brf.fd, f.bytes, bh, btab, bhashes, bwhy) &&
+                    bh.identity == opts_.identity && bh.file_kind == kBlockFile) {
+                    bool has_kv = false, has_idx = false, has_rows = false;
+                    for (const Section& s : btab) {
+                        if (s.kind == kSecBlockKvInterleaved) has_kv = true;
+                        else if (s.kind == kSecBlockIdxF16) has_idx = true;
+                        else if (s.kind == kSecBlockRows) has_rows = true;
+                    }
+                    p.is_split_kv_idx = (has_kv && has_idx && !has_rows);
+                }
+            }
             continue;
         }
         auto e = std::make_unique<Entry>();
@@ -1368,7 +1707,11 @@ bool DiskConversationStore::open(const DiskStoreOptions& opts, std::string& erro
                     }
                     uint64_t got = 0;
                     size_t bad = SIZE_MAX;
-                    const ReadStatus st = read_parts({ReadSource{rf.fd, &hashes}}, rparts, got, why, bad, read_bufs_);
+                    const ReadStatus st = read_parts(
+                        {ReadSource{rf.fd, &hashes}}, rparts, got, why, bad,
+                        [this](int nt, const std::function<void(int, DiskAlignedBuf&)>& w) {
+                            run_read_workers(nt, w);
+                        });
                     if (st == ReadStatus::kStopped) {
                         error = "conversation disk store: cannot index " + opts_.dir + " (" + why + ")";
                         return false;
@@ -1415,12 +1758,17 @@ bool DiskConversationStore::open(const DiskStoreOptions& opts, std::string& erro
     }
 
     stop_ = false;
-    open_.store(true, std::memory_order_release);
+    stop_requested_.store(false, std::memory_order_release);
+    std::vector<std::shared_ptr<Job>> deferred_drop;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        lease_ctrl_ = std::make_shared<LeaseControl>();
+        lease_ctrl_->store = this;
         gc_locked(opts_.orphan_age_s);
-        evict_locked();
+        evict_locked(&deferred_drop);
     }
+    deferred_drop.clear();
+    open_.store(true, std::memory_order_release);
     thread_ = std::thread([this] { writer_loop(); });
     return true;
 }
@@ -1487,6 +1835,56 @@ bool DiskConversationStore::has_block(uint64_t content_key) const {
     return it != parts_.end() && it->second.bytes > 0;
 }
 
+bool DiskConversationStore::has_block_format(uint64_t content_key, bool want_split) const {
+    if (!open_.load(std::memory_order_acquire) || content_key == 0) return false;
+    const std::string name = part_name(opts_.identity, 'b', content_key);
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = parts_.find(name);
+    return it != parts_.end() && it->second.bytes > 0 && it->second.is_block &&
+           it->second.is_split_kv_idx == want_split;
+}
+
+bool DiskConversationStore::has_state(uint64_t content_key) const {
+    if (!open_.load(std::memory_order_acquire) || content_key == 0) return false;
+    const std::string name = part_name(opts_.identity, 's', content_key);
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = parts_.find(name);
+    return it != parts_.end() && it->second.bytes > 0;
+}
+
+bool DiskConversationStore::published_keys(const std::vector<int32_t>& ids,
+                                           std::vector<DiskRestoredBlockMeta>& blocks_out,
+                                           std::vector<DiskPublishedStateMeta>& states_out) const {
+    blocks_out.clear();
+    states_out.clear();
+    if (!open_.load(std::memory_order_acquire) || ids.empty()) return false;
+    const uint64_t key = disk_prefix_key(ids.data(), ids.size(), opts_.identity);
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& ep : entries_) {
+        const Entry& e = *ep;
+        if (!e.mine || e.job != nullptr || e.key != key || e.tokens != ids) continue;
+        if (e.head.block_cells > 0) {
+            blocks_out.reserve(e.block_keys.size());
+            for (size_t b = 0; b < e.block_keys.size(); ++b) {
+                const size_t pfx_n = (size_t) ((int64_t) (b + 1) * e.head.block_cells);
+                if (pfx_n > e.tokens.size()) break;
+                const uint64_t pfx = disk_prefix_key(e.tokens.data(), pfx_n, opts_.identity);
+                blocks_out.push_back({(int64_t) b, pfx, e.block_keys[b]});
+            }
+        }
+        const size_t n_cp = std::min(e.checks.size(), e.check_keys.size());
+        states_out.reserve(n_cp);
+        for (size_t j = 0; j < n_cp; ++j) {
+            const int64_t pos = e.checks[j];
+            if (pos <= 0 || (size_t) pos > e.tokens.size()) continue;
+            const uint64_t pfx = disk_prefix_key(e.tokens.data(), (size_t) pos, opts_.identity);
+            states_out.push_back({pos, pfx, e.check_keys[j]});
+        }
+        return true;
+    }
+    return false;
+}
+
 DiskConversationStore::Entry* DiskConversationStore::find_entry_locked(const DiskMatch& m) const {
     if (m.entry_id == 0) return nullptr;
     if (m.index < entries_.size() && entries_[m.index]->id == m.entry_id) return entries_[m.index].get();
@@ -1504,7 +1902,7 @@ void DiskConversationStore::touch(const DiskMatch& m) {
 // ------------------------------------------------------------------------------------------------ streaming load
 
 bool DiskConversationStore::load_streamed(const DiskMatch& m, DiskRestoreResult& out, const DiskRowSink& row_sink,
-                                          std::string& error) {
+                                          std::string& error, const DiskLoadOptions& load_opts) {
     if (!open_.load(std::memory_order_acquire) || m.tokens <= 0 || !row_sink) {
         error = "conversation disk store: invalid restore request";
         return false;
@@ -1537,16 +1935,12 @@ bool DiskConversationStore::load_streamed(const DiskMatch& m, DiskRestoreResult&
     bool registered_reading = false;
 
     auto release_reading = [&]() {
-        for (auto& f : opened) f.rf->close();
+        for (auto& f : opened) {
+            if (f.rf) f.rf->close();
+        }
         if (!registered_reading) return;
         registered_reading = false;
-        std::lock_guard<std::mutex> lk(mu_);
-        for (const std::string& rn : reading_names) {
-            auto it = reading_.find(rn);
-            if (it != reading_.end() && --it->second <= 0) reading_.erase(it);
-        }
-        unlink_unread_locked();
-        if (queue_.empty() && !busy_) gc_locked(0);
+        release_reading_names(reading_names);
     };
 
     {
@@ -1577,6 +1971,10 @@ bool DiskConversationStore::load_streamed(const DiskMatch& m, DiskRestoreResult&
             return false;
         }
 
+        const auto dispatch_read = [this](int nt, const std::function<void(int, DiskAlignedBuf&)>& w) {
+            run_read_workers(nt, w);
+        };
+
         // Fast path: conversation is still queued in RAM (or currently being written by background thread).
         if (job) {
             const DiskConversationSnapshot& src = job->snap;
@@ -1593,97 +1991,325 @@ bool DiskConversationStore::load_streamed(const DiskMatch& m, DiskRestoreResult&
                 dst.resize((size_t) bs.size);
                 return bs.size == 0 || (bs.read && bs.read(0, dst.data(), bs.size));
             };
-            const DiskByteSource& live_bs =
-                cut.live_cp < 0 ? src.live_state : src.checkpoints[kept_idx[(size_t) cut.live_cp]].state;
-            if (!read_src(live_bs, out.match_state)) {
-                error = "conversation disk store: failed reading queued state";
-                return false;
+            auto read_queued_cp = [&](const DiskCheckpointSnapshot& cp, std::vector<uint8_t>& dst,
+                                      uint64_t& out_pfx, uint64_t& out_key) -> bool {
+                out_pfx = 0;
+                out_key = 0;
+                if (cp.existing_key == 0) return read_src(cp.state, dst);
+                const std::string sname = part_name(opts_.identity, 's', cp.existing_key);
+                const std::string spath = opts_.dir + "/" + sname;
+                ReadFileGuard rf(spath);
+                uint64_t fsz = 0;
+                Header sh{};
+                std::vector<Section> stab;
+                std::vector<uint64_t> shashes;
+                std::string why;
+                if (!rf.ok() || !file_size_native(spath, fsz) || !read_index(rf.fd, fsz, sh, stab, shashes, why) ||
+                    sh.identity != opts_.identity || sh.file_kind != kStateFile || sh.key != cp.existing_key ||
+                    stab.size() != 1 || stab[0].kind != kSecState || stab[0].bytes != src.state_bytes) {
+                    error = "conversation disk store: queued existing state check failed (" + why + ")";
+                    return false;
+                }
+                const uint64_t want_pfx = disk_prefix_key(src.tokens.data(), (size_t) cp.pos, opts_.identity);
+                if (sh.prefix_key != want_pfx || sh.position != cp.pos ||
+                    compute_content_key(stab, shashes, want_pfx) != cp.existing_key) {
+                    error = "conversation disk store: queued existing state key mismatch";
+                    return false;
+                }
+                dst.resize((size_t) src.state_bytes);
+                std::vector<ReadPart> rparts;
+                rparts.push_back({0, &stab[0], src.state_bytes,
+                                  [&](uint64_t at, const uint8_t* p, uint64_t len) {
+                                      std::memcpy(dst.data() + at, p, (size_t) len);
+                                      return true;
+                                  }});
+                uint64_t got = 0;
+                size_t bad = SIZE_MAX;
+                const ReadStatus st = read_parts({ReadSource{rf.fd, &shashes}}, rparts, got, why, bad, dispatch_read);
+                if (st != ReadStatus::kDone) {
+                    error = "conversation disk store: queued existing state read failed (" + why + ")";
+                    return false;
+                }
+                out_pfx = want_pfx;
+                out_key = cp.existing_key;
+                return true;
+            };
+            uint64_t live_pfx = 0, live_key = 0;
+            if (cut.live_cp < 0) {
+                if (!read_src(src.live_state, out.match_state)) {
+                    error = "conversation disk store: failed reading queued state";
+                    return false;
+                }
+            } else {
+                if (!read_queued_cp(src.checkpoints[kept_idx[(size_t) cut.live_cp]], out.match_state, live_pfx,
+                                    live_key)) {
+                    if (error.empty()) error = "conversation disk store: failed reading queued state";
+                    return false;
+                }
             }
             out.tokens.assign(src.tokens.begin(), src.tokens.begin() + (std::ptrdiff_t) P);
             out.prompt_tokens = std::min(src.prompt_tokens, P);
             if (cut.root_cp >= 0) {
                 const auto& rcp = src.checkpoints[kept_idx[(size_t) cut.root_cp]];
-                DiskRestoredCheckpoint rc;
-                rc.pos = rcp.pos;
-                rc.is_root = true;
-                if (!read_src(rcp.state, rc.state)) {
-                    error = "conversation disk store: failed reading queued root state";
-                    return false;
+                if (load_opts.skip_root_cp) {
+                    if (rcp.existing_key != 0 && rcp.pos > 0 && (size_t) rcp.pos <= src.tokens.size()) {
+                        const uint64_t rpfx = disk_prefix_key(src.tokens.data(), (size_t) rcp.pos, opts_.identity);
+                        out.skipped_root = DiskRootStateRef{rcp.pos, rpfx, rcp.existing_key};
+                    }
+                } else {
+                    DiskRestoredCheckpoint rc;
+                    rc.pos = rcp.pos;
+                    rc.is_root = true;
+                    if (!read_queued_cp(rcp, rc.state, rc.prefix_key, rc.content_key)) {
+                        if (error.empty()) error = "conversation disk store: failed reading queued root state";
+                        return false;
+                    }
+                    out.checkpoints.push_back(std::move(rc));
                 }
-                out.checkpoints.push_back(std::move(rc));
             }
             if (cut.live_cp >= 0) {
                 DiskRestoredCheckpoint mc;
                 mc.pos = P;
                 mc.is_root = src.checkpoints[kept_idx[(size_t) cut.live_cp]].is_root;
                 mc.state = out.match_state;
+                mc.prefix_key = live_pfx;
+                mc.content_key = live_key;
                 out.checkpoints.push_back(std::move(mc));
             }
+
+            // Fast direct-mount path for queued split-section jobs (zero-copy re-mount of DetachedFd / mounted .bcs).
+            bool queued_dm = false;
+#if !defined(_WIN32)
+            if (load_opts.direct_mount_kv) {
+                const int64_t n_blocks_need = std::min<int64_t>(
+                    (int64_t) src.blocks.size(), (P + kDiskBlockCells - 1) / kDiskBlockCells);
+                bool all_dm_ok = true;
+                for (int64_t b = 0; b < n_blocks_need; ++b) {
+                    const auto& blk = src.blocks[(size_t) b];
+                    if (blk.existing_key == 0) {
+                        if (!blk.is_split_kv_idx() || !blk.direct_mount_source || blk.direct_mount_source->fd < 0 ||
+                            (load_opts.expect_kv_block_bytes > 0 &&
+                             blk.kv_data.size != load_opts.expect_kv_block_bytes) ||
+                            (load_opts.expect_idx_block_bytes > 0 &&
+                             blk.idx_data.size != load_opts.expect_idx_block_bytes)) {
+                            all_dm_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (all_dm_ok) {
+                    struct QueuedExisting {
+                        int64_t b = 0;
+                        std::string name;
+                        std::unique_ptr<ReadFileGuard> rf;
+                        Header h{};
+                        std::vector<Section> table;
+                        std::vector<uint64_t> hashes;
+                        const Section* kv_sec = nullptr;
+                        const Section* idx_sec = nullptr;
+                        int64_t layer_stride = 0;
+                    };
+                    std::vector<QueuedExisting> qex;
+                    bool existing_split_ok = true;
+                    for (int64_t b = 0; b < n_blocks_need; ++b) {
+                        const auto& blk = src.blocks[(size_t) b];
+                        if (blk.existing_key == 0) continue;
+                        QueuedExisting qe;
+                        qe.b = b;
+                        qe.name = part_name(opts_.identity, 'b', blk.existing_key);
+                        const std::string bpath = opts_.dir + "/" + qe.name;
+                        qe.rf = std::make_unique<ReadFileGuard>(bpath);
+                        uint64_t fsz = 0;
+                        std::string why;
+                        if (!qe.rf->ok() || !file_size_native(bpath, fsz) ||
+                            !read_index(qe.rf->fd, fsz, qe.h, qe.table, qe.hashes, why) ||
+                            qe.h.identity != opts_.identity || qe.h.file_kind != kBlockFile ||
+                            qe.h.key != blk.existing_key) {
+                            error = "conversation disk store: queued existing block check failed (" + why + ")";
+                            return false;
+                        }
+                        const uint64_t want_pfx =
+                            disk_prefix_key(src.tokens.data(), (size_t) ((b + 1) * kDiskBlockCells), opts_.identity);
+                        if (qe.h.prefix_key != want_pfx || qe.h.position != blk.block_index ||
+                            compute_content_key(qe.table, qe.hashes, want_pfx) != blk.existing_key) {
+                            error = "conversation disk store: queued existing block key mismatch";
+                            return false;
+                        }
+                        for (const Section& s : qe.table) {
+                            if (s.kind == kSecBlockKvInterleaved) {
+                                if (qe.kv_sec) {
+                                    existing_split_ok = false;
+                                    break;
+                                }
+                                qe.kv_sec = &s;
+                            } else if (s.kind == kSecBlockIdxF16) {
+                                if (qe.idx_sec) {
+                                    existing_split_ok = false;
+                                    break;
+                                }
+                                qe.idx_sec = &s;
+                            }
+                        }
+                        if (!existing_split_ok || !qe.kv_sec || !qe.idx_sec ||
+                            (load_opts.expect_kv_block_bytes > 0 &&
+                             qe.kv_sec->bytes != load_opts.expect_kv_block_bytes) ||
+                            (load_opts.expect_idx_block_bytes > 0 &&
+                             qe.idx_sec->bytes != load_opts.expect_idx_block_bytes) ||
+                            qe.kv_sec->meta[0] <= 0 || qe.kv_sec->meta[1] <= 0) {
+                            existing_split_ok = false;
+                            break;
+                        }
+                        uint64_t file_lstride = 0, expect_total = 0;
+                        if (!mul_u64((uint64_t) kDiskBlockCells, (uint64_t) qe.kv_sec->meta[1], file_lstride) ||
+                            !mul_u64((uint64_t) qe.kv_sec->meta[0], file_lstride, expect_total) ||
+                            file_lstride == 0 ||
+                            file_lstride > (uint64_t) std::numeric_limits<int64_t>::max() ||
+                            (load_opts.kv_layer_stride > 0 && file_lstride != (uint64_t) load_opts.kv_layer_stride) ||
+                            expect_total != qe.kv_sec->bytes) {
+                            existing_split_ok = false;
+                            break;
+                        }
+                        qe.layer_stride = (int64_t) file_lstride;
+                        qex.push_back(std::move(qe));
+                    }
+                    if (existing_split_ok) {
+                        out.mounted_blocks.resize((size_t) n_blocks_need);
+                        out.idx_blocks.resize((size_t) n_blocks_need);
+                        std::shared_ptr<DiskMountedLease> qlease;
+                        if (!qex.empty()) {
+                            qlease = std::make_shared<DiskMountedLease>();
+                            qlease->fds.reserve(qex.size());
+                            {
+                                std::lock_guard<std::mutex> lk(mu_);
+                                qlease->ctrl = lease_ctrl_;
+                                qlease->reading_names.reserve(qex.size());
+                                for (auto& qe : qex) {
+                                    ++reading_[qe.name];
+                                    qlease->reading_names.push_back(std::move(qe.name));
+                                    qlease->fds.push_back(std::move(qe.rf));
+                                }
+                            }
+                            std::vector<ReadSource> qsrcs;
+                            std::vector<ReadPart> qparts;
+                            qsrcs.reserve(qex.size());
+                            qparts.reserve(qex.size());
+                            for (size_t i = 0; i < qex.size(); ++i) {
+                                qsrcs.push_back({qlease->fds[i]->fd, &qex[i].hashes});
+                                auto& idst = out.idx_blocks[(size_t) qex[i].b];
+                                idst.resize((size_t) qex[i].idx_sec->bytes);
+                                qparts.push_back({i, qex[i].idx_sec, qex[i].idx_sec->bytes,
+                                                  [&idst](uint64_t at, const uint8_t* p, uint64_t len) {
+                                                      std::memcpy(idst.data() + at, p, (size_t) len);
+                                                      return true;
+                                                  }});
+                            }
+                            uint64_t got = 0;
+                            size_t bad = SIZE_MAX;
+                            std::string why;
+                            const ReadStatus st = read_parts(qsrcs, qparts, got, why, bad, dispatch_read);
+                            if (st != ReadStatus::kDone) {
+                                error = "conversation disk store: queued existing idx read failed (" + why + ")";
+                                return false;
+                            }
+                            for (size_t i = 0; i < qex.size(); ++i) {
+                                MountedKvBlock mb;
+                                mb.lease = qlease;
+                                mb.fd = qlease->fds[i]->fd;
+                                mb.base_offset = (int64_t) qex[i].kv_sec->offset;
+                                mb.layer_stride = qex[i].layer_stride;
+                                out.mounted_blocks[(size_t) qex[i].b] = std::move(mb);
+                            }
+                        }
+                        for (int64_t b = 0; b < n_blocks_need; ++b) {
+                            const auto& blk = src.blocks[(size_t) b];
+                            const int64_t c0 = b * kDiskBlockCells;
+                            if (blk.existing_key == 0) {
+                                out.mounted_blocks[(size_t) b] = *blk.direct_mount_source;
+                                if (!read_src(blk.idx_data, out.idx_blocks[(size_t) b])) {
+                                    error = "conversation disk store: failed reading queued idx block";
+                                    return false;
+                                }
+                            } else if (c0 + kDiskBlockCells <= P) {
+                                const uint64_t want_pfx =
+                                    disk_prefix_key(src.tokens.data(), (size_t) (c0 + kDiskBlockCells), opts_.identity);
+                                out.blocks.push_back({blk.block_index, want_pfx, blk.existing_key});
+                            }
+                        }
+                        queued_dm = true;
+                        out.direct_mounted = true;
+                    }
+                }
+            }
+#endif
 
             // Stream blocks: either directly from RAM snapshot or from already-on-disk existing_key file!
             const size_t block_bytes = (size_t) ((uint64_t) kDiskBlockCells * src.row_bytes);
             std::vector<uint8_t> tmp_buf;
-            for (const auto& blk : src.blocks) {
-                const int64_t c0 = blk.block_index * kDiskBlockCells;
-                if (c0 >= P) break;
-                const int64_t take_n = std::min<int64_t>(kDiskBlockCells, P - c0);
-                if (blk.existing_key == 0) {
-                    const uint8_t* ptr = blk.data.view ? blk.data.view(0, block_bytes) : nullptr;
-                    if (!ptr) {
-                        tmp_buf.resize(block_bytes);
-                        if (!blk.data.read || !blk.data.read(0, tmp_buf.data(), block_bytes)) {
-                            error = "conversation disk store: failed reading queued block";
+            if (!queued_dm) {
+                for (const auto& blk : src.blocks) {
+                    const int64_t c0 = blk.block_index * kDiskBlockCells;
+                    if (c0 >= P) break;
+                    const int64_t take_n = std::min<int64_t>(kDiskBlockCells, P - c0);
+                    if (blk.existing_key == 0) {
+                        const uint8_t* ptr = blk.data.view ? blk.data.view(0, block_bytes) : nullptr;
+                        if (!ptr) {
+                            tmp_buf.resize(block_bytes);
+                            if (!blk.data.read || !blk.data.read(0, tmp_buf.data(), block_bytes)) {
+                                error = "conversation disk store: failed reading queued block";
+                                return false;
+                            }
+                            ptr = tmp_buf.data();
+                        }
+                        if (!row_sink(c0, kDiskBlockCells, c0, take_n, ptr)) {
+                            error = "conversation disk store: row sink refused queued block";
                             return false;
                         }
-                        ptr = tmp_buf.data();
-                    }
-                    if (!row_sink(c0, kDiskBlockCells, c0, take_n, ptr)) {
-                        error = "conversation disk store: row sink refused queued block";
-                        return false;
-                    }
-                } else {
-                    // Existing block already on disk (pinned via job->pre_held).
-                    const std::string bname = part_name(opts_.identity, 'b', blk.existing_key);
-                    const std::string bpath = opts_.dir + "/" + bname;
-                    ReadFileGuard rf(bpath);
-                    uint64_t fsz = 0;
-                    Header bh{};
-                    std::vector<Section> btab;
-                    std::vector<uint64_t> bhashes;
-                    std::string why;
-                    if (!rf.ok() || !file_size_native(bpath, fsz) || !read_index(rf.fd, fsz, bh, btab, bhashes, why) ||
-                        bh.identity != opts_.identity || bh.file_kind != kBlockFile || bh.key != blk.existing_key ||
-                        btab.size() != 1 || btab[0].kind != kSecBlockRows || btab[0].bytes != block_bytes) {
-                        error = "conversation disk store: queued existing block check failed (" + why + ")";
-                        return false;
-                    }
-                    const uint64_t want_pfx =
-                        disk_prefix_key(src.tokens.data(), (size_t) (c0 + kDiskBlockCells), opts_.identity);
-                    if (bh.prefix_key != want_pfx || bh.position != blk.block_index ||
-                        compute_content_key(btab, bhashes, want_pfx) != blk.existing_key) {
-                        error = "conversation disk store: queued existing block key mismatch";
-                        return false;
-                    }
-                    tmp_buf.resize(block_bytes);
-                    std::vector<ReadPart> rparts;
-                    rparts.push_back({0, &btab[0], block_bytes,
-                                      [&](uint64_t at, const uint8_t* p, uint64_t len) {
-                                          std::memcpy(tmp_buf.data() + at, p, (size_t) len);
-                                          return true;
-                                      }});
-                    uint64_t got = 0;
-                    size_t bad = SIZE_MAX;
-                    const ReadStatus st = read_parts({ReadSource{rf.fd, &bhashes}}, rparts, got, why, bad, read_bufs_);
-                    if (st != ReadStatus::kDone) {
-                        error = "conversation disk store: queued existing block read failed (" + why + ")";
-                        return false;
-                    }
-                    if (!row_sink(c0, kDiskBlockCells, c0, take_n, tmp_buf.data())) {
-                        error = "conversation disk store: row sink refused queued existing block";
-                        return false;
-                    }
-                    if (c0 + kDiskBlockCells <= P) {
-                        out.blocks.push_back({blk.block_index, want_pfx, blk.existing_key});
+                    } else {
+                        // Existing block already on disk (pinned via job->pre_held).
+                        const std::string bname = part_name(opts_.identity, 'b', blk.existing_key);
+                        const std::string bpath = opts_.dir + "/" + bname;
+                        ReadFileGuard rf(bpath);
+                        uint64_t fsz = 0;
+                        Header bh{};
+                        std::vector<Section> btab;
+                        std::vector<uint64_t> bhashes;
+                        std::string why;
+                        if (!rf.ok() || !file_size_native(bpath, fsz) ||
+                            !read_index(rf.fd, fsz, bh, btab, bhashes, why) || bh.identity != opts_.identity ||
+                            bh.file_kind != kBlockFile || bh.key != blk.existing_key || btab.size() != 1 ||
+                            btab[0].kind != kSecBlockRows || btab[0].bytes != block_bytes) {
+                            error = "conversation disk store: queued existing block check failed (" + why + ")";
+                            return false;
+                        }
+                        const uint64_t want_pfx =
+                            disk_prefix_key(src.tokens.data(), (size_t) (c0 + kDiskBlockCells), opts_.identity);
+                        if (bh.prefix_key != want_pfx || bh.position != blk.block_index ||
+                            compute_content_key(btab, bhashes, want_pfx) != blk.existing_key) {
+                            error = "conversation disk store: queued existing block key mismatch";
+                            return false;
+                        }
+                        tmp_buf.resize(block_bytes);
+                        std::vector<ReadPart> rparts;
+                        rparts.push_back({0, &btab[0], block_bytes,
+                                          [&](uint64_t at, const uint8_t* p, uint64_t len) {
+                                              std::memcpy(tmp_buf.data() + at, p, (size_t) len);
+                                              return true;
+                                          }});
+                        uint64_t got = 0;
+                        size_t bad = SIZE_MAX;
+                        const ReadStatus st =
+                            read_parts({ReadSource{rf.fd, &bhashes}}, rparts, got, why, bad, dispatch_read);
+                        if (st != ReadStatus::kDone) {
+                            error = "conversation disk store: queued existing block read failed (" + why + ")";
+                            return false;
+                        }
+                        if (!row_sink(c0, kDiskBlockCells, c0, take_n, tmp_buf.data())) {
+                            error = "conversation disk store: row sink refused queued existing block";
+                            return false;
+                        }
+                        if (c0 + kDiskBlockCells <= P) {
+                            out.blocks.push_back({blk.block_index, want_pfx, blk.existing_key});
+                        }
                     }
                 }
             }
@@ -1766,7 +2392,7 @@ bool DiskConversationStore::load_streamed(const DiskMatch& m, DiskRestoreResult&
                 return fail_open(why, opened.size() - 1);
             }
         }
-        if (cut.root_cp >= 0) {
+        if (cut.root_cp >= 0 && !load_opts.skip_root_cp) {
             if (!open_part('s', check_keys[(size_t) cut.root_cp], checks[(size_t) cut.root_cp],
                            checks[(size_t) cut.root_cp], why)) {
                 return fail_open(why, opened.size() - 1);
@@ -1799,6 +2425,7 @@ bool DiskConversationStore::load_streamed(const DiskMatch& m, DiskRestoreResult&
     // Now read states and stream KV blocks & tail spans while writers are unblocked!
     const int64_t P = m.tokens;
     const CutPlan cut = plan_cut(checks, P);
+    const bool load_root_cp = cut.root_cp >= 0 && !load_opts.skip_root_cp;
     uint64_t total_read_bytes = 0;
 
     auto fail_read = [&](const std::string& why, size_t bad_idx, bool is_fault) {
@@ -1809,8 +2436,13 @@ bool DiskConversationStore::load_streamed(const DiskMatch& m, DiskRestoreResult&
         return false;
     };
 
-    // 1. Read live/match state and optional root checkpoint state.
+    const auto dispatch_read = [this](int nt, const std::function<void(int, DiskAlignedBuf&)>& w) {
+        run_read_workers(nt, w);
+    };
+
     size_t cur_file = 1;
+    size_t live_state_file = SIZE_MAX;
+    size_t root_state_file = SIZE_MAX;
     std::vector<ReadPart> state_parts;
     std::vector<ReadSource> all_sources;
     all_sources.reserve(opened.size());
@@ -1839,6 +2471,7 @@ bool DiskConversationStore::load_streamed(const DiskMatch& m, DiskRestoreResult&
             return fail_read("missing live state section", SIZE_MAX, true);
         }
     } else {
+        live_state_file = cur_file;
         if (!add_state_read(cur_file, kSecState, out.match_state)) {
             return fail_read("invalid match state file", cur_file, true);
         }
@@ -1846,107 +2479,281 @@ bool DiskConversationStore::load_streamed(const DiskMatch& m, DiskRestoreResult&
     }
 
     DiskRestoredCheckpoint root_cp;
-    if (cut.root_cp >= 0) {
+    if (load_root_cp) {
+        root_state_file = cur_file;
         root_cp.pos = checks[(size_t) cut.root_cp];
         root_cp.is_root = true;
+        root_cp.prefix_key = opened[root_state_file].h.prefix_key;
+        root_cp.content_key = opened[root_state_file].h.key;
         if (!add_state_read(cur_file, kSecState, root_cp.state)) {
             return fail_read("invalid root state file", cur_file, true);
         }
         ++cur_file;
     }
 
-    {
-        std::string why;
-        size_t bad = SIZE_MAX;
-        const ReadStatus st = read_parts(all_sources, state_parts, total_read_bytes, why, bad, read_bufs_);
-        if (st != ReadStatus::kDone) return fail_read(why, bad, st == ReadStatus::kFault);
-    }
-
-    // 2. Stream each 4096-cell block file one block at a time into `row_sink` (bounded host RAM!).
     const size_t block_file_start = cur_file;
     const int64_t n_blocks_need =
         head.block_cells > 0 ? std::min<int64_t>(head.n_blocks, (P + head.block_cells - 1) / head.block_cells) : 0;
-    const uint64_t expect_block_bytes = (uint64_t) head.block_cells * head.row_bytes;
-    std::vector<uint8_t> block_buf;
-    if (n_blocks_need > 0) block_buf.resize((size_t) expect_block_bytes);
 
-    for (int64_t b = 0; b < n_blocks_need; ++b) {
-        const size_t fidx = block_file_start + (size_t) b;
-        const OpenedFile& bf = opened[fidx];
-        const Section* bsec = nullptr;
-        for (const Section& s : bf.table) {
-            if (s.kind == kSecBlockRows) {
-                bsec = &s;
+    // Collect touched names before any direct-mount lease transfers FDs/reading_names out of opened[].
+    std::vector<std::string> touched;
+    touched.reserve(opened.size());
+    for (const auto& f : opened) touched.push_back(f.name);
+
+    bool direct_mount_done = false;
+#if !defined(_WIN32)
+    if (load_opts.direct_mount_kv) {
+        std::vector<const Section*> kv_secs((size_t) std::max<int64_t>(0, n_blocks_need), nullptr);
+        std::vector<const Section*> idx_secs((size_t) std::max<int64_t>(0, n_blocks_need), nullptr);
+        std::vector<int64_t> kv_layer_strides((size_t) std::max<int64_t>(0, n_blocks_need), 0);
+        bool can_direct_mount = true;
+        for (int64_t b = 0; b < n_blocks_need; ++b) {
+            const size_t fidx = block_file_start + (size_t) b;
+            const OpenedFile& bf = opened[fidx];
+            const Section* kv_s = nullptr;
+            const Section* idx_s = nullptr;
+            for (const Section& s : bf.table) {
+                if (s.kind == kSecBlockKvInterleaved) {
+                    if (kv_s) {
+                        can_direct_mount = false;
+                        break;
+                    }
+                    kv_s = &s;
+                } else if (s.kind == kSecBlockIdxF16) {
+                    if (idx_s) {
+                        can_direct_mount = false;
+                        break;
+                    }
+                    idx_s = &s;
+                }
+            }
+            if (!can_direct_mount || !kv_s || !idx_s ||
+                (load_opts.expect_kv_block_bytes > 0 && kv_s->bytes != load_opts.expect_kv_block_bytes) ||
+                (load_opts.expect_idx_block_bytes > 0 && idx_s->bytes != load_opts.expect_idx_block_bytes) ||
+                head.block_cells <= 0 || kv_s->meta[0] <= 0 || kv_s->meta[1] <= 0) {
+                can_direct_mount = false;
                 break;
             }
+            uint64_t file_lstride = 0, expect_total = 0;
+            if (!mul_u64((uint64_t) head.block_cells, (uint64_t) kv_s->meta[1], file_lstride) ||
+                !mul_u64((uint64_t) kv_s->meta[0], file_lstride, expect_total) ||
+                file_lstride == 0 ||
+                file_lstride > (uint64_t) std::numeric_limits<int64_t>::max() ||
+                (load_opts.kv_layer_stride > 0 && file_lstride != (uint64_t) load_opts.kv_layer_stride) ||
+                expect_total != kv_s->bytes) {
+                can_direct_mount = false;
+                break;
+            }
+            kv_secs[(size_t) b] = kv_s;
+            idx_secs[(size_t) b] = idx_s;
+            kv_layer_strides[(size_t) b] = (int64_t) file_lstride;
         }
-        if (!bsec || bsec->bytes != expect_block_bytes) {
-            return fail_read("block payload size mismatch", fidx, true);
-        }
-        std::vector<ReadPart> bp;
-        bp.push_back({fidx, bsec, expect_block_bytes,
-                      [&](uint64_t off, const uint8_t* p, uint64_t n) {
-                          std::memcpy(block_buf.data() + off, p, (size_t) n);
-                          return true;
-                      }});
-        std::string why;
-        size_t bad = SIZE_MAX;
-        const ReadStatus st = read_parts(all_sources, bp, total_read_bytes, why, bad, read_bufs_);
-        if (st != ReadStatus::kDone) return fail_read(why, bad, st == ReadStatus::kFault);
 
-        const int64_t c0 = b * head.block_cells;
-        const int64_t take_n = std::min<int64_t>(head.block_cells, P - c0);
-        if (!row_sink(c0, head.block_cells, c0, take_n, block_buf.data())) {
-            return fail_read("row sink refused restored block", SIZE_MAX, false);
-        }
-        if (c0 + head.block_cells <= P) {
-            out.blocks.push_back({b, bf.h.prefix_key, bf.h.key});
+        if (can_direct_mount) {
+            // ONE batched read_parts() across match_state (+ optional root), all kSecBlockIdxF16, and manifest tail spans!
+            std::vector<ReadPart> batch_parts = std::move(state_parts);
+            out.idx_blocks.resize((size_t) std::max<int64_t>(0, n_blocks_need));
+            for (int64_t b = 0; b < n_blocks_need; ++b) {
+                const size_t fidx = block_file_start + (size_t) b;
+                auto& idst = out.idx_blocks[(size_t) b];
+                idst.resize((size_t) idx_secs[(size_t) b]->bytes);
+                batch_parts.push_back({fidx, idx_secs[(size_t) b], idx_secs[(size_t) b]->bytes,
+                                       [&idst](uint64_t off, const uint8_t* p, uint64_t n) {
+                                           std::memcpy(idst.data() + off, p, (size_t) n);
+                                           return true;
+                                       }});
+            }
+
+            struct TailReadItem {
+                int64_t first = 0;
+                int64_t count = 0;
+                int64_t take_n = 0;
+                std::vector<uint8_t> buf;
+            };
+            std::vector<TailReadItem> tail_items;
+            std::vector<const Section*> tail_secs;
+            for (const Section& s : opened[0].table) {
+                if (s.kind != kSecTailSpan) continue;
+                const int64_t first = s.meta[0];
+                const int64_t count = s.meta[1];
+                const int64_t keep = s.meta[2];
+                if (first < 0 || count <= 0 || keep <= 0 || keep > count ||
+                    s.bytes != (uint64_t) count * head.row_bytes) {
+                    return fail_read("invalid tail span metadata", SIZE_MAX, true);
+                }
+                if (first >= P) continue;
+                const int64_t take_n = std::min<int64_t>(keep, P - first);
+                if (take_n <= 0) continue;
+                TailReadItem item;
+                item.first = first;
+                item.count = count;
+                item.take_n = take_n;
+                item.buf.resize((size_t) s.bytes);
+                tail_items.push_back(std::move(item));
+                tail_secs.push_back(&s);
+            }
+            for (size_t ti = 0; ti < tail_items.size(); ++ti) {
+                auto& tbuf = tail_items[ti].buf;
+                batch_parts.push_back({0, tail_secs[ti], tail_secs[ti]->bytes,
+                                       [&tbuf](uint64_t off, const uint8_t* p, uint64_t n) {
+                                           std::memcpy(tbuf.data() + off, p, (size_t) n);
+                                           return true;
+                                       }});
+            }
+
+            {
+                std::string why;
+                size_t bad = SIZE_MAX;
+                const ReadStatus st = read_parts(all_sources, batch_parts, total_read_bytes, why, bad, dispatch_read);
+                if (st != ReadStatus::kDone) return fail_read(why, bad, st == ReadStatus::kFault);
+            }
+
+            for (const auto& ti : tail_items) {
+                if (!row_sink(ti.first, ti.count, ti.first, ti.take_n, ti.buf.data())) {
+                    return fail_read("row sink refused restored tail", SIZE_MAX, false);
+                }
+            }
+
+            if (n_blocks_need > 0) {
+                auto lease = std::make_shared<DiskMountedLease>();
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    lease->ctrl = lease_ctrl_;
+                }
+                lease->fds.reserve((size_t) n_blocks_need);
+                lease->reading_names.reserve((size_t) n_blocks_need);
+                out.mounted_blocks.reserve((size_t) n_blocks_need);
+                out.blocks.reserve((size_t) n_blocks_need);
+                // Noexcept transfer of block FDs & reading_names from opened[] into lease.
+                for (int64_t b = 0; b < n_blocks_need; ++b) {
+                    const size_t fidx = block_file_start + (size_t) b;
+                    OpenedFile& bf = opened[fidx];
+                    const int raw_fd = bf.rf->fd;
+                    lease->fds.push_back(std::move(bf.rf));
+                    lease->reading_names.push_back(std::move(reading_names[fidx]));
+                    MountedKvBlock mb;
+                    mb.lease = lease;
+                    mb.fd = raw_fd;
+                    mb.base_offset = (int64_t) kv_secs[(size_t) b]->offset;
+                    mb.layer_stride = kv_layer_strides[(size_t) b];
+                    out.mounted_blocks.push_back(std::move(mb));
+                    const int64_t c0 = b * head.block_cells;
+                    if (c0 + head.block_cells <= P) {
+                        out.blocks.push_back({b, bf.h.prefix_key, bf.h.key});
+                    }
+                }
+                // Release only manifest & state reading_names on exit; lease owns the block files.
+                reading_names.resize(block_file_start);
+            }
+            out.direct_mounted = true;
+            direct_mount_done = true;
         }
     }
+#endif
 
-    // 3. Stream any trailing KV spans from the manifest file.
-    std::vector<uint8_t> tail_buf;
-    for (const Section& s : opened[0].table) {
-        if (s.kind != kSecTailSpan) continue;
-        const int64_t first = s.meta[0];
-        const int64_t count = s.meta[1];
-        const int64_t keep = s.meta[2];
-        if (first < 0 || count <= 0 || keep <= 0 || keep > count || s.bytes != (uint64_t) count * head.row_bytes) {
-            return fail_read("invalid tail span metadata", SIZE_MAX, true);
+    if (!direct_mount_done) {
+        // 1. Read live/match state and optional root checkpoint state.
+        {
+            std::string why;
+            size_t bad = SIZE_MAX;
+            const ReadStatus st = read_parts(all_sources, state_parts, total_read_bytes, why, bad, dispatch_read);
+            if (st != ReadStatus::kDone) return fail_read(why, bad, st == ReadStatus::kFault);
         }
-        if (first >= P) continue;
-        const int64_t take_n = std::min<int64_t>(keep, P - first);
-        if (take_n <= 0) continue;
-        tail_buf.resize((size_t) s.bytes);
-        std::vector<ReadPart> tp;
-        tp.push_back({0, &s, s.bytes,
-                      [&](uint64_t off, const uint8_t* p, uint64_t n) {
-                          std::memcpy(tail_buf.data() + off, p, (size_t) n);
-                          return true;
-                      }});
-        std::string why;
-        size_t bad = SIZE_MAX;
-        const ReadStatus st = read_parts(all_sources, tp, total_read_bytes, why, bad, read_bufs_);
-        if (st != ReadStatus::kDone) return fail_read(why, bad, st == ReadStatus::kFault);
-        if (!row_sink(first, count, first, take_n, tail_buf.data())) {
-            return fail_read("row sink refused restored tail", SIZE_MAX, false);
+
+        // 2. Stream each 4096-cell block file one block at a time into `row_sink` (bounded host RAM!).
+        const uint64_t expect_block_bytes = (uint64_t) head.block_cells * head.row_bytes;
+        std::vector<uint8_t> block_buf;
+        if (n_blocks_need > 0) block_buf.resize((size_t) expect_block_bytes);
+
+        for (int64_t b = 0; b < n_blocks_need; ++b) {
+            const size_t fidx = block_file_start + (size_t) b;
+            const OpenedFile& bf = opened[fidx];
+            const Section* bsec = nullptr;
+            for (const Section& s : bf.table) {
+                if (s.kind == kSecBlockRows) {
+                    bsec = &s;
+                    break;
+                }
+            }
+            if (!bsec || bsec->bytes != expect_block_bytes) {
+                return fail_read("block payload size mismatch", fidx, true);
+            }
+            std::vector<ReadPart> bp;
+            bp.push_back({fidx, bsec, expect_block_bytes,
+                          [&](uint64_t off, const uint8_t* p, uint64_t n) {
+                              std::memcpy(block_buf.data() + off, p, (size_t) n);
+                              return true;
+                          }});
+            std::string why;
+            size_t bad = SIZE_MAX;
+            const ReadStatus st = read_parts(all_sources, bp, total_read_bytes, why, bad, dispatch_read);
+            if (st != ReadStatus::kDone) return fail_read(why, bad, st == ReadStatus::kFault);
+
+            const int64_t c0 = b * head.block_cells;
+            const int64_t take_n = std::min<int64_t>(head.block_cells, P - c0);
+            if (!row_sink(c0, head.block_cells, c0, take_n, block_buf.data())) {
+                return fail_read("row sink refused restored block", SIZE_MAX, false);
+            }
+            if (c0 + head.block_cells <= P) {
+                out.blocks.push_back({b, bf.h.prefix_key, bf.h.key});
+            }
+        }
+
+        // 3. Stream any trailing KV spans from the manifest file.
+        std::vector<uint8_t> tail_buf;
+        for (const Section& s : opened[0].table) {
+            if (s.kind != kSecTailSpan) continue;
+            const int64_t first = s.meta[0];
+            const int64_t count = s.meta[1];
+            const int64_t keep = s.meta[2];
+            if (first < 0 || count <= 0 || keep <= 0 || keep > count || s.bytes != (uint64_t) count * head.row_bytes) {
+                return fail_read("invalid tail span metadata", SIZE_MAX, true);
+            }
+            if (first >= P) continue;
+            const int64_t take_n = std::min<int64_t>(keep, P - first);
+            if (take_n <= 0) continue;
+            tail_buf.resize((size_t) s.bytes);
+            std::vector<ReadPart> tp;
+            tp.push_back({0, &s, s.bytes,
+                          [&](uint64_t off, const uint8_t* p, uint64_t n) {
+                              std::memcpy(tail_buf.data() + off, p, (size_t) n);
+                              return true;
+                          }});
+            std::string why;
+            size_t bad = SIZE_MAX;
+            const ReadStatus st = read_parts(all_sources, tp, total_read_bytes, why, bad, dispatch_read);
+            if (st != ReadStatus::kDone) return fail_read(why, bad, st == ReadStatus::kFault);
+            if (!row_sink(first, count, first, take_n, tail_buf.data())) {
+                return fail_read("row sink refused restored tail", SIZE_MAX, false);
+            }
         }
     }
 
     out.tokens.assign(all_ids.begin(), all_ids.begin() + (std::ptrdiff_t) P);
     out.prompt_tokens = std::min(prompt_tokens, P);
-    if (cut.root_cp >= 0) out.checkpoints.push_back(std::move(root_cp));
+    if (load_root_cp) {
+        out.checkpoints.push_back(std::move(root_cp));
+    } else if (cut.root_cp >= 0 && load_opts.skip_root_cp && (size_t) cut.root_cp < checks.size() &&
+               (size_t) cut.root_cp < check_keys.size()) {
+        const int64_t rpos = checks[(size_t) cut.root_cp];
+        const uint64_t rkey = check_keys[(size_t) cut.root_cp];
+        if (rpos > 0 && (size_t) rpos <= all_ids.size() && rkey != 0) {
+            const uint64_t rpfx = disk_prefix_key(all_ids.data(), (size_t) rpos, opts_.identity);
+            out.skipped_root = DiskRootStateRef{rpos, rpfx, rkey};
+        }
+    }
     if (cut.live_cp >= 0) {
         DiskRestoredCheckpoint mc;
         mc.pos = P;
         mc.is_root = (size_t) cut.live_cp < check_is_root.size() && check_is_root[(size_t) cut.live_cp] != 0;
         mc.state = out.match_state;
+        if (live_state_file < opened.size()) {
+            mc.prefix_key = opened[live_state_file].h.prefix_key;
+            mc.content_key = opened[live_state_file].h.key;
+        }
         out.checkpoints.push_back(std::move(mc));
     }
 
-    std::vector<std::string> touched;
-    touched.reserve(opened.size());
-    for (const auto& f : opened) touched.push_back(f.name);
     release_reading();
     for (const std::string& fn : touched) touch_file_native(opts_.dir + "/" + fn);
 
@@ -2007,14 +2814,15 @@ DiskConversationStore::Entry& DiskConversationStore::place_locked(std::unique_pt
     return *entries_.back();
 }
 
-void DiskConversationStore::supersede_locked(std::vector<const Entry*>& superseded, const Entry& e, bool own_file) {
+void DiskConversationStore::supersede_locked(std::vector<const Entry*>& superseded, const Entry& e, bool own_file,
+                                             std::vector<std::shared_ptr<Job>>* deferred_drop) {
     std::partition(superseded.begin(), superseded.end(), [&](const Entry* old) { return old->key == e.key; });
     for (const Entry* old : superseded) {
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].get() == old) {
                 const bool same = old->key == e.key;
                 if (!same) ++stats_.dropped;
-                drop_locked(i, same && own_file);
+                drop_locked(i, same && own_file, deferred_drop);
                 break;
             }
         }
@@ -2028,17 +2836,22 @@ void DiskConversationStore::release_locked(const std::vector<std::string>& refs)
     }
 }
 
-void DiskConversationStore::drop_locked(size_t index, bool keep_file) {
+void DiskConversationStore::drop_locked(size_t index, bool keep_file,
+                                        std::vector<std::shared_ptr<Job>>* deferred_drop) {
     ++revision_;
     Entry& e = *entries_[index];
     if (e.job) {
         auto it = std::find(queue_.begin(), queue_.end(), e.job);
         if (it != queue_.end()) {
             queue_bytes_ -= (*it)->ram_bytes;
+            queue_est_disk_bytes_ -= (*it)->est_bytes;
+            queue_detached_disk_bytes_ -= (*it)->detached_temp_disk_bytes;
             release_locked((*it)->pre_held);
             (*it)->pre_held.clear();
+            if (deferred_drop) deferred_drop->push_back(std::move(*it));
             queue_.erase(it);
         }
+        if (deferred_drop && e.job) deferred_drop->push_back(std::move(e.job));
     } else {
         if (!keep_file) {
             if (reading_.count(e.name)) unlinked_.push_back(e.name);
@@ -2052,27 +2865,30 @@ void DiskConversationStore::drop_locked(size_t index, bool keep_file) {
 void DiskConversationStore::drop_read(const std::string& name, uint64_t entry_id, const std::string& bad_part,
                                       std::string& error) {
     if (!bad_part.empty()) error += " (" + bad_part + ")";
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!bad_part.empty()) {
-        if (!reading_.count(bad_part)) remove_file_native(opts_.dir + "/" + bad_part);
-        parts_.erase(bad_part);
-    }
-    bool dropped_self = false;
-    for (size_t i = 0; i < entries_.size();) {
-        const Entry& e = *entries_[i];
-        const bool is_self = e.name == name && e.id == entry_id && !e.job;
-        const bool uses_bad =
-            !bad_part.empty() && !e.job && std::find(e.refs.begin(), e.refs.end(), bad_part) != e.refs.end();
-        if (is_self || uses_bad) {
-            dropped_self = dropped_self || is_self;
-            drop_locked(i);
-            ++stats_.dropped;
-            continue;
+    std::vector<std::shared_ptr<Job>> deferred_drop;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!bad_part.empty()) {
+            if (!reading_.count(bad_part)) remove_file_native(opts_.dir + "/" + bad_part);
+            parts_.erase(bad_part);
         }
-        ++i;
+        bool dropped_self = false;
+        for (size_t i = 0; i < entries_.size();) {
+            const Entry& e = *entries_[i];
+            const bool is_self = e.name == name && e.id == entry_id && !e.job;
+            const bool uses_bad =
+                !bad_part.empty() && !e.job && std::find(e.refs.begin(), e.refs.end(), bad_part) != e.refs.end();
+            if (is_self || uses_bad) {
+                dropped_self = dropped_self || is_self;
+                drop_locked(i, false, &deferred_drop);
+                ++stats_.dropped;
+                continue;
+            }
+            ++i;
+        }
+        if (!dropped_self) ++stats_.dropped;
+        gc_locked(0);
     }
-    if (!dropped_self) ++stats_.dropped;
-    gc_locked(0);
 }
 
 void DiskConversationStore::unlink_unread_locked() {
@@ -2106,7 +2922,7 @@ void DiskConversationStore::gc_locked(int64_t min_age) {
     }
 }
 
-void DiskConversationStore::evict_locked() {
+void DiskConversationStore::evict_locked(std::vector<std::shared_ptr<Job>>* deferred_drop) {
     auto total = [&]() -> uint64_t {
         uint64_t t = 0;
         for (const auto& e : entries_) {
@@ -2130,7 +2946,7 @@ void DiskConversationStore::evict_locked() {
             }
         }
         if (victim == SIZE_MAX) break;
-        drop_locked(victim);
+        drop_locked(victim, false, deferred_drop);
         gc_locked(0);
         ++stats_.evicted;
         have = total();
@@ -2173,32 +2989,37 @@ bool DiskConversationStore::takes(uint64_t bytes, uint64_t queue_cap) const {
     return open_.load(std::memory_order_acquire) && disk_queue_takes(queued_bytes(), bytes, queue_cap);
 }
 
-bool DiskConversationStore::fits(uint64_t disk_bytes, uint64_t ram_bytes, uint64_t queue_cap) const {
+bool DiskConversationStore::fits(uint64_t disk_bytes, uint64_t ram_bytes, uint64_t queue_cap,
+                                 uint64_t extra_temp_disk_bytes) const {
     if (!open_.load(std::memory_order_acquire) || !within_budget(disk_bytes) || !within_queue(ram_bytes, queue_cap)) {
         return false;
     }
-    const uint64_t queued = queued_bytes();
+    const uint64_t pending_disk = pending_disk_bytes();
     const uint64_t free_b = free_space_bytes();
     const uint64_t floor = opts_.space_floor_bytes;
-    const bool room = free_b >= floor && queued <= free_b - floor && disk_bytes <= free_b - floor - queued;
+    uint64_t need_disk = 0;
+    const bool no_ovf = add_u64(disk_bytes, extra_temp_disk_bytes, need_disk);
+    const bool room =
+        no_ovf && free_b >= floor && pending_disk <= free_b - floor && need_disk <= free_b - floor - pending_disk;
     if (!room && !full_said_.exchange(true)) {
         log_warn("%s has %.2f GiB free; skipping disk park (need %.2f GiB + %.2f GiB floor)", opts_.dir.c_str(),
-                 (double) free_b / 1073741824.0, (double) disk_bytes / 1073741824.0, (double) floor / 1073741824.0);
+                 (double) free_b / 1073741824.0, (double) need_disk / 1073741824.0, (double) floor / 1073741824.0);
     } else if (room && full_said_.exchange(false)) {
         log_warn("%s has room again", opts_.dir.c_str());
     }
     return room;
 }
 
-bool DiskConversationStore::may_take(uint64_t bytes) const {
-    return fits(bytes, 0, std::numeric_limits<uint64_t>::max());
+bool DiskConversationStore::may_take(uint64_t bytes, uint64_t extra_temp_disk_bytes) const {
+    return fits(bytes, 0, std::numeric_limits<uint64_t>::max(), extra_temp_disk_bytes);
 }
 
 bool DiskConversationStore::put(DiskConversationSnapshot&& snap, uint64_t queue_cap) {
     if (!open_.load(std::memory_order_acquire) || !checkpoints_valid(snap)) return false;
     const uint64_t est_bytes = snap.estimated_bytes();
     const uint64_t ram_bytes = snap.resident_ram_bytes();
-    if (!fits(est_bytes, ram_bytes, queue_cap)) return false;
+    const uint64_t detached_bytes = snap.detached_temp_disk_bytes;
+    if (!fits(est_bytes, ram_bytes, queue_cap, detached_bytes)) return false;
 
     const uint64_t key = disk_prefix_key(snap.tokens.data(), snap.tokens.size(), opts_.identity);
     const std::string name = conv_name(opts_.identity, key);
@@ -2208,7 +3029,10 @@ bool DiskConversationStore::put(DiskConversationSnapshot&& snap, uint64_t queue_
     job->name = name;
     job->est_bytes = est_bytes;
     job->ram_bytes = ram_bytes;
+    job->detached_temp_disk_bytes = detached_bytes;
 
+    // Destroy any superseded queued Job (which may hold a DiskMountedLease!) strictly AFTER unlocking mu_.
+    std::vector<std::shared_ptr<Job>> deferred_drop;
     std::unique_lock<std::mutex> lk(mu_);
     const uint64_t queued = queue_bytes_ + writing_bytes_;
     if (!disk_queue_takes(queued, ram_bytes, queue_cap)) {
@@ -2219,18 +3043,34 @@ bool DiskConversationStore::put(DiskConversationSnapshot&& snap, uint64_t queue_
         return false;
     }
 
-    // Verify & pin any existing_key blocks before queueing so GC/eviction cannot remove them while queued.
+    // Verify & pin any existing_key blocks (with exact legacy vs split format match!) and checkpoint states
+    // before queueing so GC/eviction cannot remove them while queued and formats can never be mixed.
+    const bool want_split = snap.kv_block_bytes > 0 && snap.idx_block_bytes > 0;
     std::vector<std::string> pinned;
     for (const auto& blk : snap.blocks) {
         if (blk.existing_key == 0) continue;
         const std::string bname = part_name(opts_.identity, 'b', blk.existing_key);
         auto it = parts_.find(bname);
-        if (it == parts_.end() || it->second.bytes == 0) {
+        if (it == parts_.end() || it->second.bytes == 0 || !it->second.is_block ||
+            it->second.is_split_kv_idx != want_split) {
             release_locked(pinned);
-            return false;  // caller will re-capture missing block
+            return false;  // caller will re-capture missing or format-mismatched block
         }
         ++it->second.refs;
         pinned.push_back(bname);
+    }
+    const auto kept_cps = select_checkpoints(snap.checkpoints);
+    for (size_t idx : kept_cps) {
+        const auto& cp = snap.checkpoints[idx];
+        if (cp.existing_key == 0) continue;
+        const std::string sname = part_name(opts_.identity, 's', cp.existing_key);
+        auto it = parts_.find(sname);
+        if (it == parts_.end() || it->second.bytes == 0) {
+            release_locked(pinned);
+            return false;  // caller will re-capture missing checkpoint state
+        }
+        ++it->second.refs;
+        pinned.push_back(sname);
     }
 
     job->snap = std::move(snap);
@@ -2238,11 +3078,12 @@ bool DiskConversationStore::put(DiskConversationSnapshot&& snap, uint64_t queue_
 
     auto fresh = make_entry(job->snap, key, name, est_bytes);
     entries_.reserve(entries_.size() + 1);
+    deferred_drop.reserve(queue_.size() * 2 + 2);
     // While queued, only drop a duplicate still-queued job of the exact same key; on-disk entries stay
     // intact until writer_loop() atomically renames and publishes the new manifest (Basalt 166e4f38 / 17009310).
     for (size_t i = 0; i < entries_.size();) {
         if (entries_[i]->mine && entries_[i]->job && entries_[i]->key == key) {
-            drop_locked(i, true);
+            drop_locked(i, true, &deferred_drop);
         } else {
             ++i;
         }
@@ -2251,17 +3092,20 @@ bool DiskConversationStore::put(DiskConversationSnapshot&& snap, uint64_t queue_
     e.job = job;
     queue_.push_back(job);
     queue_bytes_ += ram_bytes;
+    queue_est_disk_bytes_ += est_bytes;
+    queue_detached_disk_bytes_ += detached_bytes;
     cv_.notify_all();
     return true;
 }
 
 bool DiskConversationStore::write_now(Job& job, const DiskConversationSnapshot& snap, uint64_t& wrote,
                                       uint64_t& whole, std::string& error, std::string* staged,
-                                      const std::function<void()>& progress) {
+                                      const std::function<void()>& progress,
+                                      const std::function<void()>& pause_check) {
     const uint64_t free_b = free_space_bytes();
     const uint64_t floor = opts_.space_floor_bytes;
     if (free_b >= floor && job.est_bytes <= free_b - floor) {
-        return write_job(job, snap, wrote, whole, error, staged, progress);
+        return write_job(job, snap, wrote, whole, error, staged, progress, pause_check);
     }
     char msg[256];
     std::snprintf(msg, sizeof msg, "%s has %.2f GiB free (need %.2f GiB + %.2f GiB floor)", opts_.dir.c_str(),
@@ -2272,7 +3116,8 @@ bool DiskConversationStore::write_now(Job& job, const DiskConversationSnapshot& 
 
 bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& snap, uint64_t& wrote,
                                       uint64_t& whole, std::string& error, std::string* staged,
-                                      const std::function<void()>& progress) {
+                                      const std::function<void()>& progress,
+                                      const std::function<void()>& pause_check) {
     const int64_t n_ids = (int64_t) snap.tokens.size();
     const int delay_ms = test_write_delay_ms_.load(std::memory_order_relaxed);
     DiskAlignedBuf stage(kDiskWriteChunk);
@@ -2282,7 +3127,8 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
     }
 
     // Helper: write a content-addressed part file (block or state), deduplicating if already present.
-    auto write_part = [&](char kind, Srcs& srcs, Header h, uint64_t& out_key) -> bool {
+    auto write_part = [&](char kind, Srcs& srcs, Header h, uint64_t& out_key, bool is_split_block) -> bool {
+        if (pause_check) pause_check();
         number_hashes(srcs);
         std::vector<uint64_t> hashes;
         if (!hash_srcs(srcs, stage, hashes)) {
@@ -2306,6 +3152,7 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
             p.refs = 1;
             p.mtime = unix_time_now();
             p.is_block = (kind == 'b');
+            p.is_split_kv_idx = (kind == 'b' && is_split_block);
         }
         h.identity = opts_.identity;
         h.key = out_key;
@@ -2325,7 +3172,7 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
 
         bool placed = false;
         try {
-            placed = write_container(tmp, h, srcs, &hashes, stage, file_bytes, error, progress, delay_ms) &&
+            placed = write_container(tmp, h, srcs, &hashes, stage, file_bytes, error, progress, delay_ms, pause_check) &&
                      rename_replace_native(tmp, path);
             if (!placed && error.empty()) error = "cannot rename " + tmp;
         } catch (const std::bad_alloc&) {
@@ -2343,7 +3190,10 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
         whole += file_bytes;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            parts_[name].bytes = file_bytes;
+            PartFile& p = parts_[name];
+            p.bytes = file_bytes;
+            p.is_block = (kind == 'b');
+            p.is_split_kv_idx = (kind == 'b' && is_split_block);
             if (kind == 'b') ++stats_.blocks_written;
             else ++stats_.states_written;
         }
@@ -2351,6 +3201,7 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
     };
 
     // 1. Write (or deduplicate) 4096-cell KV block files.
+    const bool want_split = snap.kv_block_bytes > 0 && snap.idx_block_bytes > 0;
     job.block_keys.clear();
     job.block_keys.reserve(snap.blocks.size());
     for (const auto& blk : snap.blocks) {
@@ -2358,8 +3209,9 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
             const std::string bname = part_name(opts_.identity, 'b', blk.existing_key);
             std::lock_guard<std::mutex> lk(mu_);
             auto it = parts_.find(bname);
-            if (it == parts_.end() || it->second.bytes == 0) {
-                error = "referenced existing block missing";
+            if (it == parts_.end() || it->second.bytes == 0 || !it->second.is_block ||
+                it->second.is_split_kv_idx != want_split) {
+                error = "referenced existing block missing or format mismatch";
                 return false;
             }
             ++it->second.refs;
@@ -2370,7 +3222,15 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
             continue;
         }
         Srcs srcs;
-        add_sec(srcs, kSecBlockRows, 0, blk.data.size, blk.data, 0);
+        const bool blk_split = blk.is_split_kv_idx();
+        if (blk_split) {
+            Section& kv_sec = add_sec(srcs, kSecBlockKvInterleaved, 0, blk.kv_data.size, blk.kv_data, 0);
+            kv_sec.meta[0] = (int64_t) snap.kv_cold_layers;
+            kv_sec.meta[1] = (int64_t) snap.kv_cold_row_stride;
+            add_sec(srcs, kSecBlockIdxF16, 0, blk.idx_data.size, blk.idx_data, 0);
+        } else {
+            add_sec(srcs, kSecBlockRows, 0, blk.data.size, blk.data, 0);
+        }
         Header h{};
         h.file_kind = kBlockFile;
         h.prefix_key = disk_prefix_key(snap.tokens.data(), (size_t) ((blk.block_index + 1) * kDiskBlockCells),
@@ -2378,7 +3238,7 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
         h.block_cells = kDiskBlockCells;
         h.position = blk.block_index;
         uint64_t bkey = 0;
-        if (!write_part('b', srcs, h, bkey)) return false;
+        if (!write_part('b', srcs, h, bkey, blk_split)) return false;
         job.block_keys.push_back(bkey);
     }
 
@@ -2388,6 +3248,21 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
     job.check_keys.reserve(kept_cps.size());
     for (size_t idx : kept_cps) {
         const auto& cp = snap.checkpoints[idx];
+        if (cp.existing_key != 0) {
+            const std::string sname = part_name(opts_.identity, 's', cp.existing_key);
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = parts_.find(sname);
+            if (it == parts_.end() || it->second.bytes == 0) {
+                error = "referenced existing state missing";
+                return false;
+            }
+            ++it->second.refs;
+            job.held.push_back(sname);
+            whole += it->second.bytes;
+            ++stats_.states_deduped;
+            job.check_keys.push_back(cp.existing_key);
+            continue;
+        }
         Srcs srcs;
         add_sec(srcs, kSecState, 0, cp.state.size, cp.state, 0);
         Header h{};
@@ -2395,11 +3270,12 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
         h.prefix_key = disk_prefix_key(snap.tokens.data(), (size_t) cp.pos, opts_.identity);
         h.position = cp.pos;
         uint64_t skey = 0;
-        if (!write_part('s', srcs, h, skey)) return false;
+        if (!write_part('s', srcs, h, skey, false)) return false;
         job.check_keys.push_back(skey);
     }
 
     // 3. Stage the conversation manifest file.
+    if (pause_check) pause_check();
     Srcs srcs;
     srcs.reserve(4 + kept_cps.size() + snap.tail_spans.size());
     add_sec(srcs, kSecIds, 0, snap.tokens.size() * sizeof(int32_t),
@@ -2443,7 +3319,7 @@ bool DiskConversationStore::write_job(Job& job, const DiskConversationSnapshot& 
     uint64_t conv_bytes = 0;
     const std::string path = opts_.dir + "/" + job.name;
     const std::string tmp = make_temp_path(path);
-    if (!write_container(tmp, h, srcs, nullptr, stage, conv_bytes, error, progress, delay_ms)) return false;
+    if (!write_container(tmp, h, srcs, nullptr, stage, conv_bytes, error, progress, delay_ms, pause_check)) return false;
 
     if (staged) {
         *staged = tmp;
@@ -2477,19 +3353,54 @@ bool DiskConversationStore::write(const DiskConversationSnapshot& snap, std::str
         return false;
     }
 
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        ++direct_waiting_;
-    }
-    std::unique_lock<std::timed_mutex> wl(write_mu_, std::defer_lock);
-    while (!wl.try_lock_for(std::chrono::milliseconds(200))) {
-        if (progress) progress();
-    }
+    struct DirectWaitingGuard {
+        DiskConversationStore& st;
+        bool active = true;
+        explicit DirectWaitingGuard(DiskConversationStore& s) : st(s) {
+            {
+                std::lock_guard<std::mutex> lk(st.mu_);
+                ++st.direct_waiting_;
+            }
+            {
+                std::lock_guard<std::mutex> plk(st.pause_mu_);
+                st.direct_waiting_atomic_.fetch_add(1, std::memory_order_acq_rel);
+            }
+            st.pause_cv_.notify_all();
+        }
+        uint64_t release_and_read_rev() {
+            if (!active) return 0;
+            active = false;
+            uint64_t rev = 0;
+            {
+                std::lock_guard<std::mutex> lk(st.mu_);
+                --st.direct_waiting_;
+                rev = st.revision_;
+            }
+            st.direct_waiting_atomic_.fetch_sub(1, std::memory_order_acq_rel);
+            return rev;
+        }
+        ~DirectWaitingGuard() noexcept {
+            if (!active) return;
+            active = false;
+            {
+                std::lock_guard<std::mutex> lk(st.mu_);
+                --st.direct_waiting_;
+            }
+            st.direct_waiting_atomic_.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    };
+
+    // Destroy any superseded queued Job (which may hold a DiskMountedLease!) strictly AFTER releasing all locks.
+    std::vector<std::shared_ptr<Job>> deferred_drop;
+
     uint64_t rev0 = 0;
+    std::unique_lock<std::timed_mutex> wl(write_mu_, std::defer_lock);
     {
-        std::lock_guard<std::mutex> lk(mu_);
-        --direct_waiting_;
-        rev0 = revision_;
+        DirectWaitingGuard dw(*this);
+        while (!wl.try_lock_for(std::chrono::milliseconds(200))) {
+            if (progress) progress();
+        }
+        rev0 = dw.release_and_read_rev();
     }
 
     std::string staged;
@@ -2524,7 +3435,7 @@ bool DiskConversationStore::write(const DiskConversationSnapshot& snap, std::str
     Header head{};
     std::vector<Section> table;
 
-    bool ok = write_now(job, snap, wrote, whole, why, &staged, progress);
+    bool ok = write_now(job, snap, wrote, whole, why, &staged, progress, {});
     if (ok) {
         ReadFileGuard rf(staged);
         std::vector<uint64_t> hashes;
@@ -2555,6 +3466,7 @@ bool DiskConversationStore::write(const DiskConversationSnapshot& snap, std::str
     if (ok) {
         superseded = superseded_locked(*fresh);
         entries_.reserve(entries_.size() + 1);
+        deferred_drop.reserve((superseded.size() + entries_.size()) * 2 + 2);
 
         // Strict fits()-before-evict (Basalt 17009310): verify exact on-disk size fits budget BEFORE rename/eviction!
         std::vector<std::string> uniq = job.held;
@@ -2593,8 +3505,8 @@ bool DiskConversationStore::write(const DiskConversationSnapshot& snap, std::str
         queue_said_.store(false, std::memory_order_relaxed);
         stats_.whole_bytes += whole;
         try {
-            supersede_locked(superseded, e, true);
-            evict_locked();
+            supersede_locked(superseded, e, true, &deferred_drop);
+            evict_locked(&deferred_drop);
         } catch (const std::bad_alloc&) {
         }
         ok = std::any_of(entries_.begin(), entries_.end(), [&](const auto& k) { return k->id == entry_id; });
@@ -2605,9 +3517,13 @@ bool DiskConversationStore::write(const DiskConversationSnapshot& snap, std::str
 } catch (const std::bad_alloc&) {
     error = "conversation disk store: allocation failed";
     return false;
+} catch (const std::exception& ex) {
+    error = std::string("conversation disk store: ") + ex.what();
+    return false;
 }
 
 void DiskConversationStore::writer_loop() {
+    const auto pause_check = [this] { wait_if_writes_paused(); };
     for (;;) {
         std::shared_ptr<Job> job;
         std::unique_lock<std::timed_mutex> wl(write_mu_, std::defer_lock);
@@ -2616,6 +3532,7 @@ void DiskConversationStore::writer_loop() {
             cv_.wait(lk, [&] { return stop_ || (!queue_.empty() && direct_waiting_ == 0); });
             if (queue_.empty()) return;
             lk.unlock();
+            wait_if_writes_paused();
             wl.lock();
             lk.lock();
             if (queue_.empty()) {
@@ -2626,7 +3543,11 @@ void DiskConversationStore::writer_loop() {
             job = std::move(queue_.front());
             queue_.pop_front();
             queue_bytes_ -= job->ram_bytes;
+            queue_est_disk_bytes_ -= job->est_bytes;
+            queue_detached_disk_bytes_ -= job->detached_temp_disk_bytes;
             writing_bytes_ = job->ram_bytes;
+            writing_est_disk_bytes_ = job->est_bytes;
+            writing_detached_disk_bytes_ = job->detached_temp_disk_bytes;
             busy_ = true;
         }
 
@@ -2636,7 +3557,7 @@ void DiskConversationStore::writer_loop() {
         uint64_t whole = 0;
         bool ok = false;
         try {
-            ok = write_now(*job, job->snap, wrote, whole, why, &staged, {});
+            ok = write_now(*job, job->snap, wrote, whole, why, &staged, {}, pause_check);
         } catch (const std::bad_alloc&) {
             ok = false;
             why = "allocation failed during async write";
@@ -2658,10 +3579,12 @@ void DiskConversationStore::writer_loop() {
             if (!ok) why = why2.empty() ? "cannot verify staged async manifest" : why2;
         }
 
+        std::vector<std::shared_ptr<Job>> deferred_drop;
         {
             std::unique_lock<std::shared_mutex> pub_lk(publish_mu_);
             std::unique_lock<std::mutex> lk(mu_);
             writing_bytes_ = 0;
+            writing_est_disk_bytes_ = 0;
             stats_.written_bytes += wrote;
             // Release pre_held refs now that write_job either moved refs into job->held or failed.
             release_locked(job->pre_held);
@@ -2714,6 +3637,7 @@ void DiskConversationStore::writer_loop() {
                             ok = false;
                             why = "on-disk files exceed disk budget";
                         }
+                        deferred_drop.reserve((superseded.size() + entries_.size()) * 2 + 2);
                     } catch (const std::bad_alloc&) {
                         ok = false;
                         why = "allocation failed preparing async publish";
@@ -2744,7 +3668,7 @@ void DiskConversationStore::writer_loop() {
                     queue_said_.store(false, std::memory_order_relaxed);
                     stats_.whole_bytes += whole;
                     try {
-                        supersede_locked(superseded, *mine, true);
+                        supersede_locked(superseded, *mine, true, &deferred_drop);
                     } catch (const std::bad_alloc&) {
                     }
                 } else {
@@ -2756,15 +3680,17 @@ void DiskConversationStore::writer_loop() {
                 }
             }
             if (queue_.empty()) gc_locked(0);
-            evict_locked();
+            evict_locked(&deferred_drop);
             unlink_unread_locked();
         }
 
-        // Release detached snapshot RAM BEFORE waking flush() callers!
+        // Release detached snapshot RAM, detached temp FDs, and any superseded Jobs/leases BEFORE waking flush()!
+        deferred_drop.clear();
         job.reset();
 
         {
             std::lock_guard<std::mutex> lk(mu_);
+            writing_detached_disk_bytes_ = 0;
             busy_ = false;
             idle_.notify_all();
         }

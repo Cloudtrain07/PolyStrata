@@ -4,9 +4,12 @@
 // Pure C++ header with no Windows or CUDA headers so CUDA/HIP/Metal/SYCL builds and standalone host
 // unit tests (poly_cold_budget_test) share the exact same eligibility logic.
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <utility>
+#include <vector>
 
 namespace strata::poly {
 
@@ -83,6 +86,86 @@ inline bool should_win_prefill_read_ahead(const WinPrefillReadAheadInput& in) no
     if (in.soft_mmap && !in.cold_pass_warmed) return true;
 
     return false;
+}
+
+inline bool win_pvm_ascii_ieq(const char* a, const char* b) noexcept {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        char ca = *a++;
+        char cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+// Opt-in Windows PrefetchVirtualMemory read-ahead bitmask (STRATA_POLY_WIN_PVM_STAGE, default OFF = 0):
+//   0: off (nullptr, "", "0", "off", "false", or invalid)
+//   1: batched PrefetchVirtualMemory in stage_rest() only
+//   2: cross-layer non-blocking PrefetchVirtualMemory on win_cold_expert_spans(next_il) only
+//   3: both ("3", "on", "true", "auto")
+inline int parse_win_pvm_stage_mode(const char* env_val) noexcept {
+    if (!env_val || !env_val[0]) return 0;
+    if (std::strcmp(env_val, "0") == 0 || win_pvm_ascii_ieq(env_val, "off") ||
+        win_pvm_ascii_ieq(env_val, "false")) {
+        return 0;
+    }
+    if (std::strcmp(env_val, "1") == 0) return 1;
+    if (std::strcmp(env_val, "2") == 0) return 2;
+    if (std::strcmp(env_val, "3") == 0 || win_pvm_ascii_ieq(env_val, "on") ||
+        win_pvm_ascii_ieq(env_val, "true") || win_pvm_ascii_ieq(env_val, "auto")) {
+        return 3;
+    }
+    return 0;
+}
+
+inline bool should_win_pvm_cross_layer(int mode, bool all_cached, bool pool_uncached, bool stage_uncached,
+                                       uint64_t avail_phys_bytes, uint64_t keep_floor_bytes) noexcept {
+    if ((mode & 2) == 0 || all_cached || pool_uncached || stage_uncached) return false;
+    if (avail_phys_bytes == 0) return false;
+    constexpr uint64_t kMinFloorBytes = uint64_t(4) << 30;
+    const uint64_t keep_floor = keep_floor_bytes > kMinFloorBytes ? keep_floor_bytes : kMinFloorBytes;
+    return avail_phys_bytes >= keep_floor;
+}
+
+// Filter out null/zero spans, sort by ascending virtual address (tie-break by length), and coalesce
+// overlapping or contiguous spans so PrefetchVirtualMemory receives minimal sequential I/O ranges.
+inline void coalesce_virtual_ranges(std::vector<std::pair<const uint8_t*, size_t>>& ranges) {
+    size_t keep = 0;
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        if (ranges[i].first != nullptr && ranges[i].second > 0) {
+            ranges[keep++] = ranges[i];
+        }
+    }
+    ranges.resize(keep);
+    if (ranges.size() <= 1) return;
+    std::sort(ranges.begin(), ranges.end(),
+              [](const std::pair<const uint8_t*, size_t>& a, const std::pair<const uint8_t*, size_t>& b) noexcept {
+                  const uintptr_t pa = reinterpret_cast<uintptr_t>(a.first);
+                  const uintptr_t pb = reinterpret_cast<uintptr_t>(b.first);
+                  return pa != pb ? pa < pb : a.second < b.second;
+              });
+    size_t out = 0;
+    constexpr uintptr_t kMaxAddr = std::numeric_limits<uintptr_t>::max();
+    for (size_t i = 1; i < ranges.size(); ++i) {
+        const uintptr_t cur_beg = reinterpret_cast<uintptr_t>(ranges[out].first);
+        const size_t cur_len = ranges[out].second;
+        const uintptr_t cur_end =
+            (kMaxAddr - cur_beg < cur_len) ? kMaxAddr : (cur_beg + static_cast<uintptr_t>(cur_len));
+        const uintptr_t nxt_beg = reinterpret_cast<uintptr_t>(ranges[i].first);
+        const size_t nxt_len = ranges[i].second;
+        const uintptr_t nxt_end =
+            (kMaxAddr - nxt_beg < nxt_len) ? kMaxAddr : (nxt_beg + static_cast<uintptr_t>(nxt_len));
+        if (nxt_beg <= cur_end) {
+            if (nxt_end > cur_end) {
+                ranges[out].second = static_cast<size_t>(nxt_end - cur_beg);
+            }
+        } else {
+            ranges[++out] = ranges[i];
+        }
+    }
+    ranges.resize(out + 1);
 }
 
 }  // namespace strata::poly

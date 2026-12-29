@@ -139,6 +139,10 @@ void Mmq::quantize(const float* x, const int32_t* ids, void* xq, int type, int64
     ck("mmq quantize");
 }
 
+bool Mmq::quantize_bf16(const uint16_t*, const int32_t*, void*, int, int64_t, int64_t, int64_t, void*) {
+    return false;
+}
+
 bool Mmq::supports_quantize_slice(int, int64_t) { return false; }
 
 void Mmq::quantize_slice(const float*, const int32_t*, void*, int, int64_t, int64_t, int64_t, int64_t, int64_t,
@@ -176,6 +180,28 @@ bool Mmq::mul_scatter(const void*, int, int64_t, int64_t, size_t, int, const voi
 bool Mmq::mul_at_scatter(const void*, const int64_t*, int, int64_t, int64_t, int, const void*, const int32_t*,
                          const int32_t*, const float*, int64_t, int64_t, float*, int64_t, void*,
                          const int32_t*) const {
+    return false;
+}
+
+bool Mmq::nvfp4_group_route(const int32_t*, const float*, const float*, int, int, int, int32_t*, int32_t*, int32_t*,
+                            float*, int32_t*, uint32_t*, int32_t*, int, void*) {
+    return false;
+}
+
+bool Mmq::mul_at_flat(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*, const uint32_t*,
+                      const int32_t*, int, const int32_t*, int64_t, float*, int64_t, void*, const int32_t*) const {
+    return false;
+}
+
+bool Mmq::mul_at_flat_swiglu(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
+                             const uint32_t*, const int32_t*, int, int64_t, float*, int64_t, float, float, float,
+                             const float*, const float*, void*, const int32_t*) const {
+    return false;
+}
+
+bool Mmq::mul_at_scatter_flat(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
+                              const uint32_t*, const int32_t*, int, const int32_t*, const float*, int64_t, float*,
+                              int64_t, void*, const int32_t*) const {
     return false;
 }
 

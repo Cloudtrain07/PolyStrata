@@ -1,6 +1,8 @@
 // metal/poly_tests/qwen4_hostkv_parity.cpp - Bit-exact parity & lifecycle tests for Metal file-backed QSA host-KV block cache.
+#include "../src/poly/hw_topo.hpp"
 #include "test_utils.hpp"
 #include "engine.hpp"
+#include "qwen4_hk_prefill.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "strata/gpu/metal.hpp"
@@ -10,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -540,8 +543,10 @@ int test_set_associative_lru_and_bypass(std::mt19937& rng) {
         } else {
             std::printf("  %-58s PASS threw cleanly\n", "bypass overflow detection & mark/ent cleanup");
         }
-        // Verify BOTH mark[] AND ent[] were cleaned automatically (no manual q4_hk_clear!) by running a valid call!
-        run_set0_call(b2, 32, 0, "post-overflow recovery (auto mark[]+ent[] clean)");
+        // Verify BOTH mark[] AND ent[] were left consistent automatically (no manual q4_hk_clear!):
+        // baseline wipes ent[] (32 misses), while transactional claim_tx preserves the 16 cached b2 blocks (16 misses).
+        const int expect_post_ovf_miss = p::q4_metal_hk_claim_tx_enabled() ? 16 : 32;
+        run_set0_call(b2, expect_post_ovf_miss, 0, "post-overflow recovery (auto mark[]+ent[] clean)");
 
         // Non-throwing adaptive overflow_out check: returns -1, sets ovf=true, cleans mark[]+ent[] for immediate retry.
         d_sel.put(sel.data(), sel.size() * 4);
@@ -1662,6 +1667,2457 @@ int test_k8v4_store_parity(std::mt19937& rng) {
     return bad;
 }
 
+struct HkToggleGuard {
+    bool restore_opt = false;
+    bool prev_opt = false;
+    bool restore_v3 = false;
+    bool restore_a10_fast = false;
+    ~HkToggleGuard() {
+        p::set_metal_hk_claim_v2_override_for_test(-1);
+        p::set_metal_hk_claim_tx_override_for_test(-1);
+        p::set_metal_hk_force_gpu_commit_for_test(false);
+        p::set_metal_hk_merge_keys_override_for_test(-1);
+        if (restore_v3) {
+            p::metal_detail::set_qsa_prefill_v3_for_test(-1);
+            p::metal_detail::set_qsa_v3_cow_for_test(-1);
+        }
+        if (restore_a10_fast) p::metal_qsa_a10_fast_set_override(-1);
+        if (restore_opt) g::metal::set_optimize(prev_opt);
+    }
+};
+
+// 10. Opt-in 1-TG-per-set q4_hk_claim_only_v2_kernel parity, tie-breaking, non-pow2 sets, bypass & no-op edge cases
+int test_claim_v2_parity_and_edges(std::mt19937& rng) {
+    std::printf("\n[Test 5] q4_hk_claim_only_v2_kernel (STRATA_METAL_HK_CLAIM_V2) parity & edge cases\n");
+    HkToggleGuard guard;
+    p::set_metal_hk_claim_tx_override_for_test(0);
+    p::set_metal_hk_force_gpu_commit_for_test(false);
+    int bad = 0;
+
+    // 5.0 Default-OFF policy & test override checks
+    {
+        p::set_metal_hk_claim_v2_override_for_test(-1);
+        p::set_metal_hk_merge_keys_override_for_test(-1);
+        const char* env_c2 = std::getenv("STRATA_METAL_HK_CLAIM_V2");
+        const char* env_mk = std::getenv("STRATA_METAL_HK_MERGE_KEYS");
+        if ((!env_c2 || !*env_c2) && p::q4_metal_hk_claim_v2_enabled()) {
+            std::printf("  %-58s FAIL expected default OFF when env unset\n", "STRATA_METAL_HK_CLAIM_V2 default OFF");
+            ++bad;
+        } else {
+            std::printf("  %-58s PASS (enabled=%d)\n", "STRATA_METAL_HK_CLAIM_V2 default OFF",
+                        int(p::q4_metal_hk_claim_v2_enabled()));
+        }
+        if ((!env_mk || !*env_mk) && p::q4_metal_hk_merge_keys_enabled()) {
+            std::printf("  %-58s FAIL expected default OFF when env unset\n", "STRATA_METAL_HK_MERGE_KEYS default OFF");
+            ++bad;
+        } else {
+            std::printf("  %-58s PASS (enabled=%d)\n", "STRATA_METAL_HK_MERGE_KEYS default OFF",
+                        int(p::q4_metal_hk_merge_keys_enabled()));
+        }
+        bool ov_ok = true;
+        p::set_metal_hk_claim_v2_override_for_test(1);
+        ov_ok = ov_ok && p::q4_metal_hk_claim_v2_enabled();
+        p::set_metal_hk_claim_v2_override_for_test(0);
+        ov_ok = ov_ok && !p::q4_metal_hk_claim_v2_enabled();
+        p::set_metal_hk_claim_v2_override_for_test(-1);
+        if (!env_c2 || !*env_c2) ov_ok = ov_ok && !p::q4_metal_hk_claim_v2_enabled();
+
+        p::set_metal_hk_merge_keys_override_for_test(1);
+        ov_ok = ov_ok && p::q4_metal_hk_merge_keys_enabled();
+        p::set_metal_hk_merge_keys_override_for_test(0);
+        ov_ok = ov_ok && !p::q4_metal_hk_merge_keys_enabled();
+        p::set_metal_hk_merge_keys_override_for_test(-1);
+        if (!env_mk || !*env_mk) ov_ok = ov_ok && !p::q4_metal_hk_merge_keys_enabled();
+
+        if (!ov_ok) {
+            std::printf("  %-58s FAIL override 1/0/-1 check failed\n", "claim_v2 & merge_keys test overrides (1/0/-1)");
+            ++bad;
+        } else {
+            std::printf("  %-58s PASS\n", "claim_v2 & merge_keys test overrides (1/0/-1)");
+        }
+    }
+
+    const int n_head = 16, n_kv = 2, dim = 256, sel_cap = 512, ring = 256, n_cells = 4096;
+    const size_t rb = p::kv_nvfp4_bytes_per_row(n_kv, dim);
+    const float scale = 1.0f / std::sqrt(float(dim));
+    const int64_t ring_lo = n_cells - ring;
+    const size_t part_floats = 4u << 20;
+    Buffer d_part(part_floats * 4);
+
+    auto hk_f32 = rand_vec((size_t) n_cells * n_kv * dim, rng, 0.7f);
+    auto hv_f32 = rand_vec((size_t) n_cells * n_kv * dim, rng, 0.7f);
+    Buffer d_kf(hk_f32), d_vf(hv_f32);
+    Buffer ref_k((size_t) n_cells * rb), ref_v((size_t) n_cells * rb);
+    p::q4_kv_store_nvfp4(d_kf.as(), d_vf.as(), ref_k.as<uint8_t>(), ref_v.as<uint8_t>(), n_kv, dim, 0, n_cells, nullptr);
+    ck(g::device_synchronize());
+
+    ColdFile cf;
+    cf.open(n_cells, 2, {rb, rb, 0, 0});
+    cf.pwrite_exact(g::host_view(ref_k.ptr), (size_t) n_cells * rb, cf.offset(0, 0));
+    cf.pwrite_exact(g::host_view(ref_v.ptr), (size_t) n_cells * rb, cf.offset(1, 0));
+
+    auto init_ring = [&](Buffer& ck_buf, Buffer& cv_buf) {
+        auto* ck_h = static_cast<uint8_t*>(g::host_view(ck_buf.ptr));
+        auto* cv_h = static_cast<uint8_t*>(g::host_view(cv_buf.ptr));
+        const auto* rk_h = static_cast<const uint8_t*>(g::host_view(ref_k.ptr));
+        const auto* rv_h = static_cast<const uint8_t*>(g::host_view(ref_v.ptr));
+        for (int c = n_cells - ring; c < n_cells; ++c) {
+            const size_t r = (size_t) (c % ring);
+            std::memcpy(ck_h + r * rb, rk_h + (size_t) c * rb, rb);
+            std::memcpy(cv_h + r * rb, rv_h + (size_t) c * rb, rb);
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+    };
+
+    // Helper for (a) pow2 sets=4 (slots=128) and (b) non-pow2 sets=3 (slots=96):
+    // tests exact single-miss-per-set lowest-lane tie-breaking (0-byte ent[] + miss_slot[] + out_ids[] parity)
+    // AND multi-step drifting workloads with heavy eviction & NVFP4 attend 0-ULP parity.
+    auto run_sets_suite = [&](int sets, const char* tag) {
+        const int slots = sets * 32;
+        const int bypass = 32;
+        const int rows = 2;
+        const size_t vrows = (size_t) ring + 4u * (size_t) (slots + bypass);
+        Buffer ck1(vrows * rb), cv1(vrows * rb), ck2(vrows * rb), cv2(vrows * rb);
+        init_ring(ck1, cv1);
+        init_ring(ck2, cv2);
+        Buffer ent1((size_t) slots * sizeof(uint64_t)), ent2((size_t) slots * sizeof(uint64_t));
+        p::q4_hk_clear(ent1.as<uint64_t>(), slots, nullptr);
+        p::q4_hk_clear(ent2.as<uint64_t>(), slots, nullptr);
+        HkScratchBufs s1(n_cells, rows * (sel_cap / 4 + 2));
+        HkScratchBufs s2(n_cells, rows * (sel_cap / 4 + 2));
+
+        Buffer d_sel((size_t) rows * sel_cap * 4), d_cnt((size_t) rows * 4);
+        Buffer d_tr1((size_t) rows * sel_cap * 4), d_tr2((size_t) rows * sel_cap * 4);
+        Buffer d_q((size_t) rows * n_head * dim * 4);
+        Buffer d_out1((size_t) rows * n_head * dim * 4), d_out2((size_t) rows * n_head * dim * 4),
+               d_ref((size_t) rows * n_head * dim * 4);
+
+        // Step 1: Deterministic lowest-lane LRU tie-breaking parity (v1 vs v2 exact ent[] / miss_slot[] / out_ids[])
+        // Advance both clocks to clk=5 with 4 ring-only no-op calls so we can seed non-trivial tied ages in [2..4].
+        {
+            std::vector<int32_t> noop_sel((size_t) sel_cap, -1);
+            noop_sel[0] = n_cells - 1;
+            const int32_t one = 1;
+            d_sel.put(noop_sel.data(), (size_t) sel_cap * 4);
+            d_cnt.put(&one, 4);
+            for (int tick = 0; tick < 4; ++tick) {
+                p::set_metal_hk_claim_v2_override_for_test(0);
+                const int m1 = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                    d_tr1.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                    ent1.as<uint64_t>(), s1.S, nullptr);
+                p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr1.as<int32_t>(),
+                                        ring, s1.S, nullptr, m1);
+                p::set_metal_hk_claim_v2_override_for_test(1);
+                const int m2 = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                    d_tr2.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                    ent2.as<uint64_t>(), s2.S, nullptr);
+                p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr2.as<int32_t>(),
+                                        ring, s2.S, nullptr, m2);
+            }
+            ck(g::device_synchronize());
+            // Seed identical entries in every set: tied min_age=2 at lanes {7, 15, 29}, higher ages {3, 4} elsewhere.
+            std::vector<uint64_t> seed((size_t) slots, 0);
+            for (int s = 0; s < sets; ++s) {
+                for (int w = 0; w < 32; ++w) {
+                    const uint32_t blk = uint32_t((10 + w) * sets + s);
+                    const uint32_t age = (w == 7 || w == 15 || w == 29) ? 2u : ((w & 1) ? 3u : 4u);
+                    seed[(size_t) (s * 32 + w)] = (uint64_t(age) << 32) | uint64_t(blk + 1u);
+                }
+            }
+            ent1.put(seed.data(), seed.size() * sizeof(uint64_t));
+            ent2.put(seed.data(), seed.size() * sizeof(uint64_t));
+
+            // Two consecutive 1-miss-per-set calls: must evict lane 7 first, then lane 15 second (exact lowest lane!).
+            for (int pass = 0; pass < 2; ++pass) {
+                std::vector<int32_t> tie_sel((size_t) sel_cap, -1);
+                int k = 0;
+                for (int s = 0; s < sets; ++s) {
+                    const int blk = (60 + pass) * sets + s;
+                    for (int j = 0; j < 4; ++j) tie_sel[(size_t) k++] = blk * 4 + j;
+                }
+                d_sel.put(tie_sel.data(), (size_t) sel_cap * 4);
+                d_cnt.put(&k, 4);
+
+                p::set_metal_hk_claim_v2_override_for_test(0);
+                const int m1 = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                    d_tr1.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                    ent1.as<uint64_t>(), s1.S, nullptr);
+                p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr1.as<int32_t>(),
+                                        ring, s1.S, nullptr, m1);
+
+                p::set_metal_hk_claim_v2_override_for_test(1);
+                const int m2 = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                    d_tr2.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                    ent2.as<uint64_t>(), s2.S, nullptr);
+                p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr2.as<int32_t>(),
+                                        ring, s2.S, nullptr, m2);
+                ck(g::device_synchronize());
+
+                const int expect_lane = (pass == 0) ? 7 : 15;
+                auto e1_b = ent1.read<uint8_t>((size_t) slots * sizeof(uint64_t));
+                auto e2_b = ent2.read<uint8_t>((size_t) slots * sizeof(uint64_t));
+                auto t1_b = d_tr1.read<uint8_t>((size_t) k * 4);
+                auto t2_b = d_tr2.read<uint8_t>((size_t) k * 4);
+                auto e2_u64 = ent2.read<uint64_t>((size_t) slots);
+                bool lane_ok = (m1 == sets && m2 == sets);
+                for (int s = 0; s < sets; ++s) {
+                    const uint32_t want_tag = uint32_t((60 + pass) * sets + s) + 1u;
+                    const uint64_t got_ent = e2_u64[(size_t) (s * 32 + expect_lane)];
+                    if (uint32_t(got_ent & 0xFFFFFFFFu) != want_tag) lane_ok = false;
+                }
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "%s tie-break pass %d (win_lane=%d) ent[] v1==v2", tag, pass, expect_lane);
+                if (!lane_ok) {
+                    std::printf("  %-58s FAIL wrong victim lane or m1=%d m2=%d\n", lbl, m1, m2);
+                    ++bad;
+                } else {
+                    bad += compare_bytes_exact(e2_b, e1_b, lbl);
+                    std::snprintf(lbl, sizeof(lbl), "%s tie-break pass %d out_ids[] v1==v2", tag, pass);
+                    bad += compare_bytes_exact(t2_b, t1_b, lbl);
+                }
+            }
+        }
+
+        // Step 2: 40-step rolling 1-miss-per-set LRU fill + eviction (strictly distinct ages -> 0-byte ent[] & out_ids[] v1==v2)
+        p::q4_hk_clear(ent1.as<uint64_t>(), slots, nullptr);
+        p::q4_hk_clear(ent2.as<uint64_t>(), slots, nullptr);
+        p::q4_hk_reset_counters(s1.S, nullptr);
+        p::q4_hk_reset_counters(s2.S, nullptr);
+        ck(g::device_synchronize());
+        {
+            int lru_miss_err = 0, lru_ent_err = 0, lru_out_err = 0;
+            for (int step = 0; step < 40; ++step) {
+                std::vector<int32_t> ssel((size_t) sel_cap, -1);
+                int k = 0;
+                // Re-touch one previously cached block per set (when step >= 2) + 1 brand-new miss per set
+                if (step >= 2) {
+                    const int hit_step = step - 2;
+                    for (int s = 0; s < sets; ++s) {
+                        const int hb = hit_step * sets + s;
+                        for (int j = 0; j < 4; ++j) ssel[(size_t) k++] = hb * 4 + j;
+                    }
+                }
+                for (int s = 0; s < sets; ++s) {
+                    const int nb = step * sets + s;
+                    for (int j = 0; j < 4; ++j) ssel[(size_t) k++] = nb * 4 + j;
+                }
+                d_sel.put(ssel.data(), (size_t) sel_cap * 4);
+                d_cnt.put(&k, 4);
+
+                p::set_metal_hk_claim_v2_override_for_test(0);
+                const int m1 = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                    d_tr1.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                    ent1.as<uint64_t>(), s1.S, nullptr);
+                p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr1.as<int32_t>(),
+                                        ring, s1.S, nullptr, m1);
+
+                p::set_metal_hk_claim_v2_override_for_test(1);
+                const int m2 = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                    d_tr2.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                    ent2.as<uint64_t>(), s2.S, nullptr);
+                p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr2.as<int32_t>(),
+                                        ring, s2.S, nullptr, m2);
+                ck(g::device_synchronize());
+                if (m1 != sets || m2 != sets) ++lru_miss_err;
+                auto e1 = ent1.read<uint8_t>((size_t) slots * sizeof(uint64_t));
+                auto e2 = ent2.read<uint8_t>((size_t) slots * sizeof(uint64_t));
+                if (e1 != e2) ++lru_ent_err;
+                auto t1 = d_tr1.read<uint8_t>((size_t) k * 4);
+                auto t2 = d_tr2.read<uint8_t>((size_t) k * 4);
+                if (t1 != t2) ++lru_out_err;
+            }
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "%s 40-step LRU fill+evict ent[]&out_ids[] v1==v2", tag);
+            if (lru_miss_err || lru_ent_err || lru_out_err) {
+                std::printf("  %-58s FAIL miss=%d ent=%d out=%d\n", lbl, lru_miss_err, lru_ent_err, lru_out_err);
+                ++bad;
+            } else {
+                std::printf("  %-58s PASS 0-byte exact (40 steps)\n", lbl);
+            }
+        }
+
+        // Step 3: Multi-step drifting workload (8 steps, heavy concurrent evictions + hits + bypass + NVFP4 attend 0-ULP parity)
+        p::q4_hk_clear(ent1.as<uint64_t>(), slots, nullptr);
+        p::q4_hk_clear(ent2.as<uint64_t>(), slots, nullptr);
+        p::q4_hk_reset_counters(s1.S, nullptr);
+        p::q4_hk_reset_counters(s2.S, nullptr);
+        ck(g::device_synchronize());
+
+        const int n_cold_blk = (int) (ring_lo / 4);
+        std::vector<int> shared_blk(48);
+        for (auto& b : shared_blk) b = (int) (rng() % n_cold_blk);
+        std::vector<std::vector<int>> uniq_blk((size_t) rows, std::vector<int>(40));
+        for (auto& row : uniq_blk)
+            for (auto& b : row) b = (int) (rng() % n_cold_blk);
+
+        int steps_diff_v1 = 0, steps_diff_ref = 0, step0_mismatch = 0, checked_floats = 0;
+        unsigned long long sum_m1 = 0, sum_m2 = 0;
+        unsigned long long tm1_0 = 0, tb1_0 = 0, tc1_0 = 0, tm2_0 = 0, tb2_0 = 0, tc2_0 = 0;
+        p::q4_hk_totals(s1.S, &tm1_0, &tb1_0, &tc1_0);
+        p::q4_hk_totals(s2.S, &tm2_0, &tb2_0, &tc2_0);
+        for (int step = 0; step < 8; ++step) {
+            if (step > 0) {
+                for (auto& b : shared_blk)
+                    if (rng() % 10 < 5) b = (int) (rng() % n_cold_blk);
+                for (auto& row : uniq_blk)
+                    for (auto& b : row)
+                        if (rng() % 10 < 5) b = (int) (rng() % n_cold_blk);
+            }
+            std::vector<int32_t> sel((size_t) rows * sel_cap, -1), cnt((size_t) rows, 0);
+            for (int r = 0; r < rows; ++r) {
+                int k = 0;
+                for (int b : shared_blk)
+                    for (int j = 0; j < 4; ++j) sel[(size_t) r * sel_cap + k++] = b * 4 + j;
+                for (int b : uniq_blk[(size_t) r])
+                    for (int j = 0; j < 4; ++j) sel[(size_t) r * sel_cap + k++] = b * 4 + j;
+                for (int j = -4; j < 4; ++j) sel[(size_t) r * sel_cap + k++] = (int32_t) (ring_lo + j);
+                cnt[(size_t) r] = k;
+            }
+            auto q = rand_vec((size_t) rows * n_head * dim, rng, 0.5f);
+            d_q.put(q.data(), q.size() * 4);
+            d_sel.put(sel.data(), sel.size() * 4);
+            d_cnt.put(cnt.data(), cnt.size() * 4);
+
+            p::set_metal_hk_claim_v2_override_for_test(0);
+            const int m1 = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), rows,
+                                                d_tr1.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                ent1.as<uint64_t>(), s1.S, nullptr);
+            fill_misses_from_file(cf, s1.S, m1, ring, n_cells, {ck1.as<uint8_t>(), cv1.as<uint8_t>()});
+            p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), rows, d_tr1.as<int32_t>(),
+                                    ring, s1.S, nullptr, m1);
+            p::q4_qsa_attend_nvfp4(d_q.as(), ck1.as<uint8_t>(), cv1.as<uint8_t>(), d_tr1.as<int32_t>(), sel_cap,
+                                   d_cnt.as<int32_t>(), d_out1.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                                   scale, 0, nullptr);
+
+            p::set_metal_hk_claim_v2_override_for_test(1);
+            const int m2 = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), rows,
+                                                d_tr2.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                ent2.as<uint64_t>(), s2.S, nullptr);
+            fill_misses_from_file(cf, s2.S, m2, ring, n_cells, {ck2.as<uint8_t>(), cv2.as<uint8_t>()});
+            p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), rows, d_tr2.as<int32_t>(),
+                                    ring, s2.S, nullptr, m2);
+            p::q4_qsa_attend_nvfp4(d_q.as(), ck2.as<uint8_t>(), cv2.as<uint8_t>(), d_tr2.as<int32_t>(), sel_cap,
+                                   d_cnt.as<int32_t>(), d_out2.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                                   scale, 0, nullptr);
+
+            p::q4_qsa_attend_nvfp4(d_q.as(), ref_k.as<uint8_t>(), ref_v.as<uint8_t>(), d_sel.as<int32_t>(), sel_cap,
+                                   d_cnt.as<int32_t>(), d_ref.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                                   scale, 0, nullptr);
+            ck(g::device_synchronize());
+            sum_m1 += (unsigned long long) m1;
+            sum_m2 += (unsigned long long) m2;
+            if (step == 0 && m1 != m2) ++step0_mismatch;
+            auto o1 = d_out1.read<float>(q.size());
+            auto o2 = d_out2.read<float>(q.size());
+            auto oref = d_ref.read<float>(q.size());
+            for (size_t i = 0; i < oref.size(); ++i, ++checked_floats) {
+                if (!std::isfinite(o2[i]) || std::memcmp(&o2[i], &o1[i], 4) != 0) ++steps_diff_v1;
+                if (!std::isfinite(o2[i]) || std::memcmp(&o2[i], &oref[i], 4) != 0) ++steps_diff_ref;
+            }
+        }
+        unsigned long long tm1 = 0, tb1 = 0, tc1 = 0, tm2 = 0, tb2 = 0, tc2 = 0;
+        p::q4_hk_totals(s1.S, &tm1, &tb1, &tc1);
+        p::q4_hk_totals(s2.S, &tm2, &tb2, &tc2);
+        const bool totals_ok = (step0_mismatch == 0 && (tm1 - tm1_0) == sum_m1 && (tm2 - tm2_0) == sum_m2 &&
+                                (tc1 - tc1_0) == 8 && (tc2 - tc2_0) == 8);
+        char lbl[96];
+        std::snprintf(lbl, sizeof(lbl), "%s 8-step drifting NVFP4 (v2 vs v1 & ref)", tag);
+        if (!totals_ok || steps_diff_v1 != 0 || steps_diff_ref != 0) {
+            std::printf("  %-58s FAIL diff_v1=%d diff_ref=%d s0_mis=%d d1=(%llu,%llu) d2=(%llu,%llu)\n",
+                        lbl, steps_diff_v1, steps_diff_ref, step0_mismatch, tm1 - tm1_0, tc1 - tc1_0,
+                        tm2 - tm2_0, tc2 - tc2_0);
+            ++bad;
+        } else {
+            std::printf("  %-58s PASS 0-ULP (%d floats, v1_miss=%llu, v2_miss=%llu, calls=8)\n",
+                        lbl, checked_floats, tm1 - tm1_0, tm2 - tm2_0);
+        }
+    };
+
+    // (a) Power-of-2 sets=4 (slots=128) and (b) Non-power-of-2 sets=3 (slots=96)
+    run_sets_suite(4, "pow2 sets=4 (slots=128)");
+    run_sets_suite(3, "non-pow2 sets=3 (slots=96)");
+
+    // (c) Heavy single-set saturation (>32 distinct misses in 1 set -> bypass + bypass overflow counters[2]=2 + err=1 preservation)
+    {
+        for (const int sets : {4, 3}) {
+            const int slots = sets * 32;
+            const int bypass = 16;
+            const size_t vrows = (size_t) ring + 4u * (size_t) (slots + bypass);
+            Buffer ck1(vrows * rb), cv1(vrows * rb), ck2(vrows * rb), cv2(vrows * rb);
+            init_ring(ck1, cv1);
+            init_ring(ck2, cv2);
+            Buffer ent1((size_t) slots * sizeof(uint64_t)), ent2((size_t) slots * sizeof(uint64_t));
+            p::q4_hk_clear(ent1.as<uint64_t>(), slots, nullptr);
+            p::q4_hk_clear(ent2.as<uint64_t>(), slots, nullptr);
+            HkScratchBufs s1(n_cells, sel_cap / 4 + 2), s2(n_cells, sel_cap / 4 + 2);
+            Buffer d_sel((size_t) sel_cap * 4), d_cnt(4), d_tr1((size_t) sel_cap * 4), d_tr2((size_t) sel_cap * 4);
+            auto q = rand_vec((size_t) n_head * dim, rng, 0.5f);
+            Buffer d_q(q), d_out1(q.size() * 4), d_out2(q.size() * 4), d_ref(q.size() * 4);
+
+            // 44 distinct misses all hashing to target_set -> 32 ways + 12 bypass!
+            const int target_set = (sets == 3) ? 1 : 0;
+            std::vector<int32_t> sel((size_t) sel_cap, -1);
+            int k = 0;
+            for (int i = 0; i < 44; ++i) {
+                const int b = i * sets + target_set;
+                for (int j = 0; j < 4; ++j) sel[(size_t) k++] = b * 4 + j;
+            }
+            d_sel.put(sel.data(), sel.size() * 4);
+            d_cnt.put(&k, 4);
+
+            p::set_metal_hk_claim_v2_override_for_test(0);
+            const int m1 = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                d_tr1.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                ent1.as<uint64_t>(), s1.S, nullptr);
+            fill_misses_from_file(cf, s1.S, m1, ring, n_cells, {ck1.as<uint8_t>(), cv1.as<uint8_t>()});
+            p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr1.as<int32_t>(),
+                                    ring, s1.S, nullptr, m1);
+            p::q4_qsa_attend_nvfp4(d_q.as(), ck1.as<uint8_t>(), cv1.as<uint8_t>(), d_tr1.as<int32_t>(), sel_cap,
+                                   d_cnt.as<int32_t>(), d_out1.as(), d_part.as(), part_floats, dim, n_head, n_kv, 1,
+                                   scale, 0, nullptr);
+
+            p::set_metal_hk_claim_v2_override_for_test(1);
+            const int m2 = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                d_tr2.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                ent2.as<uint64_t>(), s2.S, nullptr);
+            fill_misses_from_file(cf, s2.S, m2, ring, n_cells, {ck2.as<uint8_t>(), cv2.as<uint8_t>()});
+            p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr2.as<int32_t>(),
+                                    ring, s2.S, nullptr, m2);
+            p::q4_qsa_attend_nvfp4(d_q.as(), ck2.as<uint8_t>(), cv2.as<uint8_t>(), d_tr2.as<int32_t>(), sel_cap,
+                                   d_cnt.as<int32_t>(), d_out2.as(), d_part.as(), part_floats, dim, n_head, n_kv, 1,
+                                   scale, 0, nullptr);
+
+            p::q4_qsa_attend_nvfp4(d_q.as(), ref_k.as<uint8_t>(), ref_v.as<uint8_t>(), d_sel.as<int32_t>(), sel_cap,
+                                   d_cnt.as<int32_t>(), d_ref.as(), d_part.as(), part_floats, dim, n_head, n_kv, 1,
+                                   scale, 0, nullptr);
+            ck(g::device_synchronize());
+            unsigned long long tm1 = 0, tb1 = 0, tc1 = 0, tm2 = 0, tb2 = 0, tc2 = 0;
+            p::q4_hk_totals(s1.S, &tm1, &tb1, &tc1);
+            p::q4_hk_totals(s2.S, &tm2, &tb2, &tc2);
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "sets=%d single-set sat (44 misses = 32 ways + 12 bypass)", sets);
+            if (m1 != 44 || m2 != 44 || tb1 != 12 || tb2 != 12) {
+                std::printf("  %-58s FAIL m1=%d m2=%d tb1=%llu tb2=%llu\n", lbl, m1, m2, tb1, tb2);
+                ++bad;
+            } else {
+                bad += compare_bitexact(d_out2.read<float>(q.size()), d_out1.read<float>(q.size()), lbl);
+                std::snprintf(lbl, sizeof(lbl), "sets=%d single-set sat v2 vs full GPU ref", sets);
+                bad += compare_bitexact(d_out2.read<float>(q.size()), d_ref.read<float>(q.size()), lbl);
+            }
+
+            // 50 distinct misses (> 32 + 16 = 48) in 1 set -> MUST trigger bypass overflow counters[2] = 2!
+            if (sets == 4) {
+                std::vector<int32_t> ovf_sel((size_t) sel_cap, -1);
+                int ok = 0;
+                for (int i = 0; i < 50; ++i) {
+                    const int b = (50 + i) * sets;
+                    for (int j = 0; j < 4; ++j) ovf_sel[(size_t) ok++] = b * 4 + j;
+                }
+                d_sel.put(ovf_sel.data(), ovf_sel.size() * 4);
+                d_cnt.put(&ok, 4);
+                p::set_metal_hk_claim_v2_override_for_test(1);
+                std::string msg;
+                try {
+                    (void) p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                d_tr2.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                ent2.as<uint64_t>(), s2.S, nullptr);
+                } catch (const std::runtime_error& e) {
+                    msg = e.what();
+                }
+                if (msg.find("bypass slots exhausted") == std::string::npos) {
+                    std::printf("  %-58s FAIL expected bypass overflow, got: %s\n",
+                                "claim_v2 bypass overflow (counters[2]=2) throw", msg.c_str());
+                    ++bad;
+                } else {
+                    std::printf("  %-58s PASS threw cleanly (err=2)\n",
+                                "claim_v2 bypass overflow (counters[2]=2) throw");
+                }
+
+                // Non-throwing overflow_out check + clean recovery
+                bool ovf = false;
+                const int r_ovf = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                       d_tr2.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots,
+                                                       bypass, ent2.as<uint64_t>(), s2.S, nullptr, &ovf);
+                if (r_ovf != -1 || !ovf) {
+                    std::printf("  %-58s FAIL expected r=-1 ovf=1, got r=%d ovf=%d\n",
+                                "claim_v2 bypass overflow_out adaptive retry", r_ovf, int(ovf));
+                    ++bad;
+                } else {
+                    std::printf("  %-58s PASS returned -1 + ovf=true\n",
+                                "claim_v2 bypass overflow_out adaptive retry");
+                }
+                // Valid follow-up after overflow rollback (no manual clear) must succeed & match ref 0-ULP!
+                d_sel.put(sel.data(), sel.size() * 4);
+                d_cnt.put(&k, 4);
+                const int m_rec = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                       d_tr2.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots,
+                                                       bypass, ent2.as<uint64_t>(), s2.S, nullptr);
+                fill_misses_from_file(cf, s2.S, m_rec, ring, n_cells, {ck2.as<uint8_t>(), cv2.as<uint8_t>()});
+                p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr2.as<int32_t>(),
+                                        ring, s2.S, nullptr, m_rec);
+                p::q4_qsa_attend_nvfp4(d_q.as(), ck2.as<uint8_t>(), cv2.as<uint8_t>(), d_tr2.as<int32_t>(), sel_cap,
+                                       d_cnt.as<int32_t>(), d_out2.as(), d_part.as(), part_floats, dim, n_head, n_kv, 1,
+                                       scale, 0, nullptr);
+                ck(g::device_synchronize());
+                bad += compare_bitexact(d_out2.read<float>(q.size()), d_ref.read<float>(q.size()),
+                                        "claim_v2 post-overflow recovery NVFP4 (0-ULP)");
+
+                // Verify err0 != 0 early exit preserves miss_cap overflow (counters[2] == 1) over bypass overflow (2)!
+                p::Q4HkScratch small_s = s2.S;
+                small_s.miss_cap = 40;
+                const int cap_for_40 = 152;
+                std::vector<int32_t> mc_sel((size_t) cap_for_40, -1);
+                for (int i = 0; i < 45; ++i) mc_sel[(size_t) i] = (i * sets) * 4;
+                const int32_t mc_cnt = 45;
+                Buffer d_mc_sel(mc_sel.size() * 4), d_mc_cnt(4), d_mc_tr(mc_sel.size() * 4);
+                d_mc_sel.put(mc_sel.data(), mc_sel.size() * 4);
+                d_mc_cnt.put(&mc_cnt, 4);
+                p::q4_hk_clear(ent2.as<uint64_t>(), slots, nullptr);
+                std::string mc_msg;
+                try {
+                    (void) p::q4_hk_probe_claim(d_mc_sel.as<int32_t>(), cap_for_40, d_mc_cnt.as<int32_t>(), 1,
+                                                d_mc_tr.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, 4,
+                                                ent2.as<uint64_t>(), small_s, nullptr);
+                } catch (const std::runtime_error& e) {
+                    mc_msg = e.what();
+                }
+                if (mc_msg.find("exceeded miss_cap") == std::string::npos) {
+                    std::printf("  %-58s FAIL expected exceeded miss_cap, got: %s\n",
+                                "claim_v2 err0!=0 preserves miss_cap (err=1) over err=2", mc_msg.c_str());
+                    ++bad;
+                } else {
+                    std::printf("  %-58s PASS preserved err=1\n",
+                                "claim_v2 err0!=0 preserves miss_cap (err=1) over err=2");
+                }
+            }
+        }
+    }
+
+    // (d) n_miss == 0 no-op (all hits) leaving ent[] untouched
+    {
+        const int sets = 4, slots = 128, bypass = 16;
+        Buffer ent((size_t) slots * sizeof(uint64_t));
+        std::vector<uint64_t> pattern((size_t) slots);
+        for (int i = 0; i < slots; ++i) {
+            pattern[(size_t) i] = (uint64_t((i % 7) + 1) << 32) | uint64_t(1000 + i);
+        }
+        ent.put(pattern.data(), pattern.size() * sizeof(uint64_t));
+        auto ent_before = ent.read<uint8_t>((size_t) slots * sizeof(uint64_t));
+
+        HkScratchBufs scratch(n_cells, sel_cap / 4 + 2);
+        std::vector<int32_t> sel((size_t) sel_cap, -1);
+        for (int j = 0; j < 64; ++j) sel[(size_t) j] = (n_cells - ring) + j;
+        const int32_t cnt = 64;
+        Buffer d_sel(sel.size() * 4), d_cnt(4), d_tr(sel.size() * 4);
+        d_sel.put(sel.data(), sel.size() * 4);
+        d_cnt.put(&cnt, 4);
+
+        p::set_metal_hk_claim_v2_override_for_test(1);
+        const int n_miss = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                d_tr.as<int32_t>(), /*ring_lo=*/0, nullptr, 0, 0, ring, slots, bypass,
+                                                ent.as<uint64_t>(), scratch.S, nullptr);
+        p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr.as<int32_t>(),
+                                ring, scratch.S, nullptr, n_miss);
+        ck(g::device_synchronize());
+        if (n_miss != 0) {
+            std::printf("  %-58s FAIL expected n_miss == 0, got %d\n", "claim_v2 n_miss==0 (ring hits) ent untouched", n_miss);
+            ++bad;
+        } else {
+            bad += compare_bytes_exact(ent.read<uint8_t>((size_t) slots * sizeof(uint64_t)), ent_before,
+                                       "claim_v2 n_miss==0 (ring hits) ent untouched");
+        }
+
+        // All cold-cache hits (n_miss == 0): probe bumps hit ages to clk, claim_v2 exits cleanly with 0-byte diff vs v1
+        Buffer ent_v1((size_t) slots * sizeof(uint64_t)), ent_v2((size_t) slots * sizeof(uint64_t));
+        p::q4_hk_clear(ent_v1.as<uint64_t>(), slots, nullptr);
+        p::q4_hk_clear(ent_v2.as<uint64_t>(), slots, nullptr);
+        HkScratchBufs s_v1(n_cells, sel_cap / 4 + 2), s_v2(n_cells, sel_cap / 4 + 2);
+        std::vector<int32_t> cold_sel((size_t) sel_cap, -1);
+        int ck_n = 0;
+        for (int b = 0; b < 4; ++b)
+            for (int j = 0; j < 4; ++j) cold_sel[(size_t) ck_n++] = b * 4 + j;
+        d_sel.put(cold_sel.data(), cold_sel.size() * 4);
+        d_cnt.put(&ck_n, 4);
+        // Prime 1 block per set (deterministic way 0 in both v1 and v2)
+        p::set_metal_hk_claim_v2_override_for_test(0);
+        int p1 = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr.as<int32_t>(),
+                                      ring_lo, nullptr, 0, 0, ring, slots, bypass, ent_v1.as<uint64_t>(), s_v1.S, nullptr);
+        p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr.as<int32_t>(),
+                                ring, s_v1.S, nullptr, p1);
+        p::set_metal_hk_claim_v2_override_for_test(1);
+        int p2 = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr.as<int32_t>(),
+                                      ring_lo, nullptr, 0, 0, ring, slots, bypass, ent_v2.as<uint64_t>(), s_v2.S, nullptr);
+        p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr.as<int32_t>(),
+                                ring, s_v2.S, nullptr, p2);
+        // Re-query exact same cold blocks -> n_miss == 0 in both v1 and v2!
+        p::set_metal_hk_claim_v2_override_for_test(0);
+        int h1 = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr.as<int32_t>(),
+                                      ring_lo, nullptr, 0, 0, ring, slots, bypass, ent_v1.as<uint64_t>(), s_v1.S, nullptr);
+        p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr.as<int32_t>(),
+                                ring, s_v1.S, nullptr, h1);
+        p::set_metal_hk_claim_v2_override_for_test(1);
+        int h2 = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr.as<int32_t>(),
+                                      ring_lo, nullptr, 0, 0, ring, slots, bypass, ent_v2.as<uint64_t>(), s_v2.S, nullptr);
+        p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr.as<int32_t>(),
+                                ring, s_v2.S, nullptr, h2);
+        ck(g::device_synchronize());
+        if (h1 != 0 || h2 != 0) {
+            std::printf("  %-58s FAIL expected 0 cold misses on re-query, got h1=%d h2=%d\n",
+                        "claim_v2 n_miss==0 (cold cache hits) ent v1==v2", h1, h2);
+            ++bad;
+        } else {
+            bad += compare_bytes_exact(ent_v2.read<uint8_t>((size_t) slots * sizeof(uint64_t)),
+                                       ent_v1.read<uint8_t>((size_t) slots * sizeof(uint64_t)),
+                                       "claim_v2 n_miss==0 (cold cache hits) ent v1==v2");
+        }
+    }
+    return bad;
+}
+
+// 11. Opt-in sorted merge_keys for QSA prefill V3 MPP (STRATA_METAL_HK_MERGE_KEYS) across NVFP4, Q8_0 & FP16
+int test_hk_merge_keys_prefill_v3_parity(std::mt19937& rng) {
+    std::printf("\n[Test 6] STRATA_METAL_HK_MERGE_KEYS QSA prefill V3 MPP parity (NVFP4, Q8_0, FP16 + invalid fallback)\n");
+    HkToggleGuard guard;
+    p::set_metal_hk_claim_tx_override_for_test(0);
+    p::set_metal_hk_force_gpu_commit_for_test(false);
+    guard.prev_opt = g::metal::optimize();
+    guard.restore_opt = true;
+    guard.restore_v3 = true;
+    guard.restore_a10_fast = true;
+    g::metal::set_optimize(true);
+    p::metal_detail::set_qsa_prefill_v3_for_test(1);
+    p::set_metal_hk_merge_keys_override_for_test(1);
+    const bool is_apple10 = p::metal_detail::hw_topo().is_apple10;
+
+    const int n_head = 16, n_kv = 2, dim = 256, sel_cap = 1024, rows = 32;
+    const int n_cells = 8192, ring = 2048, slack = 64, slots = 2048, bypass = 512;
+    const int kv_stride = n_kv * dim;
+    const size_t vrows = (size_t) ring + 4u * (size_t) (slots + bypass);
+    const float scale = 1.0f / std::sqrt(float(dim));
+    const int64_t ring_lo = n_cells - ring + slack;   // 6208
+    const size_t part_floats = 16u << 20;
+    Buffer d_part(part_floats * 4);
+
+    auto hk_f32 = rand_vec((size_t) n_cells * kv_stride, rng, 0.7f);
+    auto hv_f32 = rand_vec((size_t) n_cells * kv_stride, rng, 0.7f);
+    auto q = rand_vec((size_t) rows * n_head * dim, rng, 0.5f);
+    Buffer d_kf(hk_f32), d_vf(hv_f32), d_q(q);
+
+    // Build strictly ascending logical ids_in (`sel`) with heavy block overlap across adjacent queries (2k, 2k+1)
+    // AND straddling `ring_lo` so host-KV translated physical `hk_ids_` is genuinely unsorted!
+    const int n_cold_blk = (int) (ring_lo / 4);
+    std::vector<int> global_blks(120);
+    for (int i = 0; i < (int) global_blks.size(); ++i) global_blks[(size_t) i] = (i * 11 + 3) % n_cold_blk;
+
+    std::vector<int32_t> sel((size_t) rows * sel_cap, -1), cnt((size_t) rows, 0);
+    for (int r = 0; r < rows; ++r) {
+        std::vector<int32_t> cells;
+        cells.reserve(sel_cap);
+        for (int b : global_blks)
+            for (int j = 0; j < 4; ++j) cells.push_back(b * 4 + j);
+        // Pair-shared cold blocks (overlap between query 2k and 2k+1 to heavily stress dup_a/dup_b merging)
+        const int pair = r / 2;
+        for (int i = 0; i < 40; ++i) {
+            const int b = (pair * 53 + i * 7 + 19) % n_cold_blk;
+            for (int j = 0; j < 4; ++j) cells.push_back(b * 4 + j);
+        }
+        // Row-unique cold blocks
+        for (int i = 0; i < 24; ++i) {
+            const int b = (r * 97 + i * 13 + 5) % n_cold_blk;
+            for (int j = 0; j < 4; ++j) cells.push_back(b * 4 + j);
+        }
+        // Hot ring cells (>= ring_lo) that wrap to low physical indices (< ring), guaranteeing unsorted physical hk_ids_!
+        for (int j = 0; j < 16; ++j) cells.push_back((int32_t) (ring_lo + j));
+        for (int j = 0; j < 8; ++j) cells.push_back(n_cells - 1 - j);
+        std::sort(cells.begin(), cells.end());
+        cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+        if ((int) cells.size() > sel_cap) cells.resize((size_t) sel_cap);
+        for (size_t j = 0; j < cells.size(); ++j) sel[(size_t) r * sel_cap + j] = cells[j];
+        cnt[(size_t) r] = (int32_t) cells.size();
+    }
+
+    // Build invalid merge_keys variants to verify fail-closed fallback (use_merge = false)
+    std::vector<int32_t> bad_unsorted = sel;
+    std::vector<int32_t> bad_dup = sel;
+    std::vector<int32_t> bad_neg_max = sel;
+    for (int r = 0; r < rows; ++r) {
+        const size_t base = (size_t) r * sel_cap;
+        const int ni = cnt[(size_t) r];
+        if (ni >= 4) {
+            std::swap(bad_unsorted[base + 2], bad_unsorted[base + 3]);
+            bad_dup[base + 1] = bad_dup[base + 0];
+            bad_neg_max[base + 0] = -7;
+            bad_neg_max[base + (size_t) (ni - 1)] = INT_MAX;
+        }
+    }
+
+    Buffer d_sel(sel.size() * 4), d_cnt(cnt.size() * 4), d_tr(sel.size() * 4);
+    Buffer d_bad_uns(bad_unsorted.size() * 4), d_bad_dup(bad_dup.size() * 4), d_bad_nm(bad_neg_max.size() * 4);
+    d_sel.put(sel.data(), sel.size() * 4);
+    d_cnt.put(cnt.data(), cnt.size() * 4);
+    d_bad_uns.put(bad_unsorted.data(), bad_unsorted.size() * 4);
+    d_bad_dup.put(bad_dup.data(), bad_dup.size() * 4);
+    d_bad_nm.put(bad_neg_max.data(), bad_neg_max.size() * 4);
+
+    // Valid strictly ascending merge_keys paired with invalid sel_ids sentinels (-1 and INT_MAX):
+    // verifies qsa_mpp.metal fails closed cleanly to use_merge=false with zero OOB/NaN and exact ref parity.
+    std::vector<int32_t> sel_valid_ext = sel;
+    std::vector<int32_t> cnt_ext = cnt;
+    for (int r = 0; r < rows; ++r) {
+        const size_t base = (size_t) r * sel_cap;
+        const int ni = cnt[(size_t) r];
+        if (ni + 2 <= sel_cap) {
+            sel_valid_ext[base + (size_t) ni] = n_cells + 10;
+            sel_valid_ext[base + (size_t) (ni + 1)] = n_cells + 11;
+            cnt_ext[(size_t) r] = ni + 2;
+        }
+    }
+    Buffer d_sel_ext(sel_valid_ext.size() * 4), d_cnt_ext(cnt_ext.size() * 4), d_tr_inv(sel.size() * 4);
+    d_sel_ext.put(sel_valid_ext.data(), sel_valid_ext.size() * 4);
+    d_cnt_ext.put(cnt_ext.data(), cnt_ext.size() * 4);
+
+    auto build_tr_with_invalid_sentinels = [&]() {
+        auto tr = d_tr.read<int32_t>(sel.size());
+        for (int r = 0; r < rows; ++r) {
+            const size_t base = (size_t) r * sel_cap;
+            const int ni = cnt[(size_t) r];
+            if (ni + 2 <= sel_cap) {
+                tr[base + (size_t) ni] = -1;
+                tr[base + (size_t) (ni + 1)] = INT_MAX;
+            }
+        }
+        d_tr_inv.put(tr.data(), tr.size() * 4);
+    };
+
+    // ring > 0 + merge_keys data: strictly sorted logical keys with heavy pair overlap mapped to unsorted
+    // physical indices >= ring_test (256), where equal keys always map to identical physical indices.
+    const int ring_test = 256;
+    std::vector<int32_t> ring_keys((size_t) rows * sel_cap, -1);
+    std::vector<int32_t> ring_phys((size_t) rows * sel_cap, -1);
+    std::vector<int32_t> ring_mod((size_t) rows * sel_cap, -1);
+    std::vector<int32_t> ring_cnt((size_t) rows, 0);
+    for (int r = 0; r < rows; ++r) {
+        std::vector<int32_t> ks;
+        ks.reserve(256);
+        for (int i = 0; i < 128; ++i) ks.push_back(i * 17 + 3);
+        const int pair = r / 2;
+        for (int i = 0; i < 40; ++i) ks.push_back((pair * 59 + i * 23 + 11) % 4096);
+        for (int i = 0; i < 24; ++i) ks.push_back((r * 83 + i * 29 + 7) % 4096);
+        std::sort(ks.begin(), ks.end());
+        ks.erase(std::unique(ks.begin(), ks.end()), ks.end());
+        if ((int) ks.size() > sel_cap) ks.resize((size_t) sel_cap);
+        for (size_t j = 0; j < ks.size(); ++j) {
+            const int32_t k = ks[j];
+            const int32_t wrap = ring_test * (1 + ((k * 3) & 7)) + ((k * 73 + 19) % ring_test);
+            ring_keys[(size_t) r * sel_cap + j] = k;
+            ring_phys[(size_t) r * sel_cap + j] = wrap;
+            ring_mod[(size_t) r * sel_cap + j] = wrap % ring_test;
+        }
+        ring_cnt[(size_t) r] = (int32_t) ks.size();
+    }
+    Buffer d_rkeys(ring_keys.size() * 4), d_rphys(ring_phys.size() * 4),
+           d_rmod(ring_mod.size() * 4), d_rcnt(ring_cnt.size() * 4);
+    d_rkeys.put(ring_keys.data(), ring_keys.size() * 4);
+    d_rphys.put(ring_phys.data(), ring_phys.size() * 4);
+    d_rmod.put(ring_mod.data(), ring_mod.size() * 4);
+    d_rcnt.put(ring_cnt.data(), ring_cnt.size() * 4);
+
+    Buffer d_out(q.size() * 4), d_out_raw(q.size() * 4), d_ref(q.size() * 4);
+    int bad = 0;
+
+    auto verify_tr_unsorted = [&](const char* fmt_name) {
+        auto tr = d_tr.read<int32_t>(sel.size());
+        bool any_decrease = false;
+        for (int r = 0; r < rows && !any_decrease; ++r) {
+            const int ni = cnt[(size_t) r];
+            for (int j = 1; j < ni; ++j) {
+                if (tr[(size_t) r * sel_cap + j] < tr[(size_t) r * sel_cap + j - 1]) {
+                    any_decrease = true;
+                    break;
+                }
+            }
+        }
+        if (!any_decrease) {
+            std::printf("  %-58s FAIL expected translated hk_ids_ to be unsorted\n", fmt_name);
+            ++bad;
+        }
+    };
+
+    const struct {
+        const char* name;
+        const int32_t* ptr;
+    } invalid_cases[3] = {
+        {"invalid merge_keys (unsorted)", d_bad_uns.as<int32_t>()},
+        {"invalid merge_keys (duplicate)", d_bad_dup.as<int32_t>()},
+        {"invalid merge_keys (neg/INT_MAX)", d_bad_nm.as<int32_t>()},
+    };
+
+    bool any_v3_executed = false;
+
+    // ---- Format 1: NVFP4 (rows = 32) ----
+    {
+        const size_t rb = p::kv_nvfp4_bytes_per_row(n_kv, dim);
+        Buffer ref_k((size_t) n_cells * rb), ref_v((size_t) n_cells * rb);
+        p::q4_kv_store_nvfp4(d_kf.as(), d_vf.as(), ref_k.as<uint8_t>(), ref_v.as<uint8_t>(), n_kv, dim, 0, n_cells, nullptr);
+        ck(g::device_synchronize());
+
+        ColdFile cf;
+        cf.open(n_cells, 2, {rb, rb, 0, 0});
+        cf.pwrite_exact(g::host_view(ref_k.ptr), (size_t) n_cells * rb, cf.offset(0, 0));
+        cf.pwrite_exact(g::host_view(ref_v.ptr), (size_t) n_cells * rb, cf.offset(1, 0));
+
+        Buffer ck_b(vrows * rb), cv_b(vrows * rb);
+        for (int c = n_cells - ring; c < n_cells; ++c) {
+            const size_t r = (size_t) (c % ring);
+            std::memcpy(static_cast<uint8_t*>(g::host_view(ck_b.ptr)) + r * rb,
+                        static_cast<const uint8_t*>(g::host_view(ref_k.ptr)) + (size_t) c * rb, rb);
+            std::memcpy(static_cast<uint8_t*>(g::host_view(cv_b.ptr)) + r * rb,
+                        static_cast<const uint8_t*>(g::host_view(ref_v.ptr)) + (size_t) c * rb, rb);
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+
+        Buffer ent((size_t) slots * sizeof(uint64_t));
+        p::q4_hk_clear(ent.as<uint64_t>(), slots, nullptr);
+        HkScratchBufs scratch(n_cells, rows * (sel_cap / 4 + 2));
+        const int n_miss = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), rows,
+                                                d_tr.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                ent.as<uint64_t>(), scratch.S, nullptr);
+        fill_misses_from_file(cf, scratch.S, n_miss, ring, n_cells, {ck_b.as<uint8_t>(), cv_b.as<uint8_t>()});
+        p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), rows, d_tr.as<int32_t>(),
+                                ring, scratch.S, nullptr, n_miss);
+        ck(g::device_synchronize());
+        verify_tr_unsorted("NVFP4 translated hk_ids_ unsorted");
+
+        p::q4_qsa_attend_nvfp4(d_q.as(), ref_k.as<uint8_t>(), ref_v.as<uint8_t>(), d_sel.as<int32_t>(), sel_cap,
+                               d_cnt.as<int32_t>(), d_ref.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                               scale, 0, nullptr);
+        p::q4_qsa_attend_nvfp4(d_q.as(), ck_b.as<uint8_t>(), cv_b.as<uint8_t>(), d_tr.as<int32_t>(), sel_cap,
+                               d_cnt.as<int32_t>(), d_out.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                               scale, 0, nullptr, nullptr, d_sel.as<int32_t>());
+        const bool v3_ran = p::metal_detail::q4_qsa_attend_v3_nvfp4_raw(
+            d_q.as(), ck_b.as<uint8_t>(), cv_b.as<uint8_t>(), d_tr.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+            d_out_raw.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, nullptr, nullptr,
+            d_sel.as<int32_t>());
+        ck(g::device_synchronize());
+        any_v3_executed = any_v3_executed || v3_ran;
+        std::printf("  [NVFP4 rows=%d] V3 MPP path: %s\n", rows,
+                    v3_ran ? "Metal4 MPP V3 EXECUTED (merge_keys active)"
+                           : "SKIPPED (Metal4 MPP unavailable on this host)");
+        auto ref_vec = d_ref.read<float>(q.size());
+        bad += compare_abs_tol(d_out.read<float>(q.size()), ref_vec, "NVFP4 rows=32 public attend (merge_keys ON) vs ref", 5e-5f);
+        if (v3_ran) {
+            bad += compare_abs_tol(d_out_raw.read<float>(q.size()), ref_vec, "NVFP4 rows=32 v3_raw (merge_keys ON) vs ref", 5e-5f);
+            // Direct V3-vs-V3 comparison: proves merge_keys ON takes identical use_merge=true tile order as sorted ref (0-ULP)!
+            Buffer d_v3_ref(q.size() * 4);
+            const bool v3_ref_ok = p::metal_detail::q4_qsa_attend_v3_nvfp4_raw(
+                d_q.as(), ref_k.as<uint8_t>(), ref_v.as<uint8_t>(), d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                d_v3_ref.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, nullptr, nullptr, nullptr);
+            ck(g::device_synchronize());
+            if (!v3_ref_ok) {
+                std::printf("  %-58s FAIL v3_raw ref returned false\n", "NVFP4 rows=32 v3_raw (merge_keys ON) vs v3_raw ref");
+                ++bad;
+            } else {
+                auto v3_ref_vec = d_v3_ref.read<float>(q.size());
+                bad += compare_bitexact(d_out_raw.read<float>(q.size()), v3_ref_vec,
+                                        "NVFP4 rows=32 v3_raw (merge_keys ON) vs v3_raw ref");
+                // P1 reachability under STRATA_METAL_QSA_A10_FAST=1: public attend(rows=32, merge_keys!=nullptr)
+                // must reach V3 MPP first (0-ULP vs v3_ref on Apple10) and fall back cleanly when V3 is off!
+                p::metal_qsa_a10_fast_set_override(1);
+                p::q4_qsa_attend_nvfp4(d_q.as(), ck_b.as<uint8_t>(), cv_b.as<uint8_t>(), d_tr.as<int32_t>(), sel_cap,
+                                       d_cnt.as<int32_t>(), d_out.as(), d_part.as(), part_floats, dim, n_head, n_kv,
+                                       rows, scale, 0, nullptr, nullptr, d_sel.as<int32_t>());
+                ck(g::device_synchronize());
+                if (is_apple10) {
+                    bad += compare_bitexact(d_out.read<float>(q.size()), v3_ref_vec,
+                                            "NVFP4 a10_fast=1 public(merge_keys) hits V3 (0-ULP)");
+                } else {
+                    bad += compare_abs_tol(d_out.read<float>(q.size()), ref_vec,
+                                           "NVFP4 a10_fast=1 public(merge_keys) vs ref", 5e-5f);
+                }
+                p::metal_detail::set_qsa_prefill_v3_for_test(0);
+                p::q4_qsa_attend_nvfp4(d_q.as(), ck_b.as<uint8_t>(), cv_b.as<uint8_t>(), d_tr.as<int32_t>(), sel_cap,
+                                       d_cnt.as<int32_t>(), d_out.as(), d_part.as(), part_floats, dim, n_head, n_kv,
+                                       rows, scale, 0, nullptr, nullptr, d_sel.as<int32_t>());
+                ck(g::device_synchronize());
+                p::metal_detail::set_qsa_prefill_v3_for_test(1);
+                p::metal_qsa_a10_fast_set_override(-1);
+                bad += compare_abs_tol(d_out.read<float>(q.size()), ref_vec,
+                                       "NVFP4 a10_fast=1 V3-off fallback(merge_keys) vs ref", 5e-5f);
+            }
+        }
+        // Odd rows=31 (qt_here == 1 tail tile; verifies keys1==nullptr / ids1==nullptr is never dereferenced)
+        {
+            const int odd_rows = 31;
+            const size_t odd_n = (size_t) odd_rows * n_head * dim;
+            p::q4_qsa_attend_nvfp4(d_q.as(), ck_b.as<uint8_t>(), cv_b.as<uint8_t>(), d_tr.as<int32_t>(), sel_cap,
+                                   d_cnt.as<int32_t>(), d_out.as(), d_part.as(), part_floats, dim, n_head, n_kv,
+                                   odd_rows, scale, 0, nullptr, nullptr, d_sel.as<int32_t>());
+            ck(g::device_synchronize());
+            std::vector<float> ref_odd(ref_vec.begin(), ref_vec.begin() + (ptrdiff_t) odd_n);
+            bad += compare_abs_tol(d_out.read<float>(odd_n), ref_odd, "NVFP4 rows=31 odd tail (qt_here==1, merge_keys ON)", 5e-5f);
+            if (v3_ran) {
+                const bool odd_ok = p::metal_detail::q4_qsa_attend_v3_nvfp4_raw(
+                    d_q.as(), ck_b.as<uint8_t>(), cv_b.as<uint8_t>(), d_tr.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                    d_out_raw.as(), d_part.as(), part_floats, dim, n_head, n_kv, odd_rows, scale, 0, nullptr, nullptr,
+                    d_sel.as<int32_t>());
+                ck(g::device_synchronize());
+                if (!odd_ok) {
+                    std::printf("  %-58s FAIL v3_raw odd tail returned false\n", "NVFP4 rows=31 v3_raw odd tail (qt_here==1)");
+                    ++bad;
+                } else {
+                    bad += compare_abs_tol(d_out_raw.read<float>(odd_n), ref_odd,
+                                           "NVFP4 rows=31 v3_raw odd tail (qt_here==1)", 5e-5f);
+                }
+            }
+        }
+        // Fail-closed mutual exclusion: CoW (pfx != nullptr) + non-null merge_keys ignores merge_keys safely
+        if (v3_ran) {
+            p::metal_detail::set_qsa_v3_cow_for_test(1);
+            const int pfx_len = 4096;
+            const int sfx_len = n_cells - pfx_len;
+            Buffer sfx_k((size_t) sfx_len * rb), sfx_v((size_t) sfx_len * rb);
+            std::memcpy(g::host_view(sfx_k.ptr),
+                        static_cast<const uint8_t*>(g::host_view(ref_k.ptr)) + (size_t) pfx_len * rb,
+                        (size_t) sfx_len * rb);
+            std::memcpy(g::host_view(sfx_v.ptr),
+                        static_cast<const uint8_t*>(g::host_view(ref_v.ptr)) + (size_t) pfx_len * rb,
+                        (size_t) sfx_len * rb);
+            std::atomic_thread_fence(std::memory_order_release);
+            p::QsaKv2Seg pfx{};
+            pfx.k_nvfp4 = ref_k.as<uint8_t>();
+            pfx.v_nvfp4 = ref_v.as<uint8_t>();
+            pfx.pfx_len = pfx_len;
+            const bool cow_ok = p::metal_detail::q4_qsa_attend_v3_nvfp4_raw(
+                d_q.as(), sfx_k.as<uint8_t>(), sfx_v.as<uint8_t>(), d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                d_out_raw.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, nullptr, &pfx,
+                d_bad_nm.as<int32_t>());
+            ck(g::device_synchronize());
+            p::metal_detail::set_qsa_v3_cow_for_test(-1);
+            if (!cow_ok) {
+                std::printf("  %-58s PASS (CoW V3 pipeline unavailable; skipped)\n",
+                            "NVFP4 CoW + merge_keys mutual exclusion");
+            } else {
+                bad += compare_abs_tol(d_out_raw.read<float>(q.size()), ref_vec,
+                                       "NVFP4 CoW + merge_keys mutual exclusion vs ref", 5e-5f);
+            }
+        }
+        // Invalid merge_keys fail-closed fallback checks
+        for (const auto& ic : invalid_cases) {
+            p::q4_qsa_attend_nvfp4(d_q.as(), ck_b.as<uint8_t>(), cv_b.as<uint8_t>(), d_tr.as<int32_t>(), sel_cap,
+                                   d_cnt.as<int32_t>(), d_out.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                                   scale, 0, nullptr, nullptr, ic.ptr);
+            ck(g::device_synchronize());
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "NVFP4 %s fallback vs ref", ic.name);
+            bad += compare_abs_tol(d_out.read<float>(q.size()), ref_vec, lbl, 5e-5f);
+            if (v3_ran) {
+                const bool ok = p::metal_detail::q4_qsa_attend_v3_nvfp4_raw(
+                    d_q.as(), ck_b.as<uint8_t>(), cv_b.as<uint8_t>(), d_tr.as<int32_t>(), sel_cap,
+                    d_cnt.as<int32_t>(), d_out_raw.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows, scale, 0,
+                    nullptr, nullptr, ic.ptr);
+                ck(g::device_synchronize());
+                std::snprintf(lbl, sizeof(lbl), "NVFP4 v3_raw %s fallback vs ref", ic.name);
+                if (!ok) {
+                    std::printf("  %-58s FAIL v3_raw returned false\n", lbl);
+                    ++bad;
+                } else {
+                    bad += compare_abs_tol(d_out_raw.read<float>(q.size()), ref_vec, lbl, 5e-5f);
+                }
+            }
+        }
+        // Valid merge_keys + invalid sel_ids (-1 & INT_MAX) fail-closed check & ring > 0 + merge_keys parity check
+        if (v3_ran) {
+            build_tr_with_invalid_sentinels();
+            const bool inv_ok = p::metal_detail::q4_qsa_attend_v3_nvfp4_raw(
+                d_q.as(), ck_b.as<uint8_t>(), cv_b.as<uint8_t>(), d_tr_inv.as<int32_t>(), sel_cap,
+                d_cnt_ext.as<int32_t>(), d_out_raw.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows, scale, 0,
+                nullptr, nullptr, d_sel_ext.as<int32_t>());
+            ck(g::device_synchronize());
+            if (!inv_ok) {
+                std::printf("  %-58s FAIL v3_raw returned false\n",
+                            "NVFP4 valid merge_keys + invalid sel_ids(-1,INT_MAX)");
+                ++bad;
+            } else {
+                bad += compare_abs_tol(d_out_raw.read<float>(q.size()), ref_vec,
+                                       "NVFP4 valid merge_keys + invalid sel_ids(-1,INT_MAX)", 5e-5f);
+            }
+
+            // ring > 0 + merge_keys: physical sel_ids >= 256 wrapped modulo ring_test (256)
+            Buffer ring_k((size_t) ring_test * rb), ring_v((size_t) ring_test * rb);
+            std::memcpy(g::host_view(ring_k.ptr), g::host_view(ref_k.ptr), (size_t) ring_test * rb);
+            std::memcpy(g::host_view(ring_v.ptr), g::host_view(ref_v.ptr), (size_t) ring_test * rb);
+            std::atomic_thread_fence(std::memory_order_release);
+            Buffer d_rref(q.size() * 4);
+            p::q4_qsa_attend_nvfp4(d_q.as(), ring_k.as<uint8_t>(), ring_v.as<uint8_t>(), d_rmod.as<int32_t>(), sel_cap,
+                                   d_rcnt.as<int32_t>(), d_rref.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                                   scale, 0, nullptr);
+            const bool ring_ok = p::metal_detail::q4_qsa_attend_v3_nvfp4_raw(
+                d_q.as(), ring_k.as<uint8_t>(), ring_v.as<uint8_t>(), d_rphys.as<int32_t>(), sel_cap,
+                d_rcnt.as<int32_t>(), d_out_raw.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows, scale,
+                ring_test, nullptr, nullptr, d_rkeys.as<int32_t>());
+            ck(g::device_synchronize());
+            if (!ring_ok) {
+                std::printf("  %-58s FAIL v3_raw ring>0 returned false\n", "NVFP4 v3_raw ring=256 + merge_keys vs ref");
+                ++bad;
+            } else {
+                bad += compare_abs_tol(d_out_raw.read<float>(q.size()), d_rref.read<float>(q.size()),
+                                       "NVFP4 v3_raw ring=256 + merge_keys vs ref", 5e-5f);
+            }
+        }
+    }
+
+    // ---- Format 2: Q8_0 (rows = 32) ----
+    {
+        const size_t crow = (size_t) kv_stride;
+        const size_t srow = (size_t) (kv_stride / 32) * sizeof(uint16_t);
+        Buffer rk_c((size_t) n_cells * crow), rk_s((size_t) n_cells * srow);
+        Buffer rv_c((size_t) n_cells * crow), rv_s((size_t) n_cells * srow);
+        p::store_q8(d_kf.as(), rk_c.as<int8_t>(), rk_s.as<uint16_t>(), kv_stride, 0, n_cells, nullptr);
+        p::store_q8(d_vf.as(), rv_c.as<int8_t>(), rv_s.as<uint16_t>(), kv_stride, 0, n_cells, nullptr);
+        ck(g::device_synchronize());
+
+        ColdFile cf;
+        cf.open(n_cells, 4, {crow, crow, srow, srow});
+        cf.pwrite_exact(g::host_view(rk_c.ptr), (size_t) n_cells * crow, cf.offset(0, 0));
+        cf.pwrite_exact(g::host_view(rv_c.ptr), (size_t) n_cells * crow, cf.offset(1, 0));
+        cf.pwrite_exact(g::host_view(rk_s.ptr), (size_t) n_cells * srow, cf.offset(2, 0));
+        cf.pwrite_exact(g::host_view(rv_s.ptr), (size_t) n_cells * srow, cf.offset(3, 0));
+
+        Buffer ck_c(vrows * crow), cv_c(vrows * crow), ck_s(vrows * srow), cv_s(vrows * srow);
+        for (int c = n_cells - ring; c < n_cells; ++c) {
+            const size_t r = (size_t) (c % ring);
+            std::memcpy(static_cast<uint8_t*>(g::host_view(ck_c.ptr)) + r * crow, static_cast<const uint8_t*>(g::host_view(rk_c.ptr)) + (size_t) c * crow, crow);
+            std::memcpy(static_cast<uint8_t*>(g::host_view(cv_c.ptr)) + r * crow, static_cast<const uint8_t*>(g::host_view(rv_c.ptr)) + (size_t) c * crow, crow);
+            std::memcpy(static_cast<uint8_t*>(g::host_view(ck_s.ptr)) + r * srow, static_cast<const uint8_t*>(g::host_view(rk_s.ptr)) + (size_t) c * srow, srow);
+            std::memcpy(static_cast<uint8_t*>(g::host_view(cv_s.ptr)) + r * srow, static_cast<const uint8_t*>(g::host_view(rv_s.ptr)) + (size_t) c * srow, srow);
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+
+        Buffer ent((size_t) slots * sizeof(uint64_t));
+        p::q4_hk_clear(ent.as<uint64_t>(), slots, nullptr);
+        HkScratchBufs scratch(n_cells, rows * (sel_cap / 4 + 2));
+        const int n_miss = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), rows,
+                                                d_tr.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                ent.as<uint64_t>(), scratch.S, nullptr);
+        fill_misses_from_file(cf, scratch.S, n_miss, ring, n_cells,
+                              {ck_c.as<uint8_t>(), cv_c.as<uint8_t>(), ck_s.as<uint8_t>(), cv_s.as<uint8_t>()});
+        p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), rows, d_tr.as<int32_t>(),
+                                ring, scratch.S, nullptr, n_miss);
+        ck(g::device_synchronize());
+        verify_tr_unsorted("Q8_0 translated hk_ids_ unsorted");
+
+        const p::Kvq8 kq_ref{rk_c.as<int8_t>(), rk_s.as<uint16_t>()};
+        const p::Kvq8 vq_ref{rv_c.as<int8_t>(), rv_s.as<uint16_t>()};
+        const p::Kvq8 kq_hk{ck_c.as<int8_t>(), ck_s.as<uint16_t>()};
+        const p::Kvq8 vq_hk{cv_c.as<int8_t>(), cv_s.as<uint16_t>()};
+        p::q4_qsa_attend(d_q.as(), nullptr, nullptr, kq_ref, vq_ref, d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                         d_ref.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, nullptr);
+        p::q4_qsa_attend(d_q.as(), nullptr, nullptr, kq_hk, vq_hk, d_tr.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                         d_out.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, nullptr, nullptr,
+                         d_sel.as<int32_t>());
+        const bool v3_ran = p::metal_detail::q4_qsa_attend_v3_raw(
+            d_q.as(), nullptr, nullptr, kq_hk, vq_hk, d_tr.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+            d_out_raw.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, nullptr, nullptr,
+            d_sel.as<int32_t>());
+        ck(g::device_synchronize());
+        any_v3_executed = any_v3_executed || v3_ran;
+        std::printf("  [Q8_0  rows=%d] V3 MPP path: %s\n", rows,
+                    v3_ran ? "Metal4 MPP V3 EXECUTED (merge_keys active)"
+                           : "SKIPPED (Metal4 MPP unavailable on this host)");
+        auto ref_vec = d_ref.read<float>(q.size());
+        bad += compare_abs_tol(d_out.read<float>(q.size()), ref_vec, "Q8_0  rows=32 public attend (merge_keys ON) vs ref", 5e-5f);
+        if (v3_ran) {
+            bad += compare_abs_tol(d_out_raw.read<float>(q.size()), ref_vec, "Q8_0  rows=32 v3_raw (merge_keys ON) vs ref", 5e-5f);
+            Buffer d_v3_ref(q.size() * 4);
+            const bool v3_ref_ok = p::metal_detail::q4_qsa_attend_v3_raw(
+                d_q.as(), nullptr, nullptr, kq_ref, vq_ref, d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                d_v3_ref.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, nullptr, nullptr, nullptr);
+            ck(g::device_synchronize());
+            if (!v3_ref_ok) {
+                std::printf("  %-58s FAIL v3_raw ref returned false\n", "Q8_0  rows=32 v3_raw (merge_keys ON) vs v3_raw ref");
+                ++bad;
+            } else {
+                auto v3_ref_vec = d_v3_ref.read<float>(q.size());
+                bad += compare_bitexact(d_out_raw.read<float>(q.size()), v3_ref_vec,
+                                        "Q8_0  rows=32 v3_raw (merge_keys ON) vs v3_raw ref");
+                p::metal_qsa_a10_fast_set_override(1);
+                p::q4_qsa_attend(d_q.as(), nullptr, nullptr, kq_hk, vq_hk, d_tr.as<int32_t>(), sel_cap,
+                                 d_cnt.as<int32_t>(), d_out.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                                 scale, 0, nullptr, nullptr, d_sel.as<int32_t>());
+                ck(g::device_synchronize());
+                if (is_apple10) {
+                    bad += compare_bitexact(d_out.read<float>(q.size()), v3_ref_vec,
+                                            "Q8_0  a10_fast=1 public(merge_keys) hits V3 (0-ULP)");
+                } else {
+                    bad += compare_abs_tol(d_out.read<float>(q.size()), ref_vec,
+                                           "Q8_0  a10_fast=1 public(merge_keys) vs ref", 5e-5f);
+                }
+                p::metal_detail::set_qsa_prefill_v3_for_test(0);
+                p::q4_qsa_attend(d_q.as(), nullptr, nullptr, kq_hk, vq_hk, d_tr.as<int32_t>(), sel_cap,
+                                 d_cnt.as<int32_t>(), d_out.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                                 scale, 0, nullptr, nullptr, d_sel.as<int32_t>());
+                ck(g::device_synchronize());
+                p::metal_detail::set_qsa_prefill_v3_for_test(1);
+                p::metal_qsa_a10_fast_set_override(-1);
+                bad += compare_abs_tol(d_out.read<float>(q.size()), ref_vec,
+                                       "Q8_0  a10_fast=1 V3-off fallback(merge_keys) vs ref", 5e-5f);
+            }
+        }
+        for (const auto& ic : invalid_cases) {
+            p::q4_qsa_attend(d_q.as(), nullptr, nullptr, kq_hk, vq_hk, d_tr.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                             d_out.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, nullptr, nullptr,
+                             ic.ptr);
+            ck(g::device_synchronize());
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "Q8_0  %s fallback vs ref", ic.name);
+            bad += compare_abs_tol(d_out.read<float>(q.size()), ref_vec, lbl, 5e-5f);
+            if (v3_ran) {
+                const bool ok = p::metal_detail::q4_qsa_attend_v3_raw(
+                    d_q.as(), nullptr, nullptr, kq_hk, vq_hk, d_tr.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                    d_out_raw.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, nullptr, nullptr,
+                    ic.ptr);
+                ck(g::device_synchronize());
+                std::snprintf(lbl, sizeof(lbl), "Q8_0  v3_raw %s fallback vs ref", ic.name);
+                if (!ok) {
+                    std::printf("  %-58s FAIL v3_raw returned false\n", lbl);
+                    ++bad;
+                } else {
+                    bad += compare_abs_tol(d_out_raw.read<float>(q.size()), ref_vec, lbl, 5e-5f);
+                }
+            }
+        }
+        if (v3_ran) {
+            build_tr_with_invalid_sentinels();
+            const bool inv_ok = p::metal_detail::q4_qsa_attend_v3_raw(
+                d_q.as(), nullptr, nullptr, kq_hk, vq_hk, d_tr_inv.as<int32_t>(), sel_cap, d_cnt_ext.as<int32_t>(),
+                d_out_raw.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, nullptr, nullptr,
+                d_sel_ext.as<int32_t>());
+            ck(g::device_synchronize());
+            if (!inv_ok) {
+                std::printf("  %-58s FAIL v3_raw returned false\n",
+                            "Q8_0  valid merge_keys + invalid sel_ids(-1,INT_MAX)");
+                ++bad;
+            } else {
+                bad += compare_abs_tol(d_out_raw.read<float>(q.size()), ref_vec,
+                                       "Q8_0  valid merge_keys + invalid sel_ids(-1,INT_MAX)", 5e-5f);
+            }
+
+            Buffer rk_ring_c((size_t) ring_test * crow), rk_ring_s((size_t) ring_test * srow);
+            Buffer rv_ring_c((size_t) ring_test * crow), rv_ring_s((size_t) ring_test * srow);
+            std::memcpy(g::host_view(rk_ring_c.ptr), g::host_view(rk_c.ptr), (size_t) ring_test * crow);
+            std::memcpy(g::host_view(rk_ring_s.ptr), g::host_view(rk_s.ptr), (size_t) ring_test * srow);
+            std::memcpy(g::host_view(rv_ring_c.ptr), g::host_view(rv_c.ptr), (size_t) ring_test * crow);
+            std::memcpy(g::host_view(rv_ring_s.ptr), g::host_view(rv_s.ptr), (size_t) ring_test * srow);
+            std::atomic_thread_fence(std::memory_order_release);
+            const p::Kvq8 kq_ring{rk_ring_c.as<int8_t>(), rk_ring_s.as<uint16_t>()};
+            const p::Kvq8 vq_ring{rv_ring_c.as<int8_t>(), rv_ring_s.as<uint16_t>()};
+            Buffer d_rref(q.size() * 4);
+            p::q4_qsa_attend(d_q.as(), nullptr, nullptr, kq_ring, vq_ring, d_rmod.as<int32_t>(), sel_cap,
+                             d_rcnt.as<int32_t>(), d_rref.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                             scale, 0, nullptr);
+            const bool ring_ok = p::metal_detail::q4_qsa_attend_v3_raw(
+                d_q.as(), nullptr, nullptr, kq_ring, vq_ring, d_rphys.as<int32_t>(), sel_cap, d_rcnt.as<int32_t>(),
+                d_out_raw.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows, scale, ring_test, nullptr, nullptr,
+                d_rkeys.as<int32_t>());
+            ck(g::device_synchronize());
+            if (!ring_ok) {
+                std::printf("  %-58s FAIL v3_raw ring>0 returned false\n", "Q8_0  v3_raw ring=256 + merge_keys vs ref");
+                ++bad;
+            } else {
+                bad += compare_abs_tol(d_out_raw.read<float>(q.size()), d_rref.read<float>(q.size()),
+                                       "Q8_0  v3_raw ring=256 + merge_keys vs ref", 5e-5f);
+            }
+        }
+    }
+
+    // ---- Format 3: FP16 (rows = 32) ----
+    {
+        const size_t f16_row = (size_t) kv_stride * sizeof(uint16_t);
+        Buffer rk((size_t) n_cells * f16_row), rv((size_t) n_cells * f16_row);
+        p::store_f16(d_kf.as(), rk.as<uint16_t>(), kv_stride, 0, n_cells, nullptr);
+        p::store_f16(d_vf.as(), rv.as<uint16_t>(), kv_stride, 0, n_cells, nullptr);
+        ck(g::device_synchronize());
+
+        ColdFile cf;
+        cf.open(n_cells, 2, {f16_row, f16_row, 0, 0});
+        cf.pwrite_exact(g::host_view(rk.ptr), (size_t) n_cells * f16_row, cf.offset(0, 0));
+        cf.pwrite_exact(g::host_view(rv.ptr), (size_t) n_cells * f16_row, cf.offset(1, 0));
+
+        Buffer ck_b(vrows * f16_row), cv_b(vrows * f16_row);
+        for (int c = n_cells - ring; c < n_cells; ++c) {
+            const size_t r = (size_t) (c % ring);
+            std::memcpy(static_cast<uint8_t*>(g::host_view(ck_b.ptr)) + r * f16_row, static_cast<const uint8_t*>(g::host_view(rk.ptr)) + (size_t) c * f16_row, f16_row);
+            std::memcpy(static_cast<uint8_t*>(g::host_view(cv_b.ptr)) + r * f16_row, static_cast<const uint8_t*>(g::host_view(rv.ptr)) + (size_t) c * f16_row, f16_row);
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+
+        Buffer ent((size_t) slots * sizeof(uint64_t));
+        p::q4_hk_clear(ent.as<uint64_t>(), slots, nullptr);
+        HkScratchBufs scratch(n_cells, rows * (sel_cap / 4 + 2));
+        const int n_miss = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), rows,
+                                                d_tr.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                ent.as<uint64_t>(), scratch.S, nullptr);
+        fill_misses_from_file(cf, scratch.S, n_miss, ring, n_cells, {ck_b.as<uint8_t>(), cv_b.as<uint8_t>()});
+        p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), rows, d_tr.as<int32_t>(),
+                                ring, scratch.S, nullptr, n_miss);
+        ck(g::device_synchronize());
+        verify_tr_unsorted("FP16 translated hk_ids_ unsorted");
+
+        p::q4_qsa_attend(d_q.as(), rk.as<uint16_t>(), rv.as<uint16_t>(), p::Kvq8{}, p::Kvq8{}, d_sel.as<int32_t>(),
+                         sel_cap, d_cnt.as<int32_t>(), d_ref.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                         scale, 0, nullptr);
+        p::q4_qsa_attend(d_q.as(), ck_b.as<uint16_t>(), cv_b.as<uint16_t>(), p::Kvq8{}, p::Kvq8{}, d_tr.as<int32_t>(),
+                         sel_cap, d_cnt.as<int32_t>(), d_out.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                         scale, 0, nullptr, nullptr, d_sel.as<int32_t>());
+        const bool v3_ran = p::metal_detail::q4_qsa_attend_v3_raw(
+            d_q.as(), ck_b.as<uint16_t>(), cv_b.as<uint16_t>(), p::Kvq8{}, p::Kvq8{}, d_tr.as<int32_t>(), sel_cap,
+            d_cnt.as<int32_t>(), d_out_raw.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows, scale, 0, nullptr,
+            nullptr, d_sel.as<int32_t>());
+        ck(g::device_synchronize());
+        any_v3_executed = any_v3_executed || v3_ran;
+        std::printf("  [FP16  rows=%d] V3 MPP path: %s\n", rows,
+                    v3_ran ? "Metal4 MPP V3 EXECUTED (merge_keys active)"
+                           : "SKIPPED (Metal4 MPP unavailable on this host)");
+        auto ref_vec = d_ref.read<float>(q.size());
+        bad += compare_abs_tol(d_out.read<float>(q.size()), ref_vec, "FP16  rows=32 public attend (merge_keys ON) vs ref", 5e-5f);
+        if (v3_ran) {
+            bad += compare_abs_tol(d_out_raw.read<float>(q.size()), ref_vec, "FP16  rows=32 v3_raw (merge_keys ON) vs ref", 5e-5f);
+            Buffer d_v3_ref(q.size() * 4);
+            const bool v3_ref_ok = p::metal_detail::q4_qsa_attend_v3_raw(
+                d_q.as(), rk.as<uint16_t>(), rv.as<uint16_t>(), p::Kvq8{}, p::Kvq8{}, d_sel.as<int32_t>(), sel_cap,
+                d_cnt.as<int32_t>(), d_v3_ref.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows, scale, 0,
+                nullptr, nullptr, nullptr);
+            ck(g::device_synchronize());
+            if (!v3_ref_ok) {
+                std::printf("  %-58s FAIL v3_raw ref returned false\n", "FP16  rows=32 v3_raw (merge_keys ON) vs v3_raw ref");
+                ++bad;
+            } else {
+                auto v3_ref_vec = d_v3_ref.read<float>(q.size());
+                bad += compare_bitexact(d_out_raw.read<float>(q.size()), v3_ref_vec,
+                                        "FP16  rows=32 v3_raw (merge_keys ON) vs v3_raw ref");
+                p::metal_qsa_a10_fast_set_override(1);
+                p::q4_qsa_attend(d_q.as(), ck_b.as<uint16_t>(), cv_b.as<uint16_t>(), p::Kvq8{}, p::Kvq8{},
+                                 d_tr.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), d_out.as(), d_part.as(), part_floats,
+                                 dim, n_head, n_kv, rows, scale, 0, nullptr, nullptr, d_sel.as<int32_t>());
+                ck(g::device_synchronize());
+                if (is_apple10) {
+                    bad += compare_bitexact(d_out.read<float>(q.size()), v3_ref_vec,
+                                            "FP16  a10_fast=1 public(merge_keys) hits V3 (0-ULP)");
+                } else {
+                    bad += compare_abs_tol(d_out.read<float>(q.size()), ref_vec,
+                                           "FP16  a10_fast=1 public(merge_keys) vs ref", 5e-5f);
+                }
+                p::metal_detail::set_qsa_prefill_v3_for_test(0);
+                p::q4_qsa_attend(d_q.as(), ck_b.as<uint16_t>(), cv_b.as<uint16_t>(), p::Kvq8{}, p::Kvq8{},
+                                 d_tr.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), d_out.as(), d_part.as(), part_floats,
+                                 dim, n_head, n_kv, rows, scale, 0, nullptr, nullptr, d_sel.as<int32_t>());
+                ck(g::device_synchronize());
+                p::metal_detail::set_qsa_prefill_v3_for_test(1);
+                p::metal_qsa_a10_fast_set_override(-1);
+                bad += compare_abs_tol(d_out.read<float>(q.size()), ref_vec,
+                                       "FP16  a10_fast=1 V3-off fallback(merge_keys) vs ref", 5e-5f);
+            }
+        }
+        for (const auto& ic : invalid_cases) {
+            p::q4_qsa_attend(d_q.as(), ck_b.as<uint16_t>(), cv_b.as<uint16_t>(), p::Kvq8{}, p::Kvq8{},
+                             d_tr.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), d_out.as(), d_part.as(), part_floats,
+                             dim, n_head, n_kv, rows, scale, 0, nullptr, nullptr, ic.ptr);
+            ck(g::device_synchronize());
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "FP16  %s fallback vs ref", ic.name);
+            bad += compare_abs_tol(d_out.read<float>(q.size()), ref_vec, lbl, 5e-5f);
+            if (v3_ran) {
+                const bool ok = p::metal_detail::q4_qsa_attend_v3_raw(
+                    d_q.as(), ck_b.as<uint16_t>(), cv_b.as<uint16_t>(), p::Kvq8{}, p::Kvq8{}, d_tr.as<int32_t>(),
+                    sel_cap, d_cnt.as<int32_t>(), d_out_raw.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                    scale, 0, nullptr, nullptr, ic.ptr);
+                ck(g::device_synchronize());
+                std::snprintf(lbl, sizeof(lbl), "FP16  v3_raw %s fallback vs ref", ic.name);
+                if (!ok) {
+                    std::printf("  %-58s FAIL v3_raw returned false\n", lbl);
+                    ++bad;
+                } else {
+                    bad += compare_abs_tol(d_out_raw.read<float>(q.size()), ref_vec, lbl, 5e-5f);
+                }
+            }
+        }
+        if (v3_ran) {
+            build_tr_with_invalid_sentinels();
+            const bool inv_ok = p::metal_detail::q4_qsa_attend_v3_raw(
+                d_q.as(), ck_b.as<uint16_t>(), cv_b.as<uint16_t>(), p::Kvq8{}, p::Kvq8{}, d_tr_inv.as<int32_t>(),
+                sel_cap, d_cnt_ext.as<int32_t>(), d_out_raw.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                scale, 0, nullptr, nullptr, d_sel_ext.as<int32_t>());
+            ck(g::device_synchronize());
+            if (!inv_ok) {
+                std::printf("  %-58s FAIL v3_raw returned false\n",
+                            "FP16  valid merge_keys + invalid sel_ids(-1,INT_MAX)");
+                ++bad;
+            } else {
+                bad += compare_abs_tol(d_out_raw.read<float>(q.size()), ref_vec,
+                                       "FP16  valid merge_keys + invalid sel_ids(-1,INT_MAX)", 5e-5f);
+            }
+
+            Buffer rk_ring((size_t) ring_test * f16_row), rv_ring((size_t) ring_test * f16_row);
+            std::memcpy(g::host_view(rk_ring.ptr), g::host_view(rk.ptr), (size_t) ring_test * f16_row);
+            std::memcpy(g::host_view(rv_ring.ptr), g::host_view(rv.ptr), (size_t) ring_test * f16_row);
+            std::atomic_thread_fence(std::memory_order_release);
+            Buffer d_rref(q.size() * 4);
+            p::q4_qsa_attend(d_q.as(), rk_ring.as<uint16_t>(), rv_ring.as<uint16_t>(), p::Kvq8{}, p::Kvq8{},
+                             d_rmod.as<int32_t>(), sel_cap, d_rcnt.as<int32_t>(), d_rref.as(), d_part.as(), part_floats,
+                             dim, n_head, n_kv, rows, scale, 0, nullptr);
+            const bool ring_ok = p::metal_detail::q4_qsa_attend_v3_raw(
+                d_q.as(), rk_ring.as<uint16_t>(), rv_ring.as<uint16_t>(), p::Kvq8{}, p::Kvq8{}, d_rphys.as<int32_t>(),
+                sel_cap, d_rcnt.as<int32_t>(), d_out_raw.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                scale, ring_test, nullptr, nullptr, d_rkeys.as<int32_t>());
+            ck(g::device_synchronize());
+            if (!ring_ok) {
+                std::printf("  %-58s FAIL v3_raw ring>0 returned false\n", "FP16  v3_raw ring=256 + merge_keys vs ref");
+                ++bad;
+            } else {
+                bad += compare_abs_tol(d_out_raw.read<float>(q.size()), d_rref.read<float>(q.size()),
+                                       "FP16  v3_raw ring=256 + merge_keys vs ref", 5e-5f);
+            }
+        }
+    }
+
+    std::printf("  [Test 6 summary] Metal4 MPP V3 + merge_keys: %s (is_apple10=%d)\n",
+                any_v3_executed ? "EXECUTED" : "SKIPPED (Metal4 MPP unavailable on this host)",
+                int(is_apple10));
+    return bad;
+}
+
+// 12. Opt-in transactional lossless claim_tx (STRATA_METAL_HK_CLAIM_TX) + UMA/GPU commit parity + zero-wipe rollback + AIMD
+int test_claim_tx_zero_wipe_and_parity(std::mt19937& rng) {
+    std::printf("\n[Test 7] Transactional lossless claim_tx (STRATA_METAL_HK_CLAIM_TX) parity, zero-wipe & AIMD\n");
+    HkToggleGuard guard;
+    int bad = 0;
+
+    // 7.0 Default-OFF policy & test override checks
+    {
+        p::set_metal_hk_claim_tx_override_for_test(-1);
+        p::set_metal_hk_force_gpu_commit_for_test(false);
+        const char* env_tx = std::getenv("STRATA_METAL_HK_CLAIM_TX");
+        if ((!env_tx || !*env_tx) && p::q4_metal_hk_claim_tx_enabled()) {
+            std::printf("  %-58s FAIL expected default OFF when env unset\n", "STRATA_METAL_HK_CLAIM_TX default OFF");
+            ++bad;
+        } else {
+            std::printf("  %-58s PASS (enabled=%d)\n", "STRATA_METAL_HK_CLAIM_TX default OFF",
+                        int(p::q4_metal_hk_claim_tx_enabled()));
+        }
+        bool ov_ok = true;
+        p::set_metal_hk_claim_tx_override_for_test(1);
+        ov_ok = ov_ok && p::q4_metal_hk_claim_tx_enabled();
+        p::set_metal_hk_claim_tx_override_for_test(0);
+        ov_ok = ov_ok && !p::q4_metal_hk_claim_tx_enabled();
+        p::set_metal_hk_claim_tx_override_for_test(-1);
+        if (!env_tx || !*env_tx) ov_ok = ov_ok && !p::q4_metal_hk_claim_tx_enabled();
+        if (!ov_ok) {
+            std::printf("  %-58s FAIL override 1/0/-1 check failed\n", "claim_tx test override (1/0/-1)");
+            ++bad;
+        } else {
+            std::printf("  %-58s PASS\n", "claim_tx test override (1/0/-1)");
+        }
+    }
+
+    const int n_head = 16, n_kv = 2, dim = 256, sel_cap = 512, ring = 256, n_cells = 4096;
+    const size_t rb = p::kv_nvfp4_bytes_per_row(n_kv, dim);
+    const float scale = 1.0f / std::sqrt(float(dim));
+    const int64_t ring_lo = n_cells - ring;
+    const size_t part_floats = 4u << 20;
+    Buffer d_part(part_floats * 4);
+
+    auto hk_f32 = rand_vec((size_t) n_cells * n_kv * dim, rng, 0.7f);
+    auto hv_f32 = rand_vec((size_t) n_cells * n_kv * dim, rng, 0.7f);
+    Buffer d_kf(hk_f32), d_vf(hv_f32);
+    Buffer ref_k((size_t) n_cells * rb), ref_v((size_t) n_cells * rb);
+    p::q4_kv_store_nvfp4(d_kf.as(), d_vf.as(), ref_k.as<uint8_t>(), ref_v.as<uint8_t>(), n_kv, dim, 0, n_cells, nullptr);
+    ck(g::device_synchronize());
+
+    ColdFile cf;
+    cf.open(n_cells, 2, {rb, rb, 0, 0});
+    cf.pwrite_exact(g::host_view(ref_k.ptr), (size_t) n_cells * rb, cf.offset(0, 0));
+    cf.pwrite_exact(g::host_view(ref_v.ptr), (size_t) n_cells * rb, cf.offset(1, 0));
+
+    auto init_ring = [&](Buffer& ck_buf, Buffer& cv_buf) {
+        auto* ck_h = static_cast<uint8_t*>(g::host_view(ck_buf.ptr));
+        auto* cv_h = static_cast<uint8_t*>(g::host_view(cv_buf.ptr));
+        const auto* rk_h = static_cast<const uint8_t*>(g::host_view(ref_k.ptr));
+        const auto* rv_h = static_cast<const uint8_t*>(g::host_view(ref_v.ptr));
+        for (int c = n_cells - ring; c < n_cells; ++c) {
+            const size_t r = (size_t) (c % ring);
+            std::memcpy(ck_h + r * rb, rk_h + (size_t) c * rb, rb);
+            std::memcpy(cv_h + r * rb, rv_h + (size_t) c * rb, rb);
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+    };
+
+    // Strict per-call transactional ent[] commit verifier (permutation-invariant across parallel probe TGs):
+    // Verifies that after q4_hk_probe_claim + q4_hk_resolve_unmark + device_synchronize():
+    //   (a) Every miss i in [0, n_miss) gets either a strictly distinct cache slot s in [0, slots) with
+    //       s / 32 == miss_blk[i] % sets, OR a strictly distinct bypass slot s in [slots, slots + bypass)
+    //       with total bypass count == used_bypass.
+    //   (b) For every claimed cache slot s, ent_after[s] has exact tag == uint32_t(miss_blk[i]) + 1u and age == clk.
+    //   (c) For every non-claimed slot s, tag_after == tag_before and age_after == age_before || age_after == clk.
+    auto verify_ent_commit = [](const std::vector<uint64_t>& ent_before, const Buffer& ent_buf,
+                                const HkScratchBufs& scr, int n_miss, int used_bypass,
+                                int sets, int slots, int bypass) -> int {
+        int errs = 0;
+        if (n_miss < 0 || used_bypass < 0 || used_bypass > bypass) return 1;
+        auto ent_after = ent_buf.read<uint64_t>((size_t) slots);
+        auto ctrs = scr.counters.read<int32_t>(16);
+        const uint32_t clk = uint32_t(ctrs[13]);
+        std::vector<int32_t> m_blk;
+        std::vector<int32_t> m_slot;
+        if (n_miss > 0) {
+            m_blk = scr.miss_blk.read<int32_t>((size_t) n_miss);
+            m_slot = scr.miss_slot.read<int32_t>((size_t) n_miss);
+        }
+        std::vector<int32_t> claimed_blk((size_t) slots, -1);
+        std::vector<uint8_t> bp_seen((size_t) bypass, 0);
+        int bp_cnt = 0;
+        for (int i = 0; i < n_miss; ++i) {
+            const int blk = m_blk[(size_t) i];
+            const int s = m_slot[(size_t) i];
+            if (blk < 0) {
+                ++errs;
+                continue;
+            }
+            if (s >= 0 && s < slots) {
+                if ((s / 32) != (blk % sets) || claimed_blk[(size_t) s] != -1) {
+                    ++errs;
+                } else {
+                    claimed_blk[(size_t) s] = blk;
+                }
+            } else if (s >= slots && s < slots + bypass) {
+                const int bp_idx = s - slots;
+                if (bp_seen[(size_t) bp_idx] != 0) {
+                    ++errs;
+                } else {
+                    bp_seen[(size_t) bp_idx] = 1;
+                    ++bp_cnt;
+                }
+            } else {
+                ++errs;
+            }
+        }
+        if (bp_cnt != used_bypass) ++errs;
+        for (int s = 0; s < slots; ++s) {
+            const uint32_t tag_after = uint32_t(ent_after[(size_t) s] & 0xFFFFFFFFu);
+            const uint32_t age_after = uint32_t(ent_after[(size_t) s] >> 32);
+            if (claimed_blk[(size_t) s] >= 0) {
+                const uint32_t want_tag = uint32_t(claimed_blk[(size_t) s]) + 1u;
+                if (tag_after != want_tag || age_after != clk) ++errs;
+            } else {
+                const uint32_t tag_before = uint32_t(ent_before[(size_t) s] & 0xFFFFFFFFu);
+                const uint32_t age_before = uint32_t(ent_before[(size_t) s] >> 32);
+                if (tag_after != tag_before) ++errs;
+                if (age_after != age_before && age_after != clk) ++errs;
+            }
+        }
+        return errs;
+    };
+
+    // 7.1 Multi-step drifting NVFP4 parity (pow2 sets=4 and non-pow2 sets=3):
+    // claim_tx (UMA host commit) AND claim_tx (forced GPU commit fallback) vs claim_v1, claim_v2 & full-GPU ref,
+    // plus strict per-call ent[] commit verification, deterministic 1-miss-per-set 0-byte ent[] parity, and
+    // single-set saturation used_bypass_out verification.
+    for (const int sets : {4, 3}) {
+        const int slots = sets * 32;
+        const int bypass = 32;
+        const int rows = 2;
+        const size_t vrows = (size_t) ring + 4u * (size_t) (slots + bypass);
+        Buffer ck1(vrows * rb), cv1(vrows * rb);
+        Buffer ck2(vrows * rb), cv2(vrows * rb);
+        Buffer cku(vrows * rb), cvu(vrows * rb);
+        Buffer ckg(vrows * rb), cvg(vrows * rb);
+        init_ring(ck1, cv1);
+        init_ring(ck2, cv2);
+        init_ring(cku, cvu);
+        init_ring(ckg, cvg);
+
+        Buffer ent1((size_t) slots * sizeof(uint64_t));
+        Buffer ent2((size_t) slots * sizeof(uint64_t));
+        Buffer entu((size_t) slots * sizeof(uint64_t));
+        Buffer entg((size_t) slots * sizeof(uint64_t));
+        p::q4_hk_clear(ent1.as<uint64_t>(), slots, nullptr);
+        p::q4_hk_clear(ent2.as<uint64_t>(), slots, nullptr);
+        p::q4_hk_clear(entu.as<uint64_t>(), slots, nullptr);
+        p::q4_hk_clear(entg.as<uint64_t>(), slots, nullptr);
+        ck(g::device_synchronize());
+
+        HkScratchBufs s1(n_cells, rows * (sel_cap / 4 + 2));
+        HkScratchBufs s2(n_cells, rows * (sel_cap / 4 + 2));
+        HkScratchBufs su(n_cells, rows * (sel_cap / 4 + 2));
+        HkScratchBufs sg(n_cells, rows * (sel_cap / 4 + 2));
+
+        Buffer d_sel((size_t) rows * sel_cap * 4), d_cnt((size_t) rows * 4);
+        Buffer d_tr1((size_t) rows * sel_cap * 4), d_tr2((size_t) rows * sel_cap * 4);
+        Buffer d_tru((size_t) rows * sel_cap * 4), d_trg((size_t) rows * sel_cap * 4);
+        Buffer d_q((size_t) rows * n_head * dim * 4);
+        Buffer d_out1((size_t) rows * n_head * dim * 4), d_out2((size_t) rows * n_head * dim * 4);
+        Buffer d_outu((size_t) rows * n_head * dim * 4), d_outg((size_t) rows * n_head * dim * 4);
+        Buffer d_ref((size_t) rows * n_head * dim * 4);
+
+        // Deterministic 1-miss-per-set exact 0-byte ent[] parity (order of misses across sets cannot alter per-set way)
+        {
+            std::vector<int32_t> det_sel((size_t) sel_cap, -1);
+            int det_k = 0;
+            for (int s = 0; s < sets; ++s) {
+                for (int j = 0; j < 4; ++j) det_sel[(size_t) det_k++] = s * 4 + j;
+            }
+            d_sel.put(det_sel.data(), (size_t) sel_cap * 4);
+            d_cnt.put(&det_k, 4);
+
+            auto eu_before = entu.read<uint64_t>((size_t) slots);
+            auto eg_before = entg.read<uint64_t>((size_t) slots);
+
+            p::set_metal_hk_claim_tx_override_for_test(0);
+            p::set_metal_hk_claim_v2_override_for_test(1);
+            p::set_metal_hk_force_gpu_commit_for_test(false);
+            int det_bp2 = -1;
+            const int det_m2 = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                    d_tr2.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                    ent2.as<uint64_t>(), s2.S, nullptr, nullptr, &det_bp2);
+            p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr2.as<int32_t>(),
+                                    ring, s2.S, nullptr, det_m2);
+
+            p::set_metal_hk_claim_v2_override_for_test(0);
+            p::set_metal_hk_claim_tx_override_for_test(1);
+            p::set_metal_hk_force_gpu_commit_for_test(false);
+            int det_bpu = -1;
+            const int det_mu = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                    d_tru.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                    entu.as<uint64_t>(), su.S, nullptr, nullptr, &det_bpu);
+            p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tru.as<int32_t>(),
+                                    ring, su.S, nullptr, det_mu);
+
+            p::set_metal_hk_force_gpu_commit_for_test(true);
+            int det_bpg = -1;
+            const int det_mg = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                    d_trg.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                    entg.as<uint64_t>(), sg.S, nullptr, nullptr, &det_bpg);
+            p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_trg.as<int32_t>(),
+                                    ring, sg.S, nullptr, det_mg);
+            ck(g::device_synchronize());
+            p::set_metal_hk_force_gpu_commit_for_test(false);
+
+            const int vu = verify_ent_commit(eu_before, entu, su, det_mu, det_bpu, sets, slots, bypass);
+            const int vg = verify_ent_commit(eg_before, entg, sg, det_mg, det_bpg, sets, slots, bypass);
+            auto b_e2 = ent2.read<uint8_t>((size_t) slots * sizeof(uint64_t));
+            auto b_eu = entu.read<uint8_t>((size_t) slots * sizeof(uint64_t));
+            auto b_eg = entg.read<uint8_t>((size_t) slots * sizeof(uint64_t));
+            char dlbl[96];
+            std::snprintf(dlbl, sizeof(dlbl), "sets=%d 1-miss/set ent[] tx_uma == tx_gpu == v2", sets);
+            if (det_m2 != sets || det_mu != sets || det_mg != sets || det_bp2 != 0 || det_bpu != 0 || det_bpg != 0 ||
+                vu != 0 || vg != 0 || b_eu != b_e2 || b_eg != b_e2) {
+                std::printf("  %-58s FAIL m=(%d,%d,%d) bp=(%d,%d,%d) v=(%d,%d) eq=(%d,%d)\n",
+                            dlbl, det_m2, det_mu, det_mg, det_bp2, det_bpu, det_bpg, vu, vg,
+                            int(b_eu == b_e2), int(b_eg == b_e2));
+                ++bad;
+            } else {
+                std::printf("  %-58s PASS 0-byte exact (%d sets)\n", dlbl, sets);
+            }
+
+            // Reset cleanly before 8-step drifting suite
+            p::q4_hk_clear(ent1.as<uint64_t>(), slots, nullptr);
+            p::q4_hk_clear(ent2.as<uint64_t>(), slots, nullptr);
+            p::q4_hk_clear(entu.as<uint64_t>(), slots, nullptr);
+            p::q4_hk_clear(entg.as<uint64_t>(), slots, nullptr);
+            p::q4_hk_reset_counters(s1.S, nullptr);
+            p::q4_hk_reset_counters(s2.S, nullptr);
+            p::q4_hk_reset_counters(su.S, nullptr);
+            p::q4_hk_reset_counters(sg.S, nullptr);
+            ck(g::device_synchronize());
+        }
+
+        const int n_cold_blk = (int) (ring_lo / 4);
+        std::vector<int> shared_blk(48);
+        for (auto& b : shared_blk) b = (int) (rng() % n_cold_blk);
+        std::vector<std::vector<int>> uniq_blk((size_t) rows, std::vector<int>(40));
+        for (auto& row : uniq_blk)
+            for (auto& b : row) b = (int) (rng() % n_cold_blk);
+
+        int diff_uma_v1 = 0, diff_uma_v2 = 0, diff_uma_ref = 0;
+        int diff_gpu_v1 = 0, diff_gpu_v2 = 0, diff_gpu_ref = 0;
+        int ent_uma_err = 0, ent_gpu_err = 0, step0_err = 0, checked_floats = 0;
+
+        for (int step = 0; step < 8; ++step) {
+            if (step > 0) {
+                for (auto& b : shared_blk)
+                    if (rng() % 10 < 5) b = (int) (rng() % n_cold_blk);
+                for (auto& row : uniq_blk)
+                    for (auto& b : row)
+                        if (rng() % 10 < 5) b = (int) (rng() % n_cold_blk);
+            }
+            std::vector<int32_t> sel((size_t) rows * sel_cap, -1), cnt((size_t) rows, 0);
+            for (int r = 0; r < rows; ++r) {
+                int k = 0;
+                for (int b : shared_blk)
+                    for (int j = 0; j < 4; ++j) sel[(size_t) r * sel_cap + k++] = b * 4 + j;
+                for (int b : uniq_blk[(size_t) r])
+                    for (int j = 0; j < 4; ++j) sel[(size_t) r * sel_cap + k++] = b * 4 + j;
+                for (int j = -4; j < 4; ++j) sel[(size_t) r * sel_cap + k++] = (int32_t) (ring_lo + j);
+                cnt[(size_t) r] = k;
+            }
+            auto q = rand_vec((size_t) rows * n_head * dim, rng, 0.5f);
+            d_q.put(q.data(), q.size() * 4);
+            d_sel.put(sel.data(), sel.size() * 4);
+            d_cnt.put(cnt.data(), cnt.size() * 4);
+
+            auto eu_before = entu.read<uint64_t>((size_t) slots);
+            auto eg_before = entg.read<uint64_t>((size_t) slots);
+
+            // v1
+            p::set_metal_hk_claim_tx_override_for_test(0);
+            p::set_metal_hk_claim_v2_override_for_test(0);
+            p::set_metal_hk_force_gpu_commit_for_test(false);
+            const int m1 = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), rows,
+                                                d_tr1.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                ent1.as<uint64_t>(), s1.S, nullptr);
+            fill_misses_from_file(cf, s1.S, m1, ring, n_cells, {ck1.as<uint8_t>(), cv1.as<uint8_t>()});
+            p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), rows, d_tr1.as<int32_t>(),
+                                    ring, s1.S, nullptr, m1);
+            p::q4_qsa_attend_nvfp4(d_q.as(), ck1.as<uint8_t>(), cv1.as<uint8_t>(), d_tr1.as<int32_t>(), sel_cap,
+                                   d_cnt.as<int32_t>(), d_out1.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                                   scale, 0, nullptr);
+
+            // v2
+            p::set_metal_hk_claim_tx_override_for_test(0);
+            p::set_metal_hk_claim_v2_override_for_test(1);
+            p::set_metal_hk_force_gpu_commit_for_test(false);
+            int bp2 = -1;
+            const int m2 = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), rows,
+                                                d_tr2.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                ent2.as<uint64_t>(), s2.S, nullptr, nullptr, &bp2);
+            fill_misses_from_file(cf, s2.S, m2, ring, n_cells, {ck2.as<uint8_t>(), cv2.as<uint8_t>()});
+            p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), rows, d_tr2.as<int32_t>(),
+                                    ring, s2.S, nullptr, m2);
+            p::q4_qsa_attend_nvfp4(d_q.as(), ck2.as<uint8_t>(), cv2.as<uint8_t>(), d_tr2.as<int32_t>(), sel_cap,
+                                   d_cnt.as<int32_t>(), d_out2.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                                   scale, 0, nullptr);
+
+            // claim_tx (UMA host commit)
+            p::set_metal_hk_claim_v2_override_for_test(0);
+            p::set_metal_hk_claim_tx_override_for_test(1);
+            p::set_metal_hk_force_gpu_commit_for_test(false);
+            int bpu = -1;
+            const int mu = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), rows,
+                                                d_tru.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                entu.as<uint64_t>(), su.S, nullptr, nullptr, &bpu);
+            fill_misses_from_file(cf, su.S, mu, ring, n_cells, {cku.as<uint8_t>(), cvu.as<uint8_t>()});
+            p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), rows, d_tru.as<int32_t>(),
+                                    ring, su.S, nullptr, mu);
+            p::q4_qsa_attend_nvfp4(d_q.as(), cku.as<uint8_t>(), cvu.as<uint8_t>(), d_tru.as<int32_t>(), sel_cap,
+                                   d_cnt.as<int32_t>(), d_outu.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                                   scale, 0, nullptr);
+
+            // claim_tx (forced GPU commit fallback)
+            p::set_metal_hk_claim_v2_override_for_test(0);
+            p::set_metal_hk_claim_tx_override_for_test(1);
+            p::set_metal_hk_force_gpu_commit_for_test(true);
+            int bpg = -1;
+            const int mg = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), rows,
+                                                d_trg.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                entg.as<uint64_t>(), sg.S, nullptr, nullptr, &bpg);
+            fill_misses_from_file(cf, sg.S, mg, ring, n_cells, {ckg.as<uint8_t>(), cvg.as<uint8_t>()});
+            p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), rows, d_trg.as<int32_t>(),
+                                    ring, sg.S, nullptr, mg);
+            p::q4_qsa_attend_nvfp4(d_q.as(), ckg.as<uint8_t>(), cvg.as<uint8_t>(), d_trg.as<int32_t>(), sel_cap,
+                                   d_cnt.as<int32_t>(), d_outg.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                                   scale, 0, nullptr);
+
+            p::q4_qsa_attend_nvfp4(d_q.as(), ref_k.as<uint8_t>(), ref_v.as<uint8_t>(), d_sel.as<int32_t>(), sel_cap,
+                                   d_cnt.as<int32_t>(), d_ref.as(), d_part.as(), part_floats, dim, n_head, n_kv, rows,
+                                   scale, 0, nullptr);
+            ck(g::device_synchronize());
+            p::set_metal_hk_force_gpu_commit_for_test(false);
+
+            // Step 0 starts from empty cache, so total distinct misses & bypass count are permutation-invariant.
+            if (step == 0 && (mu != m2 || mg != m2 || bpu != bp2 || bpg != bp2)) ++step0_err;
+            ent_uma_err += verify_ent_commit(eu_before, entu, su, mu, bpu, sets, slots, bypass);
+            ent_gpu_err += verify_ent_commit(eg_before, entg, sg, mg, bpg, sets, slots, bypass);
+
+            auto o1 = d_out1.read<float>(q.size());
+            auto o2 = d_out2.read<float>(q.size());
+            auto ou = d_outu.read<float>(q.size());
+            auto og = d_outg.read<float>(q.size());
+            auto oref = d_ref.read<float>(q.size());
+            for (size_t i = 0; i < oref.size(); ++i, ++checked_floats) {
+                if (!std::isfinite(ou[i]) || std::memcmp(&ou[i], &o1[i], 4) != 0) ++diff_uma_v1;
+                if (!std::isfinite(ou[i]) || std::memcmp(&ou[i], &o2[i], 4) != 0) ++diff_uma_v2;
+                if (!std::isfinite(ou[i]) || std::memcmp(&ou[i], &oref[i], 4) != 0) ++diff_uma_ref;
+                if (!std::isfinite(og[i]) || std::memcmp(&og[i], &o1[i], 4) != 0) ++diff_gpu_v1;
+                if (!std::isfinite(og[i]) || std::memcmp(&og[i], &o2[i], 4) != 0) ++diff_gpu_v2;
+                if (!std::isfinite(og[i]) || std::memcmp(&og[i], &oref[i], 4) != 0) ++diff_gpu_ref;
+            }
+        }
+        char lbl[96];
+        std::snprintf(lbl, sizeof(lbl), "sets=%d claim_tx UMA/GPU commit vs v1/v2/ref & ent[]", sets);
+        if (diff_uma_v1 || diff_uma_v2 || diff_uma_ref || diff_gpu_v1 || diff_gpu_v2 || diff_gpu_ref ||
+            ent_uma_err || ent_gpu_err || step0_err) {
+            std::printf("  %-58s FAIL uma=(%d,%d,%d) gpu=(%d,%d,%d) ent=(%d,%d) s0=%d\n",
+                        lbl, diff_uma_v1, diff_uma_v2, diff_uma_ref, diff_gpu_v1, diff_gpu_v2, diff_gpu_ref,
+                        ent_uma_err, ent_gpu_err, step0_err);
+            ++bad;
+        } else {
+            std::printf("  %-58s PASS 0-ULP & exact ent[] (%d floats, 8 steps)\n", lbl, checked_floats);
+        }
+
+        // Single-set 44-miss saturation with bypass=16: verify used_bypass_out == 12 and per-call ent[] commit exactness!
+        {
+            const int sat_bypass = 16;
+            const size_t svrows = (size_t) ring + 4u * (size_t) (slots + sat_bypass);
+            Buffer sc2(svrows * rb), sv2(svrows * rb);
+            Buffer scu(svrows * rb), svu(svrows * rb);
+            Buffer scg(svrows * rb), svg(svrows * rb);
+            init_ring(sc2, sv2);
+            init_ring(scu, svu);
+            init_ring(scg, svg);
+            Buffer se2((size_t) slots * sizeof(uint64_t));
+            Buffer seu((size_t) slots * sizeof(uint64_t));
+            Buffer seg((size_t) slots * sizeof(uint64_t));
+            p::q4_hk_clear(se2.as<uint64_t>(), slots, nullptr);
+            p::q4_hk_clear(seu.as<uint64_t>(), slots, nullptr);
+            p::q4_hk_clear(seg.as<uint64_t>(), slots, nullptr);
+            ck(g::device_synchronize());
+            auto seu_before = seu.read<uint64_t>((size_t) slots);
+            auto seg_before = seg.read<uint64_t>((size_t) slots);
+
+            HkScratchBufs ss2(n_cells, sel_cap / 4 + 2), ssu(n_cells, sel_cap / 4 + 2), ssg(n_cells, sel_cap / 4 + 2);
+            Buffer s_sel((size_t) sel_cap * 4), s_cnt(4);
+            Buffer s_tr2((size_t) sel_cap * 4), s_tru((size_t) sel_cap * 4), s_trg((size_t) sel_cap * 4);
+            auto sq = rand_vec((size_t) n_head * dim, rng, 0.5f);
+            Buffer sd_q(sq), sd_ou(sq.size() * 4), sd_og(sq.size() * 4), sd_ref(sq.size() * 4);
+
+            const int target_set = (sets == 3) ? 1 : 0;
+            std::vector<int32_t> sel((size_t) sel_cap, -1);
+            int k = 0;
+            for (int i = 0; i < 44; ++i) {
+                const int b = i * sets + target_set;
+                for (int j = 0; j < 4; ++j) sel[(size_t) k++] = b * 4 + j;
+            }
+            s_sel.put(sel.data(), sel.size() * 4);
+            s_cnt.put(&k, 4);
+
+            p::set_metal_hk_claim_tx_override_for_test(0);
+            p::set_metal_hk_claim_v2_override_for_test(1);
+            p::set_metal_hk_force_gpu_commit_for_test(false);
+            int bp_v2 = -1;
+            const int m_v2 = p::q4_hk_probe_claim(s_sel.as<int32_t>(), sel_cap, s_cnt.as<int32_t>(), 1,
+                                                  s_tr2.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, sat_bypass,
+                                                  se2.as<uint64_t>(), ss2.S, nullptr, nullptr, &bp_v2);
+            fill_misses_from_file(cf, ss2.S, m_v2, ring, n_cells, {sc2.as<uint8_t>(), sv2.as<uint8_t>()});
+            p::q4_hk_resolve_unmark(s_sel.as<int32_t>(), sel_cap, s_cnt.as<int32_t>(), 1, s_tr2.as<int32_t>(),
+                                    ring, ss2.S, nullptr, m_v2);
+
+            p::set_metal_hk_claim_v2_override_for_test(0);
+            p::set_metal_hk_claim_tx_override_for_test(1);
+            p::set_metal_hk_force_gpu_commit_for_test(false);
+            int bp_u = -1;
+            const int m_u = p::q4_hk_probe_claim(s_sel.as<int32_t>(), sel_cap, s_cnt.as<int32_t>(), 1,
+                                                 s_tru.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, sat_bypass,
+                                                 seu.as<uint64_t>(), ssu.S, nullptr, nullptr, &bp_u);
+            fill_misses_from_file(cf, ssu.S, m_u, ring, n_cells, {scu.as<uint8_t>(), svu.as<uint8_t>()});
+            p::q4_hk_resolve_unmark(s_sel.as<int32_t>(), sel_cap, s_cnt.as<int32_t>(), 1, s_tru.as<int32_t>(),
+                                    ring, ssu.S, nullptr, m_u);
+            p::q4_qsa_attend_nvfp4(sd_q.as(), scu.as<uint8_t>(), svu.as<uint8_t>(), s_tru.as<int32_t>(), sel_cap,
+                                   s_cnt.as<int32_t>(), sd_ou.as(), d_part.as(), part_floats, dim, n_head, n_kv, 1,
+                                   scale, 0, nullptr);
+
+            p::set_metal_hk_force_gpu_commit_for_test(true);
+            int bp_g = -1;
+            const int m_g = p::q4_hk_probe_claim(s_sel.as<int32_t>(), sel_cap, s_cnt.as<int32_t>(), 1,
+                                                 s_trg.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, sat_bypass,
+                                                 seg.as<uint64_t>(), ssg.S, nullptr, nullptr, &bp_g);
+            fill_misses_from_file(cf, ssg.S, m_g, ring, n_cells, {scg.as<uint8_t>(), svg.as<uint8_t>()});
+            p::q4_hk_resolve_unmark(s_sel.as<int32_t>(), sel_cap, s_cnt.as<int32_t>(), 1, s_trg.as<int32_t>(),
+                                    ring, ssg.S, nullptr, m_g);
+            p::q4_qsa_attend_nvfp4(sd_q.as(), scg.as<uint8_t>(), svg.as<uint8_t>(), s_trg.as<int32_t>(), sel_cap,
+                                   s_cnt.as<int32_t>(), sd_og.as(), d_part.as(), part_floats, dim, n_head, n_kv, 1,
+                                   scale, 0, nullptr);
+
+            p::q4_qsa_attend_nvfp4(sd_q.as(), ref_k.as<uint8_t>(), ref_v.as<uint8_t>(), s_sel.as<int32_t>(), sel_cap,
+                                   s_cnt.as<int32_t>(), sd_ref.as(), d_part.as(), part_floats, dim, n_head, n_kv, 1,
+                                   scale, 0, nullptr);
+            ck(g::device_synchronize());
+            p::set_metal_hk_force_gpu_commit_for_test(false);
+
+            const int sat_eu_err = verify_ent_commit(seu_before, seu, ssu, m_u, bp_u, sets, slots, sat_bypass);
+            const int sat_eg_err = verify_ent_commit(seg_before, seg, ssg, m_g, bp_g, sets, slots, sat_bypass);
+            std::snprintf(lbl, sizeof(lbl), "sets=%d sat 44-miss bp==12 & ent[] exact (uma/gpu)", sets);
+            if (m_v2 != 44 || m_u != 44 || m_g != 44 || bp_v2 != 12 || bp_u != 12 || bp_g != 12 ||
+                sat_eu_err != 0 || sat_eg_err != 0) {
+                std::printf("  %-58s FAIL m=(%d,%d,%d) bp=(%d,%d,%d) ent=(%d,%d)\n",
+                            lbl, m_v2, m_u, m_g, bp_v2, bp_u, bp_g, sat_eu_err, sat_eg_err);
+                ++bad;
+            } else {
+                std::printf("  %-58s PASS (m=44, bp=12, exact ent[])\n", lbl);
+            }
+            auto sref = sd_ref.read<float>(sq.size());
+            std::snprintf(lbl, sizeof(lbl), "sets=%d sat attend tx_uma vs ref", sets);
+            bad += compare_bitexact(sd_ou.read<float>(sq.size()), sref, lbl);
+            std::snprintf(lbl, sizeof(lbl), "sets=%d sat attend tx_gpu vs ref", sets);
+            bad += compare_bitexact(sd_og.read<float>(sq.size()), sref, lbl);
+        }
+    }
+
+    // 7.1b Multi-TG GPU commit (> 256 misses: 300 distinct misses -> grid_div(300, 256) == 2 TGs in q4_hk_commit_kernel)
+    {
+        const int m_sets = 16, m_slots = m_sets * 32, m_bypass = 32, m_sel_cap = 1280;
+        const size_t mvrows = (size_t) ring + 4u * (size_t) (m_slots + m_bypass);
+        Buffer mc2(mvrows * rb), mv2(mvrows * rb);
+        Buffer mcu(mvrows * rb), mvu(mvrows * rb);
+        Buffer mcg(mvrows * rb), mvg(mvrows * rb);
+        init_ring(mc2, mv2);
+        init_ring(mcu, mvu);
+        init_ring(mcg, mvg);
+        Buffer me2((size_t) m_slots * sizeof(uint64_t));
+        Buffer meu((size_t) m_slots * sizeof(uint64_t));
+        Buffer meg((size_t) m_slots * sizeof(uint64_t));
+        p::q4_hk_clear(me2.as<uint64_t>(), m_slots, nullptr);
+        p::q4_hk_clear(meu.as<uint64_t>(), m_slots, nullptr);
+        p::q4_hk_clear(meg.as<uint64_t>(), m_slots, nullptr);
+        ck(g::device_synchronize());
+        auto meu_before = meu.read<uint64_t>((size_t) m_slots);
+        auto meg_before = meg.read<uint64_t>((size_t) m_slots);
+
+        HkScratchBufs ms2(n_cells, m_sel_cap / 4 + 2);
+        HkScratchBufs msu(n_cells, m_sel_cap / 4 + 2);
+        HkScratchBufs msg(n_cells, m_sel_cap / 4 + 2);
+        Buffer m_sel((size_t) m_sel_cap * 4), m_cnt(4);
+        Buffer m_tr2((size_t) m_sel_cap * 4), m_tru((size_t) m_sel_cap * 4), m_trg((size_t) m_sel_cap * 4);
+        auto mq = rand_vec((size_t) n_head * dim, rng, 0.5f);
+        Buffer md_q(mq), md_ou(mq.size() * 4), md_og(mq.size() * 4);
+        Buffer md_ohit_u(mq.size() * 4), md_ohit_g(mq.size() * 4), md_ref(mq.size() * 4);
+
+        std::vector<int32_t> sel((size_t) m_sel_cap, -1);
+        int k = 0;
+        for (int b = 0; b < 300; ++b) {
+            for (int j = 0; j < 4; ++j) sel[(size_t) k++] = b * 4 + j;
+        }
+        m_sel.put(sel.data(), sel.size() * 4);
+        m_cnt.put(&k, 4);
+
+        p::set_metal_hk_claim_tx_override_for_test(0);
+        p::set_metal_hk_claim_v2_override_for_test(1);
+        p::set_metal_hk_force_gpu_commit_for_test(false);
+        int bp_v2 = -1;
+        const int m_v2 = p::q4_hk_probe_claim(m_sel.as<int32_t>(), m_sel_cap, m_cnt.as<int32_t>(), 1,
+                                              m_tr2.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, m_slots, m_bypass,
+                                              me2.as<uint64_t>(), ms2.S, nullptr, nullptr, &bp_v2);
+        fill_misses_from_file(cf, ms2.S, m_v2, ring, n_cells, {mc2.as<uint8_t>(), mv2.as<uint8_t>()});
+        p::q4_hk_resolve_unmark(m_sel.as<int32_t>(), m_sel_cap, m_cnt.as<int32_t>(), 1, m_tr2.as<int32_t>(),
+                                ring, ms2.S, nullptr, m_v2);
+
+        p::set_metal_hk_claim_v2_override_for_test(0);
+        p::set_metal_hk_claim_tx_override_for_test(1);
+        p::set_metal_hk_force_gpu_commit_for_test(false);
+        int bp_u = -1;
+        const int m_u = p::q4_hk_probe_claim(m_sel.as<int32_t>(), m_sel_cap, m_cnt.as<int32_t>(), 1,
+                                             m_tru.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, m_slots, m_bypass,
+                                             meu.as<uint64_t>(), msu.S, nullptr, nullptr, &bp_u);
+        fill_misses_from_file(cf, msu.S, m_u, ring, n_cells, {mcu.as<uint8_t>(), mvu.as<uint8_t>()});
+        p::q4_hk_resolve_unmark(m_sel.as<int32_t>(), m_sel_cap, m_cnt.as<int32_t>(), 1, m_tru.as<int32_t>(),
+                                ring, msu.S, nullptr, m_u);
+        p::q4_qsa_attend_nvfp4(md_q.as(), mcu.as<uint8_t>(), mvu.as<uint8_t>(), m_tru.as<int32_t>(), m_sel_cap,
+                               m_cnt.as<int32_t>(), md_ou.as(), d_part.as(), part_floats, dim, n_head, n_kv, 1,
+                               scale, 0, nullptr);
+
+        p::set_metal_hk_force_gpu_commit_for_test(true);
+        int bp_g = -1;
+        const int m_g = p::q4_hk_probe_claim(m_sel.as<int32_t>(), m_sel_cap, m_cnt.as<int32_t>(), 1,
+                                             m_trg.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, m_slots, m_bypass,
+                                             meg.as<uint64_t>(), msg.S, nullptr, nullptr, &bp_g);
+        fill_misses_from_file(cf, msg.S, m_g, ring, n_cells, {mcg.as<uint8_t>(), mvg.as<uint8_t>()});
+        p::q4_hk_resolve_unmark(m_sel.as<int32_t>(), m_sel_cap, m_cnt.as<int32_t>(), 1, m_trg.as<int32_t>(),
+                                ring, msg.S, nullptr, m_g);
+        p::q4_qsa_attend_nvfp4(md_q.as(), mcg.as<uint8_t>(), mvg.as<uint8_t>(), m_trg.as<int32_t>(), m_sel_cap,
+                               m_cnt.as<int32_t>(), md_og.as(), d_part.as(), part_floats, dim, n_head, n_kv, 1,
+                               scale, 0, nullptr);
+
+        p::q4_qsa_attend_nvfp4(md_q.as(), ref_k.as<uint8_t>(), ref_v.as<uint8_t>(), m_sel.as<int32_t>(), m_sel_cap,
+                               m_cnt.as<int32_t>(), md_ref.as(), d_part.as(), part_floats, dim, n_head, n_kv, 1,
+                               scale, 0, nullptr);
+        ck(g::device_synchronize());
+
+        const int m_eu_err = verify_ent_commit(meu_before, meu, msu, m_u, bp_u, m_sets, m_slots, m_bypass);
+        const int m_eg_err = verify_ent_commit(meg_before, meg, msg, m_g, bp_g, m_sets, m_slots, m_bypass);
+        auto sorted_nonzero_tags = [&](const Buffer& eb) {
+            auto vals = eb.read<uint64_t>((size_t) m_slots);
+            std::vector<uint32_t> tags;
+            tags.reserve(300);
+            for (uint64_t e : vals) {
+                const uint32_t t = uint32_t(e & 0xFFFFFFFFu);
+                if (t != 0u) tags.push_back(t);
+            }
+            std::sort(tags.begin(), tags.end());
+            return tags;
+        };
+        std::vector<uint32_t> want_tags(300);
+        for (uint32_t b = 0; b < 300; ++b) want_tags[b] = b + 1u;
+        const auto tags_v2 = sorted_nonzero_tags(me2);
+        const auto tags_u = sorted_nonzero_tags(meu);
+        const auto tags_g = sorted_nonzero_tags(meg);
+        if (m_v2 != 300 || m_u != 300 || m_g != 300 || bp_v2 != 0 || bp_u != 0 || bp_g != 0 ||
+            m_eu_err != 0 || m_eg_err != 0 || tags_v2 != want_tags || tags_u != want_tags || tags_g != want_tags) {
+            std::printf("  %-58s FAIL m=(%d,%d,%d) bp=(%d,%d,%d) ent=(%d,%d) tags=(%zu,%zu,%zu)\n",
+                        "300-miss multi-TG commit exact ent[] & tag sets",
+                        m_v2, m_u, m_g, bp_v2, bp_u, bp_g, m_eu_err, m_eg_err,
+                        tags_v2.size(), tags_u.size(), tags_g.size());
+            ++bad;
+        } else {
+            std::printf("  %-58s PASS (300 misses, 2 TGs, exact ent[] & tag sets)\n",
+                        "300-miss multi-TG commit exact ent[] & tag sets");
+        }
+        auto mref = md_ref.read<float>(mq.size());
+        bad += compare_bitexact(md_ou.read<float>(mq.size()), mref, "300-miss multi-TG attend tx_uma vs ref");
+        bad += compare_bitexact(md_og.read<float>(mq.size()), mref, "300-miss multi-TG attend tx_gpu vs ref");
+
+        // Re-query all 300 blocks on BOTH tx_uma & tx_gpu WITHOUT ColdFile reads (proves TG 0 & TG 1 committed validly)
+        auto meu_pre_hit = meu.read<uint64_t>((size_t) m_slots);
+        auto meg_pre_hit = meg.read<uint64_t>((size_t) m_slots);
+
+        p::set_metal_hk_force_gpu_commit_for_test(false);
+        int bp_hit_u = -1;
+        const int m_hit_u = p::q4_hk_probe_claim(m_sel.as<int32_t>(), m_sel_cap, m_cnt.as<int32_t>(), 1,
+                                                 m_tru.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, m_slots, m_bypass,
+                                                 meu.as<uint64_t>(), msu.S, nullptr, nullptr, &bp_hit_u);
+        p::q4_hk_resolve_unmark(m_sel.as<int32_t>(), m_sel_cap, m_cnt.as<int32_t>(), 1, m_tru.as<int32_t>(),
+                                ring, msu.S, nullptr, m_hit_u);
+        p::q4_qsa_attend_nvfp4(md_q.as(), mcu.as<uint8_t>(), mvu.as<uint8_t>(), m_tru.as<int32_t>(), m_sel_cap,
+                               m_cnt.as<int32_t>(), md_ohit_u.as(), d_part.as(), part_floats, dim, n_head, n_kv, 1,
+                               scale, 0, nullptr);
+
+        p::set_metal_hk_force_gpu_commit_for_test(true);
+        int bp_hit_g = -1;
+        const int m_hit_g = p::q4_hk_probe_claim(m_sel.as<int32_t>(), m_sel_cap, m_cnt.as<int32_t>(), 1,
+                                                 m_trg.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, m_slots, m_bypass,
+                                                 meg.as<uint64_t>(), msg.S, nullptr, nullptr, &bp_hit_g);
+        p::q4_hk_resolve_unmark(m_sel.as<int32_t>(), m_sel_cap, m_cnt.as<int32_t>(), 1, m_trg.as<int32_t>(),
+                                ring, msg.S, nullptr, m_hit_g);
+        p::q4_qsa_attend_nvfp4(md_q.as(), mcg.as<uint8_t>(), mvg.as<uint8_t>(), m_trg.as<int32_t>(), m_sel_cap,
+                               m_cnt.as<int32_t>(), md_ohit_g.as(), d_part.as(), part_floats, dim, n_head, n_kv, 1,
+                               scale, 0, nullptr);
+        ck(g::device_synchronize());
+        p::set_metal_hk_force_gpu_commit_for_test(false);
+
+        const int hit_eu_err = verify_ent_commit(meu_pre_hit, meu, msu, m_hit_u, bp_hit_u, m_sets, m_slots, m_bypass);
+        const int hit_eg_err = verify_ent_commit(meg_pre_hit, meg, msg, m_hit_g, bp_hit_g, m_sets, m_slots, m_bypass);
+        if (m_hit_u != 0 || bp_hit_u != 0 || hit_eu_err != 0) {
+            std::printf("  %-58s FAIL expected 0 misses on 300-block tx_uma re-query, got m=%d bp=%d err=%d\n",
+                        "300-miss multi-TG tx_uma re-query 0-miss & 0-ULP", m_hit_u, bp_hit_u, hit_eu_err);
+            ++bad;
+        } else {
+            bad += compare_bitexact(md_ohit_u.read<float>(mq.size()), mref,
+                                    "300-miss multi-TG tx_uma re-query 0-miss & 0-ULP");
+        }
+        if (m_hit_g != 0 || bp_hit_g != 0 || hit_eg_err != 0) {
+            std::printf("  %-58s FAIL expected 0 misses on 300-block tx_gpu re-query, got m=%d bp=%d err=%d\n",
+                        "300-miss multi-TG tx_gpu re-query 0-miss & 0-ULP", m_hit_g, bp_hit_g, hit_eg_err);
+            ++bad;
+        } else {
+            bad += compare_bitexact(md_ohit_g.read<float>(mq.size()), mref,
+                                    "300-miss multi-TG tx_gpu re-query 0-miss & 0-ULP");
+        }
+    }
+
+    // 7.2 Forced bypass overflow (err == 2) zero-wipe test + AIMD retry loop
+    {
+        const int sets = 4, slots = 128, bypass = 16;
+        const size_t vrows = (size_t) ring + 4u * (size_t) (slots + bypass);
+        const size_t mark_words = (size_t(n_cells + 3) / 4 + 8);
+        Buffer ck_b(vrows * rb), cv_b(vrows * rb);
+        init_ring(ck_b, cv_b);
+        Buffer ent((size_t) slots * sizeof(uint64_t));
+        p::q4_hk_clear(ent.as<uint64_t>(), slots, nullptr);
+        HkScratchBufs scratch(n_cells, 8 * (sel_cap / 4 + 2));
+
+        p::set_metal_hk_claim_v2_override_for_test(0);
+        p::set_metal_hk_claim_tx_override_for_test(1);
+        p::set_metal_hk_force_gpu_commit_for_test(false);
+
+        // Prime 32 valid cached blocks across sets 0, 1, 2, 3 (8 blocks per set)
+        std::vector<int32_t> prime_sel((size_t) sel_cap, -1);
+        int prime_k = 0;
+        for (int i = 0; i < 8; ++i) {
+            for (int s = 0; s < sets; ++s) {
+                const int b = i * sets + s;
+                for (int j = 0; j < 4; ++j) prime_sel[(size_t) prime_k++] = b * 4 + j;
+            }
+        }
+        auto q_prime = rand_vec((size_t) n_head * dim, rng, 0.5f);
+        Buffer d_q(q_prime), d_out(q_prime.size() * 4), d_ref(q_prime.size() * 4);
+        Buffer d_sel((size_t) sel_cap * 4), d_cnt(4), d_tr((size_t) sel_cap * 4);
+        d_sel.put(prime_sel.data(), prime_sel.size() * 4);
+        d_cnt.put(&prime_k, 4);
+
+        int prime_bp = -1;
+        const int prime_miss = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                    d_tr.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                    ent.as<uint64_t>(), scratch.S, nullptr, nullptr, &prime_bp);
+        fill_misses_from_file(cf, scratch.S, prime_miss, ring, n_cells, {ck_b.as<uint8_t>(), cv_b.as<uint8_t>()});
+        p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr.as<int32_t>(),
+                                ring, scratch.S, nullptr, prime_miss);
+        p::q4_qsa_attend_nvfp4(d_q.as(), ref_k.as<uint8_t>(), ref_v.as<uint8_t>(), d_sel.as<int32_t>(), sel_cap,
+                               d_cnt.as<int32_t>(), d_ref.as(), d_part.as(), part_floats, dim, n_head, n_kv, 1,
+                               scale, 0, nullptr);
+        ck(g::device_synchronize());
+        auto prime_ref = d_ref.read<float>(q_prime.size());
+
+        auto ent_prime = ent.read<uint64_t>((size_t) slots);
+        std::vector<uint32_t> tags_before((size_t) slots);
+        int nonzero_tags = 0;
+        for (int s = 0; s < slots; ++s) {
+            tags_before[(size_t) s] = uint32_t(ent_prime[(size_t) s] & 0xFFFFFFFFu);
+            if (tags_before[(size_t) s] != 0u) ++nonzero_tags;
+        }
+        if (prime_miss != 32 || prime_bp != 0 || nonzero_tags != 32) {
+            std::printf("  %-58s FAIL prime_miss=%d bp=%d tags=%d\n",
+                        "claim_tx prime 32 blocks across sets 0..3", prime_miss, prime_bp, nonzero_tags);
+            ++bad;
+        } else {
+            std::printf("  %-58s PASS (32 tags primed)\n", "claim_tx prime 32 blocks across sets 0..3");
+        }
+
+        // Build forced bypass overflow: 50 new misses hashing to set 0 (> 32 + 16 = 48) PLUS hits in sets 1..3
+        std::vector<int32_t> ovf_sel((size_t) sel_cap, -1);
+        int ovf_k = 0;
+        for (int i = 0; i < 8; ++i) {
+            for (int s = 1; s < sets; ++s) {
+                const int b = i * sets + s;
+                for (int j = 0; j < 4; ++j) ovf_sel[(size_t) ovf_k++] = b * 4 + j;
+            }
+        }
+        for (int i = 0; i < 50; ++i) {
+            const int b = (20 + i) * sets;   // all hash to set 0
+            for (int j = 0; j < 4; ++j) ovf_sel[(size_t) ovf_k++] = b * 4 + j;
+        }
+
+        auto check_zero_wipe_and_requery = [&](const char* label) {
+            auto ent_after = ent.read<uint64_t>((size_t) slots);
+            int tag_diffs = 0;
+            for (int s = 0; s < slots; ++s) {
+                const uint32_t t = uint32_t(ent_after[(size_t) s] & 0xFFFFFFFFu);
+                if (t != tags_before[(size_t) s]) ++tag_diffs;
+            }
+            auto marks = scratch.mark.read<int32_t>(mark_words);
+            int mark_dirty = 0;
+            for (int32_t mv : marks)
+                if (mv != 0) ++mark_dirty;
+            if (tag_diffs != 0 || mark_dirty != 0) {
+                std::printf("  %-58s FAIL tag_diffs=%d mark_dirty=%d\n", label, tag_diffs, mark_dirty);
+                ++bad;
+            } else {
+                std::printf("  %-58s PASS (0 tags wiped, mark[] 100%% zero)\n", label);
+            }
+
+            // Immediately re-query all 32 primed blocks WITHOUT re-reading from ColdFile!
+            d_sel.put(prime_sel.data(), prime_sel.size() * 4);
+            d_cnt.put(&prime_k, 4);
+            int hit_bp = -1;
+            const int hit_miss = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                      d_tr.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                      ent.as<uint64_t>(), scratch.S, nullptr, nullptr, &hit_bp);
+            p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr.as<int32_t>(),
+                                    ring, scratch.S, nullptr, hit_miss);
+            p::q4_qsa_attend_nvfp4(d_q.as(), ck_b.as<uint8_t>(), cv_b.as<uint8_t>(), d_tr.as<int32_t>(), sel_cap,
+                                   d_cnt.as<int32_t>(), d_out.as(), d_part.as(), part_floats, dim, n_head, n_kv, 1,
+                                   scale, 0, nullptr);
+            ck(g::device_synchronize());
+            char rlbl[96];
+            std::snprintf(rlbl, sizeof(rlbl), "%s -> re-query 0-miss & 0-ULP", label);
+            if (hit_miss != 0 || hit_bp != 0) {
+                std::printf("  %-58s FAIL expected n_miss=0 bp=0, got n_miss=%d bp=%d\n", rlbl, hit_miss, hit_bp);
+                ++bad;
+            } else {
+                bad += compare_bitexact(d_out.read<float>(q_prime.size()), prime_ref, rlbl);
+            }
+        };
+
+        // 7.2a Non-throwing overflow_out path
+        d_sel.put(ovf_sel.data(), ovf_sel.size() * 4);
+        d_cnt.put(&ovf_k, 4);
+        bool ovf = false;
+        int ovf_bp = 99;
+        const int r_ovf = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                               d_tr.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                               ent.as<uint64_t>(), scratch.S, nullptr, &ovf, &ovf_bp);
+        if (r_ovf != -1 || !ovf || ovf_bp != 0) {
+            std::printf("  %-58s FAIL expected r=-1 ovf=1 bp=0, got r=%d ovf=%d bp=%d\n",
+                        "claim_tx err=2 non-throwing overflow_out", r_ovf, int(ovf), ovf_bp);
+            ++bad;
+        } else {
+            std::printf("  %-58s PASS returned -1 + ovf=true\n", "claim_tx err=2 non-throwing overflow_out");
+        }
+        check_zero_wipe_and_requery("err=2 (overflow_out)");
+
+        // 7.2b Throwing path (overflow_out == nullptr)
+        d_sel.put(ovf_sel.data(), ovf_sel.size() * 4);
+        d_cnt.put(&ovf_k, 4);
+        int thr_bp = 99;
+        std::string err_msg;
+        try {
+            (void) p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                        d_tr.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                        ent.as<uint64_t>(), scratch.S, nullptr, nullptr, &thr_bp);
+        } catch (const std::runtime_error& e) {
+            err_msg = e.what();
+        }
+        if (err_msg.find("bypass slots exhausted") == std::string::npos || thr_bp != 0) {
+            std::printf("  %-58s FAIL expected bypass throw & bp=0, got bp=%d msg=%s\n",
+                        "claim_tx err=2 throwing path", thr_bp, err_msg.c_str());
+            ++bad;
+        } else {
+            std::printf("  %-58s PASS threw bypass slots exhausted\n", "claim_tx err=2 throwing path");
+        }
+        check_zero_wipe_and_requery("err=2 (throw)");
+
+        // 7.2c Real GPU AIMD retry loop (m=16, step_cap=8 -> overflow -> halve to 4 -> 2 low-bp steps -> recover to 8)
+        {
+            const int m = 16;
+            const size_t hq = (size_t) n_head * dim;
+            Buffer ack(vrows * rb), acv(vrows * rb);
+            init_ring(ack, acv);
+            Buffer aent((size_t) slots * sizeof(uint64_t));
+            p::q4_hk_clear(aent.as<uint64_t>(), slots, nullptr);
+            HkScratchBufs ascr(n_cells, 8 * (sel_cap / 4 + 2));
+
+            // Prime 24 blocks in sets 1..3
+            std::vector<int32_t> ap_sel((size_t) sel_cap, -1);
+            int ap_k = 0;
+            for (int i = 0; i < 8; ++i) {
+                for (int s = 1; s < sets; ++s) {
+                    const int b = i * sets + s;
+                    for (int j = 0; j < 4; ++j) ap_sel[(size_t) ap_k++] = b * 4 + j;
+                }
+            }
+            Buffer ad_psel(ap_sel.size() * 4), ad_pcnt(4), ad_ptr(ap_sel.size() * 4);
+            ad_psel.put(ap_sel.data(), ap_sel.size() * 4);
+            ad_pcnt.put(&ap_k, 4);
+            const int ap_miss = p::q4_hk_probe_claim(ad_psel.as<int32_t>(), sel_cap, ad_pcnt.as<int32_t>(), 1,
+                                                     ad_ptr.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                     aent.as<uint64_t>(), ascr.S, nullptr);
+            fill_misses_from_file(cf, ascr.S, ap_miss, ring, n_cells, {ack.as<uint8_t>(), acv.as<uint8_t>()});
+            p::q4_hk_resolve_unmark(ad_psel.as<int32_t>(), sel_cap, ad_pcnt.as<int32_t>(), 1, ad_ptr.as<int32_t>(),
+                                    ring, ascr.S, nullptr, ap_miss);
+            ck(g::device_synchronize());
+            auto aent_before = aent.read<uint64_t>((size_t) slots);
+
+            // Build 16 rows: rows 0..7 each need 7 distinct set-0 blocks (56 > 48 -> overflow at sm=8; 28 <= 32 at sm=4)
+            // plus 4 primed blocks from sets 1..3; rows 8..15 hit primed blocks in sets 1..3 + 1 set-0 block each.
+            std::vector<int32_t> msel((size_t) m * sel_cap, -1), mcnt((size_t) m, 0);
+            for (int r = 0; r < m; ++r) {
+                int k = 0;
+                if (r < 8) {
+                    for (int t = 0; t < 7; ++t) {
+                        const int b = (30 + r * 7 + t) * sets;   // set 0
+                        for (int j = 0; j < 4; ++j) msel[(size_t) r * sel_cap + k++] = b * 4 + j;
+                    }
+                    for (int t = 0; t < 4; ++t) {
+                        const int b = ((r + t) % 8) * sets + (1 + (t % 3));   // primed sets 1..3
+                        for (int j = 0; j < 4; ++j) msel[(size_t) r * sel_cap + k++] = b * 4 + j;
+                    }
+                } else {
+                    for (int t = 0; t < 8; ++t) {
+                        const int b = t * sets + (1 + ((r + t) % 3));   // primed sets 1..3
+                        for (int j = 0; j < 4; ++j) msel[(size_t) r * sel_cap + k++] = b * 4 + j;
+                    }
+                    const int b0 = (30 + (r - 8) * 7) * sets;
+                    for (int j = 0; j < 4; ++j) msel[(size_t) r * sel_cap + k++] = b0 * 4 + j;
+                }
+                mcnt[(size_t) r] = k;
+            }
+            auto mq = rand_vec((size_t) m * hq, rng, 0.5f);
+            Buffer d_mq(mq), d_msel(msel.size() * 4), d_mcnt(mcnt.size() * 4);
+            Buffer d_mtr((size_t) 8 * sel_cap * 4);
+            Buffer d_mout(mq.size() * 4), d_mref(mq.size() * 4);
+            d_msel.put(msel.data(), msel.size() * 4);
+            d_mcnt.put(mcnt.data(), mcnt.size() * 4);
+
+            auto aimd = p::Qwen4HkAimdState::init(/*in_read=*/true, /*prefill_rows_cap=*/8, /*max_rows=*/m,
+                                                  /*default_rows=*/4);
+            int aimd_ovfs = 0, aimd_wiped = 0;
+            bool halved_to_4 = false, recovered_to_8 = false, ran_recovered_8 = false;
+            for (int sub = 0; sub < m;) {
+                const int sm = std::max(1, std::min(aimd.cur_step, m - sub));
+                const int32_t* ids_s = d_msel.as<int32_t>() + (size_t) sub * sel_cap;
+                const int32_t* cnt_s = d_mcnt.as<int32_t>() + sub;
+                bool aovf = false;
+                int abp = 0;
+                const int amiss = p::q4_hk_probe_claim(ids_s, sel_cap, cnt_s, sm, d_mtr.as<int32_t>(), ring_lo,
+                                                       nullptr, 0, 0, ring, slots, bypass, aent.as<uint64_t>(),
+                                                       ascr.S, nullptr, sm > 1 ? &aovf : nullptr, &abp);
+                if (amiss < 0 && aovf) {
+                    ++aimd_ovfs;
+                    // Verify ALL slots (0..slots-1) have zero pre-existing tags wiped and zero leaked tags!
+                    auto aent_now = aent.read<uint64_t>((size_t) slots);
+                    for (int s = 0; s < slots; ++s) {
+                        if (uint32_t(aent_now[(size_t) s] & 0xFFFFFFFFu) !=
+                            uint32_t(aent_before[(size_t) s] & 0xFFFFFFFFu)) {
+                            ++aimd_wiped;
+                        }
+                    }
+                    aimd.on_overflow(sm);
+                    if (aimd.cur_step == 4) halved_to_4 = true;
+                    continue;
+                }
+                if (sub >= 8 && sm == 8) ran_recovered_8 = true;
+                fill_misses_from_file(cf, ascr.S, amiss, ring, n_cells, {ack.as<uint8_t>(), acv.as<uint8_t>()});
+                p::q4_hk_resolve_unmark(ids_s, sel_cap, cnt_s, sm, d_mtr.as<int32_t>(), ring, ascr.S, nullptr, amiss);
+                p::q4_qsa_attend_nvfp4(d_mq.as() + (size_t) sub * hq, ack.as<uint8_t>(), acv.as<uint8_t>(),
+                                       d_mtr.as<int32_t>(), sel_cap, cnt_s, d_mout.as() + (size_t) sub * hq,
+                                       d_part.as(), part_floats, dim, n_head, n_kv, sm, scale, 0, nullptr);
+                p::q4_qsa_attend_nvfp4(d_mq.as() + (size_t) sub * hq, ref_k.as<uint8_t>(), ref_v.as<uint8_t>(),
+                                       ids_s, sel_cap, cnt_s, d_mref.as() + (size_t) sub * hq,
+                                       d_part.as(), part_floats, dim, n_head, n_kv, sm, scale, 0, nullptr);
+                aimd.on_success(sm, abp, bypass);
+                if (halved_to_4 && aimd.cur_step == 8) recovered_to_8 = true;
+                sub += sm;
+            }
+            ck(g::device_synchronize());
+            if (aimd_ovfs != 1 || aimd_wiped != 0 || !halved_to_4 || !recovered_to_8 || !ran_recovered_8) {
+                std::printf("  %-58s FAIL ovfs=%d wiped=%d half=%d rec=%d ran8=%d\n",
+                            "claim_tx AIMD retry (8->ovf->4->4->8, 0-wipe)",
+                            aimd_ovfs, aimd_wiped, int(halved_to_4), int(recovered_to_8), int(ran_recovered_8));
+                ++bad;
+            } else {
+                std::printf("  %-58s PASS (8->ovf->4->4->8, 0 tags wiped)\n",
+                            "claim_tx AIMD retry (8->ovf->4->4->8, 0-wipe)");
+            }
+            bad += compare_bitexact(d_mout.read<float>(mq.size()), d_mref.read<float>(mq.size()),
+                                    "claim_tx AIMD 16-row NVFP4 attend (0-ULP)");
+        }
+
+        // 7.2d Exact clk wraparound self-heal on err == 2 under claim_tx:
+        // Synthetic wrapped ages (age = 0xFFFFFFF0u > clk) make all 32 ways look non-evictable -> err == 2 triggers
+        // self-heal q4_hk_clear so subsequent claims succeed without deadlock (while normal age <= clk preserves 100%
+        // of tags as proven in 7.2a-7.2c).
+        {
+            Buffer wck(vrows * rb), wcv(vrows * rb);
+            init_ring(wck, wcv);
+            Buffer went((size_t) slots * sizeof(uint64_t));
+            HkScratchBufs wscr(n_cells, sel_cap / 4 + 2);
+
+            std::vector<uint64_t> wrapped((size_t) slots, 0);
+            for (int s = 0; s < sets; ++s) {
+                for (int w = 0; w < 32; ++w) {
+                    const uint32_t blk = uint32_t(w * sets + s);
+                    wrapped[(size_t) (s * 32 + w)] = (uint64_t(0xFFFFFFF0u) << 32) | uint64_t(blk + 1u);
+                }
+            }
+            went.put(wrapped.data(), wrapped.size() * sizeof(uint64_t));
+
+            // 17 brand-new misses hashing to set 0: with all 32 ways stuck at age > clk, all 17 spill to bypass (> 16)
+            std::vector<int32_t> wsel((size_t) sel_cap, -1);
+            int wk = 0;
+            for (int i = 0; i < 17; ++i) {
+                const int b = (40 + i) * sets;
+                for (int j = 0; j < 4; ++j) wsel[(size_t) wk++] = b * 4 + j;
+            }
+            auto wq = rand_vec((size_t) n_head * dim, rng, 0.5f);
+            Buffer wd_q(wq), wd_out(wq.size() * 4), wd_ref(wq.size() * 4);
+            Buffer wd_sel(wsel.size() * 4), wd_cnt(4), wd_tr(wsel.size() * 4);
+            wd_sel.put(wsel.data(), wsel.size() * 4);
+            wd_cnt.put(&wk, 4);
+
+            p::set_metal_hk_claim_v2_override_for_test(0);
+            p::set_metal_hk_claim_tx_override_for_test(1);
+            p::set_metal_hk_force_gpu_commit_for_test(false);
+
+            bool wovf = false;
+            int wbp = 99;
+            const int wr1 = p::q4_hk_probe_claim(wd_sel.as<int32_t>(), sel_cap, wd_cnt.as<int32_t>(), 1,
+                                                 wd_tr.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                 went.as<uint64_t>(), wscr.S, nullptr, &wovf, &wbp);
+            auto went_healed = went.read<uint64_t>((size_t) slots);
+            int nonzero_after_heal = 0;
+            for (uint64_t e : went_healed)
+                if (e != 0u) ++nonzero_after_heal;
+            if (wr1 != -1 || !wovf || wbp != 0 || nonzero_after_heal != 0) {
+                std::printf("  %-58s FAIL wr1=%d ovf=%d bp=%d nonzero=%d\n",
+                            "claim_tx clk wraparound (age > clk) self-heal clear",
+                            wr1, int(wovf), wbp, nonzero_after_heal);
+                ++bad;
+            } else {
+                std::printf("  %-58s PASS (err=2 triggered self-heal clear)\n",
+                            "claim_tx clk wraparound (age > clk) self-heal clear");
+            }
+
+            // Immediate retry of exact same 17-miss query now succeeds cleanly without deadlock!
+            bool wovf2 = true;
+            int wbp2 = -1;
+            const int wr2 = p::q4_hk_probe_claim(wd_sel.as<int32_t>(), sel_cap, wd_cnt.as<int32_t>(), 1,
+                                                 wd_tr.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                 went.as<uint64_t>(), wscr.S, nullptr, &wovf2, &wbp2);
+            if (wr2 != 17 || wovf2 || wbp2 != 0) {
+                std::printf("  %-58s FAIL expected wr2=17 ovf2=0 bp2=0, got wr2=%d ovf2=%d bp2=%d\n",
+                            "claim_tx post-wraparound retry succeeds (0-ULP)", wr2, int(wovf2), wbp2);
+                ++bad;
+            } else {
+                fill_misses_from_file(cf, wscr.S, wr2, ring, n_cells, {wck.as<uint8_t>(), wcv.as<uint8_t>()});
+                p::q4_hk_resolve_unmark(wd_sel.as<int32_t>(), sel_cap, wd_cnt.as<int32_t>(), 1, wd_tr.as<int32_t>(),
+                                        ring, wscr.S, nullptr, wr2);
+                p::q4_qsa_attend_nvfp4(wd_q.as(), wck.as<uint8_t>(), wcv.as<uint8_t>(), wd_tr.as<int32_t>(), sel_cap,
+                                       wd_cnt.as<int32_t>(), wd_out.as(), d_part.as(), part_floats, dim, n_head, n_kv,
+                                       1, scale, 0, nullptr);
+                p::q4_qsa_attend_nvfp4(wd_q.as(), ref_k.as<uint8_t>(), ref_v.as<uint8_t>(), wd_sel.as<int32_t>(),
+                                       sel_cap, wd_cnt.as<int32_t>(), wd_ref.as(), d_part.as(), part_floats, dim,
+                                       n_head, n_kv, 1, scale, 0, nullptr);
+                ck(g::device_synchronize());
+                bad += compare_bitexact(wd_out.read<float>(wq.size()), wd_ref.read<float>(wq.size()),
+                                        "claim_tx post-wraparound retry succeeds (0-ULP)");
+            }
+        }
+    }
+
+    // 7.3 Forced miss_cap overflow (err == 1) zero-wipe test
+    {
+        const int sets = 4, slots = 128, bypass = 16;
+        const size_t vrows = (size_t) ring + 4u * (size_t) (slots + bypass);
+        const size_t mark_words = (size_t(n_cells + 3) / 4 + 8);
+        Buffer ck_b(vrows * rb), cv_b(vrows * rb);
+        init_ring(ck_b, cv_b);
+        Buffer ent((size_t) slots * sizeof(uint64_t));
+        p::q4_hk_clear(ent.as<uint64_t>(), slots, nullptr);
+        HkScratchBufs scratch(n_cells, sel_cap / 4 + 2);
+
+        p::set_metal_hk_claim_v2_override_for_test(0);
+        p::set_metal_hk_claim_tx_override_for_test(1);
+        p::set_metal_hk_force_gpu_commit_for_test(false);
+
+        // Prime 16 valid cached blocks across sets 0..3
+        std::vector<int32_t> prime_sel((size_t) sel_cap, -1);
+        int prime_k = 0;
+        for (int i = 0; i < 4; ++i) {
+            for (int s = 0; s < sets; ++s) {
+                const int b = i * sets + s;
+                for (int j = 0; j < 4; ++j) prime_sel[(size_t) prime_k++] = b * 4 + j;
+            }
+        }
+        auto q = rand_vec((size_t) n_head * dim, rng, 0.5f);
+        Buffer d_q(q), d_out(q.size() * 4), d_ref(q.size() * 4);
+        Buffer d_sel((size_t) sel_cap * 4), d_cnt(4), d_tr((size_t) sel_cap * 4);
+        d_sel.put(prime_sel.data(), prime_sel.size() * 4);
+        d_cnt.put(&prime_k, 4);
+        const int pm = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                            d_tr.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                            ent.as<uint64_t>(), scratch.S, nullptr);
+        fill_misses_from_file(cf, scratch.S, pm, ring, n_cells, {ck_b.as<uint8_t>(), cv_b.as<uint8_t>()});
+        p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr.as<int32_t>(),
+                                ring, scratch.S, nullptr, pm);
+        p::q4_qsa_attend_nvfp4(d_q.as(), ref_k.as<uint8_t>(), ref_v.as<uint8_t>(), d_sel.as<int32_t>(), sel_cap,
+                               d_cnt.as<int32_t>(), d_ref.as(), d_part.as(), part_floats, dim, n_head, n_kv, 1,
+                               scale, 0, nullptr);
+        ck(g::device_synchronize());
+        auto prime_ref = d_ref.read<float>(q.size());
+
+        auto ent_before = ent.read<uint64_t>((size_t) slots);
+        std::vector<uint32_t> tags_before((size_t) slots);
+        for (int s = 0; s < slots; ++s) tags_before[(size_t) s] = uint32_t(ent_before[(size_t) s] & 0xFFFFFFFFu);
+
+        // Trigger err == 1: small_s.miss_cap = 10, small_sel_cap = 32 (max_miss = 10), 4 primed hits + 12 new misses!
+        p::Q4HkScratch small_s = scratch.S;
+        small_s.miss_cap = 10;
+        const int small_sel_cap = 32;
+        std::vector<int32_t> mc_sel((size_t) small_sel_cap, -1);
+        int mc_k = 0;
+        for (int s = 0; s < 4; ++s) mc_sel[(size_t) mc_k++] = s * 4;           // 4 primed hits
+        for (int i = 0; i < 12; ++i) mc_sel[(size_t) mc_k++] = (100 + i) * 4;  // 12 distinct misses (> 10)
+        Buffer d_mc_sel(mc_sel.size() * 4), d_mc_cnt(4), d_mc_tr(mc_sel.size() * 4);
+        d_mc_sel.put(mc_sel.data(), mc_sel.size() * 4);
+        d_mc_cnt.put(&mc_k, 4);
+
+        std::string mc_msg;
+        try {
+            (void) p::q4_hk_probe_claim(d_mc_sel.as<int32_t>(), small_sel_cap, d_mc_cnt.as<int32_t>(), 1,
+                                        d_mc_tr.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                        ent.as<uint64_t>(), small_s, nullptr);
+        } catch (const std::runtime_error& e) {
+            mc_msg = e.what();
+        }
+        auto ent_after = ent.read<uint64_t>((size_t) slots);
+        int tag_diffs = 0;
+        for (int s = 0; s < slots; ++s) {
+            if (uint32_t(ent_after[(size_t) s] & 0xFFFFFFFFu) != tags_before[(size_t) s]) ++tag_diffs;
+        }
+        auto marks = scratch.mark.read<int32_t>(mark_words);
+        int mark_dirty = 0;
+        for (int32_t mv : marks)
+            if (mv != 0) ++mark_dirty;
+
+        if (mc_msg.find("exceeded miss_cap") == std::string::npos || tag_diffs != 0 || mark_dirty != 0) {
+            std::printf("  %-58s FAIL tag_diffs=%d mark_dirty=%d msg=%s\n",
+                        "claim_tx err=1 (miss_cap) 0-wipe ent[] & clean mark[]", tag_diffs, mark_dirty, mc_msg.c_str());
+            ++bad;
+        } else {
+            std::printf("  %-58s PASS (threw err=1, 0 tags wiped, mark[] zero)\n",
+                        "claim_tx err=1 (miss_cap) 0-wipe ent[] & clean mark[]");
+        }
+
+        // Re-query primed blocks WITHOUT re-reading from ColdFile -> 0 misses & 0-ULP!
+        d_sel.put(prime_sel.data(), prime_sel.size() * 4);
+        d_cnt.put(&prime_k, 4);
+        const int hm = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                            d_tr.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                            ent.as<uint64_t>(), scratch.S, nullptr);
+        p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr.as<int32_t>(),
+                                ring, scratch.S, nullptr, hm);
+        p::q4_qsa_attend_nvfp4(d_q.as(), ck_b.as<uint8_t>(), cv_b.as<uint8_t>(), d_tr.as<int32_t>(), sel_cap,
+                               d_cnt.as<int32_t>(), d_out.as(), d_part.as(), part_floats, dim, n_head, n_kv, 1,
+                               scale, 0, nullptr);
+        ck(g::device_synchronize());
+        if (hm != 0) {
+            std::printf("  %-58s FAIL expected 0 misses on post-err=1 re-query, got %d\n",
+                        "claim_tx post-err=1 re-query 0-miss & 0-ULP", hm);
+            ++bad;
+        } else {
+            bad += compare_bitexact(d_out.read<float>(q.size()), prime_ref,
+                                    "claim_tx post-err=1 re-query 0-miss & 0-ULP");
+        }
+    }
+
+    // 7.4 n_miss == 0 no-op test with claim_tx=1 leaving ent[] untouched
+    {
+        const int slots = 128, bypass = 16;
+        Buffer ent((size_t) slots * sizeof(uint64_t));
+        std::vector<uint64_t> pattern((size_t) slots);
+        for (int i = 0; i < slots; ++i) {
+            pattern[(size_t) i] = (uint64_t((i % 7) + 1) << 32) | uint64_t(1000 + i);
+        }
+        ent.put(pattern.data(), pattern.size() * sizeof(uint64_t));
+        auto ent_before = ent.read<uint8_t>((size_t) slots * sizeof(uint64_t));
+
+        HkScratchBufs scratch(n_cells, sel_cap / 4 + 2);
+        std::vector<int32_t> sel((size_t) sel_cap, -1);
+        for (int j = 0; j < 64; ++j) sel[(size_t) j] = (n_cells - ring) + j;
+        const int32_t cnt = 64;
+        Buffer d_sel(sel.size() * 4), d_cnt(4), d_tr(sel.size() * 4);
+        d_sel.put(sel.data(), sel.size() * 4);
+        d_cnt.put(&cnt, 4);
+
+        p::set_metal_hk_claim_v2_override_for_test(0);
+        p::set_metal_hk_claim_tx_override_for_test(1);
+        p::set_metal_hk_force_gpu_commit_for_test(false);
+        int bp = -1;
+        const int n_miss = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                d_tr.as<int32_t>(), /*ring_lo=*/0, nullptr, 0, 0, ring, slots, bypass,
+                                                ent.as<uint64_t>(), scratch.S, nullptr, nullptr, &bp);
+        p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr.as<int32_t>(),
+                                ring, scratch.S, nullptr, n_miss);
+        ck(g::device_synchronize());
+        if (n_miss != 0 || bp != 0) {
+            std::printf("  %-58s FAIL expected n_miss=0 bp=0, got n_miss=%d bp=%d\n",
+                        "claim_tx n_miss==0 (ring hits) ent untouched", n_miss, bp);
+            ++bad;
+        } else {
+            bad += compare_bytes_exact(ent.read<uint8_t>((size_t) slots * sizeof(uint64_t)), ent_before,
+                                       "claim_tx n_miss==0 (ring hits) ent untouched");
+        }
+    }
+
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -1681,6 +4137,9 @@ int main() {
     bad += test_draft_gap_truncate_and_sparse_reclaim(rng);
     bad += test_metal_kv_option_validation();
     bad += test_k8v4_store_parity(rng);
+    bad += test_claim_v2_parity_and_edges(rng);
+    bad += test_hk_merge_keys_prefill_v3_parity(rng);
+    bad += test_claim_tx_zero_wipe_and_parity(rng);
 
     std::printf("\n=== Summary: %s (bad=%d) ===\n", bad == 0 ? "ALL PASS" : "FAIL", bad);
     return bad == 0 ? 0 : 1;

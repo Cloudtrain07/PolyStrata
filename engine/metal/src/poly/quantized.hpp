@@ -1,4 +1,5 @@
 #pragma once
+#include "hw_topo.hpp"
 #include "strata/gpu/metal.hpp"
 #include <cstdint>
 #include <string>
@@ -45,8 +46,14 @@ const char* quant_name(int);
 bool is_apple10();
 /// Active Apple10 16-row decode tile mode (0=off, 1=large-matrix auto/1, 2=all).
 int metal_mulr16_mode();
-/// GPU expert deduplication table size (256 on >=16 GPU cores or Apple10 under autotune, 64 elsewhere).
+/// GPU expert deduplication table size (256 on >=16 GPU cores on Apple9/Apple10 gen17 under autotune, 64 elsewhere).
 int metal_dedup_max_count() noexcept;
+/// Apple10 lossless MMA + zero-barrier constant-LUT kernels for IQ3_XXS / IQ3_S (STRATA_METAL_IQ3_MMA).
+bool metal_iq3_mma_enabled() noexcept;
+/// Apple10 4-warp K-split 256-K lossless MMA for Q8_0 (STRATA_METAL_Q8_KS4).
+bool metal_q8_ks4_enabled() noexcept;
+/// Metal k1/k1g/k1_gu_swiglu_q8 control for Q8_0, Q5_K, Q6_K MoE experts (STRATA_METAL_Q568_K1).
+int metal_q568_k1_mode() noexcept;
 /// Matrix-unit backend for Mmq::mul / mm_gemm_ex: Metal 4 MPP (mm.metal), pure Metal 3 simdgroup (mm_m3.metal),
 /// or scalar Q8_1 fallback (None).
 enum class MmBackend : int { None = 0, Metal3Simdgroup = 1, Metal4Mpp = 2 };
@@ -58,10 +65,43 @@ bool mm_backend_is_m4() noexcept;
 const char* mm_backend_name();
 /// Test override: -1 = env/auto, 0 = None (scalar), 1 = Metal3Simdgroup, 2 = Metal4Mpp.
 void set_mm_backend_for_test(int mode) noexcept;
-/// Opt-in Metal 3 simdgroup_half8x8 fast path for GemmPrec::F16_BF16 (STRATA_METAL_M3_BF16_F16=1, default OFF).
+/// Metal 3 simdgroup_half8x8 fast path for GemmPrec::F16_BF16 (STRATA_METAL_M3_BF16_F16;
+/// explicit env > metal_tier_defaults_now().m3_bf16_f16, auto-ON on verified apple9-m4-16g and
+/// apple10-64g+ strictly under Metal3Simdgroup, OFF on Metal 4 / scalar / unmeasured tiers unless
+/// STRATA_METAL_M3_BROAD_OPT=1 or explicit =1; STRATA_METAL_AUTOTUNE=0 rolls back).
 bool metal_m3_bf16_f16_enabled() noexcept;
-/// Test override: -1 = env, 0 = off, 1 = on for STRATA_METAL_M3_BF16_F16.
+/// Test override: -1 = env/tier default, 0 = off, 1 = on for STRATA_METAL_M3_BF16_F16.
 void set_metal_m3_bf16_f16_for_test(int mode) noexcept;
+/// Opt-in pure Metal 3 (MSL 3.1) cross-generation ops optimization switch (STRATA_METAL_M3_OPS_OPT, default OFF):
+/// Off = 0 (byte-identical baseline), Direct = 1 (direct dispatch), Bandit = 2 (online two-way bandit on heavy ops).
+/// Always returns Off when !gpu::metal::optimize(), !metal_autotune_enabled(), or hw_topo().is_apple11.
+enum class MetalM3OpsMode : int { Off = 0, Direct = 1, Bandit = 2 };
+MetalM3OpsMode parse_m3_ops_opt_str(const char* raw) noexcept;
+MetalM3OpsMode metal_m3_ops_opt_mode() noexcept;
+bool metal_m3_ops_opt_enabled() noexcept;
+/// Test override: -1 = env, 0 = Off, 1 = Direct, 2 = Bandit.
+void set_metal_m3_ops_opt_for_test(int mode) noexcept;
+/// Reset in-memory Metal 3 online bandit tables (for repeatable unit tests).
+void reset_m3_ops_bandits_for_test() noexcept;
+/// Focused test hooks for Metal 3 TK=64 fused quantized GEMM and Metal 3 Split-K dense GEMM:
+/// -1 = follow STRATA_METAL_M3_OPS_OPT, 0 = force off (baseline), 1/2 = force on.
+void set_m3_mm_tk64_for_test(int mode) noexcept;
+/// mode: -1 = follow STRATA_METAL_M3_OPS_OPT, 0 = force baseline (ks=1), 1 = force Metal 3 Split-K (auto/forced).
+/// Optional force_ks in {2,4,8} and force_tile in {1=64x32, 2=32x64, 3=64x64} allow exact test/sweep control.
+void set_m3_gemm_sk_for_test(int mode, int force_ks = 0, int force_tile = 0) noexcept;
+/// Choose Metal 3 Split-K factor in {0, 2, 4, 8} and tile (sk_tm, sk_tn) for poly_gemm_m3_*_sk_*.
+int metal_m3_gemm_choose_sk(int m, int n, int k, int gpu_cores, int& sk_tm, int& sk_tn) noexcept;
+/// Read-only diagnostic for SplitKStore device allocation capacity.
+size_t splitk_store_cap_bytes() noexcept;
+/// Self-test verifying SplitKStore OOM/null-lease accounting and cross-stream contention/sync invariants.
+bool splitk_store_lease_safety_selftest(void* s1, void* s2) noexcept;
+/// Pure policy inspection hooks for synthetic-topology & bandit unit tests (mirror live dispatch predicates).
+int metal_mma256_nt_for_test(int type, int rows, uint32_t total_no, int ni);
+const char* metal_mulr_q8_kernel_for_test(int rows, uint32_t no, int ni);
+bool metal_m3_q8_k4_fast1_allowed_for_test() noexcept;
+uint64_t m3_mm_bandit_key_u64_for_test(int type, int64_t rows, int64_t nr, int64_t nc,
+                                       bool has_bounds, bool has_from, int n) noexcept;
+size_t m3_mm_bandit_slot_count_for_test() noexcept;
 /// Concatenated MSL 3.1 source for poly_mm_m3 (block_source() + mm_m3.metal), for runtime dispatch and compile gates.
 const std::string& mm_m3_source();
 /// Mmq::quantize() keeps rows of `cols` values in fp16 and Mmq::mul() multiplies them on the matrix units (mm.metal
@@ -87,8 +127,12 @@ void set_mm_tile(const char* tile);
 void set_dense_i8_mode(int mode, bool force_non_a10 = false, int min_n = -1, int min_k = -1, int max_k = -1);
 /// Test hook: mode -1 = env default, 0 = off, 1 = on; force_non_a10 bypasses is_apple10() / use_gemm_64() guard.
 void set_gemm_auto_tile_mode(int mode, bool force_non_a10 = false);
+/// Active state of STRATA_METAL_GEMM_AUTO_TILE (Apple10 gen17 under prefill_fuse by default; Apple11 stays off).
+bool metal_gemm_auto_tile_active() noexcept;
 /// Test hook: mode -1 = env default, 0 = off, 1 = on for STRATA_METAL_GEMM_SPLITK.
 void set_gemm_splitk_mode(int mode);
+/// Active state of STRATA_METAL_GEMM_SPLITK (default autotune on Apple9/Apple10 gen17; Apple11 stays off).
+bool metal_gemm_splitk_active() noexcept;
 /// Opt-in Apple10 small-N Split-K dense GEMM occupancy path (STRATA_METAL_GEMM_SMALL_N_SK, default 0).
 /// Active only when gpu::metal::optimize(), hw_topo().is_apple10, and mm_backend() == MmBackend::Metal4Mpp.
 bool metal_gemm_small_n_sk_enabled() noexcept;
@@ -107,12 +151,8 @@ void set_dq_cache_i8_enabled_for_test(int mode);
 void set_q8_decode_v2_for_test(int mode, int fast_mode = -1) noexcept;
 bool metal_q8_decode_v2_enabled() noexcept;
 int metal_q8_fast_mode() noexcept;
-/// M5 decode fast-path toggle (STRATA_METAL_M5_DECODE, unset = is_apple10()) and test override (-1/0/1).
-bool metal_m5_decode_enabled();
-void set_m5_decode_for_test(int mode) noexcept;
-/// Specialized multi-row IQ4_XS decode kernels (STRATA_METAL_IQ4XS_FAST, unset = Apple10 && > 24 GiB,
-/// or verified Apple9 tiers with autotune ON: apple9-m4-16g or apple9-m3-24g)
-/// and test override (-1 = env/auto, 0 = off, 1 = on).
+/// Specialized multi-row IQ4_XS decode kernels (STRATA_METAL_IQ4XS_FAST, unset = Apple10 gen17 && > 24 GiB,
+/// or Apple9 base tier with autotune ON) and test override (-1 = env/auto, 0 = off, 1 = on).
 bool metal_iq4xs_fast_enabled();
 void set_iq4xs_fast_for_test(int mode) noexcept;
 /// Opt-in Apple10 Metal 4 prefill acceleration (STRATA_METAL_PREFILL_A10, default 0).
@@ -141,6 +181,12 @@ void set_dense_i8_row_tile_for_test(DenseI8RowTile tile) noexcept;
 bool dense_i8_splitk_small_n_enabled() noexcept;
 /// Test hook: mode -1 = env default, 0 = off, 1 = on for STRATA_METAL_DENSE_I8_SPLITK_SMALL_N.
 void set_dense_i8_splitk_small_n_for_test(int mode) noexcept;
+/// Opt-in row-chunked dense INT8 prefill fallback when X_i8 + W_i8 exceeds the 64 MiB dq_store cap
+/// (STRATA_METAL_DENSE_I8_ROW_CHUNK, default OFF). Dequantizes W once and chunks FP16 X in 128-row aligned slices
+/// (or >=1 row when <128 fit).
+bool dense_i8_row_chunk_enabled() noexcept;
+/// Test hook: mode -1 = env default, 0 = off, 1 = on for STRATA_METAL_DENSE_I8_ROW_CHUNK.
+void set_dense_i8_row_chunk_for_test(int mode) noexcept;
 /// Opt-in Apple10 R=128..256 dense INT8 tile/split-K dispatch + GR w_up PersistentWCache
 /// (STRATA_METAL_DENSE_I8_R256_OPT=1, default OFF).
 bool metal_dense_i8_r256_opt_enabled() noexcept;
@@ -150,7 +196,7 @@ void set_dense_i8_r256_opt_for_test(int mode) noexcept;
 /// Returns false when STRATA_METAL_DENSE_I8_R256_OPT is off or shape/type/alignment is ineligible.
 bool metal_dense_i8_mul_f32(const void* w, int type, int64_t nr, int64_t nc,
                             const float* x, int64_t total, float* y, void* stream);
-/// Opt-in zero-copy 2-pointer horizontal pairing for R in [128, 256] (nr1 == nr2 <= 512, PersistentWCache backed).
+/// Opt-in zero-copy 2-pointer horizontal pairing for R in [128, 512] (nr1 == nr2 <= 512, PersistentWCache backed).
 /// Returns false when STRATA_METAL_DENSE_I8_R256_OPT or PersistentWCache is off/ineligible (0 B on < 96 GiB).
 bool metal_dense_i8_mul_pair(const void* w1, const void* w2, int type, int64_t nr1, int64_t nr2, int64_t nc,
                              const void* x, bool x_is_f32, int64_t total, float* y1, float* y2, void* stream);
@@ -194,6 +240,27 @@ struct DqStoreLease {
     ~DqStoreLease() { reset(); }
     explicit operator bool() const noexcept { return ptr != nullptr; }
 };
+/// Pre-resolved device pointers for 1-dispatch paired INT8 GEMM inside a MetalParallelScope.
+/// All weight dequants and X quantization complete before returning; callers hold `lease_out`
+/// across the ParallelScope dispatch so DqStore cannot be released concurrently.
+struct PreparedDenseI8Pair {
+    const void* x_i8 = nullptr;
+    const void* xs = nullptr;
+    const void* w1_i8 = nullptr;
+    const void* ws1 = nullptr;
+    const void* w2_i8 = nullptr;
+    const void* ws2 = nullptr;
+    bool ok() const noexcept { return x_i8 && xs && w1_i8 && ws1 && w2_i8 && ws2; }
+};
+/// Pre-warms PersistentWCache for (w1, w2) and pre-quantizes `x` into DqStore strictly BEFORE a
+/// MetalParallelScope, verifies `w1` remained resident after `w2` allocation and 16B alignment of
+/// `ws1`/`ws2`, and populates `out` + `lease_out` so callers can issue a single barrier-free
+/// `metal_a10_1pass_i8_mul_pair(...)` dispatch inside the scope. Fails closed (returns false).
+bool metal_dense_i8_prepare_pair_for_parallel(const void* w1, const void* w2, int type,
+                                              int64_t nr1, int64_t nr2, int64_t nc,
+                                              const void* x, bool x_is_f32, int64_t total,
+                                              void* stream, PreparedDenseI8Pair& out,
+                                              DqStoreLease& lease_out) noexcept;
 /// Shared bounded scratch (<= 64 MiB) for Metal dequant / INT8 prefill paths.
 /// Calls strata::poly::invalidate_dense_i8_x_cache() whenever non-null memory is returned.
 /// The streamless overload conservatively pins DqStore against uncaptured release (unknown caller stream may be capturing).
@@ -329,9 +396,13 @@ void prewarm_gdn_mpp();
 void prewarm_gdn_wy_m3();
 void prewarm_qsa_mpp();
 void prewarm_gr_mpp();
-/// Opt-in pure Metal 3 (MSL 3.1) chunkwise WY GDN prefill (STRATA_METAL_GDN_WY_M3=1, default OFF).
+/// Pure Metal 3 (MSL 3.1) chunkwise WY GDN prefill (STRATA_METAL_GDN_WY_M3; explicit env >
+/// metal_tier_defaults_now().gdn_wy_m3, auto-ON on verified apple9-m4-16g under Metal3Simdgroup
+/// and Metal4Mpp and on apple10-64g+ strictly under Metal3Simdgroup, OFF on Apple10 Metal 4 /
+/// scalar / unmeasured tiers unless STRATA_METAL_M3_BROAD_OPT=1 or explicit =1; prioritized
+/// below Metal 4 gdn_mpp, STRATA_METAL_AUTOTUNE=0 rolls back).
 bool metal_gdn_wy_m3_enabled() noexcept;
-/// Test hook: mode -1 = env/default, 0 = off, 1 = on for STRATA_METAL_GDN_WY_M3.
+/// Test hook: mode -1 = env/tier default, 0 = off, 1 = on for STRATA_METAL_GDN_WY_M3.
 void set_metal_gdn_wy_m3_for_test(int mode) noexcept;
 /// Selected chunkwise WY GDN prefill backend (Metal 4 matmul2d > pure Metal 3 simdgroup > legacy 4-kernel).
 enum class GdnWyBackend : int { Legacy = 0, Metal4Mpp = 1, Metal3Wy = 2 };
@@ -375,4 +446,16 @@ void geglu_half(const float* gate, const float* up, uint16_t* out_h, int64_t n, 
 /// Test hooks: -1 = env/default, 0 = off, 1 = on.
 void set_fused_norm_q8_for_test(int mode) noexcept;
 void set_dense_gu_swiglu_for_test(int mode) noexcept;
+/// Pure env/override flag check for STRATA_METAL_FP16_SLICE_GEMM (default OFF on all tiers; never compiles pipelines).
+bool metal_fp16_slice_gemm_flag_on() noexcept;
+/// Lossless Apple10 Metal 4 FP16 N-slice + M-chunk prefill GEMM (STRATA_METAL_FP16_SLICE_GEMM, opt-in default OFF).
+/// Reuses bounded dq_store (<= 64 MiB, 0 B extra persistent memory).
+bool metal_fp16_slice_gemm_enabled() noexcept;
+/// Test-only override for STRATA_METAL_FP16_SLICE_GEMM: -1 = env default (off), 0 = off, 1 = on.
+void set_fp16_slice_gemm_for_test(int mode) noexcept;
+/// Test-only direct entrypoint for FP16 N-slice + M-chunk GEMM (bypasses half_bytes > kDqMax size gate when
+/// nr_slice_override > 0 or m_chunk_override > 0 so small/tail-N parity shapes exercise multi-slice paths).
+bool metal_fp16_slice_mul_for_test(const void* w, int type, int64_t nr, int64_t nc,
+                                   const void* x, int64_t total, float* y, void* stream,
+                                   int64_t nr_slice_override = 0, int64_t m_chunk_override = 0);
 }

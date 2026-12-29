@@ -84,7 +84,8 @@ const std::string& recurrent_bf16_source() {
 bool gdn_mpp_enabled() {
     const char* v = std::getenv("STRATA_METAL_GDN_MPP");
     const int mode = (v && *v) ? (std::string_view(v) != "0" ? 1 : 0) : -1;
-    return metal_detail::gdn_mpp_enabled_for(metal_detail::hw_topo().is_apple10, mode);
+    return metal_detail::gdn_mpp_enabled_for(
+        metal_detail::metal_autotune_enabled() && metal_detail::is_apple10_gen17(metal_detail::hw_topo()), mode);
 }
 std::atomic<int> g_gdn_wy_m3_override{-1};
 bool gdn_wy_m3_ready() {
@@ -829,7 +830,16 @@ bool metal_gdn_wy_m3_enabled() noexcept {
     const int ov = g_gdn_wy_m3_override.load(std::memory_order_acquire);
     if (ov >= 0) return ov != 0;
     static const int env = parse_optional_bool_env("STRATA_METAL_GDN_WY_M3");
-    return env == 1;
+    if (env >= 0) return env != 0;
+    if (!metal_tier_defaults_now().gdn_wy_m3) return false;
+    if (metal_m3_broad_opt_enabled()) return true;
+    try {
+        const MmBackend b = mm_backend();
+        return metal_gdn_wy_m3_backend_eligible(
+            hw_topo(), b == MmBackend::Metal3Simdgroup, b == MmBackend::Metal4Mpp);
+    } catch (...) {
+        return false;
+    }
 }
 void set_metal_gdn_wy_m3_for_test(int mode) noexcept {
     g_gdn_wy_m3_override.store(mode, std::memory_order_release);

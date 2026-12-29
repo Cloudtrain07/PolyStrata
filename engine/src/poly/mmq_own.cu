@@ -35,6 +35,7 @@
 //
 // HIP on RDNA2 / RDNA3 / RDNA4: the int8 kernel too, NVFP4 included, as on Ampere (--no-prompt-int8 and STRATA_PF_I8MMA=0 turn it off).
 #include "mmq.hpp"
+#include "poly_env.hpp"
 #if STRATA_POLY_X2
 #include "nvfp4_x2.hpp"
 #endif
@@ -49,6 +50,8 @@
 #include <cuda_runtime.h>
 
 #include <cctype>
+#include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -94,10 +97,7 @@ int block_values(int t) {
 // NVFP4 rows of whole 128s and not 256s (Inkling 2's downs, K = 1,152) go in 128-value tiles, decoded in shared
 // memory as the 256-value ones are, where they went to a dequantized copy and cuBLAS; STRATA_POLY_NV4_TILE=0: the copy
 bool nv4_off() {
-    static const bool off = [] {
-        const char* v = std::getenv("STRATA_POLY_NV4_TILE");
-        return v && v[0] == '0';
-    }();
+    static const bool off = !env::env_flag_default("STRATA_POLY_NV4_TILE", true);
     return off;
 }
 
@@ -133,13 +133,7 @@ size_t tile_bytes(int t, int64_t cols) {
 // prompts 39-65% faster.  RX 9070 XT (2,240 of 3,072 experts in VRAM, a noisy node): no clear gain, so gfx12 stays
 // opt-in until a clean run; rocBLAS there hands these GEMMs to hipBLASLt.
 bool hip_grouped(bool gfx12) {
-    static const int v = [] {
-        const char* e = std::getenv("STRATA_POLY_HIP_GROUPED");
-        if (!e || !*e) return -1;
-        std::string v(e);
-        for (char& ch : v) ch = (char) std::tolower((unsigned char) ch);
-        return v == "1" || v == "true" || v == "yes" || v == "on" ? 1 : 0;
-    }();
+    static const int v = env::env_tri("STRATA_POLY_HIP_GROUPED");
     return v < 0 ? !gfx12 : v == 1;
 }
 #endif
@@ -180,7 +174,7 @@ Card card() {
 // checked on a card that has the tiles
 bool blas_only() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_POLY_PROMPT_BLAS");
+        const char* v = env::env_nonempty_str("STRATA_POLY_PROMPT_BLAS");
         return v && v[0] == '1';
     }();
     return on;
@@ -211,8 +205,8 @@ bool by_blas(int t, int64_t rows, int64_t cols) {
 bool x2_rows(int t, int64_t cols) {
 #if STRATA_POLY_X2
     static const bool asked = [] {
-        const char* v = std::getenv("STRATA_PREFILL_NVFP4");
-        return !v || !*v || std::string(v) == "w4a4x2";
+        const char* v = env::env_nonempty_str("STRATA_PREFILL_NVFP4");
+        return !v || std::strcmp(v, "w4a4x2") == 0;
     }();
     return t == 40 && cols % x2::kK == 0 && asked && nvfp4_x2_built();
 #else
@@ -281,8 +275,8 @@ __global__ void finish_rows(const float* __restrict__ y, int64_t ldy, const int3
 // the int8 activations keep about 8 bits of a value where the halves keep 11.
 bool nvfp4_w4a8() {
     static const bool asked = [] {
-        const char* v = std::getenv("STRATA_PREFILL_NVFP4");
-        return v && std::string(v) == "w4a8";
+        const char* v = env::env_nonempty_str("STRATA_PREFILL_NVFP4");
+        return v && std::strcmp(v, "w4a8") == 0;
     }();
     return asked;
 }
@@ -298,10 +292,7 @@ bool nvfp4_w4a8() {
 // Issue #289, RX 7800 XT, Qwen3.6-35B-A3B UD-Q3_K_M, prompts of 4,096 tokens: 546 tok/s off, 2,340 on (0.1.45's MMQ
 // build: 2,104); keeping the FP16 tiles for the matrices they take (its Q8_0 ones) and int8 for the rest: 1,313.
 bool nvfp4_default() {
-    static const bool unset = [] {
-        const char* v = std::getenv("STRATA_PREFILL_NVFP4");
-        return !v || !*v;
-    }();
+    static const bool unset = (env::env_nonempty_str("STRATA_PREFILL_NVFP4") == nullptr);
     return unset;
 }
 #endif
@@ -323,7 +314,9 @@ size_t halves_bytes(int64_t rows, int64_t cols) { return ((size_t) rows * (size_
 // rows go elsewhere, and the BLAS path's handle and a matrix's halves.  The last three are the caller's when it
 // gave them (give()), and this path's own when it had to make them.
 struct Ctx {
+    static constexpr int kUnitBoundsCap = 256;
     int32_t* bounds = nullptr;
+    int32_t* unit_bounds = nullptr;
     int32_t bounds_host[2] = {0, 0};
     float* y = nullptr;
     size_t y_floats = 0;
@@ -354,11 +347,24 @@ Mmq::Mmq() {
         delete c;
         throw std::runtime_error("strata-poly prompt product: no memory on the card for two numbers");
     }
+    int32_t ub[(Ctx::kUnitBoundsCap + 1) * 2];
+    for (int r = 0; r <= Ctx::kUnitBoundsCap; ++r) {
+        ub[2 * r] = 0;
+        ub[2 * r + 1] = r;
+    }
+    if (cudaMalloc(&c->unit_bounds, sizeof(ub)) != cudaSuccess ||
+        cudaMemcpy(c->unit_bounds, ub, sizeof(ub), cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(c->unit_bounds);
+        cudaFree(c->bounds);
+        delete c;
+        throw std::runtime_error("strata-poly prompt product: no memory on the card for unit bounds");
+    }
     ctx_ = c;
 }
 
 Mmq::~Mmq() {
     Ctx* c = (Ctx*) ctx_;
+    cudaFree(c->unit_bounds);
     cudaFree(c->bounds);
     if (c->own_y) cudaFree(c->y);
     if (c->own_dq) cudaFree(c->dq);
@@ -445,6 +451,147 @@ bool Mmq::mul_at_scatter(const void* w, const int64_t* at, int ggml_type, int64_
     (void) row_w;
     (void) total_rows;
     (void) max_rows;
+    (void) dst;
+    (void) ld_dst;
+    (void) stream;
+    (void) from;
+    return false;
+#endif
+}
+
+bool Mmq::nvfp4_group_route(const int32_t* d_ids, const float* d_wts, const float* d_s_down, int n_expert, int n_used,
+                            int n_tok, int32_t* d_bounds, int32_t* d_offsets, int32_t* d_tok, float* d_row_w,
+                            int32_t* d_ex, uint32_t* d_tiles, int32_t* d_num_tiles, int max_tiles, void* stream) {
+#if STRATA_POLY_X2
+    if (!nvfp4_x2_built() || n_expert < 1 || n_expert > 512 || n_used <= 0 || n_tok < 0 || max_tiles < 0 ||
+        max_tiles > 65535 || !d_bounds || !d_num_tiles)
+        return false;
+    const int64_t rr64 = (int64_t) n_tok * (int64_t) n_used;
+    if (rr64 > (int64_t) INT_MAX - 255) return false;
+    if (n_tok > 0 && (!d_ids || !d_wts || !d_offsets || !d_tok || !d_row_w || !d_tiles || max_tiles <= 0))
+        return false;
+    nvfp4_x2_group_route(d_ids, d_wts, d_s_down, n_expert, n_used, n_tok, d_bounds, d_offsets, d_tok, d_row_w, d_ex,
+                         d_tiles, d_num_tiles, max_tiles, stream);
+    return true;
+#else
+    (void) d_ids;
+    (void) d_wts;
+    (void) d_s_down;
+    (void) n_expert;
+    (void) n_used;
+    (void) n_tok;
+    (void) d_bounds;
+    (void) d_offsets;
+    (void) d_tok;
+    (void) d_row_w;
+    (void) d_ex;
+    (void) d_tiles;
+    (void) d_num_tiles;
+    (void) max_tiles;
+    (void) stream;
+    return false;
+#endif
+}
+
+bool Mmq::mul_at_flat(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, const void* xq,
+                      const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
+                      const int32_t* ids, int64_t total_rows, float* dst, int64_t ld_dst, void* stream,
+                      const int32_t* from) const {
+#if STRATA_POLY_X2
+    if (w_cols <= 0 || !x2_rows(ggml_type, w_cols) || !w || ((uintptr_t) w % 8) != 0 || !at || !xq || !bounds ||
+        !tiles || !num_tiles || !dst || max_tiles < 0 || max_tiles > 65535 || (w_rows > 0 && ld_dst < w_rows))
+        return false;
+    if (max_tiles == 0 || total_rows <= 0 || w_rows <= 0) return true;
+    nvfp4_x2_mul_at_flat(w, at, w_rows, w_cols, xq, bounds, tiles, num_tiles, max_tiles, ids, total_rows, dst, ld_dst,
+                         stream, from);
+    return true;
+#else
+    (void) w;
+    (void) at;
+    (void) ggml_type;
+    (void) w_rows;
+    (void) w_cols;
+    (void) xq;
+    (void) bounds;
+    (void) tiles;
+    (void) num_tiles;
+    (void) max_tiles;
+    (void) ids;
+    (void) total_rows;
+    (void) dst;
+    (void) ld_dst;
+    (void) stream;
+    (void) from;
+    return false;
+#endif
+}
+
+bool Mmq::mul_at_flat_swiglu(const void* w, const int64_t* at, int ggml_type, int64_t n_ff, int64_t w_cols,
+                             const void* xq, const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles,
+                             int max_tiles, int64_t total_rows, float* dst, int64_t ld_dst, float limit, float g_scale,
+                             float u_scale, const float* g_scales, const float* u_scales, void* stream,
+                             const int32_t* from) const {
+#if STRATA_POLY_X2
+    if (w_cols <= 0 || n_ff <= 0 || (n_ff % 64) != 0 || ld_dst < n_ff || !x2_rows(ggml_type, w_cols) || !w ||
+        ((uintptr_t) w % 8) != 0 || !at || !xq || !bounds || !tiles || !num_tiles || !dst || max_tiles < 0 ||
+        max_tiles > 65535)
+        return false;
+    if (max_tiles == 0 || total_rows <= 0) return true;
+    nvfp4_x2_mul_at_flat_swiglu(w, at, n_ff, w_cols, xq, bounds, tiles, num_tiles, max_tiles, total_rows, dst, ld_dst,
+                                limit, g_scale, u_scale, g_scales, u_scales, stream, from);
+    return true;
+#else
+    (void) w;
+    (void) at;
+    (void) ggml_type;
+    (void) n_ff;
+    (void) w_cols;
+    (void) xq;
+    (void) bounds;
+    (void) tiles;
+    (void) num_tiles;
+    (void) max_tiles;
+    (void) total_rows;
+    (void) dst;
+    (void) ld_dst;
+    (void) limit;
+    (void) g_scale;
+    (void) u_scale;
+    (void) g_scales;
+    (void) u_scales;
+    (void) stream;
+    (void) from;
+    return false;
+#endif
+}
+
+bool Mmq::mul_at_scatter_flat(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols,
+                              const void* xq, const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles,
+                              int max_tiles, const int32_t* row_tok, const float* row_w, int64_t total_rows, float* dst,
+                              int64_t ld_dst, void* stream, const int32_t* from) const {
+#if STRATA_POLY_X2
+    if (w_cols <= 0 || !x2_rows(ggml_type, w_cols) || !w || ((uintptr_t) w % 8) != 0 || !at || !xq || !bounds ||
+        !tiles || !num_tiles || !row_tok || !row_w || !dst || max_tiles < 0 || max_tiles > 65535 ||
+        (w_rows > 0 && ld_dst < w_rows))
+        return false;
+    if (max_tiles == 0 || total_rows <= 0 || w_rows <= 0) return true;
+    nvfp4_x2_mul_at_scatter_flat(w, at, w_rows, w_cols, xq, bounds, tiles, num_tiles, max_tiles, row_tok, row_w,
+                                 total_rows, dst, ld_dst, stream, from);
+    return true;
+#else
+    (void) w;
+    (void) at;
+    (void) ggml_type;
+    (void) w_rows;
+    (void) w_cols;
+    (void) xq;
+    (void) bounds;
+    (void) tiles;
+    (void) num_tiles;
+    (void) max_tiles;
+    (void) row_tok;
+    (void) row_w;
+    (void) total_rows;
     (void) dst;
     (void) ld_dst;
     (void) stream;
@@ -547,6 +694,27 @@ void Mmq::quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, 
     ck(cudaGetLastError(), "the rows as halves");
 }
 
+bool Mmq::quantize_bf16(const uint16_t* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
+                        int64_t rows, void* stream) {
+    if (rows <= 0) return true;
+#if STRATA_POLY_X2
+    if (x && xq && cols > 0 && x2_rows(ggml_type, cols) && (cols % x2::kK) == 0 && (ld & 7) == 0 &&
+        ((uintptr_t) x & 15u) == 0u) {
+        nvfp4_x2_quantize_bf16(x, ids, xq, cols, ld, rows, stream);
+        return true;
+    }
+#else
+    (void) x;
+    (void) ids;
+    (void) xq;
+    (void) ggml_type;
+    (void) cols;
+    (void) ld;
+    (void) stream;
+#endif
+    return false;
+}
+
 bool Mmq::supports_quantize_slice(int ggml_type, int64_t cols) {
 #if STRATA_POLY_X2
     return x2_rows(ggml_type, cols);
@@ -595,8 +763,12 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
         if (n != 1) throw std::runtime_error("strata-poly prompt product: several matrices need their bounds");
         c.bounds_host[0] = 0;
         c.bounds_host[1] = (int32_t) total_rows;
-        ck(cudaMemcpyAsync(c.bounds, c.bounds_host, sizeof c.bounds_host, cudaMemcpyHostToDevice, s), "a matrix's bounds");
-        bounds = c.bounds;
+        if (c.unit_bounds && total_rows > 0 && total_rows <= Ctx::kUnitBoundsCap) {
+            bounds = c.unit_bounds + 2 * total_rows;
+        } else {
+            ck(cudaMemcpyAsync(c.bounds, c.bounds_host, sizeof c.bounds_host, cudaMemcpyHostToDevice, s), "a matrix's bounds");
+            bounds = c.bounds;
+        }
     } else {
         const char* d = (const char*) bounds;
         const char* lo = (const char*) mirror_dev_;

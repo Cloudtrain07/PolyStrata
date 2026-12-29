@@ -4,6 +4,7 @@
 #include "cuda_hw_topo.hpp"
 #include "dense_tc.hpp"
 #include "dense_q8_requant.hpp"
+#include "poly_env.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "vram_physical.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
@@ -173,6 +174,73 @@ f32_to_bf16_shgate_kernel(const float4* __restrict__ src,
     }
 }
 
+// Standalone 1-row BF16 dot product (sh_gate_inp [1, K]) directly on already-BF16 activations (zero x_bf16_ write).
+// Grid: (rows), Block: 256. Each block reduces dot(x_bf16[row], w_shgate_bf16) in FP32 (STACK:0 LOCAL:0).
+template <bool USE_U4>
+__global__ void __launch_bounds__(256)
+bf16_shgate_only_kernel(const void* __restrict__ x_bf16,
+                        const void* __restrict__ w_shgate_bf16,
+                        float*      __restrict__ sg_out,
+                        int rows, int K_vecs) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) return;
+    const size_t base = static_cast<size_t>(row) * static_cast<size_t>(K_vecs);
+    float acc = 0.0f;
+    if constexpr (USE_U4) {
+        const uint4* xv = reinterpret_cast<const uint4*>(x_bf16) + base;
+        const uint4* wv = reinterpret_cast<const uint4*>(w_shgate_bf16);
+        for (int i = static_cast<int>(threadIdx.x); i < K_vecs; i += 256) {
+            const uint4 x = xv[i];
+            const uint4 w = wv[i];
+            acc = fmaf(__uint_as_float((x.x & 0xFFFFu) << 16), __uint_as_float((w.x & 0xFFFFu) << 16), acc);
+            acc = fmaf(__uint_as_float(x.x & 0xFFFF0000u),     __uint_as_float(w.x & 0xFFFF0000u),     acc);
+            acc = fmaf(__uint_as_float((x.y & 0xFFFFu) << 16), __uint_as_float((w.y & 0xFFFFu) << 16), acc);
+            acc = fmaf(__uint_as_float(x.y & 0xFFFF0000u),     __uint_as_float(w.y & 0xFFFF0000u),     acc);
+            acc = fmaf(__uint_as_float((x.z & 0xFFFFu) << 16), __uint_as_float((w.z & 0xFFFFu) << 16), acc);
+            acc = fmaf(__uint_as_float(x.z & 0xFFFF0000u),     __uint_as_float(w.z & 0xFFFF0000u),     acc);
+            acc = fmaf(__uint_as_float((x.w & 0xFFFFu) << 16), __uint_as_float((w.w & 0xFFFFu) << 16), acc);
+            acc = fmaf(__uint_as_float(x.w & 0xFFFF0000u),     __uint_as_float(w.w & 0xFFFF0000u),     acc);
+        }
+    } else {
+        const uint2* xv = reinterpret_cast<const uint2*>(x_bf16) + base;
+        const uint2* wv = reinterpret_cast<const uint2*>(w_shgate_bf16);
+        for (int i = static_cast<int>(threadIdx.x); i < K_vecs; i += 256) {
+            const uint2 x = xv[i];
+            const uint2 w = wv[i];
+            acc = fmaf(__uint_as_float((x.x & 0xFFFFu) << 16), __uint_as_float((w.x & 0xFFFFu) << 16), acc);
+            acc = fmaf(__uint_as_float(x.x & 0xFFFF0000u),     __uint_as_float(w.x & 0xFFFF0000u),     acc);
+            acc = fmaf(__uint_as_float((x.y & 0xFFFFu) << 16), __uint_as_float((w.y & 0xFFFFu) << 16), acc);
+            acc = fmaf(__uint_as_float(x.y & 0xFFFF0000u),     __uint_as_float(w.y & 0xFFFF0000u),     acc);
+        }
+    }
+    __shared__ float smem[8];
+    const int tid = static_cast<int>(threadIdx.x);
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    for (int off = warpSize >> 1; off > 0; off >>= 1) {
+        acc += __shfl_xor(acc, off, warpSize);
+    }
+    const int lane = tid & (warpSize - 1);
+    const int wave = tid / warpSize;
+    const int nwaves = 256 / warpSize;
+#else
+    acc += __shfl_xor_sync(0xffffffffu, acc, 16);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 8);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    constexpr int nwaves = 8;
+#endif
+    if (lane == 0) smem[wave] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int w = 0; w < nwaves; ++w) sum += smem[w];
+        sg_out[row] = sum;
+    }
+}
+
 void launch_f32_to_bf16(const float* src, uint16_t* dst, size_t count, void* stream) {
     if (count == 0) return;
     const bool aligned = ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
@@ -195,20 +263,14 @@ bool gemm_bf16_f32(void* blas, const uint16_t* w_bf16, const uint16_t* x_bf16, f
                    int m, int n, int k, int ldc, float alpha, void* stream) {
     const float beta = 0.0f;
 #if defined(STRATA_POLY_HIP_F16_WMMA)
-    static const bool use_bf16_wmma = [] {
-        const char* v = std::getenv("STRATA_POLY_HIP_BF16_WMMA");
-        return !(v && v[0] == '0');
-    }();
+    static const bool use_bf16_wmma = env::env_flag_default("STRATA_POLY_HIP_BF16_WMMA", true);
     if (use_bf16_wmma &&
         hip_bf16_wmma_dense(w_bf16, x_bf16, y_f32, m, n, k, ldc, alpha, stream)) {
         return true;
     }
 #endif
 #if defined(STRATA_USE_HIP)
-    static const bool use_wmma = [] {
-        const char* v = std::getenv("STRATA_POLY_HIP_DENSE_WMMA");
-        return !(v && v[0] == '0');
-    }();
+    static const bool use_wmma = env::env_flag_default("STRATA_POLY_HIP_DENSE_WMMA", true);
     if (use_wmma && alpha == 1.0f && ldc == m &&
         strata::kernels::hip_unsloth::hip_unsloth_wmma_gemm_bf16(
             x_bf16, k, w_bf16, k, y_f32, n, m, k, ldc, 0.0f, stream)) {
@@ -281,22 +343,19 @@ DenseTc::~DenseTc() {
 }
 
 bool DenseTc::enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_POLY_DENSE_TC");
-        return !(v && v[0] == '0');
-    }();
+    static const bool on = env::env_flag_default("STRATA_POLY_DENSE_TC", true);
     return on;
 }
 
 bool DenseTc::q8_requant_enabled() noexcept {
     const int ov = g_q8_requant_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov > 0;
-    static const int env = []() noexcept {
-        const char* v = std::getenv("STRATA_POLY_DENSE_Q8_REQUANT");
-        if (!v || !*v) return -1;
+    static const int env_v = []() noexcept {
+        const char* v = env::env_nonempty_str("STRATA_POLY_DENSE_Q8_REQUANT");
+        if (!v) return -1;
         return (v[0] == '1' && v[1] == '\0') ? 1 : 0;
     }();
-    if (env >= 0) return env != 0;
+    if (env_v >= 0) return env_v != 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::active_cuda_tier_defaults().dense_q8_requant;
@@ -312,8 +371,8 @@ void DenseTc::q8_requant_override(int mode) noexcept {
 int DenseTc::q8_requant_min_rows() noexcept {
     static const int v = [] {
         const int def = std::max(32, min_rows());
-        const char* s = std::getenv("STRATA_POLY_DENSE_Q8_REQUANT_MIN_N");
-        if (!s || !*s) return def;
+        const char* s = env::env_nonempty_str("STRATA_POLY_DENSE_Q8_REQUANT_MIN_N");
+        if (!s) return def;
         const int n = std::atoi(s);
         return n >= 32 ? n : def;
     }();
@@ -325,10 +384,19 @@ bool DenseTc::is_q8_requant_type(int ggml_type) noexcept {
            dense_q8_requant::supported_type(ggml_type);
 }
 
+int DenseTc::effective_q8_requant_grp(int ggml_type, int n_in, int n) noexcept {
+    const int g = prefill_q8::q8_prefill_grp();
+    if ((g == 128 || g == 256) && n >= 128 && n_in > 0 && (n_in % g) == 0 &&
+        is_q8_requant_type(ggml_type) && prefill_q8::gemm_grp_supported(g)) {
+        return g;
+    }
+    return 32;
+}
+
 int DenseTc::min_rows() noexcept {
     static const int v = [] {
-        const char* s = std::getenv("STRATA_POLY_DENSE_TC_MIN_N");
-        if (!s || !*s) return 128;
+        const char* s = env::env_nonempty_str("STRATA_POLY_DENSE_TC_MIN_N");
+        if (!s) return 128;
         const int n = std::atoi(s);
         return n >= 16 ? n : 128;
     }();
@@ -358,6 +426,16 @@ bool DenseTc::supported(int ggml_type, int n_in, int n_out, int n) const noexcep
 
 namespace {
 
+inline size_t effective_free_bytes(size_t free_b, size_t total_b) noexcept {
+    free_b = strata::poly::sizing_free_bytes(free_b);
+#if defined(__linux__) && !defined(STRATA_USE_HIP)
+    free_b = strata::poly::cuda_detail::cuda_uma_clamp_free_current_device(free_b, total_b);
+#else
+    (void) total_b;
+#endif
+    return free_b;
+}
+
 template <typename T>
 bool ensure_scratch_buf(T*& ptr, size_t& cap, size_t bytes, bool kept, void* stream) noexcept {
     if (bytes <= cap && ptr) return true;
@@ -367,7 +445,7 @@ bool ensure_scratch_buf(T*& ptr, size_t& cap, size_t bytes, bool kept, void* str
     if (kept && ptr) {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
-            !has_headroom(strata::poly::sizing_free_bytes(free_b), bytes)) {
+            !has_headroom(effective_free_bytes(free_b, total_b), bytes)) {
             (void) cudaGetLastError();
             return false;
         }
@@ -388,7 +466,7 @@ bool ensure_scratch_buf(T*& ptr, size_t& cap, size_t bytes, bool kept, void* str
             (void) cudaGetLastError();
             return false;
         }
-        const size_t avail = strata::poly::sizing_free_bytes(free_b);
+        const size_t avail = effective_free_bytes(free_b, total_b);
         const size_t max_sz = std::numeric_limits<size_t>::max();
         const size_t potential = (avail > max_sz - cap) ? max_sz : (avail + cap);
         if (!has_headroom(potential, bytes)) {
@@ -401,7 +479,7 @@ bool ensure_scratch_buf(T*& ptr, size_t& cap, size_t bytes, bool kept, void* str
     }
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
-        !has_headroom(strata::poly::sizing_free_bytes(free_b), bytes)) {   // --vram-physical: the card's own
+        !has_headroom(effective_free_bytes(free_b, total_b), bytes)) {   // --vram-physical / Linux CUDA UMA
         (void) cudaGetLastError();
         return false;
     }
@@ -426,7 +504,10 @@ bool DenseTc::ensure_w(size_t bytes, void* stream) noexcept {
 }
 
 bool DenseTc::ensure_q8_act(size_t bytes, void* stream) noexcept {
-    return ensure_scratch_buf(q8_act_, q8_act_bytes_, bytes, kept_, stream);
+    void* const prev = q8_act_;
+    const bool ok = ensure_scratch_buf(q8_act_, q8_act_bytes_, bytes, kept_, stream);
+    if (q8_act_ != prev) ++q8_act_epoch_;
+    return ok;
 }
 
 bool DenseTc::ensure_q8_wscale(size_t bytes, void* stream) noexcept {
@@ -443,7 +524,7 @@ bool DenseTc::can_alloc_q8_req(size_t w_bytes, size_t sc_bytes) const noexcept {
     const size_t need_delta = (new_alloc > cur_reclaim) ? (new_alloc - cur_reclaim) : 0u;
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
-        strata::poly::sizing_free_bytes(free_b) < need_delta + kVramHeadroomBytes) {
+        effective_free_bytes(free_b, total_b) < need_delta + kVramHeadroomBytes) {
         (void) cudaGetLastError();
         return false;
     }
@@ -578,8 +659,10 @@ void DenseTc::release() noexcept {
                 }
             }
         }
+        ++q8_act_epoch_;
         return;   // reserve()'s
     }
+    ++q8_act_epoch_;
     if (x_bf16_) {
         cudaFree(x_bf16_);
         x_bf16_ = nullptr;
@@ -602,12 +685,33 @@ void DenseTc::release() noexcept {
     }
 }
 
+size_t DenseTc::dynamic_q8_req_cap(size_t full_codes_bytes) const noexcept {
+    size_t dyn_cap = std::max(q8_req_w_bytes_, w_cap_bytes_);
+    if (full_codes_bytes > dyn_cap) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            const size_t avail = effective_free_bytes(free_b, total_b);
+            if (avail > (size_t(512) << 20)) {
+                dyn_cap = std::max(dyn_cap, std::min<size_t>(size_t(144) << 20, avail / 4u));
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    return dyn_cap;
+}
+
 bool DenseTc::mul_q8_requant_prepared(int ggml_type, const void* w, float scale,
-                                      int n_in, int n_out, float* y, int n, void* stream) {
+                                      int n_in, int n_out, float* y, int n, int gsize, void* stream) {
     if (!w || !y || !q8_act_ || n_in <= 0 || n_out <= 0 || n <= 0) return false;
+    if (gsize != 32 && gsize != 128 && gsize != 256) return false;
+    if ((n_in % gsize) != 0) return false;
     const size_t row_codes = static_cast<size_t>(n_in);
     const size_t full_codes_bytes = static_cast<size_t>(n_out) * row_codes;
-    const size_t target_bytes = std::min(full_codes_bytes, std::max(q8_req_w_bytes_, w_cap_bytes_));
+    // Keep gsize == 32 tiling and VRAM allocation byte-identical to origin/main; allow dynamic cap growth on opt-in G128/G256.
+    const size_t cap = (gsize > 32) ? dynamic_q8_req_cap(full_codes_bytes)
+                                    : std::max(q8_req_w_bytes_, w_cap_bytes_);
+    const size_t target_bytes = std::min(full_codes_bytes, cap);
     const int min_tile = std::min(n_out, 128);
     int tile_rows = static_cast<int>(target_bytes / row_codes);
     if (tile_rows >= n_out) {
@@ -619,7 +723,7 @@ bool DenseTc::mul_q8_requant_prepared(int ggml_type, const void* w, float scale,
 
     for (;;) {
         const size_t need_w = static_cast<size_t>(tile_rows) * row_codes;
-        const size_t need_sc = prefill_q8::scale_plane_bytes(tile_rows, n_in);
+        const size_t need_sc = prefill_q8::scale_plane_bytes_grp(tile_rows, n_in, gsize);
         if (ensure_q8_req(need_w, need_sc, stream)) break;
         if (tile_rows <= min_tile) return false;
         int next_tile = (tile_rows / 2 / 128) * 128;
@@ -630,10 +734,19 @@ bool DenseTc::mul_q8_requant_prepared(int ggml_type, const void* w, float scale,
 
     for (int row0 = 0; row0 < n_out; row0 += tile_rows) {
         const int m = std::min(tile_rows, n_out - row0);
-        dense_q8_requant::dequant_to_q8_planes(ggml_type, w, row0, m, n_in, q8_req_w_, q8_req_sc_, stream);
-        if (!prefill_q8::gemm(q8_req_w_, q8_req_sc_, m, n_in, q8_act_, n, y + row0, n_out,
-                              prefill_q8::Epilogue::Store, stream, scale)) {
-            return false;
+        dense_q8_requant::dequant_to_q8_planes_grp(ggml_type, w, row0, m, n_in, gsize,
+                                                   q8_req_w_, q8_req_sc_, stream);
+        if (gsize == 32) {
+            if (!prefill_q8::gemm(q8_req_w_, q8_req_sc_, m, n_in, q8_act_, n, y + row0, n_out,
+                                  prefill_q8::Epilogue::Store, stream, scale)) {
+                return false;
+            }
+        } else {
+            const prefill_q8::Segment seg{q8_req_w_, m, q8_req_sc_, y + row0, n_out, scale};
+            if (!prefill_q8::gemm_grp_segmented(&seg, 1, n_in, q8_act_, n, gsize,
+                                                prefill_q8::Epilogue::Store, stream)) {
+                return false;
+            }
         }
     }
     return true;
@@ -670,31 +783,100 @@ bool DenseTc::mul_prepared(void* blas, int ggml_type, const void* w, float scale
     return true;
 }
 
+void DenseTc::register_pretransposed_scale(const void* w_planes, const uint16_t* sc_t) {
+    if (!w_planes || !sc_t || (reinterpret_cast<uintptr_t>(sc_t) & 15u) != 0u) return;
+    pretransposed_scales_[w_planes] = sc_t;
+}
+
+void DenseTc::clear_pretransposed_scales() noexcept {
+    pretransposed_scales_.clear();
+}
+
+bool DenseTc::has_pretransposed_scale(const void* w_planes) const noexcept {
+    return find_pretransposed_scale(w_planes) != nullptr;
+}
+
+const uint16_t* DenseTc::find_pretransposed_scale(const void* w_planes) const noexcept {
+    if (pretransposed_scales_.empty() || !w_planes) return nullptr;
+    const auto it = pretransposed_scales_.find(w_planes);
+    return it != pretransposed_scales_.end() ? it->second : nullptr;
+}
+
 bool DenseTc::mul_q8_planes_multi(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
-                                  int n_seg, int n_in, const float* x, int n, void* stream) {
+                                  int n_seg, int n_in, const float* x, int n, void* stream,
+                                  const bool* seg_bf16) {
     if (!sm80_ || !enabled() || !prefill_q8::q8_tc_enabled()) return false;
     if (!ws || !scales || !n_outs || !ys || !x || n_seg < 1 || n_seg > prefill_q8::kMaxSegments) return false;
     if (n < 32 || n_in < 64 || (n_in % 32) != 0) return false;
 
-    size_t off[prefill_q8::kMaxSegments];
+    const uint16_t* pre_sc[prefill_q8::kMaxSegments] = {};
+    size_t off[prefill_q8::kMaxSegments] = {};
     size_t total_sc = 0;
     for (int i = 0; i < n_seg; ++i) {
         if (!ws[i] || !ys[i] || n_outs[i] < 32) return false;
-        total_sc = (total_sc + 15u) & ~size_t(15u);
-        off[i] = total_sc;
-        total_sc += prefill_q8::scale_plane_bytes(n_outs[i], n_in);
+        pre_sc[i] = find_pretransposed_scale(ws[i]);
+        if (!pre_sc[i]) {
+            total_sc = (total_sc + 15u) & ~size_t(15u);
+            off[i] = total_sc;
+            total_sc += prefill_q8::scale_plane_bytes(n_outs[i], n_in);
+        }
     }
     const size_t need_act = prefill_q8::act_bytes(n, n_in);
-    if (!ensure_q8_act(need_act, stream) || !ensure_q8_wscale(total_sc, stream)) return false;
+    if (!ensure_q8_act(need_act, stream)) return false;
+    if (total_sc > 0 && !ensure_q8_wscale(total_sc, stream)) return false;
 
+    ++q8_act_epoch_;
     prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
     prefill_q8::Segment segs[prefill_q8::kMaxSegments];
     uint8_t* sc_base = reinterpret_cast<uint8_t*>(q8_wscale_);
     for (int i = 0; i < n_seg; ++i) {
-        uint16_t* sc_t = reinterpret_cast<uint16_t*>(sc_base + off[i]);
-        prefill_q8::transpose_scales(prefill_q8::q8_planes_scales(ws[i], n_outs[i], n_in),
-                                     n_outs[i], n_in, sc_t, stream);
-        segs[i] = {static_cast<const int8_t*>(ws[i]), n_outs[i], sc_t, ys[i], n_outs[i], scales[i]};
+        const uint16_t* sc_t = pre_sc[i];
+        if (!sc_t) {
+            uint16_t* dst_sc = reinterpret_cast<uint16_t*>(sc_base + off[i]);
+            prefill_q8::transpose_scales(prefill_q8::q8_planes_scales(ws[i], n_outs[i], n_in),
+                                         n_outs[i], n_in, dst_sc, stream);
+            sc_t = dst_sc;
+        }
+        const int epi_ov = (seg_bf16 && seg_bf16[i]) ? static_cast<int>(prefill_q8::Epilogue::StoreBF16) : -1;
+        segs[i] = {static_cast<const int8_t*>(ws[i]), n_outs[i], sc_t, ys[i], n_outs[i], scales[i], nullptr, epi_ov};
+    }
+    return prefill_q8::gemm_segmented(segs, n_seg, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
+}
+
+bool DenseTc::mul_q8_planes_multi_prepared(const void* const* ws, const float* scales, const int* n_outs,
+                                           float* const* ys, int n_seg, int n_in, int n, void* stream,
+                                           const bool* seg_bf16) {
+    if (!sm80_ || !enabled() || !prefill_q8::q8_tc_enabled()) return false;
+    if (!ws || !scales || !n_outs || !ys || !q8_act_ || n_seg < 1 || n_seg > prefill_q8::kMaxSegments) return false;
+    if (n < 32 || n_in < 64 || (n_in % 32) != 0) return false;
+    if (q8_act_bytes_ < prefill_q8::act_bytes(n, n_in)) return false;
+
+    const uint16_t* pre_sc[prefill_q8::kMaxSegments] = {};
+    size_t off[prefill_q8::kMaxSegments] = {};
+    size_t total_sc = 0;
+    for (int i = 0; i < n_seg; ++i) {
+        if (!ws[i] || !ys[i] || n_outs[i] < 32 || (reinterpret_cast<uintptr_t>(ws[i]) & 15u) != 0u) return false;
+        pre_sc[i] = find_pretransposed_scale(ws[i]);
+        if (!pre_sc[i]) {
+            total_sc = (total_sc + 15u) & ~size_t(15u);
+            off[i] = total_sc;
+            total_sc += prefill_q8::scale_plane_bytes(n_outs[i], n_in);
+        }
+    }
+    if (total_sc > 0 && !ensure_q8_wscale(total_sc, stream)) return false;
+
+    prefill_q8::Segment segs[prefill_q8::kMaxSegments];
+    uint8_t* sc_base = reinterpret_cast<uint8_t*>(q8_wscale_);
+    for (int i = 0; i < n_seg; ++i) {
+        const uint16_t* sc_t = pre_sc[i];
+        if (!sc_t) {
+            uint16_t* dst_sc = reinterpret_cast<uint16_t*>(sc_base + off[i]);
+            prefill_q8::transpose_scales(prefill_q8::q8_planes_scales(ws[i], n_outs[i], n_in),
+                                         n_outs[i], n_in, dst_sc, stream);
+            sc_t = dst_sc;
+        }
+        const int epi_ov = (seg_bf16 && seg_bf16[i]) ? static_cast<int>(prefill_q8::Epilogue::StoreBF16) : -1;
+        segs[i] = {static_cast<const int8_t*>(ws[i]), n_outs[i], sc_t, ys[i], n_outs[i], scales[i], nullptr, epi_ov};
     }
     return prefill_q8::gemm_segmented(segs, n_seg, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
 }
@@ -710,27 +892,35 @@ void* DenseTc::prepare_q8_act(int n, int n_in, int max_planes_n_out, void* strea
         if (need_sc == 0 || !ensure_q8_wscale(need_sc, stream)) return nullptr;
         if ((reinterpret_cast<uintptr_t>(q8_wscale_) & 15u) != 0u) return nullptr;
     }
+    ++q8_act_epoch_;
     return q8_act_;
 }
 
 bool DenseTc::mul_q8_prepared(int ggml_type, const void* w, float scale, int n_in, int n_out,
-                              float* y, int n, void* stream) {
+                              float* y, int n, void* stream, const float* row_gate,
+                              bool out_bf16) {
     if (!sm80_ || !enabled() || !prefill_q8::q8_tc_enabled()) return false;
     if (!w || !y || !q8_act_ || n < 32 || n_in < 64 || (n_in % 32) != 0) return false;
     if (q8_act_bytes_ < prefill_q8::act_bytes(n, n_in)) return false;
+    const prefill_q8::Epilogue epi = out_bf16 ? prefill_q8::Epilogue::StoreBF16 : prefill_q8::Epilogue::Store;
     if (ggml_type == kTypeQ8Planes_Id) {
-        if (n_out < 32 || !q8_wscale_ || (reinterpret_cast<uintptr_t>(w) & 15u) != 0u) return false;
-        const size_t need_sc = (prefill_q8::scale_plane_bytes(n_out, n_in) + 15u) & ~size_t(15u);
-        if (q8_wscale_bytes_ < need_sc) return false;
-        prefill_q8::transpose_scales(prefill_q8::q8_planes_scales(w, n_out, n_in),
-                                     n_out, n_in, q8_wscale_, stream);
-        const prefill_q8::Segment seg{static_cast<const int8_t*>(w), n_out, q8_wscale_, y, n_out, scale};
-        return prefill_q8::gemm_segmented(&seg, 1, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
+        if (n_out < 32 || (reinterpret_cast<uintptr_t>(w) & 15u) != 0u) return false;
+        const uint16_t* sc_t = find_pretransposed_scale(w);
+        if (!sc_t) {
+            const size_t need_sc = (prefill_q8::scale_plane_bytes(n_out, n_in) + 15u) & ~size_t(15u);
+            if (need_sc == 0 || !ensure_q8_wscale(need_sc, stream)) return false;
+            if ((reinterpret_cast<uintptr_t>(q8_wscale_) & 15u) != 0u) return false;
+            prefill_q8::transpose_scales(prefill_q8::q8_planes_scales(w, n_out, n_in),
+                                         n_out, n_in, q8_wscale_, stream);
+            sc_t = q8_wscale_;
+        }
+        const prefill_q8::Segment seg{static_cast<const int8_t*>(w), n_out, sc_t, y, n_out, scale, row_gate, -1};
+        return prefill_q8::gemm_segmented(&seg, 1, n_in, q8_act_, n, epi, stream);
     }
     if (ggml_type == kTypeQ8_0_Id) {
         if (n_out < 1) return false;
         return prefill_q8::gemm_q8_0(w, n_out, n_in, q8_act_, n, y, n_out,
-                                     prefill_q8::Epilogue::Store, stream, scale);
+                                     epi, stream, scale, row_gate);
     }
     return false;
 }
@@ -743,20 +933,23 @@ bool DenseTc::mul(void* blas, int ggml_type, const void* w, int n_in, int n_out,
         return mul_q8_planes_multi(&w, &sc, &n_out, &y, 1, n_in, x, n, stream);
     }
     if (is_q8_requant_type(ggml_type)) {
-        const size_t need_act = prefill_q8::act_bytes(n, n_in);
+        const int gsize = effective_q8_requant_grp(ggml_type, n_in, n);
+        const size_t need_act = prefill_q8::act_bytes_grp(n, n_in, gsize);
         if (!ensure_q8_act(need_act, stream)) return false;
         const int min_tile = std::min(n_out, 128);
         if (!can_alloc_q8_req(static_cast<size_t>(min_tile) * static_cast<size_t>(n_in),
-                              prefill_q8::scale_plane_bytes(min_tile, n_in))) {
+                              prefill_q8::scale_plane_bytes_grp(min_tile, n_in, gsize))) {
             return false;
         }
-        prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
-        return mul_q8_requant_prepared(ggml_type, w, 1.0f, n_in, n_out, y, n, stream);
+        ++q8_act_epoch_;
+        prefill_q8::quantize_f32_grp(x, n, n_in, n_in, gsize, q8_act_, stream);
+        return mul_q8_requant_prepared(ggml_type, w, 1.0f, n_in, n_out, y, n, gsize, stream);
     }
     if (!blas) return false;
     if (ggml_type == kTypeQ8_0_Id && prefill_q8::q8_tc_enabled()) {
         const size_t need_act = prefill_q8::act_bytes(n, n_in);
         if (!ensure_q8_act(need_act, stream)) return false;
+        ++q8_act_epoch_;
         prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
         return prefill_q8::gemm_q8_0(w, n_out, n_in, q8_act_, n, y, n_out,
                                      prefill_q8::Epilogue::Store, stream, 1.0f);
@@ -790,6 +983,34 @@ bool DenseTc::mul_bf16_with_shgate(void* blas, const void* w_router, int n_in, i
     return mul_prepared(blas, kTypeBF16_Id, w_router, 1.0f, n_in, n_out, y_router, n, stream);
 }
 
+bool DenseTc::mul_bf16_with_shgate_bf16(void* blas, const void* w_router, int n_in, int n_out,
+                                        const void* w_shgate_bf16, const uint16_t* x_bf16,
+                                        float* y_router, float* y_shgate, int n, void* stream) {
+    if (!supported(kTypeBF16_Id, n_in, n_out, n) || !blas || !w_router || !w_shgate_bf16 ||
+        !x_bf16 || !y_router || !y_shgate || n <= 0 || n_in <= 0 || (n_in & 3) != 0) {
+        return false;
+    }
+    if (((reinterpret_cast<uintptr_t>(x_bf16) & 7u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(w_shgate_bf16) & 7u) != 0u)) {
+        return false;
+    }
+    const bool use_u4 = ((n_in & 7) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(x_bf16) & 15u) == 0u) &&
+                        ((reinterpret_cast<uintptr_t>(w_shgate_bf16) & 15u) == 0u);
+    if (use_u4) {
+        bf16_shgate_only_kernel<true><<<static_cast<unsigned>(n), 256, 0, cs(stream)>>>(
+            x_bf16, w_shgate_bf16, y_shgate, n, n_in >> 3);
+    } else {
+        bf16_shgate_only_kernel<false><<<static_cast<unsigned>(n), 256, 0, cs(stream)>>>(
+            x_bf16, w_shgate_bf16, y_shgate, n, n_in >> 2);
+    }
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        return false;
+    }
+    return gemm_bf16_f32(blas, static_cast<const uint16_t*>(w_router), x_bf16, y_router,
+                         n_out, n, n_in, n_out, 1.0f, stream);
+}
+
 bool DenseTc::mul_pair(void* blas,
                        int type1, const void* w1, float scale1, int n_out1,
                        int type2, const void* w2, float scale2, int n_out2,
@@ -813,48 +1034,57 @@ bool DenseTc::mul_pair(void* blas,
 
     // Case A: Both matrices use on-the-fly q8_requant. Quantize X once; fuse into 1 segmented launch when both fit.
     if (req1 && req2) {
-        const size_t need_act = prefill_q8::act_bytes(n, n_in);
+        const int gsize = effective_q8_requant_grp(type1, n_in, n);
+        const size_t need_act = prefill_q8::act_bytes_grp(n, n_in, gsize);
         if (!ensure_q8_act(need_act, stream)) return false;
 
         const size_t w1_bytes = static_cast<size_t>(n_out1) * static_cast<size_t>(n_in);
         const size_t w2_bytes = static_cast<size_t>(n_out2) * static_cast<size_t>(n_in);
-        if (w1_bytes + w2_bytes <= w_cap_bytes_) {
+        const size_t pair_cap = (gsize > 32) ? dynamic_q8_req_cap(w1_bytes + w2_bytes) : w_cap_bytes_;
+        if (w1_bytes + w2_bytes <= pair_cap) {
             const size_t w2_off = (w1_bytes + 15u) & ~size_t(15u);
             const size_t total_w = w2_off + w2_bytes;
-            const size_t sc1_bytes = prefill_q8::scale_plane_bytes(n_out1, n_in);
+            const size_t sc1_bytes = prefill_q8::scale_plane_bytes_grp(n_out1, n_in, gsize);
             const size_t sc2_off = (sc1_bytes + 15u) & ~size_t(15u);
-            const size_t total_sc = sc2_off + prefill_q8::scale_plane_bytes(n_out2, n_in);
+            const size_t total_sc = sc2_off + prefill_q8::scale_plane_bytes_grp(n_out2, n_in, gsize);
             if (ensure_q8_req(total_w, total_sc, stream)) {
-                prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+                ++q8_act_epoch_;
+                prefill_q8::quantize_f32_grp(x, n, n_in, n_in, gsize, q8_act_, stream);
                 int8_t* w2_codes = q8_req_w_ + w2_off;
                 uint16_t* w2_sc = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(q8_req_sc_) + sc2_off);
-                dense_q8_requant::dequant_to_q8_planes(type1, w1, 0, n_out1, n_in, q8_req_w_, q8_req_sc_, stream);
-                dense_q8_requant::dequant_to_q8_planes(type2, w2, 0, n_out2, n_in, w2_codes, w2_sc, stream);
+                dense_q8_requant::dequant_to_q8_planes_grp(type1, w1, 0, n_out1, n_in, gsize, q8_req_w_, q8_req_sc_, stream);
+                dense_q8_requant::dequant_to_q8_planes_grp(type2, w2, 0, n_out2, n_in, gsize, w2_codes, w2_sc, stream);
                 const prefill_q8::Segment segs[2] = {
                     {q8_req_w_, n_out1, q8_req_sc_, y1, n_out1, scale1},
                     {w2_codes, n_out2, w2_sc, y2, n_out2, scale2},
                 };
-                return prefill_q8::gemm_segmented(segs, 2, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
+                if (gsize == 32) {
+                    return prefill_q8::gemm_segmented(segs, 2, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
+                }
+                return prefill_q8::gemm_grp_segmented(segs, 2, n_in, q8_act_, n, gsize, prefill_q8::Epilogue::Store, stream);
             }
         }
 
         const int min_rows = std::max(std::min(n_out1, 128), std::min(n_out2, 128));
         if (!can_alloc_q8_req(static_cast<size_t>(min_rows) * static_cast<size_t>(n_in),
-                              prefill_q8::scale_plane_bytes(min_rows, n_in))) {
+                              prefill_q8::scale_plane_bytes_grp(min_rows, n_in, gsize))) {
             return false;
         }
-        prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
-        if (!mul_q8_requant_prepared(type1, w1, scale1, n_in, n_out1, y1, n, stream)) return false;
-        return mul_q8_requant_prepared(type2, w2, scale2, n_in, n_out2, y2, n, stream);
+        ++q8_act_epoch_;
+        prefill_q8::quantize_f32_grp(x, n, n_in, n_in, gsize, q8_act_, stream);
+        if (!mul_q8_requant_prepared(type1, w1, scale1, n_in, n_out1, y1, n, gsize, stream)) return false;
+        return mul_q8_requant_prepared(type2, w2, scale2, n_in, n_out2, y2, n, gsize, stream);
     }
 
     // Case B: Mixed Q8-TC pair (one Q8_0/q8_planes + one q8_requant). Quantize X once and dispatch both with scales.
     if ((req1 && q8_native2) || (req2 && q8_native1)) {
         const size_t need_act = prefill_q8::act_bytes(n, n_in);
         if (!ensure_q8_act(need_act, stream)) return false;
-        if (type1 == kTypeQ8Planes_Id && !ensure_q8_wscale(prefill_q8::scale_plane_bytes(n_out1, n_in), stream))
+        if (type1 == kTypeQ8Planes_Id && !find_pretransposed_scale(w1) &&
+            !ensure_q8_wscale(prefill_q8::scale_plane_bytes(n_out1, n_in), stream))
             return false;
-        if (type2 == kTypeQ8Planes_Id && !ensure_q8_wscale(prefill_q8::scale_plane_bytes(n_out2, n_in), stream))
+        if (type2 == kTypeQ8Planes_Id && !find_pretransposed_scale(w2) &&
+            !ensure_q8_wscale(prefill_q8::scale_plane_bytes(n_out2, n_in), stream))
             return false;
         const int req_n_out = req1 ? n_out1 : n_out2;
         const int min_r = std::min(req_n_out, 128);
@@ -862,22 +1092,27 @@ bool DenseTc::mul_pair(void* blas,
                               prefill_q8::scale_plane_bytes(min_r, n_in))) {
             return false;
         }
+        ++q8_act_epoch_;
         prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
         auto run_q8_native = [&](int ty, const void* w, float sc, int n_out, float* y) -> bool {
             if (ty == kTypeQ8Planes_Id) {
-                prefill_q8::transpose_scales(prefill_q8::q8_planes_scales(w, n_out, n_in),
-                                             n_out, n_in, q8_wscale_, stream);
-                return prefill_q8::gemm(static_cast<const int8_t*>(w), q8_wscale_, n_out, n_in,
+                const uint16_t* sc_t = find_pretransposed_scale(w);
+                if (!sc_t) {
+                    prefill_q8::transpose_scales(prefill_q8::q8_planes_scales(w, n_out, n_in),
+                                                 n_out, n_in, q8_wscale_, stream);
+                    sc_t = q8_wscale_;
+                }
+                return prefill_q8::gemm(static_cast<const int8_t*>(w), sc_t, n_out, n_in,
                                         q8_act_, n, y, n_out, prefill_q8::Epilogue::Store, stream, sc);
             }
             return prefill_q8::gemm_q8_0(w, n_out, n_in, q8_act_, n, y, n_out,
                                          prefill_q8::Epilogue::Store, stream, sc);
         };
         if (req1) {
-            if (!mul_q8_requant_prepared(type1, w1, scale1, n_in, n_out1, y1, n, stream)) return false;
+            if (!mul_q8_requant_prepared(type1, w1, scale1, n_in, n_out1, y1, n, 32, stream)) return false;
             return run_q8_native(type2, w2, scale2, n_out2, y2);
         }
-        if (!mul_q8_requant_prepared(type2, w2, scale2, n_in, n_out2, y2, n, stream)) return false;
+        if (!mul_q8_requant_prepared(type2, w2, scale2, n_in, n_out2, y2, n, 32, stream)) return false;
         return run_q8_native(type1, w1, scale1, n_out1, y1);
     }
 
@@ -887,6 +1122,7 @@ bool DenseTc::mul_pair(void* blas,
     if (type1 == kTypeQ8_0_Id && type2 == kTypeQ8_0_Id && prefill_q8::q8_tc_enabled()) {
         const size_t need_act = prefill_q8::act_bytes(n, n_in);
         if (!ensure_q8_act(need_act, stream)) return false;
+        ++q8_act_epoch_;
         prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
         const prefill_q8::Q80Segment segs[2] = {
             {w1, n_out1, y1, n_out1, scale1},
@@ -935,6 +1171,7 @@ bool DenseTc::mul_q8_0_pair(const void* w1, float scale1, int n_out1,
     const size_t need_act = prefill_q8::act_bytes(n, n_in);
     if (!ensure_q8_act(need_act, stream)) return false;
 
+    ++q8_act_epoch_;
     prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
     const prefill_q8::Q80Segment segs[2] = {
         {w1, n_out1, y1, n_out1, scale1},

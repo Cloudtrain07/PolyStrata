@@ -1259,7 +1259,7 @@ bool fast_wide_enabled() noexcept {
     static const int env = []() noexcept {
         const char* v = std::getenv("STRATA_POLY_WIDE_FAST_N32");
         if (!v || !*v) return -1;
-        return v[0] == '1' ? 1 : 0;
+        return cuda_detail::resolve_cuda_wide_fast_n32_enabled(v, false) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
     return cuda_detail::active_cuda_tier_defaults().wide_fast_n32;
@@ -1318,7 +1318,8 @@ bool run(int ggml_type, const void* weights, const void* x_q8_1, float* y,
             const char* v = std::getenv("STRATA_POLY_WIDE_MMA_FAST");
             return !(v != nullptr && v[0] == '0');
         }();
-        if (fast_kq && ncols >= 3 && (n_in % kWideQK) == 0 &&
+        const int min_fast_kq = wide_fast_n2_enabled() ? 2 : 3;
+        if (fast_kq && ncols >= min_fast_kq && (n_in % kWideQK) == 0 &&
             (ggml_type == 12 || ggml_type == 13 || ggml_type == 14)) {
             const DevCaps dc = query_caps();
             if (dc.cap <= 0) return false;

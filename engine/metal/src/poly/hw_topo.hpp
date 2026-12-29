@@ -60,6 +60,13 @@ bool metal_force_m3_enabled() noexcept;
 /// Test-only runtime override for metal_force_m3_enabled(): -1 = env, 0 = off, 1 = on.
 void set_metal_force_m3_override_for_test(int mode) noexcept;
 
+/// Opt-in broad Apple Silicon (Apple7-Apple10) pure Metal 3 capability profile toggle
+/// (STRATA_METAL_M3_BROAD_OPT, default off; graduation-candidate).
+bool metal_m3_broad_opt_enabled() noexcept;
+
+/// Test-only runtime override for metal_m3_broad_opt_enabled(): -1 = env, 0 = off, 1 = on.
+void set_metal_m3_broad_opt_override_for_test(int mode) noexcept;
+
 /// Pure tri-state boolean parser for a raw string: nullptr/empty -> -1,
 /// 1/on/true/yes (case-insensitive) -> 1, any other non-empty string -> 0.
 inline int parse_optional_bool_str(const char* v) noexcept {
@@ -88,16 +95,122 @@ inline bool resolve_metal_bool_override(int env_state, bool tier_default) noexce
 /// Unified master prefill-fusion switch (STRATA_METAL_PREFILL_FUSE): explicit env > metal_autotune_enabled().
 bool metal_prefill_fuse_enabled() noexcept;
 
+/// Unified Apple10 decode fast-path switch (STRATA_METAL_M5_DECODE): explicit env > (autotune && is_apple10_gen17).
+bool metal_m5_decode_enabled() noexcept;
+
+/// Test-only runtime override for metal_m5_decode_enabled(): -1 = env/auto, 0 = off, 1 = on.
+void set_m5_decode_for_test(int mode) noexcept;
+
 /// Default MPP policy. Dispatch also requires a successful cooperative layout probe.
 bool auto_moe_mpp(const MetalHwTopo& topo, bool optimize) noexcept;
 
-// ---- Verified hardware-tier whitelist predicates (zero extrapolation to unmeasured tiers) ----
+// ---- Two-layer Apple Silicon hardware-tier predicates (strict hard boundaries: Apple9 gen 15/16, Apple10 gen 17) ----
 
-/// Verified Apple10 M5 16 GiB streaming hardware tier (gpu_gen == 17, 8 GPU cores, <= 18 GiB host RAM).
-/// Strictly excludes unmeasured 10c M5, Apple9 (M1..M4), Apple11 (M6 24 GiB), and >= 24 GiB Pro/Max/Ultra SKUs.
+/// Strict Apple10 generation 17 predicate (excludes Apple11 / gpu_gen >= 18 and Apple7..9).
+inline bool is_apple10_gen17(const MetalHwTopo& topo) noexcept {
+    return topo.is_apple10 && !topo.is_apple11 && topo.gpu_gen == 17;
+}
+
+/// Strict Apple9 generation 15/16 predicate (excludes Apple7/8 gpu_gen < 15, Apple10, and Apple11).
+inline bool is_apple9_gen(const MetalHwTopo& topo) noexcept {
+    return !topo.is_apple10 && !topo.is_apple11 && (topo.gpu_gen == 15 || topo.gpu_gen == 16);
+}
+
+/// Strict Apple7/8 generation 13/14 predicate (M1/M2; excludes Apple9/10/11 and unknown arch).
+inline bool is_apple7_8_gen(const MetalHwTopo& topo) noexcept {
+    return !topo.is_apple10 && !topo.is_apple11 && (topo.gpu_gen == 13 || topo.gpu_gen == 14);
+}
+
+// ---- Layer 1: Generation + memory-regime architectural base tiers ----
+
+/// Apple7/8 base tier (gen 13/14, >= 7 GPU cores: 7c M1 Air through 76c M2 Ultra).
+inline bool is_apple7_8_base_tier(const MetalHwTopo& topo) noexcept {
+    return is_apple7_8_gen(topo) && topo.gpu_cores >= 7;
+}
+
+/// Apple7/8 streaming base tier (gen 13/14, 7..16 GPU cores, <= 24 GiB host RAM).
+inline bool is_apple7_8_stream_base_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
+    return is_apple7_8_gen(topo) && topo.gpu_cores >= 7 && topo.gpu_cores <= 16 &&
+           ram_bytes > 0 && ram_bytes <= (uint64_t(24) << 30);
+}
+
+inline bool is_apple7_8_stream_base_tier(const MetalHwTopo& topo) noexcept {
+    return is_apple7_8_stream_base_tier(topo, topo.host_ram_bytes);
+}
+
+/// Layer 1 Apple9 base tier (gen 15/16, >= 8 GPU cores): zero-VRAM universal wins only.
+inline bool is_apple9_base_tier(const MetalHwTopo& topo) noexcept {
+    return is_apple9_gen(topo) && topo.gpu_cores >= 8;
+}
+
+/// Broad pure Metal 3 capability eligibility (Apple7/8 >= 7c, Apple9 >= 8c, Apple10 gen17 >= 8c).
+/// Strictly excludes Apple11 (is_apple11 || gpu_gen >= 18), unknown arch (gpu_gen == 0), and <7c (<8c on Apple9/10).
+inline bool is_metal3_broad_eligible(const MetalHwTopo& topo) noexcept {
+    return is_apple7_8_base_tier(topo) || is_apple9_base_tier(topo) ||
+           (is_apple10_gen17(topo) && topo.gpu_cores >= 8);
+}
+
+/// Broad pure Metal 3 High-RAM tier (eligible Apple7..10, >= 14 GPU cores, >= 32 GiB host RAM).
+/// Keeps <= 24 GiB strictly streaming and 8..10c 32 GiB non-Pro SKUs out of the High-RAM batch suite.
+inline bool is_metal3_broad_highram_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
+    return is_metal3_broad_eligible(topo) && topo.gpu_cores >= 14 &&
+           ram_bytes >= (uint64_t(32) << 30);
+}
+
+inline bool is_metal3_broad_highram_tier(const MetalHwTopo& topo) noexcept {
+    return is_metal3_broad_highram_tier(topo, topo.host_ram_bytes);
+}
+
+/// Pure predicate for Metal-3-safe system optimizations (default on Apple10 gen17 under autotune,
+/// opt-in on broad Apple7..10 under STRATA_METAL_M3_BROAD_OPT=1 + autotune).
+inline bool metal_m3_system_opt_enabled_for(const MetalHwTopo& topo, bool autotune,
+                                            bool m3_broad_opt) noexcept {
+    if (!autotune) return false;
+    return is_apple10_gen17(topo) || (m3_broad_opt && is_metal3_broad_eligible(topo));
+}
+
+/// Dynamic runtime predicate for Metal-3-safe system optimizations.
+inline bool metal_m3_system_opt_enabled() noexcept {
+    return metal_m3_system_opt_enabled_for(hw_topo(), metal_autotune_enabled(),
+                                           metal_m3_broad_opt_enabled());
+}
+
+/// Layer 1 Apple9 streaming base tier (gen 15/16, 8..16 GPU cores, <= 24 GiB host RAM).
+inline bool is_apple9_stream_base_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
+    return is_apple9_gen(topo) && topo.gpu_cores >= 8 && topo.gpu_cores <= 16 &&
+           ram_bytes > 0 && ram_bytes <= (uint64_t(24) << 30);
+}
+
+inline bool is_apple9_stream_base_tier(const MetalHwTopo& topo) noexcept {
+    return is_apple9_stream_base_tier(topo, topo.host_ram_bytes);
+}
+
+/// Layer 1 Apple10 streaming base tier (gen 17, 8..16 GPU cores, <= 36 GiB host RAM).
+inline bool is_apple10_stream_base_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
+    return is_apple10_gen17(topo) && topo.gpu_cores >= 8 && topo.gpu_cores <= 16 &&
+           ram_bytes > 0 && ram_bytes <= (uint64_t(36) << 30);
+}
+
+inline bool is_apple10_stream_base_tier(const MetalHwTopo& topo) noexcept {
+    return is_apple10_stream_base_tier(topo, topo.host_ram_bytes);
+}
+
+/// Layer 1 Apple10 high-RAM base tier (gen 17, >= 16 GPU cores, >= 64 GiB host RAM).
+/// Note: 48 GiB Apple10 SKUs fail both <= 36 GiB and >= 64 GiB and remain on baseline.
+inline bool is_apple10_highram_base_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
+    return is_apple10_gen17(topo) && topo.gpu_cores >= 16 &&
+           ram_bytes >= (uint64_t(64) << 30);
+}
+
+inline bool is_apple10_highram_base_tier(const MetalHwTopo& topo) noexcept {
+    return is_apple10_highram_base_tier(topo, topo.host_ram_bytes);
+}
+
+// ---- Layer 2: Hardware-verified exact SKU whitelist overlays ----
+
+/// Verified Apple10 8-core <= 18 GiB streaming overlay (gpu_gen == 17, 8 GPU cores, <= 18 GiB host RAM).
 inline bool is_apple10_m5_16g_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
-    return topo.is_apple10 && !topo.is_apple11 && topo.gpu_gen == 17 &&
-           topo.gpu_cores == 8 &&
+    return is_apple10_gen17(topo) && topo.gpu_cores == 8 &&
            ram_bytes > 0 && ram_bytes <= (uint64_t(18) << 30);
 }
 
@@ -105,43 +218,40 @@ inline bool is_apple10_m5_16g_tier(const MetalHwTopo& topo) noexcept {
     return is_apple10_m5_16g_tier(topo, topo.host_ram_bytes);
 }
 
-/// Verified Apple10 Pro >= 64 GiB hardware tier (gpu_gen == 17, 16..24 GPU cores, >= 64 GiB host RAM).
-/// Strictly excludes unmeasured M5 Max (32..40 cores), < 64 GiB Apple10 SKUs, and future Apple11 (gpu_gen >= 18).
+/// Verified Apple10 Pro >= 64 GiB overlay (gpu_gen == 17, 16..24 GPU cores, >= 64 GiB host RAM).
 inline bool is_apple10_pro_64g_tier(const MetalHwTopo& topo) noexcept {
-    return topo.is_apple10 && topo.gpu_gen == 17 &&
+    return is_apple10_gen17(topo) &&
            topo.gpu_cores >= 16 && topo.gpu_cores <= 24 &&
            topo.host_ram_bytes >= (uint64_t(64) << 30);
 }
 
-/// Verified Apple10 high-RAM Ultra hardware tier (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB host RAM).
-/// Strictly gates >= 96 GiB persistent caches / R=64..256 step unlocks and Ultra-calibrated Tree16 priors
-/// away from <= 64 GiB Pro, unmeasured <= 40-core Max SKUs, < 96 GiB 48-core SKUs, and future Apple11.
+/// Verified Apple10 Ultra >= 96 GiB overlay (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB host RAM).
 inline bool is_apple10_ultra_96g_tier(const MetalHwTopo& topo) noexcept {
-    return topo.is_apple10 && topo.gpu_gen == 17 &&
+    return is_apple10_gen17(topo) &&
            topo.gpu_cores >= 48 &&
            topo.host_ram_bytes >= (uint64_t(96) << 30);
 }
 
-/// Union of hardware-verified Apple10 tiers (Pro 16..24c >= 64 GiB and Ultra >= 48c >= 96 GiB).
+/// Union of hardware-verified Apple10 >= 64 GiB overlays (Pro 16..24c >= 64 GiB and Ultra >= 48c >= 96 GiB).
 inline bool is_apple10_verified_tier(const MetalHwTopo& topo) noexcept {
     return is_apple10_pro_64g_tier(topo) || is_apple10_ultra_96g_tier(topo);
 }
 
-/// Verified Apple9 M4 hardware tier (gpu_gen >= 16, 8..16 GPU cores, <= 24 GiB host RAM).
+/// Verified Apple9 gen 16 <= 18 GiB streaming overlay (8..16 GPU cores, <= 18 GiB host RAM).
+/// Unmeasured gen 16 > 18..<= 24 GiB SKUs route to Layer 1 apple9-stream-base without Layer 2 overlays.
 inline bool is_apple9_m4_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
-    return !topo.is_apple10 && topo.gpu_gen >= 16 &&
+    return !topo.is_apple10 && !topo.is_apple11 && topo.gpu_gen == 16 &&
            topo.gpu_cores >= 8 && topo.gpu_cores <= 16 &&
-           ram_bytes > 0 && ram_bytes <= (uint64_t(24) << 30);
+           ram_bytes > 0 && ram_bytes <= (uint64_t(18) << 30);
 }
 
 inline bool is_apple9_m4_tier(const MetalHwTopo& topo) noexcept {
     return is_apple9_m4_tier(topo, topo.host_ram_bytes);
 }
 
-/// Verified Apple9 M3 24 GiB hardware tier (gpu_gen == 15, 8..10 GPU cores, > 18..<= 24 GiB host RAM).
-/// Excludes unmeasured M3 <= 16 GiB and M3 Pro 14-core / 18 GiB SKUs.
+/// Verified Apple9 gen 15 24 GiB streaming overlay (8..10 GPU cores, > 18..<= 24 GiB host RAM).
 inline bool is_apple9_m3_24g_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
-    return !topo.is_apple10 && topo.gpu_gen == 15 &&
+    return !topo.is_apple10 && !topo.is_apple11 && topo.gpu_gen == 15 &&
            topo.gpu_cores >= 8 && topo.gpu_cores <= 10 &&
            ram_bytes > (uint64_t(18) << 30) && ram_bytes <= (uint64_t(24) << 30);
 }
@@ -150,7 +260,7 @@ inline bool is_apple9_m3_24g_tier(const MetalHwTopo& topo) noexcept {
     return is_apple9_m3_24g_tier(topo, topo.host_ram_bytes);
 }
 
-/// Union of hardware-verified Apple9 tiers (M4 <= 24 GiB and M3 24 GiB).
+/// Union of hardware-verified Apple9 streaming overlays (gen 16 <= 18 GiB and gen 15 24 GiB).
 inline bool is_apple9_verified_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
     return is_apple9_m4_tier(topo, ram_bytes) || is_apple9_m3_24g_tier(topo, ram_bytes);
 }
@@ -159,11 +269,24 @@ inline bool is_apple9_verified_tier(const MetalHwTopo& topo) noexcept {
     return is_apple9_verified_tier(topo, topo.host_ram_bytes);
 }
 
+/// Shared backend eligibility predicate for graduated Metal 3 (MSL 3.1) `gdn_wy_m3`:
+/// eligible on Metal3Simdgroup and on Metal4Mpp strictly on verified `apple9-m4-16g`
+/// (where Apple10 Metal 4 `gdn_mpp` is OFF). Strictly false on Apple10 under Metal4Mpp
+/// and on scalar (`MmBackend::None`).
+inline bool metal_gdn_wy_m3_backend_eligible(const MetalHwTopo& topo,
+                                             bool m3_backend,
+                                             bool m4_backend) noexcept {
+    return m3_backend || (m4_backend && is_apple9_m4_tier(topo));
+}
+
 /// Tri-state policy resolution for STRATA_METAL_KV_COLD_INTERLEAVE (-1=auto, 0=off, 1=on).
 inline bool metal_kv_cold_interleave_policy(int env_tri, bool autotune_on,
-                                            const MetalHwTopo& topo) noexcept {
+                                            const MetalHwTopo& topo,
+                                            bool m3_broad_opt = false) noexcept {
     if (env_tri >= 0) return env_tri != 0;
-    return autotune_on && (is_apple9_verified_tier(topo) || is_apple10_m5_16g_tier(topo));
+    return autotune_on &&
+           (is_apple9_stream_base_tier(topo) || is_apple10_stream_base_tier(topo) ||
+            (m3_broad_opt && is_apple7_8_stream_base_tier(topo)));
 }
 
 /// Centralized, declarative per-tier defaults for Metal opt-in features.
@@ -200,6 +323,7 @@ struct MetalTierDefaults {
     int planar_q6k_mode = 0;             // 0 = kPlanarQ6KOff, 3 = kPlanarQ6KAll
     bool planar_q6k_tm32_ft1 = false;
     bool df2_head_tile_q6k_n8 = false;
+    bool df2_compact_head = false;
 
     // Apple10 GDN / DF2 / QSA Decode
     int gdn_a10_mode = 1;                // pre-Phase-4 default 1; apple10-64g+ = 2
@@ -272,6 +396,11 @@ struct MetalTierDefaults {
     bool end_read_unclamp = false;        // STRATA_METAL_END_READ_UNCLAMP (bypasses <=18 GiB cap on verified tiers)
     bool fast_topp = false;               // STRATA_POLY_FAST_TOPP (Metal tier default)
     bool bco_warm_resume = false;         // STRATA_POLY_BCO_WARM_RESUME (Metal tier default)
+    bool grow_fast_load = false;          // STRATA_METAL_GROW_FAST_LOAD (apple9-m4-16g, apple9-m3-24g, apple10-m5-16g, and apple10-64g+)
+    bool hk_flat_prefill = false;         // STRATA_METAL_HK_FLAT_PREFILL (apple9-m4-16g, apple10-m5-16g)
+    bool bco_multi_wave = false;          // STRATA_POLY_BCO_MULTI_WAVE (apple9-m4-16g, apple10-m5-16g)
+    bool metal_agg_bco = false;           // STRATA_POLY_METAL_AGG_BCO (apple9-m4-16g, apple10-m5-16g)
+    int moe_agg_window = 0;               // STRATA_METAL_MOE_AGG_WINDOW tier default (0 = baseline 8192 / Apple10 high-RAM; apple9-m3-24g = 12288)
 
     // Apple10 Phase 4B Verified Suite (apple10-64g+ and apple10-ultra-96g+)
     bool gr_a10_widem = false;            // STRATA_METAL_GR_A10_WIDEM
@@ -296,6 +425,15 @@ struct MetalTierDefaults {
     bool copy_seq_df2_batch = false;      // STRATA_METAL_COPY_SEQ_DF2_BATCH
     bool batch_df2_in_prefill = false;    // STRATA_POLY_BATCH_DF2_IN_PREFILL
     bool batch_df2_single_in_prefill = false; // STRATA_POLY_BATCH_DF2_SINGLE_IN_PREFILL
+    bool df2_batch_early_commit = false;  // STRATA_METAL_DF2_BATCH_EARLY_COMMIT
+
+    // Apple10 Pro >= 64 GiB Verified Suite (apple10-64g+ only: 16..24c, >= 64 GiB)
+    bool moe_slc4_echunk_auto = false;    // STRATA_METAL_MOE_SLC4_ECHUNK (< 96 GiB 24 MiB SLC window)
+    int batch_prefill_chunk_burst = 0;    // Auto writing chunk under C>=3 / co_wait prefill bursts (0 = default 2048/512)
+    int radix_checkpoints_min = 0;        // Minimum auto --prompt-cache checkpoints when --radix-prefix is on (0 = unchanged)
+    bool gr_a10_b32_devlo = false;        // STRATA_METAL_GR_A10_B32_DEVLO
+    bool bco_no_split_mark = false;       // STRATA_POLY_BCO_NO_SPLIT_MARK
+    bool gr_a10_down_inj_simt_k8_cap8 = false; // cap gr_a10_down_inj_simt_k8 to rows <= 8 on apple10-64g+
 
     // Apple10 Phase 4B Ultra-only High-RAM Suite (apple10-ultra-96g+ only: >= 48c, >= 96 GiB)
     bool dense_a10_widem = false;         // STRATA_METAL_DENSE_A10_WIDEM
@@ -306,17 +444,54 @@ struct MetalTierDefaults {
     bool dense_i8_r256_opt = false;       // STRATA_METAL_DENSE_I8_R256_OPT
     bool df2_large_m = false;             // STRATA_METAL_DF2_LARGE_M
     bool df2_ring_cache = false;          // STRATA_METAL_DF2_RING_CACHE
-    bool df2_batch_early_commit = false;  // STRATA_METAL_DF2_BATCH_EARLY_COMMIT
+    bool gdn_ro_seqs_p8 = false;          // STRATA_METAL_GDN_RO_SEQS_P8
+    bool qsa_score_r256 = false;          // STRATA_METAL_QSA_SCORE_R256
+    bool qsa_score_r256_grouped = false;  // STRATA_METAL_QSA_SCORE_R256_GROUPED
+    bool df2_attn_1pass = false;          // STRATA_METAL_DF2_ATTN_1PASS
+    bool df2_ring_cow = false;            // STRATA_METAL_DF2_RING_COW
+    bool moe_a10_b64_indirect = false;    // STRATA_METAL_MOE_A10_B64_INDIRECT
+    bool q6n8_wide_head = false;          // STRATA_METAL_Q6N8_WIDE_HEAD
+    bool q6n8_wide_head_r256 = false;     // STRATA_METAL_Q6N8_WIDE_HEAD_R256
+    bool df2_head_q6k_n8_wide = false;    // STRATA_METAL_DF2_HEAD_Q6K_N8_WIDE
+    bool moe_gu_f16_tn16 = false;         // STRATA_METAL_MOE_GU_F16_TN16
+    bool moe_gu_f16_k256 = false;         // STRATA_METAL_MOE_GU_F16_K256
+    bool dense_a10_b64 = false;           // STRATA_METAL_DENSE_A10_B64
+    bool gr_a10_b32_r127 = false;         // STRATA_METAL_GR_A10_B32_R127
+    bool qsa_a10_q8_mpp = false;          // STRATA_METAL_QSA_A10_Q8_MPP
+    bool df2_large_m_sk = false;          // STRATA_METAL_DF2_LARGE_M_SK
+    bool df2_topk_vec4 = false;           // STRATA_METAL_DF2_TOPK_VEC4
+    int a10_serial_fuse_auto_mask = 0;    // STRATA_METAL_A10_SERIAL_FUSE (bit 0=qsa, bit 1=gdn; never gr)
+    int a10_serial_fuse_auto_min_rows = 0;// row threshold for auto serial fuse (64 on Ultra; 0 = none)
+    bool a10_1pass_fuse = false;          // STRATA_METAL_A10_1PASS_FUSE (default OFF on all tiers)
+
+    // Pure Metal 3 (MSL 3.1) Compute Opt-ins
+    bool m3_bf16_f16 = false;             // STRATA_METAL_M3_BF16_F16 (pure MSL 3.1 simdgroup_half8x8 F16_BF16 GEMM)
+    bool gdn_wy_m3 = false;               // STRATA_METAL_GDN_WY_M3 (pure MSL 3.1 simdgroup_half8x8 chunkwise WY GDN prefill)
+    bool qsa_score_m3_u16 = false;        // STRATA_METAL_QSA_SCORE_M3_U16 (pure MSL 3.1 32x32 uint16 QSA score; apple9-m4-16g only)
+
+    // Opt-in Apple10 candidates (strictly false on all tiers until hardware-verified)
+    bool qsa_nvfp4_pfx_f16 = false;       // STRATA_METAL_QSA_NVFP4_PFX_F16
 };
 
-/// Resolve tier defaults for a given hardware topology and autotune state.
+/// Resolve tier defaults for a given hardware topology, autotune state, and broad Metal 3 opt-in.
+MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bool m3_broad_opt) noexcept;
+
+/// Resolve tier defaults for a given hardware topology and autotune state (pure 0-env default: m3_broad_opt = false).
 MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) noexcept;
 
-/// Resolve tier defaults dynamically for the active hw_topo() and metal_autotune_enabled().
+/// Resolve tier defaults dynamically for the active hw_topo(), metal_autotune_enabled(), and metal_m3_broad_opt_enabled().
 MetalTierDefaults metal_tier_defaults_now() noexcept;
 
-/// Human-readable tier profile label: "off", "apple10-ultra-96g+", "apple10-64g+", "apple10-m5-16g",
-/// "apple9-m4-16g", "apple9-m3-24g", or "baseline".
+/// Resolve Metal STRATA_POLY_BCO_WARM_RESUME for a raw env value: explicit env > metal_tier_defaults_now().bco_warm_resume.
+inline bool metal_bco_warm_resume_enabled_for_env(const char* raw) noexcept {
+    return resolve_metal_bool_override(parse_optional_bool_str(raw), metal_tier_defaults_now().bco_warm_resume);
+}
+
+/// Human-readable tier profile label: "off", "apple10-ultra-96g+", "apple10-64g+", "apple10-base-64g+",
+/// "apple10-m5-16g", "apple10-stream-base", "apple9-m4-16g", "apple9-m3-24g", "apple9-stream-base",
+/// "apple9-base", "m3-broad-highram", "m3-broad-stream", "m3-broad-base", or "baseline".
+const char* metal_tier_profile_name(const MetalHwTopo& topo, bool autotune, bool m3_broad_opt) noexcept;
+
 const char* metal_tier_profile_name(const MetalHwTopo& topo, bool autotune) noexcept;
 
 /// Comma-separated list of precision/quantization-affecting tier defaults enabled in `d`
@@ -324,14 +499,18 @@ const char* metal_tier_profile_name(const MetalHwTopo& topo, bool autotune) noex
 std::string format_metal_tier_precision_flags(const MetalTierDefaults& d);
 
 /// Effective precision/quantization-affecting tier defaults after applying `metal_optimize`,
-/// `force_m3` (STRATA_METAL_FORCE_M3=1 disables Metal 4 / Apple10 MPP paths), and explicit
-/// per-flag environment overrides.
+/// `force_m3` (STRATA_METAL_FORCE_M3=1 disables Metal 4 / Apple10 MPP paths), `m3_backend`
+/// (Metal3Simdgroup matrix backend active), and explicit per-flag environment overrides.
 std::string format_effective_metal_precision_flags(const MetalTierDefaults& d,
                                                    bool metal_optimize = true,
-                                                   bool force_m3 = false);
+                                                   bool force_m3 = false,
+                                                   bool m3_backend = false);
 
 /// Unified Metal STRATA_POLY_BATCH_DF2 resolver: explicit env > metal_tier_defaults_now().batch_df2.
 bool metal_batch_df2_enabled() noexcept;
+
+/// Metal tier default writing chunk under C>=3 / co_wait prefill bursts (0 = unchanged).
+int metal_batch_prefill_chunk_burst() noexcept;
 
 /// Print one concise startup topology summary line (and active autotune precision flags) to stderr.
 void log_metal_hw_topo(bool metal_optimize = true);
@@ -340,10 +519,6 @@ void log_metal_hw_topo(bool metal_optimize = true);
 
 inline uint64_t topo_nr4_min(int gpu_cores) noexcept {
     return std::max<uint64_t>(2048ULL, uint64_t(std::max(gpu_cores, 1)) * 128ULL);
-}
-
-inline uint64_t topo_planar_q8_nr4_min(int gpu_cores) noexcept {
-    return std::max<uint64_t>(512ULL, uint64_t(std::max(gpu_cores, 1)) * 64ULL);
 }
 
 inline uint32_t topo_mma256_nt2_min_no(int gpu_cores) noexcept {
@@ -363,7 +538,7 @@ inline uint64_t topo_gemm_min_tgs(int gpu_cores) noexcept {
 }
 
 inline int topo_default_prompt_batch(const MetalHwTopo& topo) noexcept {
-    return (topo.is_apple10 && topo.host_ram_bytes >= (uint64_t(64) << 30)) ? 4096 : 1024;
+    return (is_apple10_gen17(topo) && topo.host_ram_bytes >= (uint64_t(64) << 30)) ? 4096 : 1024;
 }
 
 }  // namespace strata::poly::metal_detail

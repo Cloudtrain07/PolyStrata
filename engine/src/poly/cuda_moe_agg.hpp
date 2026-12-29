@@ -81,11 +81,25 @@ constexpr bool parse_cuda_agg_async_return_env(const char* v) noexcept {
     return detail::cuda_agg_parse_bool_env(v);
 }
 
+/// Strict ASCII case-insensitive opt-in parser for STRATA_POLY_CUDA_AGG_ASYNC_STAGE:
+/// accepts "1", "true", "on", "yes" only; nullptr/empty/"0"/"false"/"off"/"no"/other -> false.
+constexpr bool parse_cuda_agg_async_stage_env(const char* v) noexcept {
+    return detail::cuda_agg_parse_bool_env(v);
+}
+
+/// Strict ASCII case-insensitive opt-in parser for STRATA_POLY_CUDA_AGG_BCO:
+/// accepts "1", "true", "on", "yes" only; nullptr/empty/"0"/"false"/"off"/"no"/other -> false.
+constexpr bool parse_cuda_agg_bco_env(const char* v) noexcept {
+    return detail::cuda_agg_parse_bool_env(v);
+}
+
 /// True iff Engine::end_read() must synchronously drain async loan_ret_ after reclaiming cuda_agg_map_.
-/// Default-OFF (async_return_opt == false) or freeze_experts == true: always true when cuda_agg_reclaimed.
+/// Default-OFF (async_return_opt == false), freeze_experts == true, or force_sync_drain == true
+/// (multi-window or already-demoted long prefills): always true when cuda_agg_reclaimed.
 constexpr bool cuda_agg_end_read_drains_loan_ret(bool cuda_agg_reclaimed, bool async_return_opt,
-                                                 bool freeze_experts) noexcept {
-    return cuda_agg_reclaimed && (!async_return_opt || freeze_experts);
+                                                 bool freeze_experts,
+                                                 bool force_sync_drain = false) noexcept {
+    return cuda_agg_reclaimed && (!async_return_opt || freeze_experts || force_sync_drain);
 }
 
 /// True iff Engine::run() must synchronously drain async loan_ret_ inside settle_swaps().
@@ -108,6 +122,15 @@ inline bool cuda_agg_embed_bcast_enabled() noexcept {
 #else
     return false;
 #endif
+#else
+    return false;
+#endif
+}
+
+/// Opt-in check for STRATA_POLY_CUDA_AGG_BCO (default OFF on all tiers; CUDA/HIP only).
+inline bool cuda_agg_bco_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    return parse_cuda_agg_bco_env(std::getenv("STRATA_POLY_CUDA_AGG_BCO"));
 #else
     return false;
 #endif
@@ -251,6 +274,29 @@ inline std::vector<CudaAggRingChunk> plan_cuda_agg_ring_chunks(int n_ahead, int 
         off += cnt;
     }
     return out;
+}
+
+/// True iff RingStagePipe should submit at most one lookahead chunk to Aside right now.
+constexpr bool cuda_agg_ring_can_kick_async(bool async_eligible, bool async_pending, int in_flight,
+                                            int max_in_flight) noexcept {
+    return async_eligible && !async_pending && in_flight < max_in_flight;
+}
+
+/// True iff RingStagePipe can stage chunks without stalling the main compute thread:
+/// either pinned host mirror/bulk-pin is active, or opt-in async staging on Aside is enabled
+/// and available.
+constexpr bool cuda_agg_ring_stage_eligible(bool has_pinned_mirror, bool async_stage_opt,
+                                            bool has_aside) noexcept {
+    return has_pinned_mirror || (async_stage_opt && has_aside);
+}
+
+/// True iff cuda_agg_ring_stage_cap_mib should cap wide stage_bytes_ for `n_wins` windows:
+/// single-window preserves existing behavior for all paths; multi-window (n_wins > 1) activates
+/// strictly for Window-Outer (`want_win_outer`) on the unpinned async-stage path so Case B
+/// (`!want_win_outer`) and 32G pinned-mirror multi-window remain unchanged.
+constexpr bool cuda_agg_ring_cap_multi_window_eligible(bool has_pinned_mirror, bool async_stage_opt,
+                                                       size_t n_wins, bool want_win_outer = true) noexcept {
+    return n_wins == 1 || (n_wins > 1 && want_win_outer && !has_pinned_mirror && async_stage_opt);
 }
 
 struct CudaAggWindow {

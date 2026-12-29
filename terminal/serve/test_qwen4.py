@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -1239,6 +1240,66 @@ class Qwen4RedTeamSecurityAndPolyWiring(unittest.TestCase):
                         for seq in (list(ids), tuple(ids)):
                             with self.subTest(qwen4=qwen4, n_turn_ids=len(turn_ids), n=len(ids), kind=type(seq)):
                                 self.assertEqual(svc._system_turn_end(seq), full_scan(svc, seq))
+
+
+class Qwen4HealthDedupAdvertisementTests(unittest.TestCase):
+    """/health + /api/health + /v1/status frame dedup advertisement and Qwen4 effort_position='start'."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tpl = ChatTemplate(QWEN4_TPL)
+
+    def tearDown(self):
+        frontend.use_family(None)
+
+    def test_http_health_dedup_advertisement_and_start_effort_position(self):
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "ok", max_context=8192)
+        svc = Service(eng, tok, self.tpl, model_name="qwen4-35b-a3b")
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def req_json(method: str, path: str, body=None, headers=None):
+            data = None if body is None else json.dumps(body).encode("utf-8")
+            hdrs = {"Content-Type": "application/json", **(headers or {})} if body is not None else dict(headers or {})
+            r = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                return resp.status, dict(resp.headers), json.loads(resp.read())
+
+        # /health + /api/health + /v1/status frame dedup advertisement requires BOTH STRATA_VISION_PREENCODE=1 and api_key
+        with mock.patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "0"}):
+            svc.api_key = ""
+            for ep in ("/health", "/api/health", "/v1/status"):
+                st, hdrs, payload = req_json("GET", ep)
+                self.assertEqual(st, 200)
+                self.assertFalse(payload["linger_frame_dedup"], ep)
+                self.assertIsNone(next((v for k, v in hdrs.items() if k.lower() == "x-linger-frame-dedup"), None), ep)
+
+        with mock.patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1"}):
+            svc.api_key = ""
+            st, hdrs, payload = req_json("GET", "/health")
+            self.assertEqual(st, 200)
+            self.assertFalse(payload["linger_frame_dedup"])
+            self.assertIsNone(next((v for k, v in hdrs.items() if k.lower() == "x-linger-frame-dedup"), None))
+
+            # Text-only server (no vision encoder) must NOT advertise linger_frame_dedup even with api_key.
+            svc.api_key = "staging-key"
+            st, hdrs, payload = req_json("GET", "/health")
+            self.assertEqual(st, 200)
+            self.assertFalse(payload["linger_frame_dedup"])
+            self.assertIsNone(next((v for k, v in hdrs.items() if k.lower() == "x-linger-frame-dedup"), None))
+
+            # Once vision is available, /health, /api/health, and /v1/status advertise linger_frame_dedup.
+            svc.has_vision = lambda: True
+            auth = {"Authorization": "Bearer staging-key"}
+            for ep in ("/health", "/api/health", "/v1/status"):
+                st, hdrs, payload = req_json("GET", ep, headers=auth if ep == "/v1/status" else None)
+                self.assertEqual(st, 200)
+                self.assertTrue(payload["linger_frame_dedup"], ep)
+                self.assertEqual(next((v for k, v in hdrs.items() if k.lower() == "x-linger-frame-dedup"), None), "1", ep)
+            self.assertEqual(payload["reasoning_effort"]["effort_position"], "start")
 
 
 if __name__ == "__main__":

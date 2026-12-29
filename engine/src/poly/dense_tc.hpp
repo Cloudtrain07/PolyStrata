@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
 
 namespace strata::poly {
 
@@ -34,6 +35,12 @@ public:
     /// Minimum batch size `n` routed through q8_requant (STRATA_POLY_DENSE_Q8_REQUANT_MIN_N, default min_rows(), min 32).
     static int q8_requant_min_rows() noexcept;
 
+    /// True when q8_requant is enabled and supports `ggml_type` (Q4_K/Q5_K/Q6_K/IQ4_XS).
+    static bool is_q8_requant_type(int ggml_type) noexcept;
+
+    /// Effective q8_requant block-group size (32, 128, or 256) for `(ggml_type, n_in, n)`.
+    static int effective_q8_requant_grp(int ggml_type, int n_in, int n) noexcept;
+
     /// Minimum batch size `n` routed through DenseTc (STRATA_POLY_DENSE_TC_MIN_N, default 128).
     static int min_rows() noexcept;
 
@@ -52,6 +59,13 @@ public:
                               const void* w_shgate_bf16, const float* x,
                               float* y_router, float* y_shgate, int n, void* stream);
 
+    /// Computes BF16 router GEMM y_router = x_bf16 * W_router^T directly from already-BF16 activations
+    /// (zero f32->bf16 conversion or x_bf16_ scratch) alongside y_shgate[t] = dot(x_bf16[t], w_shgate_bf16).
+    /// Returns false without modifying outputs if unsupported or unaligned.
+    bool mul_bf16_with_shgate_bf16(void* blas, const void* w_router, int n_in, int n_out,
+                                   const void* w_shgate_bf16, const uint16_t* x_bf16,
+                                   float* y_router, float* y_shgate, int n, void* stream);
+
     /// Computes y1 = s1 * (x * W1^T) and y2 = s2 * (x * W2^T), converting/quantizing `x` once.
     /// Returns false without modifying `y1`/`y2` if either matrix is ineligible or VRAM headroom is insufficient.
     bool mul_pair(void* blas,
@@ -67,17 +81,43 @@ public:
                        int n_in, const float* x, float* y1, float* y2, int n, void* stream);
 
     /// Fused 1..3 q8_planes prefill GEMM sharing one quantized activation plane (e.g. Q/K/V or QKV_gate + beta_alpha).
+    /// Optional `seg_bf16[0..n_seg-1]` selects Epilogue::StoreBF16 per segment (nullptr = all FP32 Store).
     bool mul_q8_planes_multi(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
-                             int n_seg, int n_in, const float* x, int n, void* stream);
+                             int n_seg, int n_in, const float* x, int n, void* stream,
+                             const bool* seg_bf16 = nullptr);
+
+    /// Fused 1..3 q8_planes prefill GEMM against an already-populated `q8_act_` plane (skips quantize_f32 and
+    /// leaves `q8_act_epoch()` unchanged; lazily ensures `q8_wscale_` for any matrix without a pre-transposed scale).
+    /// Optional `seg_bf16[0..n_seg-1]` selects Epilogue::StoreBF16 per segment (nullptr = all FP32 Store).
+    bool mul_q8_planes_multi_prepared(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
+                                      int n_seg, int n_in, int n, void* stream,
+                                      const bool* seg_bf16 = nullptr);
+
+    /// Monotonic counter incremented on every mutation or invalidation of `q8_act_` (prepare, quantize, release).
+    uint64_t q8_act_epoch() const noexcept { return q8_act_epoch_; }
 
     /// Reserves `q8_act_` (and `q8_wscale_` when `max_planes_n_out > 0`) for caller-populated prefill_q8 activations.
     /// Returns `q8_act_` on success, else nullptr.
     void* prepare_q8_act(int n, int n_in, int max_planes_n_out, void* stream) noexcept;
 
     /// Runs W8A8 INT8 Tensor Core GEMM against an already-populated `q8_act_` plane (no re-quantization).
-    /// Supports `kTypeQ8Planes` (`n_out >= 32`, using `q8_wscale_`) and `Q8_0` (`n_out >= 1`).
+    /// Supports `kTypeQ8Planes` (`n_out >= 32`, using pre-transposed scale if registered else `q8_wscale_`)
+    /// and `Q8_0` (`n_out >= 1`). Optional `row_gate` fuses per-token sigmoid scaling in the GEMM epilogue;
+    /// optional `out_bf16` writes BF16 output via Epilogue::StoreBF16.
     bool mul_q8_prepared(int ggml_type, const void* w, float scale, int n_in, int n_out,
-                         float* y, int n, void* stream);
+                         float* y, int n, void* stream, const float* row_gate = nullptr,
+                         bool out_bf16 = false);
+
+    /// Registers a caller-owned static pre-transposed FP16 scale plane [n_in / 32][scale_plane_ld(n_out)]
+    /// (16-byte aligned) for a `kTypeQ8Planes` weight pointer so prefill GEMMs skip per-call transpose_scales().
+    /// Caller must call clear_pretransposed_scales() before freeing backing storage.
+    void register_pretransposed_scale(const void* w_planes, const uint16_t* sc_t);
+
+    /// Clears all registered pre-transposed scale pointers (non-owning).
+    void clear_pretransposed_scales() noexcept;
+
+    /// Returns true if a static pre-transposed scale plane is registered for `w_planes`.
+    bool has_pretransposed_scale(const void* w_planes) const noexcept;
 
     /// A dense matrix of the model (at upload): reserve() sizes the scratch from the ones DenseTc may take.
     /// Set `can_repack_q8_planes` to false for Q8_0 matrices that are never repacked to q8_planes (e.g. output.weight)
@@ -106,7 +146,7 @@ public:
     void release() noexcept;
 
 private:
-    static bool is_q8_requant_type(int ggml_type) noexcept;
+    size_t dynamic_q8_req_cap(size_t full_codes_bytes) const noexcept;
     bool ensure_x(size_t bytes, void* stream) noexcept;
     bool ensure_w(size_t bytes, void* stream) noexcept;
     bool ensure_q8_act(size_t bytes, void* stream) noexcept;
@@ -114,9 +154,10 @@ private:
     bool can_alloc_q8_req(size_t w_bytes, size_t sc_bytes) const noexcept;
     bool ensure_q8_req(size_t w_bytes, size_t sc_bytes, void* stream) noexcept;
     bool mul_q8_requant_prepared(int ggml_type, const void* w, float scale,
-                                 int n_in, int n_out, float* y, int n, void* stream);
+                                 int n_in, int n_out, float* y, int n, int gsize, void* stream);
     bool mul_prepared(void* blas, int ggml_type, const void* w, float scale,
                       int n_in, int n_out, float* y, int n, void* stream);
+    const uint16_t* find_pretransposed_scale(const void* w_planes) const noexcept;
 
     bool sm80_ = false;
     bool keep_ = false;     // reserve() may keep the scratch (constructor)
@@ -132,6 +173,7 @@ private:
     size_t w_bytes_ = 0;
     void* q8_act_ = nullptr;
     size_t q8_act_bytes_ = 0;
+    uint64_t q8_act_epoch_ = 0;
     size_t kept_q8_act_bytes_ = 0;   // baseline q8_act_bytes_ reserved for native Q8_0 (0 when none reserved)
     uint16_t* q8_wscale_ = nullptr;
     size_t q8_wscale_bytes_ = 0;
@@ -139,6 +181,7 @@ private:
     size_t q8_req_w_bytes_ = 0;
     uint16_t* q8_req_sc_ = nullptr;
     size_t q8_req_sc_bytes_ = 0;
+    std::unordered_map<const void*, const uint16_t*> pretransposed_scales_;
 };
 
 }  // namespace strata::poly

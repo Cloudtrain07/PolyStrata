@@ -28,6 +28,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace p = strata::poly;
@@ -192,6 +193,7 @@ struct ExpertPool {
     int gu_type = kT_Q4_K;
     int d_type = kT_Q6_K;
     bool planar_q6_n8 = false;
+    bool planar_moe_n16 = false;
     int n_exp = 256;
     int n_embd = 2048;
     int n_ff = 512;
@@ -207,18 +209,19 @@ struct ExpertPool {
     std::unique_ptr<Buffer> d_table;
 
     void init(int gu_t, int d_t, int ne, int embd, int ff, int distinct, uint64_t seed,
-              bool use_planar_q6_n8 = false) {
+              bool use_planar_q6_n8 = false, bool use_planar_moe_n16 = false) {
         gu_type = gu_t;
         d_type = d_t;
         planar_q6_n8 = use_planar_q6_n8;
+        planar_moe_n16 = use_planar_moe_n16;
         n_exp = ne;
         n_embd = embd;
         n_ff = ff;
         n_distinct = std::min(distinct, ne);
         gu_bytes = q::row_bytes(gu_type, n_embd) * size_t(n_ff);
         d_bytes = q::row_bytes(d_type, n_ff) * size_t(n_embd);
-        up_off = gu_bytes;
-        down_off = planar_q6_n8 ? ((2ULL * gu_bytes + 15ULL) & ~15ULL) : (2ULL * gu_bytes);
+        up_off = planar_moe_n16 ? ((gu_bytes + 15ULL) & ~15ULL) : gu_bytes;
+        down_off = (planar_q6_n8 || planar_moe_n16) ? ((up_off + gu_bytes + 15ULL) & ~15ULL) : (2ULL * gu_bytes);
         expert_bytes = down_off + d_bytes;
 
         g_mats.resize(size_t(n_distinct));
@@ -227,16 +230,27 @@ struct ExpertPool {
         distinct_bufs.clear();
         distinct_bufs.reserve(size_t(n_distinct));
         std::vector<uint8_t> blob(expert_bytes, 0);
+        auto repack_n16_one = [](int t, const void* src, void* dst, int ni, int no) {
+            if (t == kT_Q4_K)      p::repack_q4_k_to_n16_cpu(src, dst, ni, no);
+            else if (t == kT_Q5_K) p::repack_q5_k_to_n16_cpu(src, dst, ni, no);
+            else                   p::repack_q6_k_to_n16_cpu(src, dst, ni, no);
+        };
         for (int i = 0; i < n_distinct; ++i) {
             g_mats[size_t(i)] = make_quant_mat(gu_type, n_ff, n_embd, seed + uint64_t(i) * 97ULL + 1ULL, 0.25f);
             u_mats[size_t(i)] = make_quant_mat(gu_type, n_ff, n_embd, seed + uint64_t(i) * 97ULL + 2ULL, 0.25f);
             d_mats[size_t(i)] = make_quant_mat(d_type, n_embd, n_ff, seed + uint64_t(i) * 97ULL + 3ULL, 0.25f);
-            std::memcpy(blob.data(), g_mats[size_t(i)].raw.data(), gu_bytes);
-            std::memcpy(blob.data() + up_off, u_mats[size_t(i)].raw.data(), gu_bytes);
-            if (planar_q6_n8) {
-                p::repack_q6_k_to_n8_cpu(d_mats[size_t(i)].raw.data(), blob.data() + down_off, n_ff, n_embd);
+            if (planar_moe_n16) {
+                repack_n16_one(gu_type, g_mats[size_t(i)].raw.data(), blob.data(), n_embd, n_ff);
+                repack_n16_one(gu_type, u_mats[size_t(i)].raw.data(), blob.data() + up_off, n_embd, n_ff);
+                repack_n16_one(d_type,  d_mats[size_t(i)].raw.data(), blob.data() + down_off, n_ff, n_embd);
             } else {
-                std::memcpy(blob.data() + down_off, d_mats[size_t(i)].raw.data(), d_bytes);
+                std::memcpy(blob.data(), g_mats[size_t(i)].raw.data(), gu_bytes);
+                std::memcpy(blob.data() + up_off, u_mats[size_t(i)].raw.data(), gu_bytes);
+                if (planar_q6_n8) {
+                    p::repack_q6_k_to_n8_cpu(d_mats[size_t(i)].raw.data(), blob.data() + down_off, n_ff, n_embd);
+                } else {
+                    std::memcpy(blob.data() + down_off, d_mats[size_t(i)].raw.data(), d_bytes);
+                }
             }
             distinct_bufs.push_back(std::make_unique<Buffer>(expert_bytes));
             distinct_bufs.back()->put(blob.data(), expert_bytes);
@@ -333,23 +347,51 @@ int test_resolve_slc4_chunk_limits() {
         return t;
     };
 
+    const md::MetalHwTopo pro_16c_64g   = make_topo(true, 17, 16, 64);
     const md::MetalHwTopo pro_20c_64g   = make_topo(true, 17, 20, 64);
+    const md::MetalHwTopo pro_24c_64g   = make_topo(true, 17, 24, 64);
     const md::MetalHwTopo pro_20c_32g   = make_topo(true, 17, 20, 32);
+    const md::MetalHwTopo pro_20c_96g   = make_topo(true, 17, 20, 96);
     const md::MetalHwTopo ultra_64c_256 = make_topo(true, 17, 64, 256);
     const md::MetalHwTopo ultra_80c_256 = make_topo(true, 17, 80, 256);
     const md::MetalHwTopo max_32c_64g   = make_topo(true, 17, 32, 64);
     const md::MetalHwTopo pro_24c_96g   = make_topo(true, 17, 24, 96);
     const md::MetalHwTopo a11_20c_64g   = make_topo(true, 18, 20, 64);
     const md::MetalHwTopo m4_10c_16g    = make_topo(false, 16, 10, 16);
+    const md::MetalHwTopo m3_10c_24g    = make_topo(false, 15, 10, 24);
 
-    // Default-OFF / falsy / invalid strings always return baseline {16, 1} even if dn_k is set.
-    for (const char* off : {static_cast<const char*>(nullptr), "", "0", "off", "OFF", "false", "no",
+    // Unset / empty follows metal_tier_defaults(topo, autotune).moe_slc4_echunk_auto:
+    // {3, 2} (or {3, dn_k}) ONLY on Apple10 Pro 16..24c 64..<96 GiB with autotune=true; {16, 1} elsewhere.
+    for (const char* unset_tok : {static_cast<const char*>(nullptr), ""}) {
+        check_eq(pro_16c_64g, true, unset_tok, nullptr, 3, 2, "pro16-unset-auto");
+        check_eq(pro_20c_64g, true, unset_tok, nullptr, 3, 2, "pro20-unset-auto");
+        check_eq(pro_24c_64g, true, unset_tok, nullptr, 3, 2, "pro24-unset-auto");
+        check_eq(pro_20c_64g, true, unset_tok, "3", 3, 3, "pro20-unset-dk3");
+        check_eq(pro_20c_64g, true, unset_tok, "0", 3, 2, "pro20-unset-dk-zero");
+        check_eq(pro_20c_64g, true, unset_tok, "17", 3, 2, "pro20-unset-dk-oob");
+        check_eq(pro_20c_64g, true, unset_tok, "2x", 3, 2, "pro20-unset-dk-garbage");
+        check_eq(pro_20c_64g, false, unset_tok, nullptr, 16, 1, "pro20-unset-autotune-off");
+        check_eq(pro_20c_64g, false, unset_tok, "3", 16, 1, "pro20-unset-autotune-off-ignores-dk");
+        check_eq(pro_20c_32g, true, unset_tok, nullptr, 16, 1, "pro-32g-unset-blocked");
+        check_eq(pro_20c_96g, true, unset_tok, nullptr, 16, 1, "pro-20c-96g-unset-blocked");
+        check_eq(pro_20c_96g, true, unset_tok, "3", 16, 1, "pro-20c-96g-unset-ignores-dk");
+        check_eq(pro_24c_96g, true, unset_tok, nullptr, 16, 1, "pro-24c-96g-unset-blocked");
+        check_eq(ultra_64c_256, true, unset_tok, nullptr, 16, 1, "ultra-64c-unset-blocked");
+        check_eq(ultra_80c_256, true, unset_tok, nullptr, 16, 1, "ultra-80c-unset-blocked");
+        check_eq(max_32c_64g, true, unset_tok, nullptr, 16, 1, "max-32c-unset-blocked");
+        check_eq(a11_20c_64g, true, unset_tok, nullptr, 16, 1, "a11-20c-64g-unset-blocked");
+        check_eq(m4_10c_16g, true, unset_tok, nullptr, 16, 1, "m4-unset-blocked");
+        check_eq(m3_10c_24g, true, unset_tok, nullptr, 16, 1, "m3-24g-unset-blocked");
+    }
+
+    // Explicit falsy / invalid strings ALWAYS roll back to baseline {16, 1} even on apple10-64g+ and even if dn_k is set.
+    for (const char* off : {"0", "off", "OFF", "false", "no",
                             "abc", "-2", "+3", " 3", "999", "65", "4x", "99999999999999999999999999"}) {
         check_eq(pro_20c_64g, true, off, nullptr, 16, 1, "pro-off-or-invalid");
         check_eq(pro_20c_64g, true, off, "2", 16, 1, "pro-off-ignores-dk");
     }
 
-    // Symbolic auto/on/true/yes/slc enables {3, 2} ONLY on Pro 20c 64G with autotune=true.
+    // Symbolic auto/on/true/yes/slc enables {3, 2} ONLY on Pro 16..24c 64..<96 GiB with autotune=true.
     for (const char* tok : {"auto", "AUTO", "on", "true", "yes", "slc", "SLC"}) {
         check_eq(pro_20c_64g, true, tok, nullptr, 3, 2, "pro-auto-default");
         check_eq(pro_20c_64g, true, tok, "4", 3, 4, "pro-auto-dk-override");
@@ -358,12 +400,14 @@ int test_resolve_slc4_chunk_limits() {
         check_eq(pro_20c_64g, true, tok, "2x", 3, 2, "pro-auto-dk-garbage");
         check_eq(pro_20c_64g, false, tok, nullptr, 16, 1, "pro-autotune-off");
         check_eq(pro_20c_32g, true, tok, nullptr, 16, 1, "pro-32g-blocked");
+        check_eq(pro_20c_96g, true, tok, nullptr, 16, 1, "pro-20c-96g-blocked");
         check_eq(ultra_64c_256, true, tok, nullptr, 16, 1, "ultra-64c-blocked");
         check_eq(ultra_80c_256, true, tok, nullptr, 16, 1, "ultra-80c-blocked");
         check_eq(max_32c_64g, true, tok, nullptr, 16, 1, "max-32c-blocked");
         check_eq(pro_24c_96g, true, tok, nullptr, 16, 1, "pro-96g-blocked");
         check_eq(a11_20c_64g, true, tok, nullptr, 16, 1, "a11-20c-64g-blocked");
         check_eq(m4_10c_16g, true, tok, nullptr, 16, 1, "m4-blocked");
+        check_eq(m3_10c_24g, true, tok, nullptr, 16, 1, "m3-24g-blocked");
     }
 
     // Literal "1" means ec_gu=1 (NOT boolean true).
@@ -393,32 +437,44 @@ int test_policy_and_zero_vram(g::Stream s) {
         }
     };
 
-    // Must start with 0 scratch bytes allocated and 0 Q3 pipelines warmed.
+    // Must start with 0 scratch bytes allocated and 0 Q3/TN16/K256 pipelines warmed.
     expect(md::moe_mpp_a10_scratch_allocated_bytes() == 0, "initial scratch must be 0 bytes");
     expect(md::moe_mpp_a10_warmed_q3_pipelines_for_test() == 0, "initial warmed Q3 pipelines must be 0");
+    expect(md::moe_mpp_a10_warmed_tn16_pipelines_for_test() == 0, "initial warmed TN16 pipelines must be 0");
+    expect(md::moe_mpp_a10_warmed_k256_pipelines_for_test() == 0, "initial warmed K256 pipelines must be 0");
 
-    // 1. Non-Apple10 must always disable even with overrides set (including Q3 override=1).
+    // 1. Non-Apple10 must always disable even with overrides set (including Q3, TN16 & K256 override=1).
     md::MetalHwTopo non_a10 = md::hw_topo();
     non_a10.is_apple10 = false;
     md::set_hw_topo_override_for_test(&non_a10);
     md::set_prefill_a10_for_test(1, -1, /*force_non_a10=*/false);
     p::metal_moe_mpp_a10_set_q3_override(1);
+    md::set_metal_moe_gu_f16_tn16_for_test(1);
+    md::set_metal_moe_gu_f16_k256_for_test(1);
     p::metal_moe_mpp_a10_set_override(1);
     expect(p::metal_moe_mpp_a10_mode() == 0, "non-Apple10 must disable mode=1");
     expect(!p::metal_moe_mpp_a10_enabled(), "non-Apple10 enabled() must be false");
     expect(!p::metal_moe_mpp_a10_q3_enabled(), "non-Apple10 q3_enabled() must be false even with override=1");
+    expect(!p::metal_moe_gu_f16_tn16_enabled(), "non-Apple10 tn16_enabled() must be false even with override=1");
+    expect(!p::metal_moe_gu_f16_k256_enabled(), "non-Apple10 k256_enabled() must be false even with override=1");
     expect(!p::metal_moe_mpp_a10_ready_for(kT_Q3_K, kT_Q3_K, 256, 2048, 512), "non-Apple10 Q3_K ready_for must be false");
     expect(!p::metal_moe_mpp_a10_ready_for(kT_IQ3_XXS, kT_IQ4_XS, 256, 2048, 512), "non-Apple10 IQ3_XXS+IQ4_XS ready_for must be false");
     p::metal_moe_mpp_a10_set_override(2);
     expect(p::metal_moe_mpp_a10_mode() == 0, "non-Apple10 must disable mode=2");
+    expect(!p::metal_moe_gu_f16_tn16_enabled(), "non-Apple10 tn16_enabled() must be false in mode=2 override");
+    expect(!p::metal_moe_gu_f16_k256_enabled(), "non-Apple10 k256_enabled() must be false in mode=2 override");
     p::metal_moe_mpp_a10_set_override(3);
     expect(p::metal_moe_mpp_a10_mode() == 0, "non-Apple10 must disable mode=3");
     p::metal_moe_mpp_a10_set_override(4);
     expect(p::metal_moe_mpp_a10_mode() == 0, "non-Apple10 must disable mode=4");
     expect(!p::metal_moe_mpp_a10_q3_enabled(), "non-Apple10 q3_enabled() must be false in mode=4 override");
+    expect(!p::metal_moe_gu_f16_tn16_enabled(), "non-Apple10 tn16_enabled() must be false in mode=4 override");
+    expect(!p::metal_moe_gu_f16_k256_enabled(), "non-Apple10 k256_enabled() must be false in mode=4 override");
     p::warm_moe_mpp_a10_pipelines();
     expect(md::moe_mpp_a10_scratch_allocated_bytes() == 0, "non-Apple10 warm must allocate 0 bytes");
     expect(md::moe_mpp_a10_warmed_q3_pipelines_for_test() == 0, "non-Apple10 warm must compile 0 Q3 pipelines");
+    expect(md::moe_mpp_a10_warmed_tn16_pipelines_for_test() == 0, "non-Apple10 warm must compile 0 TN16 pipelines");
+    expect(md::moe_mpp_a10_warmed_k256_pipelines_for_test() == 0, "non-Apple10 warm must compile 0 K256 pipelines");
 
     // Dummy buffers to ensure run() returns false without mutating fo or allocating scratch.
     Buffer dummy_table(16 * sizeof(void*)), dummy_x(16 * 256 * 4), dummy_ids(16 * 8 * 4),
@@ -442,11 +498,13 @@ int test_policy_and_zero_vram(g::Stream s) {
         }
     }
 
-    // 2. Master PREFILL_A10=0 must disable even on Apple10 (including Q3 gate).
+    // 2. Master PREFILL_A10=0 must disable even on Apple10 (including Q3, TN16 & K256 gates).
     md::set_prefill_a10_for_test(0, -1, /*force_non_a10=*/true);
     p::metal_moe_mpp_a10_set_override(1);
     expect(p::metal_moe_mpp_a10_mode() == 0, "PREFILL_A10=0 must disable moe_mpp_a10");
     expect(!p::metal_moe_mpp_a10_q3_enabled(), "PREFILL_A10=0 must disable Q3 gate even with override=1");
+    expect(!p::metal_moe_gu_f16_tn16_enabled(), "PREFILL_A10=0 must disable TN16 gate even with override=1");
+    expect(!p::metal_moe_gu_f16_k256_enabled(), "PREFILL_A10=0 must disable K256 gate even with override=1");
     p::metal_moe_mpp_a10_set_override(3);
     expect(p::metal_moe_mpp_a10_mode() == 0, "PREFILL_A10=0 must disable moe_mpp_a10 mode=3");
     p::metal_moe_mpp_a10_set_override(4);
@@ -458,6 +516,8 @@ int test_policy_and_zero_vram(g::Stream s) {
     p::metal_moe_mpp_a10_set_override(0);
     expect(p::metal_moe_mpp_a10_mode() == 0, "MOE=0 rollback must disable moe_mpp_a10");
     expect(!p::metal_moe_mpp_a10_q3_enabled(), "MOE=0 rollback must disable Q3 gate even with override=1");
+    expect(!p::metal_moe_gu_f16_tn16_enabled(), "MOE=0 rollback must disable TN16 gate even with override=1");
+    expect(!p::metal_moe_gu_f16_k256_enabled(), "MOE=0 rollback must disable K256 gate even with override=1");
     expect(!p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q6_K, 256, 2048, 512), "MOE=0 ready_for must be false");
     expect(!p::metal_moe_mpp_a10_ready_for(kT_Q3_K, kT_Q3_K, 256, 2048, 512), "MOE=0 Q3 ready_for must be false");
     expect(md::moe_mpp_a10_scratch_allocated_bytes() == 0, "MOE=0 must allocate 0 bytes");
@@ -468,6 +528,8 @@ int test_policy_and_zero_vram(g::Stream s) {
     p::metal_moe_mpp_a10_set_override(1);
     expect(p::metal_moe_mpp_a10_mode() == 0, "optimize=false must disable moe_mpp_a10");
     expect(!p::metal_moe_mpp_a10_q3_enabled(), "optimize=false must disable Q3 gate");
+    expect(!p::metal_moe_gu_f16_tn16_enabled(), "optimize=false must disable TN16 gate");
+    expect(!p::metal_moe_gu_f16_k256_enabled(), "optimize=false must disable K256 gate");
     p::metal_moe_mpp_a10_set_override(3);
     expect(p::metal_moe_mpp_a10_mode() == 0, "optimize=false must disable moe_mpp_a10 mode=3");
     p::metal_moe_mpp_a10_set_override(4);
@@ -490,8 +552,115 @@ int test_policy_and_zero_vram(g::Stream s) {
         expect(p::metal_moe_mpp_a10_q3_enabled() == (has_m4 && want_q3),
                "STRATA_METAL_PREFILL_A10_MOE_Q3 env must match has_m4 && parsed flag");
     }
-    // Pin Q3 OFF for Sections 5 & 6 so default-OFF assertions are deterministic even if env is set.
+    // Pin Q3, TN16 & K256 OFF for Sections 5 & 6 so default-OFF assertions are deterministic even if env is set.
+    md::set_metal_moe_gu_f16_tn16_for_test(-1);
+    const int env_tn16 = md::parse_optional_bool_env("STRATA_METAL_MOE_GU_F16_TN16");
+    if (env_tn16 < 0) {
+        // Under active non_a10 override, tier default stays OFF.
+        expect(md::moe_gu_f16_tn16_flag_on() == md::metal_tier_defaults_now().moe_gu_f16_tn16,
+               "STRATA_METAL_MOE_GU_F16_TN16 flag must match metal_tier_defaults_now() when unset");
+        expect(!md::moe_gu_f16_tn16_flag_on(), "non-Apple10 TN16 flag must default OFF when unset");
+        expect(!p::metal_moe_gu_f16_tn16_enabled(), "non-Apple10 TN16 must default OFF when unset");
+
+        // Real host tier default + synthetic hw_topo matrix (flag_on only on Ultra+autotune=1 to keep
+        // TN16 pipelines cold until Section 8).
+        md::set_hw_topo_override_for_test(nullptr);
+        expect(md::moe_gu_f16_tn16_flag_on() == md::metal_tier_defaults_now().moe_gu_f16_tn16,
+               "host STRATA_METAL_MOE_GU_F16_TN16 flag must match metal_tier_defaults_now() when unset");
+        auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const auto ultra_256g  = make_topo(true,  17, 64, 256);
+        const auto pro_64g     = make_topo(true,  17, 20,  64);
+        const auto max_40c_64g = make_topo(true,  17, 40,  64);
+        const auto m5_16g      = make_topo(true,  17,  8,  16);
+        const auto m4_16g      = make_topo(false, 16, 10,  16);
+        const auto a11_256g    = make_topo(true,  18, 64, 256);
+
+        md::set_hw_topo_override_for_test(&ultra_256g);
+        md::set_metal_autotune_override_for_test(1);
+        expect(md::moe_gu_f16_tn16_flag_on(), "apple10-ultra-96g+ autotune=1 must enable TN16 flag");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::moe_gu_f16_tn16_flag_on(), "apple10-ultra-96g+ autotune=0 must roll TN16 flag back to OFF");
+        expect(!p::metal_moe_gu_f16_tn16_enabled(), "apple10-ultra-96g+ autotune=0 must disable TN16");
+
+        md::set_metal_autotune_override_for_test(1);
+        for (const auto& t : {pro_64g, max_40c_64g, m5_16g, m4_16g, a11_256g}) {
+            md::set_hw_topo_override_for_test(&t);
+            expect(!md::moe_gu_f16_tn16_flag_on(), "non-Ultra tier must keep TN16 flag OFF");
+            expect(!p::metal_moe_gu_f16_tn16_enabled(), "non-Ultra tier must keep TN16 disabled");
+        }
+        md::set_metal_autotune_override_for_test(-1);
+        md::set_hw_topo_override_for_test(&non_a10);
+    } else {
+        const bool want_tn16 = (env_tn16 != 0);
+        expect(md::moe_gu_f16_tn16_flag_on() == want_tn16,
+               "STRATA_METAL_MOE_GU_F16_TN16 flag must match parse_optional_bool_env");
+        expect(p::metal_moe_gu_f16_tn16_enabled() == (has_m4 && want_tn16),
+               "STRATA_METAL_MOE_GU_F16_TN16 env must match has_m4 && parsed flag");
+    }
+    md::set_metal_moe_gu_f16_k256_for_test(-1);
+    const int env_k256 = md::parse_optional_bool_env("STRATA_METAL_MOE_GU_F16_K256");
+    if (env_k256 < 0) {
+        // Under active non_a10 override, tier default stays OFF.
+        expect(md::moe_gu_f16_k256_flag_on() == md::metal_tier_defaults_now().moe_gu_f16_k256,
+               "STRATA_METAL_MOE_GU_F16_K256 flag must match metal_tier_defaults_now() when unset");
+        expect(!md::moe_gu_f16_k256_flag_on(), "non-Apple10 K256 flag must default OFF when unset");
+        expect(!p::metal_moe_gu_f16_k256_enabled(), "non-Apple10 K256 must default OFF when unset");
+
+        // Real host tier default + synthetic hw_topo matrix (flag_on only on Ultra+autotune=1 to keep
+        // K256 pipelines cold until Section 9).
+        md::set_hw_topo_override_for_test(nullptr);
+        expect(md::moe_gu_f16_k256_flag_on() == md::metal_tier_defaults_now().moe_gu_f16_k256,
+               "host STRATA_METAL_MOE_GU_F16_K256 flag must match metal_tier_defaults_now() when unset");
+        auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const auto ultra_256g  = make_topo(true,  17, 64, 256);
+        const auto pro_64g     = make_topo(true,  17, 20,  64);
+        const auto max_40c_64g = make_topo(true,  17, 40,  64);
+        const auto m5_16g      = make_topo(true,  17,  8,  16);
+        const auto m4_16g      = make_topo(false, 16, 10,  16);
+        const auto m3_24g      = make_topo(false, 15, 10,  24);
+        const auto a11_256g    = make_topo(true,  18, 64, 256);
+
+        md::set_hw_topo_override_for_test(&ultra_256g);
+        md::set_metal_autotune_override_for_test(1);
+        expect(md::moe_gu_f16_k256_flag_on(), "apple10-ultra-96g+ autotune=1 must enable K256 flag");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::moe_gu_f16_k256_flag_on(), "apple10-ultra-96g+ autotune=0 must roll K256 flag back to OFF");
+        expect(!p::metal_moe_gu_f16_k256_enabled(), "apple10-ultra-96g+ autotune=0 must disable K256");
+
+        md::set_metal_autotune_override_for_test(1);
+        for (const auto& t : {pro_64g, max_40c_64g, m5_16g, m4_16g, m3_24g, a11_256g}) {
+            md::set_hw_topo_override_for_test(&t);
+            expect(!md::moe_gu_f16_k256_flag_on(), "non-Ultra tier must keep K256 flag OFF");
+            expect(!p::metal_moe_gu_f16_k256_enabled(), "non-Ultra tier must keep K256 disabled");
+        }
+        expect(md::moe_mpp_a10_warmed_k256_pipelines_for_test() == 0,
+               "non-Ultra/autotune=0 K256 policy checks must compile 0 K256 pipelines");
+        md::set_metal_autotune_override_for_test(-1);
+        md::set_hw_topo_override_for_test(&non_a10);
+    } else {
+        const bool want_k256 = (env_k256 != 0);
+        expect(md::moe_gu_f16_k256_flag_on() == want_k256,
+               "STRATA_METAL_MOE_GU_F16_K256 flag must match parse_optional_bool_env");
+        expect(p::metal_moe_gu_f16_k256_enabled() == (has_m4 && want_k256),
+               "STRATA_METAL_MOE_GU_F16_K256 env must match has_m4 && parsed flag");
+    }
     p::metal_moe_mpp_a10_set_q3_override(0);
+    md::set_metal_moe_gu_f16_tn16_for_test(0);
+    md::set_metal_moe_gu_f16_k256_for_test(0);
     p::metal_moe_mpp_a10_set_override(1);
     expect(p::metal_moe_mpp_a10_mode() == (has_m4 ? 1 : 0),
            has_m4 ? "override=1 must select mode 1" : "override=1 must stay 0 without Metal 4 MPP");
@@ -538,6 +707,10 @@ int test_policy_and_zero_vram(g::Stream s) {
     expect(md::moe_mpp_a10_scratch_allocated_bytes() == 0, "warm_moe_mpp_a10_pipelines(mode=4) must allocate 0 scratch");
     expect(md::moe_mpp_a10_warmed_q3_pipelines_for_test() == 0,
            "default-OFF warm_moe_mpp_a10_pipelines(modes 1..4) must compile 0 Q3 pipelines");
+    expect(md::moe_mpp_a10_warmed_tn16_pipelines_for_test() == 0,
+           "default-OFF warm_moe_mpp_a10_pipelines(modes 1..4) must compile 0 TN16 pipelines");
+    expect(md::moe_mpp_a10_warmed_k256_pipelines_for_test() == 0,
+           "default-OFF warm_moe_mpp_a10_pipelines(modes 1..4) must compile 0 K256 pipelines");
     if (!std::getenv("STRATA_METAL_PREFILL_A10_MOE")) {
         p::metal_moe_mpp_a10_set_override(-1);
         // On non_a10 (forced PREFILL_A10=1), tier default stays 2.
@@ -646,14 +819,163 @@ int test_policy_and_zero_vram(g::Stream s) {
     expect(md::moe_mpp_a10_scratch_allocated_bytes() == 0, "Q3 warm must allocate 0 scratch");
     expect(md::moe_mpp_a10_warmed_q3_pipelines_for_test() == (has_m4 ? 24u : 0u),
            "Q3 warm (mode=4 + mode=2) must compile 24 Q3 pipelines when Metal 4 MPP available");
+    expect(md::moe_mpp_a10_warmed_tn16_pipelines_for_test() == 0,
+           "TN16 OFF must still compile 0 TN16 pipelines during Q3 warm");
+    expect(md::moe_mpp_a10_warmed_k256_pipelines_for_test() == 0,
+           "K256 OFF must still compile 0 K256 pipelines during Q3 warm");
+
+    // 8. Opt-in STRATA_METAL_MOE_GU_F16_TN16=1: mode=1 stays disabled (0 warmed), modes 2/3/4 enable when Metal 4 MPP available,
+    //    warm compiles 4 TN16 pipelines with 0 scratch bytes, override 0/-1 toggles cleanly.
+    p::metal_moe_mpp_a10_set_q3_override(0);
+    md::set_metal_moe_gu_f16_tn16_for_test(1);
+    expect(md::moe_gu_f16_tn16_flag_on(), "TN16 override=1 must set flag ON");
+    p::metal_moe_mpp_a10_set_override(1);
+    expect(!p::metal_moe_gu_f16_tn16_enabled(), "TN16 must stay false in mode=1");
+    p::warm_moe_mpp_a10_pipelines();
+    expect(md::moe_mpp_a10_warmed_tn16_pipelines_for_test() == 0, "mode=1 warm must compile 0 TN16 pipelines");
+    p::metal_moe_mpp_a10_set_override(2);
+    expect(p::metal_moe_gu_f16_tn16_enabled() == has_m4, "TN16 mode=2 must match has_m4");
+    p::warm_moe_mpp_a10_pipelines();
+    expect(md::moe_mpp_a10_warmed_tn16_pipelines_for_test() == (has_m4 ? 4u : 0u),
+           "TN16 warm(mode=2) must compile 4 TN16 pipelines when Metal 4 MPP available");
+    expect(md::moe_mpp_a10_scratch_allocated_bytes() == 0, "TN16 warm must allocate 0 scratch");
+    p::metal_moe_mpp_a10_set_override(3);
+    expect(p::metal_moe_gu_f16_tn16_enabled() == has_m4, "TN16 mode=3 must match has_m4");
+    p::warm_moe_mpp_a10_pipelines();
+    expect(md::moe_mpp_a10_warmed_tn16_pipelines_for_test() == (has_m4 ? 8u : 0u),
+           "TN16 warm(mode=3) must compile +4 TN16 pipelines when Metal 4 MPP available");
+    p::metal_moe_mpp_a10_set_override(4);
+    expect(p::metal_moe_gu_f16_tn16_enabled() == has_m4, "TN16 mode=4 must match has_m4");
+    p::warm_moe_mpp_a10_pipelines();
+    expect(md::moe_mpp_a10_warmed_tn16_pipelines_for_test() == (has_m4 ? 12u : 0u),
+           "TN16 warm(mode=4) must compile +4 TN16 pipelines when Metal 4 MPP available");
+    expect(md::moe_mpp_a10_scratch_allocated_bytes() == 0, "TN16 warm(modes 2..4) must allocate 0 scratch");
+    expect(md::moe_mpp_a10_warmed_k256_pipelines_for_test() == 0,
+           "K256 OFF must still compile 0 K256 pipelines during TN16 warm");
+    md::set_metal_moe_gu_f16_tn16_for_test(0);
+    expect(!md::moe_gu_f16_tn16_flag_on(), "TN16 override=0 must clear flag");
+    expect(!p::metal_moe_gu_f16_tn16_enabled(), "TN16 override=0 must disable");
+    p::warm_moe_mpp_a10_pipelines();
+    expect(md::moe_mpp_a10_warmed_tn16_pipelines_for_test() == (has_m4 ? 12u : 0u),
+           "TN16 warm(mode=4, override=0) must compile +0 TN16 pipelines");
+
+    // 9. Opt-in STRATA_METAL_MOE_GU_F16_K256=1: mode=1 stays disabled (0 warmed), modes 2/3/4 enable when Metal 4 MPP available,
+    //    warm compiles 5 K256 pipelines (1 fused plan + 4 GU) with 0 scratch bytes, override 0/-1 toggles cleanly.
+    md::set_metal_moe_gu_f16_k256_for_test(1);
+    expect(md::moe_gu_f16_k256_flag_on(), "K256 override=1 must set flag ON");
+    p::metal_moe_mpp_a10_set_override(1);
+    expect(!p::metal_moe_gu_f16_k256_enabled(), "K256 must stay false in mode=1");
+    p::warm_moe_mpp_a10_pipelines();
+    expect(md::moe_mpp_a10_warmed_k256_pipelines_for_test() == 0, "mode=1 warm must compile 0 K256 pipelines");
+    p::metal_moe_mpp_a10_set_override(2);
+    expect(p::metal_moe_gu_f16_k256_enabled() == has_m4, "K256 mode=2 must match has_m4");
+    p::warm_moe_mpp_a10_pipelines();
+    expect(md::moe_mpp_a10_warmed_k256_pipelines_for_test() == (has_m4 ? 5u : 0u),
+           "K256 warm(mode=2) must compile 5 K256 pipelines when Metal 4 MPP available");
+    expect(md::moe_mpp_a10_scratch_allocated_bytes() == 0, "K256 warm must allocate 0 scratch");
+    p::metal_moe_mpp_a10_set_override(3);
+    expect(p::metal_moe_gu_f16_k256_enabled() == has_m4, "K256 mode=3 must match has_m4");
+    p::warm_moe_mpp_a10_pipelines();
+    expect(md::moe_mpp_a10_warmed_k256_pipelines_for_test() == (has_m4 ? 10u : 0u),
+           "K256 warm(mode=3) must compile +5 K256 pipelines when Metal 4 MPP available");
+    p::metal_moe_mpp_a10_set_override(4);
+    expect(p::metal_moe_gu_f16_k256_enabled() == has_m4, "K256 mode=4 must match has_m4");
+    p::warm_moe_mpp_a10_pipelines();
+    expect(md::moe_mpp_a10_warmed_k256_pipelines_for_test() == (has_m4 ? 15u : 0u),
+           "K256 warm(mode=4) must compile +5 K256 pipelines when Metal 4 MPP available");
+    expect(md::moe_mpp_a10_scratch_allocated_bytes() == 0, "K256 warm(modes 2..4) must allocate 0 scratch");
+    // When both K256 and TN16 are enabled in mode=2, warm only K256 (+5) and skip shadowed TN16 (+0).
+    md::set_metal_moe_gu_f16_tn16_for_test(1);
+    p::metal_moe_mpp_a10_set_override(2);
+    p::warm_moe_mpp_a10_pipelines();
+    expect(md::moe_mpp_a10_warmed_k256_pipelines_for_test() == (has_m4 ? 20u : 0u),
+           "K256+TN16 warm(mode=2) must compile +5 K256 pipelines when Metal 4 MPP available");
+    expect(md::moe_mpp_a10_warmed_tn16_pipelines_for_test() == (has_m4 ? 12u : 0u),
+           "K256+TN16 warm(mode=2) must compile +0 shadowed TN16 pipelines");
+    md::set_metal_moe_gu_f16_tn16_for_test(0);
+    p::metal_moe_mpp_a10_set_override(4);
+    md::set_metal_moe_gu_f16_k256_for_test(0);
+    expect(!md::moe_gu_f16_k256_flag_on(), "K256 override=0 must clear flag");
+    expect(!p::metal_moe_gu_f16_k256_enabled(), "K256 override=0 must disable");
+    p::warm_moe_mpp_a10_pipelines();
+    expect(md::moe_mpp_a10_warmed_k256_pipelines_for_test() == (has_m4 ? 20u : 0u),
+           "K256 warm(mode=4, override=0) must compile +0 K256 pipelines");
+
+    // 10. Opt-in STRATA_METAL_PLANAR_MOE_N16=1: strictly Default-OFF unless env/override=1,
+    //     0 N16 pipelines warmed when OFF, mutually exclusive with planar_q6_n8, mode=1 fail-closed.
+    {
+        if (md::parse_optional_bool_env("STRATA_METAL_PLANAR_MOE_N16") <= 0) {
+            expect(md::moe_mpp_a10_warmed_n16_pipelines_for_test() == 0,
+                   "PLANAR_MOE_N16 OFF must compile 0 N16 pipelines during earlier warm calls");
+        }
+        p::metal_planar_moe_n16_set_override(0);
+        const size_t n16_before_off = md::moe_mpp_a10_warmed_n16_pipelines_for_test();
+        p::metal_moe_mpp_a10_set_override(4);
+        p::warm_moe_mpp_a10_pipelines();
+        expect(md::moe_mpp_a10_warmed_n16_pipelines_for_test() == n16_before_off,
+               "PLANAR_MOE_N16 override=0 must compile +0 N16 pipelines");
+        expect(!p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q6_K, 256, 2048, 512, true, true),
+               "planar_q6_n8 && planar_moe_n16 must fail closed in ready_for");
+        expect(!p::metal_moe_mpp_a10_ready_for(kT_Q6_K, kT_Q6_K, 256, 2048, 512, false, true),
+               "planar_moe_n16 must reject Q6_K GU");
+        expect(!p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q4_K, 256, 2048, 512, false, true),
+               "planar_moe_n16 must reject Q4_K Down");
+        expect(p::metal_moe_mpp_a10_ready_for(kT_Q4_K, kT_Q6_K, 256, 2048, 512, false, true) == has_m4,
+               "planar_moe_n16 Q4_K+Q6_K ready_for must match has_m4");
+        expect(p::metal_moe_mpp_a10_ready_for(kT_Q5_K, kT_Q5_K, 256, 2048, 512, false, true) == has_m4,
+               "planar_moe_n16 Q5_K+Q5_K ready_for must match has_m4");
+        expect(!md::moe_mpp_a10_run_mode(1, dummy_table.as<const void*>(), kT_Q4_K, kT_Q6_K, 0, 0,
+                                         16, 8, 256, 256, 16, 0.0f, dummy_x.as(), dummy_ids.as<int32_t>(),
+                                         dummy_wts.as(), dummy_fo.as(), s, nullptr, true, false, false, true),
+               "planar_moe_n16 must reject mode=1 fail-closed");
+        expect(!md::moe_mpp_a10_run_mode(2, dummy_table.as<const void*>(), kT_Q4_K, kT_Q6_K, 0, 0,
+                                         16, 8, 256, 256, 16, 0.0f, dummy_x.as(), dummy_ids.as<int32_t>(),
+                                         dummy_wts.as(), dummy_fo.as(), s, nullptr, true, false, true, true),
+               "planar_q6_n8 && planar_moe_n16 must reject run_mode fail-closed");
+        expect(!md::moe_mpp_a10_run_mode(2, dummy_table.as<const void*>(), kT_Q4_K, kT_Q6_K, 8, 0,
+                                         16, 8, 256, 256, 16, 0.0f, dummy_x.as(), dummy_ids.as<int32_t>(),
+                                         dummy_wts.as(), dummy_fo.as(), s, nullptr, true, false, false, true),
+               "planar_moe_n16 must reject non-16B-aligned up_off fail-closed");
+        p::metal_planar_moe_n16_set_override(1);
+        const size_t n16_before_m1 = md::moe_mpp_a10_warmed_n16_pipelines_for_test();
+        // On synthetic non-Apple10 topology (set earlier in this function), override=1 MUST still warm 0 N16 pipelines!
+        p::metal_moe_mpp_a10_set_override(2);
+        p::warm_moe_mpp_a10_pipelines();
+        expect(md::moe_mpp_a10_warmed_n16_pipelines_for_test() == n16_before_m1,
+               "PLANAR_MOE_N16 warm on non-Apple10 must compile +0 N16 pipelines");
+        // Now switch to synthetic Apple10 topology and verify mode=1 (+0), mode=2 (+10), mode=4 (+14).
+        md::MetalHwTopo a10_n16{};
+        a10_n16.is_apple10 = true;
+        a10_n16.gpu_gen = 17;
+        a10_n16.gpu_cores = 20;
+        a10_n16.host_ram_bytes = uint64_t(64) << 30;
+        md::set_hw_topo_override_for_test(&a10_n16);
+        p::metal_moe_mpp_a10_set_override(1);
+        p::warm_moe_mpp_a10_pipelines();
+        expect(md::moe_mpp_a10_warmed_n16_pipelines_for_test() == n16_before_m1,
+               "PLANAR_MOE_N16 warm(mode=1) must compile +0 N16 pipelines");
+        p::metal_moe_mpp_a10_set_override(2);
+        p::warm_moe_mpp_a10_pipelines();
+        expect(md::moe_mpp_a10_warmed_n16_pipelines_for_test() == n16_before_m1 + (has_m4 ? 10u : 0u),
+               "PLANAR_MOE_N16 warm(mode=2) must compile 10 N16 pipelines when Metal 4 MPP available");
+        p::metal_moe_mpp_a10_set_override(4);
+        p::warm_moe_mpp_a10_pipelines();
+        expect(md::moe_mpp_a10_warmed_n16_pipelines_for_test() == n16_before_m1 + (has_m4 ? 24u : 0u),
+               "PLANAR_MOE_N16 warm(mode=4) must compile +14 N16 pipelines when Metal 4 MPP available");
+        expect(md::moe_mpp_a10_scratch_allocated_bytes() == 0,
+               "PLANAR_MOE_N16 warm must allocate 0 scratch bytes");
+        p::metal_planar_moe_n16_set_override(-1);
+    }
 
     // Restore overrides.
+    md::set_metal_moe_gu_f16_k256_for_test(-1);
+    md::set_metal_moe_gu_f16_tn16_for_test(-1);
     p::metal_moe_mpp_a10_set_q3_override(-1);
     p::metal_moe_mpp_a10_set_override(-1);
     md::set_prefill_a10_for_test(-1, -1, false);
     md::set_hw_topo_override_for_test(nullptr);
 
-    if (bad == 0) std::printf("PASS policy_and_zero_vram (0 bytes allocated when disabled/non-A10/rejected; 0 Q3 pipelines when OFF)\n");
+    if (bad == 0) std::printf("PASS policy_and_zero_vram (0 bytes allocated when disabled/non-A10/rejected; 0 Q3/TN16/K256 pipelines when OFF)\n");
     return bad;
 }
 
@@ -668,6 +990,7 @@ int test_compile_all_pipelines() {
         "poly_a10_moe_plan_scan_slc",
         "poly_a10_moe_plan_scan_slc4",
         "poly_a10_moe_plan_place_v2",
+        "poly_a10_moe_plan_fused_1tg",
         "poly_a10_moe_f32_to_f16",
         "poly_a10_moe_gather_unpadded_f16",
         "poly_a10_moe_gather_unpadded_h16",
@@ -754,6 +1077,14 @@ int test_compile_all_pipelines() {
         std::printf("\n");
     }
     for (const char* kn : {"poly_a10_moe_down_f16_q6_K_n8",
+                           "poly_a10_moe_gu_f16_dev_tn16_q4_K",
+                           "poly_a10_moe_gu_f16_dev_tn16_q5_K",
+                           "poly_a10_moe_gu_f16_dev_tn16_q6_K",
+                           "poly_a10_moe_gu_f16_dev_tn16_q8_0",
+                           "poly_a10_moe_gu_f16_dev_tn16_k256_q4_K",
+                           "poly_a10_moe_gu_f16_dev_tn16_k256_q5_K",
+                           "poly_a10_moe_gu_f16_dev_tn16_k256_q6_K",
+                           "poly_a10_moe_gu_f16_dev_tn16_k256_q8_0",
                            "poly_a10_moe_gemm_i8_slc_gu",
                            "poly_a10_moe_gemm_i8_slc_dn",
                            "poly_a10_moe_gemm_i8_slc4_k512",
@@ -767,7 +1098,9 @@ int test_compile_all_pipelines() {
             const uint32_t mt = g::metal::max_threads(pipe);
             const std::string_view sv(kn);
             const uint32_t need = (sv == "poly_a10_moe_down_f16_q6_K_n8") ? 256u
-                : ((sv == "poly_a10_moe_gemm_i8_slc_gu" || sv == "poly_a10_moe_gemm_i8_slc_dn") ? 512u : 128u);
+                : (sv.rfind("poly_a10_moe_gu_f16_dev_tn16_k256_", 0) == 0 ? 128u
+                : (sv.rfind("poly_a10_moe_gu_f16_dev_tn16_", 0) == 0 ? 64u
+                : ((sv == "poly_a10_moe_gemm_i8_slc_gu" || sv == "poly_a10_moe_gemm_i8_slc_dn") ? 512u : 128u)));
             std::printf("  %-42s: max_threads=%u\n", kn, mt);
             if (mt < need) {
                 std::printf("FAIL occupancy [%s]: max_threads=%u < %u\n", kn, mt, need);
@@ -775,7 +1108,54 @@ int test_compile_all_pipelines() {
             }
         }
     }
-    if (bad == 0) std::printf("PASS compile_all_pipelines (63 kernels, all >= required th/TG)\n");
+    // Planar N=16 library (14 kernels: 2 m32 plans + 8 NAX decode + 4 dq_i8_row_n16 prefill)
+    {
+        const auto& n16_src = md::moe_mpp_a10_n16_source();
+        const bool is_a10 = md::is_apple10();
+        for (const char* kn : {"poly_a10_moe_plan_fused_1tg_m32",
+                               "poly_a10_moe_plan_scan_v2_m32",
+                               "poly_a10_moe_dq_i8_row_gu_q4_K_n16",
+                               "poly_a10_moe_dq_i8_row_gu_q5_K_n16_v4",
+                               "poly_a10_moe_dq_i8_row_dn_q5_K_n16_v4",
+                               "poly_a10_moe_dq_i8_row_dn_q6_K_n16_v4"}) {
+            auto* pipe = g::metal::pipeline("poly_moe_mpp_a10_n16", n16_src.c_str(), kn, err, false);
+            if (!pipe) {
+                std::printf("  FAIL compile [%s]: %s\n", kn, err.c_str());
+                ++bad;
+            } else {
+                const uint32_t mt = g::metal::max_threads(pipe);
+                const uint32_t need = (std::string_view(kn) == "poly_a10_moe_plan_scan_v2_m32") ? 1024u : 256u;
+                std::printf("  %-42s: max_threads=%u\n", kn, mt);
+                if (mt < need) {
+                    std::printf("FAIL occupancy [%s]: max_threads=%u < %u\n", kn, mt, need);
+                    ++bad;
+                }
+            }
+        }
+        for (const char* kn : {"poly_a10_moe_gu_f16_n16_ks_q4_K",
+                               "poly_a10_moe_gu_f16_n16_ks_q5_K",
+                               "poly_a10_moe_gu_f16_n16_n32_q4_K",
+                               "poly_a10_moe_gu_f16_n16_n32_q5_K",
+                               "poly_a10_moe_dn_f16_n16_2sg_q5_K",
+                               "poly_a10_moe_dn_f16_n16_2sg_q6_K",
+                               "poly_a10_moe_dn_f16_n16_4sg_q5_K",
+                               "poly_a10_moe_dn_f16_n16_4sg_q6_K"}) {
+            auto* pipe = g::metal::pipeline("poly_moe_mpp_a10_n16", n16_src.c_str(), kn, err, true);
+            if (!pipe) {
+                std::printf("  FAIL compile [%s]: %s\n", kn, err.c_str());
+                ++bad;
+            } else {
+                const uint32_t mt = g::metal::max_threads(pipe);
+                const uint32_t need = is_a10 ? 1024u : 128u;
+                std::printf("  %-42s: max_threads=%u\n", kn, mt);
+                if (mt < need) {
+                    std::printf("FAIL occupancy [%s]: max_threads=%u < %u\n", kn, mt, need);
+                    ++bad;
+                }
+            }
+        }
+    }
+    if (bad == 0) std::printf("PASS compile_all_pipelines (72 core + 14 n16 kernels, all >= required th/TG)\n");
     return bad;
 }
 
@@ -1907,6 +2287,1349 @@ int run_bench_q3(g::Stream s) {
     return bad;
 }
 
+int test_gu_f16_tn16_parity(g::Stream s) {
+    struct Tn16Guard {
+        ~Tn16Guard() {
+            md::set_metal_moe_gu_f16_k256_for_test(-1);
+            md::set_metal_moe_gu_f16_tn16_for_test(-1);
+            md::set_moe_mpp_a10_i8_min_n_for_test(-1);
+            p::metal_moe_mpp_a10_set_q3_override(-1);
+        }
+    } guard;
+    md::set_metal_moe_gu_f16_k256_for_test(0);
+
+    g::DeviceProp prop{};
+    const bool is_small_mem = (g::get_device_properties(&prop, 0) == g::kSuccess &&
+                               prop.totalGlobalMem <= (size_t(24) << 30));
+    auto expected_chunks_for = [&](int n, int n_used, bool unchunked) -> uint64_t {
+        const int max_by_ent = std::max(1, 65536 / std::max(1, n_used));
+        const int max_n = (!unchunked && is_small_mem) ? std::min(256, max_by_ent) : max_by_ent;
+        return uint64_t((n + max_n - 1) / max_n);
+    };
+    auto gu_tn16_supported = [](int t) -> bool {
+        return t == kT_Q4_K || t == kT_Q5_K || t == kT_Q6_K || t == kT_Q8_0;
+    };
+
+    int bad = 0;
+    auto run_cmp = [&](const ExpertPool& pool, int mode, int n, int n_used,
+                       const std::vector<float>& xn, const std::vector<int32_t>& ids,
+                       const std::vector<float>& wts, float clamp_limit, bool add_to_out,
+                       bool use_xn_h_pre, bool is_outlier, const char* tag) {
+        const size_t fo_elems = size_t(n) * size_t(pool.n_embd);
+        constexpr size_t kGuardFloats = 512;
+        auto fo_init = rand_vec(fo_elems, 0.35f, 91000ULL + uint64_t(n));
+        Buffer d_xn(xn);
+        Buffer d_ids(ids.size() * sizeof(int32_t));
+        d_ids.put(ids.data(), ids.size() * sizeof(int32_t));
+        Buffer d_wts(wts);
+        Buffer d_fo_base((fo_elems + 2 * kGuardFloats) * sizeof(float));
+        Buffer d_fo_tn16((fo_elems + 2 * kGuardFloats) * sizeof(float));
+
+        std::unique_ptr<Buffer> d_xnh;
+        if (use_xn_h_pre) {
+            std::vector<uint16_t> xnh(xn.size());
+            for (size_t i = 0; i < xn.size(); ++i) {
+                const _Float16 h = static_cast<_Float16>(std::clamp(xn[i], -65504.0f, 65504.0f));
+                std::memcpy(&xnh[i], &h, 2);
+            }
+            d_xnh = std::make_unique<Buffer>(xnh.size() * 2ULL);
+            d_xnh->put(xnh.data(), xnh.size() * 2ULL);
+        }
+
+        const uint64_t exp_chunks = expected_chunks_for(n, n_used, /*unchunked=*/false);
+        const bool expect_tn16_active = gu_tn16_supported(pool.gu_type);
+
+        auto exec_one = [&](int tn16_ov, Buffer& dst_guarded, std::vector<float>& out_vals, const char* sub) -> bool {
+            ck(g::memset_async(dst_guarded.ptr, 0xFF, (fo_elems + 2 * kGuardFloats) * sizeof(float), s));
+            float* fo_ptr = dst_guarded.as<float>() + kGuardFloats;
+            ck(g::memcpy_async(fo_ptr, fo_init.data(), fo_elems * sizeof(float), g::kHostToDevice, s));
+            ck(g::stream_synchronize(s));
+            md::set_metal_moe_gu_f16_tn16_for_test(tn16_ov);
+            const size_t sc_before = md::moe_mpp_a10_scratch_allocated_bytes();
+            const uint64_t sync_before = g::metal::stats().host_syncs;
+            const uint64_t ind_before = g::metal::indirect_dispatches();
+            const bool ok = md::moe_mpp_a10_run_mode(
+                mode, pool.d_table->as<const void*>(), pool.gu_type, pool.d_type,
+                pool.up_off, pool.down_off, pool.n_exp, n_used, pool.n_embd, pool.n_ff,
+                n, clamp_limit, use_xn_h_pre ? nullptr : d_xn.as(), d_ids.as<int32_t>(),
+                d_wts.as(), fo_ptr, s, use_xn_h_pre ? d_xnh->ptr : nullptr, add_to_out,
+                /*unchunked=*/false, pool.planar_q6_n8);
+            const uint64_t ind_delta = g::metal::indirect_dispatches() - ind_before;
+            const uint64_t sync_after = g::metal::stats().host_syncs;
+            const size_t sc_after = md::moe_mpp_a10_scratch_allocated_bytes();
+            if (!ok) {
+                std::printf("FAIL tn16 %s (%s): run_mode returned false\n", tag, sub);
+                ++bad;
+                return false;
+            }
+            const uint64_t want_ind = (tn16_ov != 0 && expect_tn16_active) ? (2ULL * exp_chunks) : 0ULL;
+            if (ind_delta != want_ind) {
+                std::printf("FAIL tn16 %s (%s): indirect_dispatches delta=%llu, want=%llu (chunks=%llu)\n",
+                            tag, sub, (unsigned long long) ind_delta, (unsigned long long) want_ind,
+                            (unsigned long long) exp_chunks);
+                ++bad;
+            }
+            if (sc_after == sc_before && sync_after != sync_before) {
+                std::printf("FAIL tn16 %s (%s): unexpected host syncs (%llu -> %llu)\n",
+                            tag, sub, (unsigned long long) sync_before, (unsigned long long) sync_after);
+                ++bad;
+            }
+            ck(g::stream_synchronize(s));
+            auto u8 = dst_guarded.read<uint8_t>((fo_elems + 2 * kGuardFloats) * sizeof(float));
+            bool guard_ok = true;
+            for (size_t i = 0; i < kGuardFloats * 4; ++i) {
+                if (u8[i] != 0xFF) { guard_ok = false; break; }
+            }
+            const size_t tail_off = (kGuardFloats + fo_elems) * 4;
+            for (size_t i = tail_off; i < u8.size() && guard_ok; ++i) {
+                if (u8[i] != 0xFF) { guard_ok = false; break; }
+            }
+            if (!guard_ok) {
+                std::printf("FAIL tn16 %s (%s): 0xFF guard zone corrupted\n", tag, sub);
+                ++bad;
+                return false;
+            }
+            out_vals.resize(fo_elems);
+            std::memcpy(out_vals.data(), u8.data() + kGuardFloats * 4, fo_elems * sizeof(float));
+            return true;
+        };
+
+        std::vector<float> base_v, tn16_v;
+        if (!exec_one(0, d_fo_base, base_v, "tn16=0")) return;
+        if (!exec_one(1, d_fo_tn16, tn16_v, "tn16=1")) return;
+
+        const AccMetrics m = measure_accuracy(tn16_v, base_v);
+        const double max_abs_lim = is_outlier ? 1.0 : 1e-3;
+        const double max_rel_lim = is_outlier ? 1e-4 : 1e-4;
+        if (m.non_finite != 0 || m.cos < 0.999999 || m.rel_l2 > max_rel_lim || m.max_abs > max_abs_lim) {
+            std::printf("FAIL tn16 %s: cos=%.7f rel_l2=%.6f max_abs=%.6f non_finite=%d\n",
+                        tag, m.cos, m.rel_l2, m.max_abs, m.non_finite);
+            ++bad;
+        } else {
+            std::printf("PASS tn16 %-44s: cos=%.7f rel_l2=%.6f max_abs=%.6f ind=%llu nf=%d\n",
+                        tag, m.cos, m.rel_l2, m.max_abs,
+                        (unsigned long long) (expect_tn16_active ? (2ULL * exp_chunks) : 0ULL), m.non_finite);
+        }
+    };
+
+    // Build deterministic routing hitting exact m_rows = {1, 5, 16, 17, 32, 33, 64, 65, 96, 128} + empty experts
+    // in a single n=64 (512 entries) dispatch: sum = 457 <= 512, remainder padded with -1 (invalid).
+    auto make_exact_m_routing = [&](int n_exp, int& out_n, std::vector<int32_t>& ids, std::vector<float>& wts,
+                                    uint64_t seed) {
+        const int counts[] = {1, 5, 16, 17, 32, 33, 64, 65, 96, 128};
+        constexpr int n_used = 8;
+        out_n = 64;  // 64 * 8 = 512 entries >= 457
+        std::vector<int32_t> flat;
+        flat.reserve(size_t(out_n) * size_t(n_used));
+        int eid = 2;
+        for (int c : counts) {
+            for (int i = 0; i < c; ++i) flat.push_back(eid);
+            eid = (eid + 9) % n_exp;
+        }
+        while (flat.size() < size_t(out_n) * size_t(n_used)) flat.push_back(-1);
+        ids.resize(flat.size());
+        wts.resize(flat.size());
+        uint64_t st = seed;
+        for (int t = 0; t < out_n; ++t) {
+            float wsum = 0.0f;
+            for (int k = 0; k < n_used; ++k) {
+                ids[size_t(t) * size_t(n_used) + size_t(k)] = flat[size_t(k) * size_t(out_n) + size_t(t)];
+                const float w = 0.1f + 0.3f * float((splitmix64(st) >> 40) & 0xFFFFULL) / 65535.0f;
+                wts[size_t(t) * size_t(n_used) + size_t(k)] = w;
+                wsum += w;
+            }
+            for (int k = 0; k < n_used; ++k) wts[size_t(t) * size_t(n_used) + size_t(k)] /= wsum;
+        }
+    };
+
+    // 1. All 4 formats (Q4_K, Q5_K, Q6_K, Q8_0): exact m_rows={1,5,16,17,32,33,64,65,96,128} + Zipf n={16,32,96,128,208}.
+    const struct { int gu; int dn; bool n8; const char* name; } fmts[] = {
+        {kT_Q4_K, kT_Q6_K, false, "Q4K+Q6K"},
+        {kT_Q5_K, kT_Q5_K, false, "Q5K+Q5K"},
+        {kT_Q6_K, kT_Q4_K, false, "Q6K+Q4K"},
+        {kT_Q8_0, kT_Q5_K, false, "Q8_0+Q5K"},
+        {kT_Q4_K, kT_Q6_K, true,  "Q4K+Q6K_N8"},
+    };
+    for (int fi = 0; fi < 5; ++fi) {
+        ExpertPool pool;
+        pool.init(fmts[fi].gu, fmts[fi].dn, 256, 2048, 512, /*distinct=*/8,
+                  92000ULL + uint64_t(fi) * 1000ULL, fmts[fi].n8);
+        int en = 0;
+        std::vector<int32_t> eids;
+        std::vector<float> ewts;
+        make_exact_m_routing(pool.n_exp, en, eids, ewts, 93000ULL + uint64_t(fi));
+        auto exn = rand_vec(size_t(en) * size_t(pool.n_embd), 0.75f, 93100ULL + uint64_t(fi));
+        char tag[96];
+        std::snprintf(tag, sizeof(tag), "%s exact_m(1..128) clamp=0", fmts[fi].name);
+        run_cmp(pool, 2, en, 8, exn, eids, ewts, 0.0f, true, false, false, tag);
+
+        std::snprintf(tag, sizeof(tag), "%s exact_m(1..128) clamp=7 add=0 h16", fmts[fi].name);
+        run_cmp(pool, 2, en, 8, exn, eids, ewts, 7.0f, false, true, false, tag);
+
+        const std::vector<int> ns = (fi == 0) ? std::vector<int>{16, 32, 96, 128, 208}
+                                              : std::vector<int>{32, 128};
+        for (int n : ns) {
+            std::vector<int32_t> ids;
+            std::vector<float> wts;
+            make_zipf_routing(n, pool.n_exp, 8, 94000ULL + uint64_t(fi) * 300ULL + uint64_t(n),
+                              ids, wts, /*include_invalid=*/(n == 96));
+            auto xn = rand_vec(size_t(n) * size_t(pool.n_embd), 0.75f, 94500ULL + uint64_t(fi) * 300ULL + uint64_t(n));
+            std::snprintf(tag, sizeof(tag), "%s zipf n=%d", fmts[fi].name, n);
+            run_cmp(pool, 2, n, 8, xn, ids, wts, 0.0f, true, false, false, tag);
+        }
+
+        if (fi == 0) {
+            // Outlier stress |x| = 1000.0f (mixed normal + extreme magnitude rows): 0 NaN/Inf + tight parity.
+            auto oxn = rand_vec(size_t(en) * size_t(pool.n_embd), 0.5f, 95001ULL);
+            for (size_t i = 0; i < oxn.size(); i += 7) {
+                oxn[i] = ((i & 1u) == 0u) ? 1000.0f : -1000.0f;
+            }
+            run_cmp(pool, 2, en, 8, oxn, eids, ewts, 0.0f, true, false, /*is_outlier=*/true,
+                    "Q4K+Q6K outlier |x|=1000 clamp=0");
+            run_cmp(pool, 2, en, 8, oxn, eids, ewts, 7.0f, false, true, /*is_outlier=*/true,
+                    "Q4K+Q6K outlier |x|=1000 clamp=7 h16");
+
+            // Mode=4 small-batch fallback (n=64 < default min_n=2560 -> eff_mode=2) must also match tightly!
+            md::set_moe_mpp_a10_i8_min_n_for_test(-1);
+            run_cmp(pool, 4, en, 8, exn, eids, ewts, 0.0f, true, false, false,
+                    "Q4K+Q6K mode4_fallback(n=64)");
+
+            // Edge case: all_tiles == 0 (all expert IDs invalid: half -1, half >= n_expert).
+            // Indirect dispatch gy=0 must succeed with 0 Metal error and leave fo zeroed (add=0) or unchanged (add=1).
+            const int nz = 32;
+            const size_t fo_elems = size_t(nz) * size_t(pool.n_embd);
+            auto zxn = rand_vec(fo_elems, 0.75f, 96001ULL);
+            auto zfo_init = rand_vec(fo_elems, 0.45f, 96002ULL);
+            std::vector<int32_t> zids(size_t(nz) * 8ULL);
+            for (size_t i = 0; i < zids.size(); ++i) zids[i] = ((i & 1u) == 0u) ? -1 : (pool.n_exp + 7);
+            std::vector<float> zwts(size_t(nz) * 8ULL, 0.125f);
+            Buffer d_zxn(zxn), d_zids(zids.size() * 4ULL), d_zwts(zwts), d_zfo(fo_elems * 4ULL);
+            d_zids.put(zids.data(), zids.size() * 4ULL);
+            md::set_metal_moe_gu_f16_tn16_for_test(1);
+            for (bool add : {false, true}) {
+                d_zfo.put(zfo_init.data(), fo_elems * 4ULL);
+                const uint64_t ind_before = g::metal::indirect_dispatches();
+                const bool ok = md::moe_mpp_a10_run_mode(
+                    2, pool.d_table->as<const void*>(), pool.gu_type, pool.d_type,
+                    pool.up_off, pool.down_off, pool.n_exp, 8, pool.n_embd, pool.n_ff,
+                    nz, 0.0f, d_zxn.as(), d_zids.as<int32_t>(), d_zwts.as(), d_zfo.as(), s,
+                    nullptr, add, false, false);
+                const uint64_t ind_delta = g::metal::indirect_dispatches() - ind_before;
+                ck(g::stream_synchronize(s));
+                if (!ok) {
+                    std::printf("FAIL tn16 all_tiles==0 (add=%d): run_mode returned false\n", int(add));
+                    ++bad;
+                    continue;
+                }
+                if (ind_delta != 2ULL) {
+                    std::printf("FAIL tn16 all_tiles==0 (add=%d): indirect_dispatches delta=%llu, want=2\n",
+                                int(add), (unsigned long long) ind_delta);
+                    ++bad;
+                }
+                auto got = d_zfo.read<float>(fo_elems);
+                float max_err = 0.0f;
+                int nf = 0;
+                for (size_t i = 0; i < fo_elems; ++i) {
+                    const float exp_v = add ? zfo_init[i] : 0.0f;
+                    if (!std::isfinite(got[i])) { ++nf; continue; }
+                    max_err = std::max(max_err, std::fabs(got[i] - exp_v));
+                }
+                if (nf != 0 || max_err != 0.0f) {
+                    std::printf("FAIL tn16 all_tiles==0 (add=%d): max_err=%.6f nf=%d\n", int(add), max_err, nf);
+                    ++bad;
+                } else {
+                    std::printf("PASS tn16 all_tiles==0 (add=%d): exact zero-tile indirect no-op (ind=2)\n", int(add));
+                }
+            }
+
+            // Back-to-back unsynchronized varying-n burst (n1=96 then n2=16 on the same stream, ZERO host sync
+            // between calls): exercises varying meta buffer offsets within the shared scratch slab & RAW/WAW tracking.
+            {
+                const int n1 = 96, n2 = 16;
+                std::vector<int32_t> ids1, ids2;
+                std::vector<float> wts1, wts2;
+                make_zipf_routing(n1, pool.n_exp, 8, 96501ULL, ids1, wts1, true);
+                make_zipf_routing(n2, pool.n_exp, 8, 96502ULL, ids2, wts2, false);
+                auto xn1 = rand_vec(size_t(n1) * size_t(pool.n_embd), 0.75f, 96503ULL);
+                auto xn2 = rand_vec(size_t(n2) * size_t(pool.n_embd), 0.75f, 96504ULL);
+                Buffer d_xn1(xn1), d_xn2(xn2);
+                Buffer d_ids1(ids1.size() * 4ULL), d_ids2(ids2.size() * 4ULL);
+                d_ids1.put(ids1.data(), ids1.size() * 4ULL);
+                d_ids2.put(ids2.data(), ids2.size() * 4ULL);
+                Buffer d_wts1(wts1), d_wts2(wts2);
+                Buffer d_b1(size_t(n1) * size_t(pool.n_embd) * 4ULL), d_b2(size_t(n2) * size_t(pool.n_embd) * 4ULL);
+                Buffer d_t1(size_t(n1) * size_t(pool.n_embd) * 4ULL), d_t2(size_t(n2) * size_t(pool.n_embd) * 4ULL);
+
+                md::set_metal_moe_gu_f16_tn16_for_test(0);
+                const uint64_t b_ind0 = g::metal::indirect_dispatches();
+                const bool ok_b1 = md::moe_mpp_a10_run_mode(
+                    2, pool.d_table->as<const void*>(), pool.gu_type, pool.d_type,
+                    pool.up_off, pool.down_off, pool.n_exp, 8, pool.n_embd, pool.n_ff,
+                    n1, 0.0f, d_xn1.as(), d_ids1.as<int32_t>(), d_wts1.as(), d_b1.as(), s,
+                    nullptr, false, false, false);
+                const bool ok_b2 = md::moe_mpp_a10_run_mode(
+                    2, pool.d_table->as<const void*>(), pool.gu_type, pool.d_type,
+                    pool.up_off, pool.down_off, pool.n_exp, 8, pool.n_embd, pool.n_ff,
+                    n2, 0.0f, d_xn2.as(), d_ids2.as<int32_t>(), d_wts2.as(), d_b2.as(), s,
+                    nullptr, false, false, false);
+                const uint64_t b_ind = g::metal::indirect_dispatches() - b_ind0;
+                ck(g::stream_synchronize(s));
+
+                md::set_metal_moe_gu_f16_tn16_for_test(1);
+                const size_t sc0 = md::moe_mpp_a10_scratch_allocated_bytes();
+                const uint64_t sync0 = g::metal::stats().host_syncs;
+                const uint64_t t_ind0 = g::metal::indirect_dispatches();
+                const bool ok_t1 = md::moe_mpp_a10_run_mode(
+                    2, pool.d_table->as<const void*>(), pool.gu_type, pool.d_type,
+                    pool.up_off, pool.down_off, pool.n_exp, 8, pool.n_embd, pool.n_ff,
+                    n1, 0.0f, d_xn1.as(), d_ids1.as<int32_t>(), d_wts1.as(), d_t1.as(), s,
+                    nullptr, false, false, false);
+                const bool ok_t2 = md::moe_mpp_a10_run_mode(
+                    2, pool.d_table->as<const void*>(), pool.gu_type, pool.d_type,
+                    pool.up_off, pool.down_off, pool.n_exp, 8, pool.n_embd, pool.n_ff,
+                    n2, 0.0f, d_xn2.as(), d_ids2.as<int32_t>(), d_wts2.as(), d_t2.as(), s,
+                    nullptr, false, false, false);
+                const uint64_t t_ind = g::metal::indirect_dispatches() - t_ind0;
+                const uint64_t sync1 = g::metal::stats().host_syncs;
+                const size_t sc1 = md::moe_mpp_a10_scratch_allocated_bytes();
+                ck(g::stream_synchronize(s));
+
+                if (!ok_b1 || !ok_b2 || !ok_t1 || !ok_t2 || b_ind != 0ULL || t_ind != 4ULL ||
+                    (sc1 == sc0 && sync1 != sync0)) {
+                    std::printf("FAIL tn16 unsync_burst(96+16): ok=%d%d%d%d b_ind=%llu t_ind=%llu sync=%llu->%llu\n",
+                                int(ok_b1), int(ok_b2), int(ok_t1), int(ok_t2),
+                                (unsigned long long) b_ind, (unsigned long long) t_ind,
+                                (unsigned long long) sync0, (unsigned long long) sync1);
+                    ++bad;
+                } else {
+                    const AccMetrics m1 = measure_accuracy(d_t1.read(size_t(n1) * size_t(pool.n_embd)),
+                                                           d_b1.read(size_t(n1) * size_t(pool.n_embd)));
+                    const AccMetrics m2 = measure_accuracy(d_t2.read(size_t(n2) * size_t(pool.n_embd)),
+                                                           d_b2.read(size_t(n2) * size_t(pool.n_embd)));
+                    if (m1.non_finite != 0 || m1.cos < 0.999999 || m1.max_abs > 1e-3 ||
+                        m2.non_finite != 0 || m2.cos < 0.999999 || m2.max_abs > 1e-3) {
+                        std::printf("FAIL tn16 unsync_burst(96+16): m1(cos=%.7f max=%.6f) m2(cos=%.7f max=%.6f)\n",
+                                    m1.cos, m1.max_abs, m2.cos, m2.max_abs);
+                        ++bad;
+                    } else {
+                        std::printf("PASS tn16 %-44s: m1(cos=%.7f max=%.6f) m2(cos=%.7f max=%.6f) ind=4\n",
+                                    "Q4K+Q6K unsync_burst(n=96+16)", m1.cos, m1.max_abs, m2.cos, m2.max_abs);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Real multi-chunk splitting on BOTH <=24 GiB Macs (9 chunks) AND >24 GiB Apple10 (2 chunks: 2048 + 16):
+    //    n_used=32 -> max_by_ent = 65536/32 = 2048 < n=2064, with varying tail chunk meta offset in shared scratch.
+    {
+        ExpertPool pool_mc;
+        pool_mc.init(kT_Q4_K, kT_Q6_K, /*n_exp=*/64, /*n_embd=*/256, /*n_ff=*/256, /*distinct=*/8, 97001ULL);
+        const int n = 2064, n_used = 32;
+        std::vector<int32_t> ids;
+        std::vector<float> wts;
+        make_zipf_routing(n, pool_mc.n_exp, n_used, 97002ULL, ids, wts, /*include_invalid=*/true);
+        auto xn = rand_vec(size_t(n) * size_t(pool_mc.n_embd), 0.75f, 97003ULL);
+        run_cmp(pool_mc, 2, n, n_used, xn, ids, wts, 0.0f, true, false, false,
+                "Q4K+Q6K multi_chunk(n=2064,k=32,256x256)");
+    }
+
+    // 3. Non-(2048, 512) shape (odd n_sb=3: n_embd=768, n_ff=256) with multi-tile m_rows=129 (128 + 1 split).
+    {
+        ExpertPool pool_odd;
+        pool_odd.init(kT_Q4_K, kT_Q6_K, /*n_exp=*/64, /*n_embd=*/768, /*n_ff=*/256, /*distinct=*/8, 97101ULL);
+        const int counts[] = {129, 65, 33, 17, 16, 5, 1};
+        const int n = 64, n_used = 8;
+        std::vector<int32_t> flat;
+        flat.reserve(size_t(n) * size_t(n_used));
+        int eid = 5;
+        for (int c : counts) {
+            for (int i = 0; i < c; ++i) flat.push_back(eid);
+            eid = (eid + 6) % pool_odd.n_exp;
+        }
+        while (flat.size() < size_t(n) * size_t(n_used)) flat.push_back(-1);
+        std::vector<int32_t> ids(flat.size());
+        std::vector<float> wts(flat.size(), 1.0f / float(n_used));
+        for (int t = 0; t < n; ++t) {
+            for (int k = 0; k < n_used; ++k) {
+                ids[size_t(t) * size_t(n_used) + size_t(k)] = flat[size_t(k) * size_t(n) + size_t(t)];
+            }
+        }
+        auto xn = rand_vec(size_t(n) * size_t(pool_odd.n_embd), 0.75f, 97102ULL);
+        run_cmp(pool_odd, 2, n, n_used, xn, ids, wts, 0.0f, true, false, false,
+                "Q4K+Q6K non_qwen(768x256,m=129)");
+    }
+
+    // 4. Interaction with STRATA_METAL_PREFILL_A10_MOE_Q3=1:
+    //    - Q3_K + Q5_K: gu_type unsupported by TN16 -> falls back to direct gu_f16_dev_q3_K (ind=0).
+    //    - Q4_K + IQ3_S: gu_type supported -> TN16 GU + indirect IQ3_S Down (ind=2).
+    {
+        p::metal_moe_mpp_a10_set_q3_override(1);
+        const int n = 64, n_used = 8;
+        std::vector<int32_t> ids;
+        std::vector<float> wts;
+        make_zipf_routing(n, 64, n_used, 97201ULL, ids, wts, /*include_invalid=*/true);
+        auto xn = rand_vec(size_t(n) * 512ULL, 0.75f, 97202ULL);
+
+        ExpertPool pool_q3_gu;
+        pool_q3_gu.init(kT_Q3_K, kT_Q5_K, /*n_exp=*/64, /*n_embd=*/512, /*n_ff=*/256, /*distinct=*/4, 97210ULL);
+        run_cmp(pool_q3_gu, 2, n, n_used, xn, ids, wts, 0.0f, true, false, false,
+                "Q3K+Q5K tn16_q3_fallback(ind=0)");
+
+        ExpertPool pool_q3_dn;
+        pool_q3_dn.init(kT_Q4_K, kT_IQ3_S, /*n_exp=*/64, /*n_embd=*/512, /*n_ff=*/256, /*distinct=*/4, 97220ULL);
+        run_cmp(pool_q3_dn, 2, n, n_used, xn, ids, wts, 0.0f, true, false, false,
+                "Q4K+IQ3S tn16_gu_q3_dn(ind=2)");
+        p::metal_moe_mpp_a10_set_q3_override(-1);
+    }
+    return bad;
+}
+
+int test_gu_f16_k256_parity(g::Stream s) {
+    struct K256Guard {
+        ~K256Guard() {
+            md::set_metal_moe_gu_f16_k256_for_test(-1);
+            md::set_metal_moe_gu_f16_tn16_for_test(-1);
+            md::set_moe_mpp_a10_i8_min_n_for_test(-1);
+            p::metal_moe_mpp_a10_set_q3_override(-1);
+        }
+    } guard;
+
+    g::DeviceProp prop{};
+    const bool is_small_mem = (g::get_device_properties(&prop, 0) == g::kSuccess &&
+                               prop.totalGlobalMem <= (size_t(24) << 30));
+    auto expected_chunks_for = [&](int n, int n_used, bool unchunked) -> uint64_t {
+        const int max_by_ent = std::max(1, 65536 / std::max(1, n_used));
+        const int max_n = (!unchunked && is_small_mem) ? std::min(256, max_by_ent) : max_by_ent;
+        return uint64_t((n + max_n - 1) / max_n);
+    };
+    auto expected_dispatches_for = [&](int n, int n_used, int n_expert, bool unchunked,
+                                       bool k256_active) -> uint64_t {
+        const int max_by_ent = std::max(1, 65536 / std::max(1, n_used));
+        const int max_n = (!unchunked && is_small_mem) ? std::min(256, max_by_ent) : max_by_ent;
+        uint64_t total = 0;
+        for (int off = 0; off < n; off += max_n) {
+            const int m = std::min(max_n, n - off);
+            const uint32_t chunk_ent = uint32_t(int64_t(m) * int64_t(n_used));
+            const bool fused = k256_active && (n_expert <= 256) && (chunk_ent <= 2048u);
+            total += fused ? 5ULL : 7ULL;
+        }
+        return total;
+    };
+    auto gu_k256_supported = [](int t) -> bool {
+        return t == kT_Q4_K || t == kT_Q5_K || t == kT_Q6_K || t == kT_Q8_0;
+    };
+
+    int bad = 0;
+    auto run_cmp = [&](const ExpertPool& pool, int mode, int n, int n_used,
+                       const std::vector<float>& xn, const std::vector<int32_t>& ids,
+                       const std::vector<float>& wts, float clamp_limit, bool add_to_out,
+                       bool use_xn_h_pre, bool is_outlier, const char* tag,
+                       bool unchunked = false, int tn16_with_k256 = 0) {
+        const size_t fo_elems = size_t(n) * size_t(pool.n_embd);
+        constexpr size_t kGuardFloats = 512;
+        auto fo_init = rand_vec(fo_elems, 0.35f, 98100ULL + uint64_t(n));
+        Buffer d_xn(xn);
+        Buffer d_ids(ids.size() * sizeof(int32_t));
+        d_ids.put(ids.data(), ids.size() * sizeof(int32_t));
+        Buffer d_wts(wts);
+        Buffer d_fo_base((fo_elems + 2 * kGuardFloats) * sizeof(float));
+        Buffer d_fo_k256((fo_elems + 2 * kGuardFloats) * sizeof(float));
+
+        std::unique_ptr<Buffer> d_xnh;
+        if (use_xn_h_pre) {
+            std::vector<uint16_t> xnh(xn.size());
+            for (size_t i = 0; i < xn.size(); ++i) {
+                const _Float16 h = static_cast<_Float16>(std::clamp(xn[i], -65504.0f, 65504.0f));
+                std::memcpy(&xnh[i], &h, 2);
+            }
+            d_xnh = std::make_unique<Buffer>(xnh.size() * 2ULL);
+            d_xnh->put(xnh.data(), xnh.size() * 2ULL);
+        }
+
+        const uint64_t exp_chunks = expected_chunks_for(n, n_used, unchunked);
+        const bool expect_k256_active = gu_k256_supported(pool.gu_type);
+
+        auto exec_one = [&](int k256_ov, int tn16_ov, Buffer& dst_guarded,
+                            std::vector<float>& out_vals, const char* sub) -> bool {
+            ck(g::memset_async(dst_guarded.ptr, 0xFF, (fo_elems + 2 * kGuardFloats) * sizeof(float), s));
+            float* fo_ptr = dst_guarded.as<float>() + kGuardFloats;
+            ck(g::memcpy_async(fo_ptr, fo_init.data(), fo_elems * sizeof(float), g::kHostToDevice, s));
+            ck(g::stream_synchronize(s));
+            md::set_metal_moe_gu_f16_k256_for_test(k256_ov);
+            md::set_metal_moe_gu_f16_tn16_for_test(tn16_ov);
+            const size_t sc_before = md::moe_mpp_a10_scratch_allocated_bytes();
+            const uint64_t sync_before = g::metal::stats().host_syncs;
+            const uint64_t disp_before = g::metal::stats().dispatches;
+            const uint64_t ind_before = g::metal::indirect_dispatches();
+            const bool ok = md::moe_mpp_a10_run_mode(
+                mode, pool.d_table->as<const void*>(), pool.gu_type, pool.d_type,
+                pool.up_off, pool.down_off, pool.n_exp, n_used, pool.n_embd, pool.n_ff,
+                n, clamp_limit, use_xn_h_pre ? nullptr : d_xn.as(), d_ids.as<int32_t>(),
+                d_wts.as(), fo_ptr, s, use_xn_h_pre ? d_xnh->ptr : nullptr, add_to_out,
+                unchunked, pool.planar_q6_n8);
+            const uint64_t ind_delta = g::metal::indirect_dispatches() - ind_before;
+            const uint64_t disp_delta = g::metal::stats().dispatches - disp_before;
+            const uint64_t sync_after = g::metal::stats().host_syncs;
+            const size_t sc_after = md::moe_mpp_a10_scratch_allocated_bytes();
+            if (!ok) {
+                std::printf("FAIL k256 %s (%s): run_mode returned false\n", tag, sub);
+                ++bad;
+                return false;
+            }
+            const uint64_t want_ind = ((k256_ov != 0 || tn16_ov != 0) && expect_k256_active) ? (2ULL * exp_chunks) : 0ULL;
+            if (ind_delta != want_ind) {
+                std::printf("FAIL k256 %s (%s): indirect_dispatches delta=%llu, want=%llu (chunks=%llu)\n",
+                            tag, sub, (unsigned long long) ind_delta, (unsigned long long) want_ind,
+                            (unsigned long long) exp_chunks);
+                ++bad;
+            }
+            const uint64_t want_disp = expected_dispatches_for(
+                n, n_used, pool.n_exp, unchunked, (k256_ov != 0) && expect_k256_active);
+            if (disp_delta != want_disp) {
+                std::printf("FAIL k256 %s (%s): dispatches delta=%llu, want=%llu (chunks=%llu)\n",
+                            tag, sub, (unsigned long long) disp_delta, (unsigned long long) want_disp,
+                            (unsigned long long) exp_chunks);
+                ++bad;
+            }
+            if (sc_after == sc_before && sync_after != sync_before) {
+                std::printf("FAIL k256 %s (%s): unexpected host syncs (%llu -> %llu)\n",
+                            tag, sub, (unsigned long long) sync_before, (unsigned long long) sync_after);
+                ++bad;
+            }
+            ck(g::stream_synchronize(s));
+            auto u8 = dst_guarded.read<uint8_t>((fo_elems + 2 * kGuardFloats) * sizeof(float));
+            bool guard_ok = true;
+            for (size_t i = 0; i < kGuardFloats * 4; ++i) {
+                if (u8[i] != 0xFF) { guard_ok = false; break; }
+            }
+            const size_t tail_off = (kGuardFloats + fo_elems) * 4;
+            for (size_t i = tail_off; i < u8.size() && guard_ok; ++i) {
+                if (u8[i] != 0xFF) { guard_ok = false; break; }
+            }
+            if (!guard_ok) {
+                std::printf("FAIL k256 %s (%s): 0xFF guard zone corrupted\n", tag, sub);
+                ++bad;
+                return false;
+            }
+            out_vals.resize(fo_elems);
+            std::memcpy(out_vals.data(), u8.data() + kGuardFloats * 4, fo_elems * sizeof(float));
+            return true;
+        };
+
+        std::vector<float> base_v, k256_v;
+        if (!exec_one(0, 0, d_fo_base, base_v, "k256=0")) return;
+        if (!exec_one(1, tn16_with_k256, d_fo_k256, k256_v, tn16_with_k256 ? "k256=1+tn16=1" : "k256=1")) return;
+
+        const AccMetrics m = measure_accuracy(k256_v, base_v);
+        // Sequential C0->C1->C2->C3 accumulation matches tn16 parity bounds against 8-SG TN=64 baseline.
+        const double max_abs_lim = is_outlier ? 1.0 : 1e-3;
+        const double max_rel_lim = 1e-4;
+        if (m.non_finite != 0 || m.cos < 0.999999 || m.rel_l2 > max_rel_lim || m.max_abs > max_abs_lim) {
+            std::printf("FAIL k256 %s: cos=%.7f rel_l2=%.6f max_abs=%.6f non_finite=%d\n",
+                        tag, m.cos, m.rel_l2, m.max_abs, m.non_finite);
+            ++bad;
+        } else {
+            const uint64_t disp_k256 = expected_dispatches_for(n, n_used, pool.n_exp, unchunked, expect_k256_active);
+            std::printf("PASS k256 %-46s: cos=%.7f rel_l2=%.6f max_abs=%.6f disp=%llu ind=%llu nf=%d\n",
+                        tag, m.cos, m.rel_l2, m.max_abs,
+                        (unsigned long long) disp_k256,
+                        (unsigned long long) (expect_k256_active ? (2ULL * exp_chunks) : 0ULL), m.non_finite);
+        }
+    };
+
+    auto make_exact_m_routing = [&](int n_exp, int& out_n, std::vector<int32_t>& ids, std::vector<float>& wts,
+                                    uint64_t seed) {
+        const int counts[] = {1, 5, 16, 17, 32, 33, 64, 65, 96, 128};
+        constexpr int n_used = 8;
+        out_n = 64;  // 64 * 8 = 512 entries >= 457 (<= 2048 -> fused 1-TG plan)
+        std::vector<int32_t> flat;
+        flat.reserve(size_t(out_n) * size_t(n_used));
+        int eid = 2;
+        for (int c : counts) {
+            for (int i = 0; i < c; ++i) flat.push_back(eid);
+            eid = (eid + 9) % n_exp;
+        }
+        while (flat.size() < size_t(out_n) * size_t(n_used)) flat.push_back(-1);
+        ids.resize(flat.size());
+        wts.resize(flat.size());
+        uint64_t st = seed;
+        for (int t = 0; t < out_n; ++t) {
+            float wsum = 0.0f;
+            for (int k = 0; k < n_used; ++k) {
+                ids[size_t(t) * size_t(n_used) + size_t(k)] = flat[size_t(k) * size_t(out_n) + size_t(t)];
+                const float w = 0.1f + 0.3f * float((splitmix64(st) >> 40) & 0xFFFFULL) / 65535.0f;
+                wts[size_t(t) * size_t(n_used) + size_t(k)] = w;
+                wsum += w;
+            }
+            for (int k = 0; k < n_used; ++k) wts[size_t(t) * size_t(n_used) + size_t(k)] /= wsum;
+        }
+    };
+
+    // 1. All 5 format pairs: exact m_rows={1,5,16,17,32,33,64,65,96,128} + Zipf n={16,32,96,128,208} (fused 1-TG plan)
+    //    + Zipf n=300 (unchunked n_ent=2400>2048 -> 3-dispatch plan fallback + k256 GU).
+    const struct { int gu; int dn; bool n8; const char* name; } fmts[] = {
+        {kT_Q4_K, kT_Q6_K, false, "Q4K+Q6K"},
+        {kT_Q5_K, kT_Q5_K, false, "Q5K+Q5K"},
+        {kT_Q6_K, kT_Q4_K, false, "Q6K+Q4K"},
+        {kT_Q8_0, kT_Q5_K, false, "Q8_0+Q5K"},
+        {kT_Q4_K, kT_Q6_K, true,  "Q4K+Q6K_N8"},
+    };
+    for (int fi = 0; fi < 5; ++fi) {
+        ExpertPool pool;
+        pool.init(fmts[fi].gu, fmts[fi].dn, 256, 2048, 512, /*distinct=*/8,
+                  98200ULL + uint64_t(fi) * 1000ULL, fmts[fi].n8);
+        int en = 0;
+        std::vector<int32_t> eids;
+        std::vector<float> ewts;
+        make_exact_m_routing(pool.n_exp, en, eids, ewts, 98300ULL + uint64_t(fi));
+        auto exn = rand_vec(size_t(en) * size_t(pool.n_embd), 0.75f, 98400ULL + uint64_t(fi));
+        char tag[96];
+        std::snprintf(tag, sizeof(tag), "%s exact_m(1..128) clamp=0", fmts[fi].name);
+        run_cmp(pool, 2, en, 8, exn, eids, ewts, 0.0f, true, false, false, tag);
+
+        std::snprintf(tag, sizeof(tag), "%s exact_m(1..128) clamp=7 add=0 h16", fmts[fi].name);
+        run_cmp(pool, 2, en, 8, exn, eids, ewts, 7.0f, false, true, false, tag);
+
+        const std::vector<int> ns = (fi == 0) ? std::vector<int>{16, 32, 96, 128, 208}
+                                              : std::vector<int>{32, 128};
+        for (int n : ns) {
+            std::vector<int32_t> ids;
+            std::vector<float> wts;
+            make_zipf_routing(n, pool.n_exp, 8, 98500ULL + uint64_t(fi) * 300ULL + uint64_t(n),
+                              ids, wts, /*include_invalid=*/(n == 96));
+            auto xn = rand_vec(size_t(n) * size_t(pool.n_embd), 0.75f, 98600ULL + uint64_t(fi) * 300ULL + uint64_t(n));
+            std::snprintf(tag, sizeof(tag), "%s zipf n=%d (fused1tg)", fmts[fi].name, n);
+            run_cmp(pool, 2, n, 8, xn, ids, wts, 0.0f, true, false, false, tag);
+        }
+
+        if (fi == 0) {
+            // Exact clamp_limit = +inf check under fast_math (verifies isfinite(a.clamp_limit) guard).
+            run_cmp(pool, 2, en, 8, exn, eids, ewts, std::numeric_limits<float>::infinity(),
+                    false, false, false, "Q4K+Q6K exact_m(1..128) clamp=inf add=0");
+
+            // Exact n_ent == 2048 upper boundary (n=256, n_used=8, unchunked=true): saturates all 8 loop
+            // iterations my_e[0..7]/my_rk[0..7] up to i=2047 in poly_a10_moe_plan_fused_1tg (5 dispatches, ind=2).
+            {
+                const int n = 256;
+                std::vector<int32_t> ids;
+                std::vector<float> wts;
+                make_zipf_routing(n, pool.n_exp, 8, 98681ULL, ids, wts, /*include_invalid=*/true);
+                auto xn = rand_vec(size_t(n) * size_t(pool.n_embd), 0.75f, 98682ULL);
+                run_cmp(pool, 2, n, 8, xn, ids, wts, 0.0f, true, false, false,
+                        "Q4K+Q6K zipf n=256(n_ent=2048 fused1tg)", /*unchunked=*/true);
+            }
+
+            // Zipf n=300 (unchunked n_ent=2400 > 2048 -> 3-dispatch plan fallback + k256 GU).
+            {
+                const int n = 300;
+                std::vector<int32_t> ids;
+                std::vector<float> wts;
+                make_zipf_routing(n, pool.n_exp, 8, 98701ULL, ids, wts, /*include_invalid=*/true);
+                auto xn = rand_vec(size_t(n) * size_t(pool.n_embd), 0.75f, 98702ULL);
+                run_cmp(pool, 2, n, 8, xn, ids, wts, 0.0f, true, false, false,
+                        "Q4K+Q6K zipf n=300(n_ent=2400 plan_fb)", /*unchunked=*/true);
+            }
+
+            // Outlier stress |x| = 1000.0f (clamp=0 & clamp=7 h16): 0 NaN/Inf + tight parity.
+            auto oxn = rand_vec(size_t(en) * size_t(pool.n_embd), 0.5f, 98801ULL);
+            for (size_t i = 0; i < oxn.size(); i += 7) {
+                oxn[i] = ((i & 1u) == 0u) ? 1000.0f : -1000.0f;
+            }
+            run_cmp(pool, 2, en, 8, oxn, eids, ewts, 0.0f, true, false, /*is_outlier=*/true,
+                    "Q4K+Q6K outlier |x|=1000 clamp=0");
+            run_cmp(pool, 2, en, 8, oxn, eids, ewts, 7.0f, false, true, /*is_outlier=*/true,
+                    "Q4K+Q6K outlier |x|=1000 clamp=7 h16");
+
+            // Mode=4 small-batch fallback (n=64 < default min_n=2560 -> eff_mode=2).
+            md::set_moe_mpp_a10_i8_min_n_for_test(-1);
+            run_cmp(pool, 4, en, 8, exn, eids, ewts, 0.0f, true, false, false,
+                    "Q4K+Q6K mode4_fallback(n=64)");
+
+            // Precedence: tn16=1 AND k256=1 simultaneously matches baseline cleanly (ind=2, 0xFF guard intact).
+            run_cmp(pool, 2, en, 8, exn, eids, ewts, 0.0f, true, false, false,
+                    "Q4K+Q6K precedence(k256=1+tn16=1)", /*unchunked=*/false, /*tn16_with_k256=*/1);
+
+            // Edge case: all_tiles == 0 (all expert IDs invalid; fused 1-TG plan -> meta[0]=0, all pos=-1, ind=2).
+            const int nz = 32;
+            const size_t fo_elems = size_t(nz) * size_t(pool.n_embd);
+            auto zxn = rand_vec(fo_elems, 0.75f, 98901ULL);
+            auto zfo_init = rand_vec(fo_elems, 0.45f, 98902ULL);
+            std::vector<int32_t> zids(size_t(nz) * 8ULL);
+            for (size_t i = 0; i < zids.size(); ++i) zids[i] = ((i & 1u) == 0u) ? -1 : (pool.n_exp + 7);
+            std::vector<float> zwts(size_t(nz) * 8ULL, 0.125f);
+            Buffer d_zxn(zxn), d_zids(zids.size() * 4ULL), d_zwts(zwts), d_zfo(fo_elems * 4ULL);
+            d_zids.put(zids.data(), zids.size() * 4ULL);
+            md::set_metal_moe_gu_f16_tn16_for_test(0);
+            md::set_metal_moe_gu_f16_k256_for_test(1);
+            for (bool add : {false, true}) {
+                d_zfo.put(zfo_init.data(), fo_elems * 4ULL);
+                const uint64_t disp_before = g::metal::stats().dispatches;
+                const uint64_t ind_before = g::metal::indirect_dispatches();
+                const bool ok = md::moe_mpp_a10_run_mode(
+                    2, pool.d_table->as<const void*>(), pool.gu_type, pool.d_type,
+                    pool.up_off, pool.down_off, pool.n_exp, 8, pool.n_embd, pool.n_ff,
+                    nz, 0.0f, d_zxn.as(), d_zids.as<int32_t>(), d_zwts.as(), d_zfo.as(), s,
+                    nullptr, add, false, false);
+                const uint64_t ind_delta = g::metal::indirect_dispatches() - ind_before;
+                const uint64_t disp_delta = g::metal::stats().dispatches - disp_before;
+                ck(g::stream_synchronize(s));
+                if (!ok) {
+                    std::printf("FAIL k256 all_tiles==0 (add=%d): run_mode returned false\n", int(add));
+                    ++bad;
+                    continue;
+                }
+                if (ind_delta != 2ULL) {
+                    std::printf("FAIL k256 all_tiles==0 (add=%d): indirect_dispatches delta=%llu, want=2\n",
+                                int(add), (unsigned long long) ind_delta);
+                    ++bad;
+                }
+                if (disp_delta != 5ULL) {
+                    std::printf("FAIL k256 all_tiles==0 (add=%d): dispatches delta=%llu, want=5\n",
+                                int(add), (unsigned long long) disp_delta);
+                    ++bad;
+                }
+                auto got = d_zfo.read<float>(fo_elems);
+                float max_err = 0.0f;
+                int nf = 0;
+                for (size_t i = 0; i < fo_elems; ++i) {
+                    const float exp_v = add ? zfo_init[i] : 0.0f;
+                    if (!std::isfinite(got[i])) { ++nf; continue; }
+                    max_err = std::max(max_err, std::fabs(got[i] - exp_v));
+                }
+                if (nf != 0 || max_err != 0.0f) {
+                    std::printf("FAIL k256 all_tiles==0 (add=%d): max_err=%.6f nf=%d\n", int(add), max_err, nf);
+                    ++bad;
+                } else {
+                    std::printf("PASS k256 all_tiles==0 (add=%d): exact zero-tile indirect no-op (disp=5 ind=2)\n", int(add));
+                }
+            }
+
+            // Back-to-back unsynchronized n=96 + n=16 burst (0 host syncs, disp=10, ind=4).
+            {
+                const int n1 = 96, n2 = 16;
+                std::vector<int32_t> ids1, ids2;
+                std::vector<float> wts1, wts2;
+                make_zipf_routing(n1, pool.n_exp, 8, 99001ULL, ids1, wts1, true);
+                make_zipf_routing(n2, pool.n_exp, 8, 99002ULL, ids2, wts2, false);
+                auto xn1 = rand_vec(size_t(n1) * size_t(pool.n_embd), 0.75f, 99003ULL);
+                auto xn2 = rand_vec(size_t(n2) * size_t(pool.n_embd), 0.75f, 99004ULL);
+                Buffer d_xn1(xn1), d_xn2(xn2);
+                Buffer d_ids1(ids1.size() * 4ULL), d_ids2(ids2.size() * 4ULL);
+                d_ids1.put(ids1.data(), ids1.size() * 4ULL);
+                d_ids2.put(ids2.data(), ids2.size() * 4ULL);
+                Buffer d_wts1(wts1), d_wts2(wts2);
+                Buffer d_b1(size_t(n1) * size_t(pool.n_embd) * 4ULL), d_b2(size_t(n2) * size_t(pool.n_embd) * 4ULL);
+                Buffer d_k1(size_t(n1) * size_t(pool.n_embd) * 4ULL), d_k2(size_t(n2) * size_t(pool.n_embd) * 4ULL);
+
+                md::set_metal_moe_gu_f16_tn16_for_test(0);
+                md::set_metal_moe_gu_f16_k256_for_test(0);
+                const uint64_t b_disp0 = g::metal::stats().dispatches;
+                const uint64_t b_ind0 = g::metal::indirect_dispatches();
+                const bool ok_b1 = md::moe_mpp_a10_run_mode(
+                    2, pool.d_table->as<const void*>(), pool.gu_type, pool.d_type,
+                    pool.up_off, pool.down_off, pool.n_exp, 8, pool.n_embd, pool.n_ff,
+                    n1, 0.0f, d_xn1.as(), d_ids1.as<int32_t>(), d_wts1.as(), d_b1.as(), s,
+                    nullptr, false, false, false);
+                const bool ok_b2 = md::moe_mpp_a10_run_mode(
+                    2, pool.d_table->as<const void*>(), pool.gu_type, pool.d_type,
+                    pool.up_off, pool.down_off, pool.n_exp, 8, pool.n_embd, pool.n_ff,
+                    n2, 0.0f, d_xn2.as(), d_ids2.as<int32_t>(), d_wts2.as(), d_b2.as(), s,
+                    nullptr, false, false, false);
+                const uint64_t b_ind = g::metal::indirect_dispatches() - b_ind0;
+                const uint64_t b_disp = g::metal::stats().dispatches - b_disp0;
+                ck(g::stream_synchronize(s));
+
+                md::set_metal_moe_gu_f16_k256_for_test(1);
+                const size_t sc0 = md::moe_mpp_a10_scratch_allocated_bytes();
+                const uint64_t sync0 = g::metal::stats().host_syncs;
+                const uint64_t k_disp0 = g::metal::stats().dispatches;
+                const uint64_t k_ind0 = g::metal::indirect_dispatches();
+                const bool ok_k1 = md::moe_mpp_a10_run_mode(
+                    2, pool.d_table->as<const void*>(), pool.gu_type, pool.d_type,
+                    pool.up_off, pool.down_off, pool.n_exp, 8, pool.n_embd, pool.n_ff,
+                    n1, 0.0f, d_xn1.as(), d_ids1.as<int32_t>(), d_wts1.as(), d_k1.as(), s,
+                    nullptr, false, false, false);
+                const bool ok_k2 = md::moe_mpp_a10_run_mode(
+                    2, pool.d_table->as<const void*>(), pool.gu_type, pool.d_type,
+                    pool.up_off, pool.down_off, pool.n_exp, 8, pool.n_embd, pool.n_ff,
+                    n2, 0.0f, d_xn2.as(), d_ids2.as<int32_t>(), d_wts2.as(), d_k2.as(), s,
+                    nullptr, false, false, false);
+                const uint64_t k_ind = g::metal::indirect_dispatches() - k_ind0;
+                const uint64_t k_disp = g::metal::stats().dispatches - k_disp0;
+                const uint64_t sync1 = g::metal::stats().host_syncs;
+                const size_t sc1 = md::moe_mpp_a10_scratch_allocated_bytes();
+                ck(g::stream_synchronize(s));
+
+                if (!ok_b1 || !ok_b2 || !ok_k1 || !ok_k2 || b_ind != 0ULL || k_ind != 4ULL ||
+                    b_disp != 14ULL || k_disp != 10ULL || (sc1 == sc0 && sync1 != sync0)) {
+                    std::printf("FAIL k256 unsync_burst(96+16): ok=%d%d%d%d b_disp=%llu k_disp=%llu b_ind=%llu k_ind=%llu sync=%llu->%llu\n",
+                                int(ok_b1), int(ok_b2), int(ok_k1), int(ok_k2),
+                                (unsigned long long) b_disp, (unsigned long long) k_disp,
+                                (unsigned long long) b_ind, (unsigned long long) k_ind,
+                                (unsigned long long) sync0, (unsigned long long) sync1);
+                    ++bad;
+                } else {
+                    const AccMetrics m1 = measure_accuracy(d_k1.read(size_t(n1) * size_t(pool.n_embd)),
+                                                           d_b1.read(size_t(n1) * size_t(pool.n_embd)));
+                    const AccMetrics m2 = measure_accuracy(d_k2.read(size_t(n2) * size_t(pool.n_embd)),
+                                                           d_b2.read(size_t(n2) * size_t(pool.n_embd)));
+                    if (m1.non_finite != 0 || m1.cos < 0.999999 || m1.rel_l2 > 1e-4 || m1.max_abs > 1e-3 ||
+                        m2.non_finite != 0 || m2.cos < 0.999999 || m2.rel_l2 > 1e-4 || m2.max_abs > 1e-3) {
+                        std::printf("FAIL k256 unsync_burst(96+16): m1(cos=%.7f rel=%.6f max=%.6f) m2(cos=%.7f rel=%.6f max=%.6f)\n",
+                                    m1.cos, m1.rel_l2, m1.max_abs, m2.cos, m2.rel_l2, m2.max_abs);
+                        ++bad;
+                    } else {
+                        std::printf("PASS k256 %-46s: m1(cos=%.7f max=%.6f) m2(cos=%.7f max=%.6f) disp=10 ind=4\n",
+                                    "Q4K+Q6K unsync_burst(n=96+16)", m1.cos, m1.max_abs, m2.cos, m2.max_abs);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. n_expert = 320 > 256 (n=32 -> 3-dispatch plan fallback + k256 GU).
+    {
+        ExpertPool pool_320;
+        pool_320.init(kT_Q4_K, kT_Q6_K, /*n_exp=*/320, /*n_embd=*/2048, /*n_ff=*/512, /*distinct=*/8, 99101ULL);
+        const int n = 32, n_used = 8;
+        std::vector<int32_t> ids;
+        std::vector<float> wts;
+        make_zipf_routing(n, pool_320.n_exp, n_used, 99102ULL, ids, wts, /*include_invalid=*/true);
+        ids[0] = 256;
+        ids[8] = 319;
+        auto xn = rand_vec(size_t(n) * size_t(pool_320.n_embd), 0.75f, 99103ULL);
+        run_cmp(pool_320, 2, n, n_used, xn, ids, wts, 0.0f, true, false, false,
+                "Q4K+Q6K n_expert=320(plan_fb,n=32)");
+    }
+
+    // 3. Multi-chunk n=2064, k=32 (256x256): mixes 3-dispatch plan (n_ent>2048) & fused 1-TG plan (tail chunk) cleanly.
+    {
+        ExpertPool pool_mc;
+        pool_mc.init(kT_Q4_K, kT_Q6_K, /*n_exp=*/64, /*n_embd=*/256, /*n_ff=*/256, /*distinct=*/8, 99201ULL);
+        const int n = 2064, n_used = 32;
+        std::vector<int32_t> ids;
+        std::vector<float> wts;
+        make_zipf_routing(n, pool_mc.n_exp, n_used, 99202ULL, ids, wts, /*include_invalid=*/true);
+        auto xn = rand_vec(size_t(n) * size_t(pool_mc.n_embd), 0.75f, 99203ULL);
+        run_cmp(pool_mc, 2, n, n_used, xn, ids, wts, 0.0f, true, false, false,
+                "Q4K+Q6K multi_chunk(n=2064,k=32,256x256)");
+    }
+
+    // 4. Non-Qwen odd n_sb=3 (768x256) with m=129 (128+1 split & multi-tile boundaries).
+    {
+        ExpertPool pool_odd;
+        pool_odd.init(kT_Q4_K, kT_Q6_K, /*n_exp=*/64, /*n_embd=*/768, /*n_ff=*/256, /*distinct=*/8, 99301ULL);
+        const int counts[] = {129, 65, 33, 17, 16, 5, 1};
+        const int n = 64, n_used = 8;
+        std::vector<int32_t> flat;
+        flat.reserve(size_t(n) * size_t(n_used));
+        int eid = 5;
+        for (int c : counts) {
+            for (int i = 0; i < c; ++i) flat.push_back(eid);
+            eid = (eid + 6) % pool_odd.n_exp;
+        }
+        while (flat.size() < size_t(n) * size_t(n_used)) flat.push_back(-1);
+        std::vector<int32_t> ids(flat.size());
+        std::vector<float> wts(flat.size(), 1.0f / float(n_used));
+        for (int t = 0; t < n; ++t) {
+            for (int k = 0; k < n_used; ++k) {
+                ids[size_t(t) * size_t(n_used) + size_t(k)] = flat[size_t(k) * size_t(n) + size_t(t)];
+            }
+        }
+        auto xn = rand_vec(size_t(n) * size_t(pool_odd.n_embd), 0.75f, 99302ULL);
+        run_cmp(pool_odd, 2, n, n_used, xn, ids, wts, 0.0f, true, false, false,
+                "Q4K+Q6K non_qwen(768x256,m=129)");
+    }
+
+    // 5. Interaction with STRATA_METAL_PREFILL_A10_MOE_Q3=1:
+    //    - Q3_K + Q5_K: gu_type unsupported by K256 -> falls back to 3-dispatch plan + direct gu_f16_dev_q3_K (ind=0).
+    //    - Q4_K + IQ3_S: gu_type supported -> fused 1-TG plan + K256 GU + indirect IQ3_S Down (ind=2).
+    {
+        p::metal_moe_mpp_a10_set_q3_override(1);
+        const int n = 64, n_used = 8;
+        std::vector<int32_t> ids;
+        std::vector<float> wts;
+        make_zipf_routing(n, 64, n_used, 99401ULL, ids, wts, /*include_invalid=*/true);
+        auto xn = rand_vec(size_t(n) * 512ULL, 0.75f, 99402ULL);
+
+        ExpertPool pool_q3_gu;
+        pool_q3_gu.init(kT_Q3_K, kT_Q5_K, /*n_exp=*/64, /*n_embd=*/512, /*n_ff=*/256, /*distinct=*/4, 99410ULL);
+        run_cmp(pool_q3_gu, 2, n, n_used, xn, ids, wts, 0.0f, true, false, false,
+                "Q3K+Q5K k256_q3_fallback(ind=0)");
+
+        ExpertPool pool_q3_dn;
+        pool_q3_dn.init(kT_Q4_K, kT_IQ3_S, /*n_exp=*/64, /*n_embd=*/512, /*n_ff=*/256, /*distinct=*/4, 99420ULL);
+        run_cmp(pool_q3_dn, 2, n, n_used, xn, ids, wts, 0.0f, true, false, false,
+                "Q4K+IQ3S k256_gu_q3_dn(ind=2)");
+        p::metal_moe_mpp_a10_set_q3_override(-1);
+    }
+
+    // 6. Determinism & Row-Permutation Invariance across Q4_K+Q6_K, Q5_K+Q5_K, Q6_K+Q4_K, Q8_0+Q8_0
+    //    with hot experts straddling M_CAP=128 (m_rows in {129, 145, 161, 192, 257}) under both
+    //    plan_fused_1tg (n=200, n_ent=1600<=2048) and plan_place_v2 (n=264, n_ent=2112>2048):
+    //      (a) 5x repeat bit-exactness (memcmp == 0, max_abs == 0.0f)
+    //      (b) Token row-permutation invariance (permute xn/ids/wts/fo_init, unpermute fo -> memcmp == 0)
+    //      (c) Bit-exactness vs TN16 (k256=0, tn16=1: identical C0..C3 order & a10_swiglu -> memcmp == 0)
+    {
+        auto make_hot_multi_tile_routing = [&](int n, int n_exp, int n_used, uint64_t seed,
+                                               std::vector<int32_t>& ids, std::vector<float>& wts) {
+            const size_t total_ent = size_t(n) * size_t(n_used);
+            const int counts[] = {257, 192, 145, 129, 161, 65, 64, 32, 16, 5, 1};
+            std::vector<int32_t> flat;
+            flat.reserve(total_ent);
+            int eid = 3;
+            for (int c : counts) {
+                for (int i = 0; i < c && flat.size() + 8 < total_ent; ++i) flat.push_back(eid);
+                eid = (eid + 17) % n_exp;
+            }
+            while (flat.size() + 8 < total_ent) {
+                const int take = std::min(23, int(total_ent - 8 - flat.size()));
+                for (int i = 0; i < take; ++i) flat.push_back(eid);
+                eid = (eid + 17) % n_exp;
+            }
+            while (flat.size() < total_ent) flat.push_back(-1);
+
+            ids.resize(total_ent);
+            wts.resize(total_ent);
+            uint64_t st = seed;
+            for (int t = 0; t < n; ++t) {
+                float wsum = 0.0f;
+                for (int k = 0; k < n_used; ++k) {
+                    ids[size_t(t) * size_t(n_used) + size_t(k)] = flat[size_t(k) * size_t(n) + size_t(t)];
+                    const float w = 0.1f + 0.3f * float((splitmix64(st) >> 40) & 0xFFFFULL) / 65535.0f;
+                    wts[size_t(t) * size_t(n_used) + size_t(k)] = w;
+                    wsum += w;
+                }
+                for (int k = 0; k < n_used; ++k) wts[size_t(t) * size_t(n_used) + size_t(k)] /= wsum;
+            }
+        };
+
+        auto check_bit_exact = [&](const std::vector<float>& got, const std::vector<float>& ref,
+                                   const char* tag, const char* check_name) -> bool {
+            const AccMetrics m = measure_accuracy(got, ref);
+            const bool eq = (got.size() == ref.size()) &&
+                            (std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0);
+            if (!eq || m.non_finite != 0 || m.max_abs != 0.0f) {
+                size_t first_idx = 0;
+                uint32_t g_bits = 0, r_bits = 0;
+                for (size_t i = 0; i < std::min(got.size(), ref.size()); ++i) {
+                    std::memcpy(&g_bits, &got[i], 4);
+                    std::memcpy(&r_bits, &ref[i], 4);
+                    if (g_bits != r_bits) { first_idx = i; break; }
+                }
+                std::printf("FAIL k256_det %s (%s): memcmp=%d max_abs=%.7g nf=%d first_diff[%zu]=0x%08x vs 0x%08x\n",
+                            tag, check_name, int(eq), m.max_abs, m.non_finite, first_idx, g_bits, r_bits);
+                ++bad;
+                return false;
+            }
+            return true;
+        };
+
+        auto run_det_case = [&](const ExpertPool& pool, int n, int n_used, float clamp_limit,
+                                bool add_to_out, bool unchunked, uint64_t seed, const char* tag) {
+            const size_t fo_elems = size_t(n) * size_t(pool.n_embd);
+            std::vector<int32_t> ids;
+            std::vector<float> wts;
+            make_hot_multi_tile_routing(n, pool.n_exp, n_used, seed + 1ULL, ids, wts);
+            auto xn = rand_vec(fo_elems, 0.75f, seed + 2ULL);
+            auto fo_init = rand_vec(fo_elems, 0.35f, seed + 3ULL);
+
+            Buffer d_xn(xn);
+            Buffer d_ids(ids.size() * sizeof(int32_t));
+            d_ids.put(ids.data(), ids.size() * sizeof(int32_t));
+            Buffer d_wts(wts);
+            Buffer d_fo(fo_elems * sizeof(float));
+
+            auto run_once = [&](int k256_ov, int tn16_ov, Buffer& bx, Buffer& bi, Buffer& bw,
+                                const std::vector<float>& init_v, std::vector<float>& out_v,
+                                uint64_t want_disp, uint64_t want_ind, const char* sub) -> bool {
+                d_fo.put(init_v.data(), fo_elems * sizeof(float));
+                ck(g::stream_synchronize(s));
+                md::set_metal_moe_gu_f16_k256_for_test(k256_ov);
+                md::set_metal_moe_gu_f16_tn16_for_test(tn16_ov);
+                const uint64_t disp0 = g::metal::stats().dispatches;
+                const uint64_t ind0 = g::metal::indirect_dispatches();
+                const bool ok = md::moe_mpp_a10_run_mode(
+                    2, pool.d_table->as<const void*>(), pool.gu_type, pool.d_type,
+                    pool.up_off, pool.down_off, pool.n_exp, n_used, pool.n_embd, pool.n_ff,
+                    n, clamp_limit, bx.as(), bi.as<int32_t>(), bw.as(), d_fo.as(), s,
+                    nullptr, add_to_out, unchunked, pool.planar_q6_n8);
+                const uint64_t disp_d = g::metal::stats().dispatches - disp0;
+                const uint64_t ind_d = g::metal::indirect_dispatches() - ind0;
+                ck(g::stream_synchronize(s));
+                if (!ok || disp_d != want_disp || ind_d != want_ind) {
+                    std::printf("FAIL k256_det %s (%s): ok=%d disp=%llu(want %llu) ind=%llu(want %llu)\n",
+                                tag, sub, int(ok),
+                                (unsigned long long) disp_d, (unsigned long long) want_disp,
+                                (unsigned long long) ind_d, (unsigned long long) want_ind);
+                    ++bad;
+                    return false;
+                }
+                out_v = d_fo.read<float>(fo_elems);
+                return true;
+            };
+
+            const uint64_t exp_chunks = expected_chunks_for(n, n_used, unchunked);
+            const uint64_t disp_k256 = expected_dispatches_for(n, n_used, pool.n_exp, unchunked, true);
+            const uint64_t disp_tn16 = expected_dispatches_for(n, n_used, pool.n_exp, unchunked, false);
+            const uint64_t want_ind  = 2ULL * exp_chunks;
+
+            // (a) 5x repeat bit-exactness with identical inputs.
+            std::vector<float> ref_v;
+            if (!run_once(1, 0, d_xn, d_ids, d_wts, fo_init, ref_v, disp_k256, want_ind, "rep0")) return;
+            bool all_ok = true;
+            for (int rep = 1; rep < 5; ++rep) {
+                std::vector<float> rep_v;
+                char sub[16];
+                std::snprintf(sub, sizeof(sub), "rep%d", rep);
+                if (!run_once(1, 0, d_xn, d_ids, d_wts, fo_init, rep_v, disp_k256, want_ind, sub)) return;
+                all_ok = check_bit_exact(rep_v, ref_v, tag, sub) && all_ok;
+            }
+
+            // (b) Token row-permutation invariance: permute (xn, ids, wts, fo_init), run K256=1, unpermute fo.
+            std::vector<int> perm(static_cast<size_t>(n));
+            for (int i = 0; i < n; ++i) perm[size_t(i)] = i;
+            uint64_t pst = seed + 777ULL;
+            for (int i = n - 1; i > 0; --i) {
+                const int j = int(splitmix64(pst) % uint64_t(i + 1));
+                std::swap(perm[size_t(i)], perm[size_t(j)]);
+            }
+            std::vector<float> xn_p(fo_elems), fo_init_p(fo_elems);
+            std::vector<int32_t> ids_p(ids.size());
+            std::vector<float> wts_p(wts.size());
+            for (int pt = 0; pt < n; ++pt) {
+                const int orig_t = perm[size_t(pt)];
+                std::memcpy(xn_p.data() + size_t(pt) * size_t(pool.n_embd),
+                            xn.data() + size_t(orig_t) * size_t(pool.n_embd),
+                            size_t(pool.n_embd) * sizeof(float));
+                std::memcpy(fo_init_p.data() + size_t(pt) * size_t(pool.n_embd),
+                            fo_init.data() + size_t(orig_t) * size_t(pool.n_embd),
+                            size_t(pool.n_embd) * sizeof(float));
+                std::memcpy(ids_p.data() + size_t(pt) * size_t(n_used),
+                            ids.data() + size_t(orig_t) * size_t(n_used),
+                            size_t(n_used) * sizeof(int32_t));
+                std::memcpy(wts_p.data() + size_t(pt) * size_t(n_used),
+                            wts.data() + size_t(orig_t) * size_t(n_used),
+                            size_t(n_used) * sizeof(float));
+            }
+            Buffer d_xn_p(xn_p);
+            Buffer d_ids_p(ids_p.size() * sizeof(int32_t));
+            d_ids_p.put(ids_p.data(), ids_p.size() * sizeof(int32_t));
+            Buffer d_wts_p(wts_p);
+            std::vector<float> fo_p;
+            if (run_once(1, 0, d_xn_p, d_ids_p, d_wts_p, fo_init_p, fo_p, disp_k256, want_ind, "perm")) {
+                std::vector<float> fo_unperm(fo_elems);
+                for (int pt = 0; pt < n; ++pt) {
+                    const int orig_t = perm[size_t(pt)];
+                    std::memcpy(fo_unperm.data() + size_t(orig_t) * size_t(pool.n_embd),
+                                fo_p.data() + size_t(pt) * size_t(pool.n_embd),
+                                size_t(pool.n_embd) * sizeof(float));
+                }
+                all_ok = check_bit_exact(fo_unperm, ref_v, tag, "perm") && all_ok;
+            } else {
+                all_ok = false;
+            }
+
+            // (c) Bit-exactness vs TN16 (k256=0, tn16=1): identical sequential C0..C3 accumulation & a10_swiglu.
+            std::vector<float> tn16_v;
+            if (run_once(0, 1, d_xn, d_ids, d_wts, fo_init, tn16_v, disp_tn16, want_ind, "vs_tn16")) {
+                all_ok = check_bit_exact(tn16_v, ref_v, tag, "vs_tn16") && all_ok;
+            } else {
+                all_ok = false;
+            }
+
+            if (all_ok) {
+                std::printf("PASS k256_det %-42s: 5x_rep=0 perm=0 vs_tn16=0 (disp=%llu/%llu ind=%llu)\n",
+                            tag, (unsigned long long) disp_k256, (unsigned long long) disp_tn16,
+                            (unsigned long long) want_ind);
+            }
+        };
+
+        const struct { int gu; int dn; const char* name; } det_fmts[] = {
+            {kT_Q4_K, kT_Q6_K, "Q4K+Q6K"},
+            {kT_Q5_K, kT_Q5_K, "Q5K+Q5K"},
+            {kT_Q6_K, kT_Q4_K, "Q6K+Q4K"},
+            {kT_Q8_0, kT_Q8_0, "Q8_0+Q8_0"},
+        };
+        for (int fi = 0; fi < 4; ++fi) {
+            ExpertPool pool;
+            pool.init(det_fmts[fi].gu, det_fmts[fi].dn, 256, 2048, 512, /*distinct=*/8,
+                      99500ULL + uint64_t(fi) * 100ULL);
+            char tag[96];
+            std::snprintf(tag, sizeof(tag), "%s n=200(fused1tg,m=129..257)", det_fmts[fi].name);
+            run_det_case(pool, /*n=*/200, /*n_used=*/8, /*clamp_limit=*/0.0f, /*add_to_out=*/true,
+                         /*unchunked=*/false, 99600ULL + uint64_t(fi) * 50ULL, tag);
+            if (fi == 0) {
+                run_det_case(pool, /*n=*/264, /*n_used=*/8, /*clamp_limit=*/7.0f, /*add_to_out=*/false,
+                             /*unchunked=*/true, 99900ULL, "Q4K+Q6K n=264(plan_place_v2,clamp=7)");
+            }
+        }
+    }
+    return bad;
+}
+
+int test_planar_moe_n16_parity(g::Stream s) {
+    int bad = 0;
+    struct N16Guard {
+        N16Guard() {
+            p::metal_planar_moe_n16_set_override(1);
+            md::set_moe_mpp_a10_i8_min_n_for_test(1);
+        }
+        ~N16Guard() {
+            md::set_moe_mpp_a10_i8_min_n_for_test(-1);
+            p::metal_planar_moe_n16_set_override(-1);
+        }
+    } guard;
+
+    auto run_n16_vs_raw = [&](const ExpertPool& pool_raw, const ExpertPool& pool_n16,
+                              int mode, int n, int n_used,
+                              const std::vector<float>& xn, const std::vector<int32_t>& ids,
+                              const std::vector<float>& wts, float clamp_limit,
+                              bool add_to_out, bool use_xn_h_pre, bool unchunked,
+                              const char* tag, bool check_cpu_ref, double min_raw_cos) {
+        const int n_embd = pool_n16.n_embd;
+        const size_t fo_elems = size_t(n) * size_t(n_embd);
+        constexpr size_t kGuardFloats = 1024;
+        auto fo_init = rand_vec(fo_elems, 0.50f, uint64_t(n * 131 + mode * 17));
+        Buffer d_xn(xn);
+        Buffer d_ids(ids.size() * sizeof(int32_t));
+        d_ids.put(ids.data(), ids.size() * sizeof(int32_t));
+        Buffer d_wts(wts);
+        Buffer d_fo_raw(fo_elems * sizeof(float));
+        Buffer d_fo_n16((fo_elems + 2 * kGuardFloats) * sizeof(float));
+        std::unique_ptr<Buffer> d_xnh;
+        if (use_xn_h_pre) {
+            std::vector<uint16_t> xnh(xn.size());
+            for (size_t i = 0; i < xn.size(); ++i) {
+                const _Float16 h = static_cast<_Float16>(std::clamp(xn[i], -65504.0f, 65504.0f));
+                std::memcpy(&xnh[i], &h, 2);
+            }
+            d_xnh = std::make_unique<Buffer>(xnh.size() * 2ULL);
+            d_xnh->put(xnh.data(), xnh.size() * 2ULL);
+        }
+
+        d_fo_raw.put(fo_init.data(), fo_elems * sizeof(float));
+        ck(g::memset_async(d_fo_n16.ptr, 0xFF, (fo_elems + 2 * kGuardFloats) * sizeof(float), s));
+        float* fo_n16_ptr = d_fo_n16.as<float>() + kGuardFloats;
+        ck(g::memcpy_async(fo_n16_ptr, fo_init.data(), fo_elems * sizeof(float), g::kHostToDevice, s));
+        ck(g::stream_synchronize(s));
+
+        const bool ok_raw = md::moe_mpp_a10_run_mode(
+            mode, pool_raw.d_table->as<const void*>(), pool_raw.gu_type, pool_raw.d_type,
+            pool_raw.up_off, pool_raw.down_off, pool_raw.n_exp, n_used, pool_raw.n_embd, pool_raw.n_ff,
+            n, clamp_limit, use_xn_h_pre ? nullptr : d_xn.as(), d_ids.as<int32_t>(),
+            d_wts.as(), d_fo_raw.as<float>(), s, use_xn_h_pre ? d_xnh->ptr : nullptr,
+            add_to_out, unchunked, false, false);
+        const bool ok_n16 = md::moe_mpp_a10_run_mode(
+            mode, pool_n16.d_table->as<const void*>(), pool_n16.gu_type, pool_n16.d_type,
+            pool_n16.up_off, pool_n16.down_off, pool_n16.n_exp, n_used, pool_n16.n_embd, pool_n16.n_ff,
+            n, clamp_limit, use_xn_h_pre ? nullptr : d_xn.as(), d_ids.as<int32_t>(),
+            d_wts.as(), fo_n16_ptr, s, use_xn_h_pre ? d_xnh->ptr : nullptr,
+            add_to_out, unchunked, false, true);
+        if (!ok_raw || !ok_n16) {
+            std::printf("FAIL planar_n16 %s mode=%d: ok_raw=%d ok_n16=%d\n",
+                        tag, mode, int(ok_raw), int(ok_n16));
+            ++bad;
+            return;
+        }
+        ck(g::stream_synchronize(s));
+
+        // Verify 0xFF OOB guard zones untouched.
+        auto full_u8 = d_fo_n16.read<uint8_t>((fo_elems + 2 * kGuardFloats) * sizeof(float));
+        bool guard_ok = true;
+        for (size_t i = 0; i < kGuardFloats * 4; ++i) {
+            if (full_u8[i] != 0xFF) { guard_ok = false; break; }
+        }
+        const size_t tail_off = (kGuardFloats + fo_elems) * 4;
+        for (size_t i = tail_off; i < full_u8.size() && guard_ok; ++i) {
+            if (full_u8[i] != 0xFF) { guard_ok = false; break; }
+        }
+        if (!guard_ok) {
+            std::printf("FAIL planar_n16 %s mode=%d: 0xFF guard zone corrupted!\n", tag, mode);
+            ++bad;
+        }
+
+        auto got_raw = d_fo_raw.read<float>(fo_elems);
+        std::vector<float> got_n16(fo_elems);
+        std::memcpy(got_n16.data(), full_u8.data() + kGuardFloats * 4, fo_elems * sizeof(float));
+
+        char lbl[192];
+        std::snprintf(lbl, sizeof(lbl), "planar_n16 %s mode=%d vs raw", tag, mode);
+        const double max_l2_raw = (mode == 2) ? 2e-3 : 1.5e-2;
+        bad += check_metrics(measure_accuracy(got_n16, got_raw), lbl, min_raw_cos, max_l2_raw);
+
+        if (check_cpu_ref) {
+            std::vector<int> sample_toks;
+            const int stride = std::max(1, n / 8);
+            for (int t = 0; t < n; t += stride) sample_toks.push_back(t);
+            if (sample_toks.back() != n - 1) sample_toks.push_back(n - 1);
+            auto ref = pool_n16.cpu_ref_tokens(xn, ids, wts, fo_init, n_used, clamp_limit, add_to_out, sample_toks);
+            std::vector<float> got_s(sample_toks.size() * size_t(n_embd));
+            for (size_t ti = 0; ti < sample_toks.size(); ++ti) {
+                std::memcpy(got_s.data() + ti * size_t(n_embd),
+                            got_n16.data() + size_t(sample_toks[ti]) * size_t(n_embd),
+                            size_t(n_embd) * sizeof(float));
+            }
+            std::snprintf(lbl, sizeof(lbl), "planar_n16 %s mode=%d vs cpu_f32", tag, mode);
+            const double min_c_cpu = (mode == 2) ? 0.99995 : 0.9985;
+            const double max_l_cpu = (mode == 2) ? 5e-3 : 0.055;
+            bad += check_metrics(measure_accuracy(got_s, ref), lbl, min_c_cpu, max_l_cpu);
+        }
+    };
+
+    // 1. Qwen4 shape [256, 2048, 512] across both Q4_K+Q6_K and Q5_K+Q5_K
+    const struct { int gu; int dn; const char* name; uint64_t seed; } pairs[] = {
+        {kT_Q4_K, kT_Q6_K, "Q4K+Q6K", 101001ULL},
+        {kT_Q5_K, kT_Q5_K, "Q5K+Q5K", 102001ULL},
+    };
+    for (const auto& pr : pairs) {
+        ExpertPool pool_raw, pool_n16;
+        pool_raw.init(pr.gu, pr.dn, 256, 2048, 512, /*distinct=*/8, pr.seed, false, false);
+        pool_n16.init(pr.gu, pr.dn, 256, 2048, 512, /*distinct=*/8, pr.seed, false, true);
+
+        // 1a0. Short prompt / co-read n in {1, 5, 15}: raw planar_moe_n16=false MUST still reject n<16,
+        //      while planar_moe_n16=true MUST succeed in BOTH mode=2 and mode=4 (auto-fallback eff_mode=2)
+        //      with cos >= 0.99995 vs CPU FP32 ref, 0 NaN/Inf, and 0xFF OOB guard zones untouched.
+        for (int n : {1, 5, 15}) {
+            std::vector<int32_t> ids;
+            std::vector<float> wts;
+            make_zipf_routing(n, 256, 8, pr.seed + uint64_t(n) * 13ULL, ids, wts, /*include_invalid=*/(n == 5));
+            auto xn = rand_vec(size_t(n) * 2048ULL, 0.75f, pr.seed + uint64_t(n) * 23ULL);
+            const size_t fo_elems = size_t(n) * 2048ULL;
+            constexpr size_t kGuardFloats = 1024;
+            auto fo_init = rand_vec(fo_elems, 0.50f, pr.seed + uint64_t(n) * 37ULL);
+            std::vector<int> all_toks(static_cast<size_t>(n));
+            for (int t = 0; t < n; ++t) all_toks[size_t(t)] = t;
+            auto ref = pool_n16.cpu_ref_tokens(xn, ids, wts, fo_init, 8, 0.0f, true, all_toks);
+
+            Buffer d_xn(xn);
+            Buffer d_ids(ids.size() * sizeof(int32_t));
+            d_ids.put(ids.data(), ids.size() * sizeof(int32_t));
+            Buffer d_wts(wts);
+            Buffer d_fo_guarded((fo_elems + 2 * kGuardFloats) * sizeof(float));
+
+            for (int mode : {2, 4}) {
+                // Verify raw planar_moe_n16=false still rejects n < 16.
+                const bool ok_raw = md::moe_mpp_a10_run_mode(
+                    mode, pool_raw.d_table->as<const void*>(), pool_raw.gu_type, pool_raw.d_type,
+                    pool_raw.up_off, pool_raw.down_off, pool_raw.n_exp, 8, pool_raw.n_embd, pool_raw.n_ff,
+                    n, 0.0f, d_xn.as(), d_ids.as<int32_t>(), d_wts.as(),
+                    d_fo_guarded.as<float>() + kGuardFloats, s, nullptr, true, false, false, false);
+                if (ok_raw) {
+                    std::printf("FAIL planar_n16 %s short n=%d mode=%d: raw non-n16 unexpectedly accepted n<16\n",
+                                pr.name, n, mode);
+                    ++bad;
+                }
+                ck(g::memset_async(d_fo_guarded.ptr, 0xFF, (fo_elems + 2 * kGuardFloats) * sizeof(float), s));
+                float* fo_ptr = d_fo_guarded.as<float>() + kGuardFloats;
+                ck(g::memcpy_async(fo_ptr, fo_init.data(), fo_elems * sizeof(float), g::kHostToDevice, s));
+                ck(g::stream_synchronize(s));
+                const bool ok_n16 = md::moe_mpp_a10_run_mode(
+                    mode, pool_n16.d_table->as<const void*>(), pool_n16.gu_type, pool_n16.d_type,
+                    pool_n16.up_off, pool_n16.down_off, pool_n16.n_exp, 8, pool_n16.n_embd, pool_n16.n_ff,
+                    n, 0.0f, d_xn.as(), d_ids.as<int32_t>(), d_wts.as(),
+                    fo_ptr, s, nullptr, true, false, false, true);
+                if (!ok_n16) {
+                    std::printf("FAIL planar_n16 %s short n=%d mode=%d: run_mode returned false\n",
+                                pr.name, n, mode);
+                    ++bad;
+                    continue;
+                }
+                ck(g::stream_synchronize(s));
+                auto full_u8 = d_fo_guarded.read<uint8_t>((fo_elems + 2 * kGuardFloats) * sizeof(float));
+                bool guard_ok = true;
+                for (size_t i = 0; i < kGuardFloats * 4; ++i) {
+                    if (full_u8[i] != 0xFF) { guard_ok = false; break; }
+                }
+                const size_t tail_off = (kGuardFloats + fo_elems) * 4;
+                for (size_t i = tail_off; i < full_u8.size() && guard_ok; ++i) {
+                    if (full_u8[i] != 0xFF) { guard_ok = false; break; }
+                }
+                if (!guard_ok) {
+                    std::printf("FAIL planar_n16 %s short n=%d mode=%d: 0xFF guard zone corrupted\n",
+                                pr.name, n, mode);
+                    ++bad;
+                }
+                std::vector<float> got(fo_elems);
+                std::memcpy(got.data(), full_u8.data() + kGuardFloats * 4, fo_elems * sizeof(float));
+                char lbl[160];
+                std::snprintf(lbl, sizeof(lbl), "planar_n16 %s short n=%d mode=%d vs cpu_f32", pr.name, n, mode);
+                bad += check_metrics(measure_accuracy(got, ref), lbl, 0.99999, 5e-3);
+            }
+        }
+
+        // 1a. Mode=2 decode adaptive sweep: n in {16, 32, 64, 96, 128, 192, 256, 454}
+        //     Exercises ks/n32 GU (threshold 128), 2sg/4sg DN (threshold 64), and plan_fused_1tg_m32 (n_ent<=4096).
+        for (int n : {16, 32, 64, 96, 128, 192, 256, 454}) {
+            std::vector<int32_t> ids;
+            std::vector<float> wts;
+            make_zipf_routing(n, 256, 8, pr.seed + uint64_t(n) * 19ULL, ids, wts, /*include_invalid=*/(n == 64 || n == 192));
+            auto xn = rand_vec(size_t(n) * 2048ULL, 0.75f, pr.seed + uint64_t(n) * 29ULL);
+            char tag[96];
+            std::snprintf(tag, sizeof(tag), "%s n=%d", pr.name, n);
+            run_n16_vs_raw(pool_raw, pool_n16, 2, n, 8, xn, ids, wts, 0.0f, true, false,
+                           /*unchunked=*/(n == 454), tag, /*check_cpu_ref=*/(n <= 128 || n == 454), 0.999999);
+        }
+
+        // 1b. Clamp=7.0, add_to_out=false, xn_h_pre=true, and extreme |x|=1000.0 (0 NaN/Inf!)
+        {
+            const int n = 96;
+            std::vector<int32_t> ids;
+            std::vector<float> wts;
+            make_zipf_routing(n, 256, 8, pr.seed + 777ULL, ids, wts, true);
+            auto xn = rand_vec(size_t(n) * 2048ULL, 0.75f, pr.seed + 778ULL);
+            char tag[96];
+            std::snprintf(tag, sizeof(tag), "%s clamp=7 add=0 xnh", pr.name);
+            run_n16_vs_raw(pool_raw, pool_n16, 2, n, 8, xn, ids, wts, 7.0f, false, true, false, tag, true, 0.999999);
+
+            auto xn_big = rand_vec(size_t(n) * 2048ULL, 1000.0f, pr.seed + 779ULL);
+            std::snprintf(tag, sizeof(tag), "%s |x|=1000 clamp=7", pr.name);
+            run_n16_vs_raw(pool_raw, pool_n16, 2, n, 8, xn_big, ids, wts, 7.0f, true, false, false, tag, false, 0.99999);
+        }
+
+        // 1c. plan_scan_v2_m32 (> 4096 entries: n=544, n_used=8 -> n_ent=4352, unchunked=true)
+        {
+            const int n = 544;
+            std::vector<int32_t> ids;
+            std::vector<float> wts;
+            make_zipf_routing(n, 256, 8, pr.seed + 888ULL, ids, wts, true);
+            auto xn = rand_vec(size_t(n) * 2048ULL, 0.75f, pr.seed + 889ULL);
+            char tag[96];
+            std::snprintf(tag, sizeof(tag), "%s scan_v2_m32(n=544)", pr.name);
+            run_n16_vs_raw(pool_raw, pool_n16, 2, n, 8, xn, ids, wts, 0.0f, true, false, true, tag, false, 0.999999);
+        }
+
+        // 1d. Mode=3 and Mode=4 Prefill (dq_i8_row_n16) at n in {256, 512, 2048}
+        for (int n : {256, 512, 2048}) {
+            std::vector<int32_t> ids;
+            std::vector<float> wts;
+            make_zipf_routing(n, 256, 8, pr.seed + uint64_t(n) * 41ULL, ids, wts, (n == 256));
+            auto xn = rand_vec(size_t(n) * 2048ULL, 0.75f, pr.seed + uint64_t(n) * 43ULL);
+            char tag[96];
+            std::snprintf(tag, sizeof(tag), "%s prefill n=%d", pr.name, n);
+            run_n16_vs_raw(pool_raw, pool_n16, 3, n, 8, xn, ids, wts, 0.0f, true, false, true, tag, (n <= 512), 0.9999);
+            run_n16_vs_raw(pool_raw, pool_n16, 4, n, 8, xn, ids, wts, 0.0f, true, false, true, tag, (n <= 512), 0.9999);
+        }
+    }
+
+    // 2. plan_scan_v2_m32 via n_expert=288 (> 256) + odd n_sb=3 (768x256) K-split edge check
+    {
+        ExpertPool raw_288, n16_288;
+        raw_288.init(kT_Q4_K, kT_Q6_K, 288, 768, 256, /*distinct=*/8, 103001ULL, false, false);
+        n16_288.init(kT_Q4_K, kT_Q6_K, 288, 768, 256, /*distinct=*/8, 103001ULL, false, true);
+        const int n = 64, n_used = 8;
+        std::vector<int32_t> ids;
+        std::vector<float> wts;
+        make_zipf_routing(n, 288, n_used, 103010ULL, ids, wts, true);
+        auto xn = rand_vec(size_t(n) * 768ULL, 0.75f, 103011ULL);
+        run_n16_vs_raw(raw_288, n16_288, 2, n, n_used, xn, ids, wts, 0.0f, true, false, false,
+                       "Q4K+Q6K ne=288 odd_nsb=3(768x256)", true, 0.999999);
+    }
+
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1942,7 +3665,7 @@ int main(int argc, char** argv) {
         ck(g::stream_destroy(s));
         return bad ? 1 : 0;
     }
-    // 2. Compile & occupancy check for all 63 native kernels.
+    // 2. Compile & occupancy check for all 72 native kernels.
     bad += test_compile_all_pipelines();
 
     // 3. Full GPU parity across Q4_K, Q5_K, Q6_K, Q8_0 on real Qwen4 shape (n_embd=2048, n_ff=512, n_exp=256, n_used=8).
@@ -2020,6 +3743,15 @@ int main(int argc, char** argv) {
 
     // 3c. Opt-in Q3_K / IQ3_XXS / IQ3_S / IQ4_XS parity across all 4 modes (fast n_sb==8/2 + generic 2-pass + fallback).
     bad += test_q3_iq4_parity(s);
+
+    // 3c2. Opt-in STRATA_METAL_MOE_GU_F16_TN16=1 (2-SG 4 KiB TN=16 GU + zero-VRAM indirect gy) parity across all 4 formats.
+    bad += test_gu_f16_tn16_parity(s);
+
+    // 3c3. Opt-in STRATA_METAL_MOE_GU_F16_K256=1 (fused 1-TG plan + 4-SG 16 KiB K=256 TN=16 GU + indirect gy) parity.
+    bad += test_gu_f16_k256_parity(s);
+
+    // 3c4. Opt-in STRATA_METAL_PLANAR_MOE_N16=1 (0 B in-place Tile*K_N16 + M_CAP=32 adaptive NAX + dq_i8_row_n16 prefill).
+    bad += test_planar_moe_n16_parity(s);
 
     // 3d. Focused mode=4 SLC4 decoupled-chunk parity (ec_gu=3, dn_k=2, ec_dn=6, n_slots=2,
     //     n_expert=256 -> uneven tail e_count=4, chunk_cnt=2 > 1).

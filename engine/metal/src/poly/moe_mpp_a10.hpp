@@ -38,10 +38,24 @@ bool metal_moe_mpp_a10_q3_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_PREFILL_A10_MOE_Q3 (-1 = env/default, 0 = off, 1 = on).
 void metal_moe_mpp_a10_set_q3_override(int v) noexcept;
 
+/// Tier-aware Apple10 mode=2 FP16 GU 2-SG 4 KiB TN=16 + zero-VRAM indirect dispatch under
+/// STRATA_METAL_MOE_GU_F16_TN16 (default ON on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE=1;
+/// OFF on all other tiers). Flag-first short-circuits with 0 PSO compiles when OFF, and fails closed
+/// on non-Metal4Mpp, non-Apple10, mode=0/1, or pipeline unavailability.
+bool metal_moe_gu_f16_tn16_enabled() noexcept;
+
+/// Tier-aware Apple10 mode=2 FP16 GU 4-SG 16 KiB K=256 superblock TN=16 + fused 1-TG plan + zero-VRAM
+/// indirect dispatch under STRATA_METAL_MOE_GU_F16_K256 (default ON on apple10-ultra-96g+ under
+/// STRATA_METAL_AUTOTUNE=1; OFF on all other tiers). Flag-first short-circuits with 0 PSO compiles
+/// when OFF, and fails closed on non-Metal4Mpp, non-Apple10, mode=0/1, or pipeline unavailability.
+bool metal_moe_gu_f16_k256_enabled() noexcept;
+
 /// Eligibility check for (gu_type, d_type, n_expert, n_embd, n_ff) under current gate state.
 /// When `planar_q6_n8` is true, also requires d_type == 14 and the active mode's q6_K_n8 Down kernel ready.
+/// When `planar_moe_n16` is true, requires mode in {2, 3, 4}, gu_type in {12, 13}, d_type in {13, 14},
+/// and the planar N=16 kernel library ready (mutually exclusive with planar_q6_n8).
 bool metal_moe_mpp_a10_ready_for(int gu_type, int d_type, int n_expert, int n_embd, int n_ff,
-                                 bool planar_q6_n8 = false) noexcept;
+                                 bool planar_q6_n8 = false, bool planar_moe_n16 = false) noexcept;
 
 /// Required byte alignment for a superblock-quantized weight offset in moe_mpp_a10 kernels.
 bool metal_moe_mpp_a10_off_aligned(int type, size_t off) noexcept;
@@ -64,7 +78,7 @@ bool metal_moe_mpp_a10_run(const void* const* table, int gu_type, int d_type,
                            const float* xn, const int32_t* ids,
                            const float* d_wts, float* fo, void* stream,
                            const void* xn_h_pre = nullptr, bool add_to_out = true,
-                           bool planar_q6_n8 = false);
+                           bool planar_q6_n8 = false, bool planar_moe_n16 = false);
 
 namespace metal_detail {
 
@@ -76,8 +90,9 @@ struct Slc4ChunkLimits {
 };
 
 /// Pure resolver for STRATA_METAL_MOE_SLC4_ECHUNK and STRATA_METAL_MOE_SLC4_DN_K.
-/// Default-OFF: null/empty/"0"/"off"/"false"/"no" (or invalid strings) -> {16, 1}
-/// (ignoring dn_k_raw so OFF guarantees baseline {16, 1}).
+/// Unset/empty follows metal_tier_defaults(topo, autotune_on).moe_slc4_echunk_auto -> {3, dn_k_override > 0 ?
+/// dn_k_override : 2} on Apple10 Pro 16..24c 64..<96 GiB with autotune on, else {16, 1}.
+/// Explicit "0"/"off"/"false"/"no" (or invalid strings) always return {16, 1} (ignoring dn_k_raw).
 /// "auto"/"on"/"true"/"yes"/"slc" -> {3, dn_k_override > 0 ? dn_k_override : 2} ONLY when
 /// autotune_on && is_apple10_pro_64g_tier(topo) && topo.host_ram_bytes < 96 GiB, else {16, 1}.
 /// Explicit integer "1".."64" -> {ec, dn_k} where dn_k defaults to 1 (or explicit "1".."16").
@@ -88,11 +103,35 @@ Slc4ChunkLimits resolve_slc4_chunk_limits(const MetalHwTopo& topo, bool autotune
 /// Embedded/read MSL source for moe_mpp_a10.metal (for compile-checks and parity tests).
 const std::string& moe_mpp_a10_source();
 
+/// Embedded/read MSL source for moe_mpp_a10_n16.metal (lazy opt-in planar N=16 library).
+const std::string& moe_mpp_a10_n16_source();
+
+/// Count of planar N=16 pipelines warmed by warm_moe_mpp_a10_pipelines() (strictly 0 while gate is OFF).
+size_t moe_mpp_a10_warmed_n16_pipelines_for_test() noexcept;
+
 /// Total bytes currently allocated in MoeMppA10Scratch (strictly 0 when disabled or non-Apple10).
 size_t moe_mpp_a10_scratch_allocated_bytes() noexcept;
 
 /// Count of Q3/IQ4 pipelines warmed by warm_moe_mpp_a10_pipelines() (strictly 0 while Q3 gate is OFF).
 size_t moe_mpp_a10_warmed_q3_pipelines_for_test() noexcept;
+
+/// Pure env/override flag for STRATA_METAL_MOE_GU_F16_TN16 (before hardware/mode gating).
+bool moe_gu_f16_tn16_flag_on() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_MOE_GU_F16_TN16 (-1 = env/default, 0 = off, 1 = on).
+void set_metal_moe_gu_f16_tn16_for_test(int mode) noexcept;
+
+/// Count of TN=16 GU pipelines warmed by warm_moe_mpp_a10_pipelines() (strictly 0 while TN16 gate is OFF).
+size_t moe_mpp_a10_warmed_tn16_pipelines_for_test() noexcept;
+
+/// Pure env/override flag for STRATA_METAL_MOE_GU_F16_K256 (before hardware/mode gating).
+bool moe_gu_f16_k256_flag_on() noexcept;
+
+/// Test-only runtime override for STRATA_METAL_MOE_GU_F16_K256 (-1 = env/default, 0 = off, 1 = on).
+void set_metal_moe_gu_f16_k256_for_test(int mode) noexcept;
+
+/// Count of K=256 plan+GU pipelines warmed by warm_moe_mpp_a10_pipelines() (strictly 0 while K256 gate is OFF).
+size_t moe_mpp_a10_warmed_k256_pipelines_for_test() noexcept;
 
 /// Test-only override for mode=3/4 SLC-tiled minimum token count threshold (< 0 restores default 2560).
 void set_moe_mpp_a10_i8_min_n_for_test(int min_n) noexcept;
@@ -107,7 +146,8 @@ bool moe_mpp_a10_run_mode(int mode, const void* const* table, int gu_type, int d
                           const float* xn, const int32_t* ids,
                           const float* d_wts, float* fo, void* stream,
                           const void* xn_h_pre = nullptr, bool add_to_out = true,
-                          bool unchunked = false, bool planar_q6_n8 = false);
+                          bool unchunked = false, bool planar_q6_n8 = false,
+                          bool planar_moe_n16 = false);
 
 }  // namespace metal_detail
 }  // namespace strata::poly

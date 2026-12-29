@@ -82,6 +82,7 @@ void test_chunked_release_aligned_and_unaligned() {
 
             std::vector<std::pair<uintptr_t, uintptr_t>> released;
             PleWarmer warmer;
+            CHECK(!warmer.completed());
             CHECK(warmer.start(
                 base, total, kPg, kChunk, nullptr,
                 [&](const uint8_t* p, size_t n) {
@@ -91,6 +92,7 @@ void test_chunked_release_aligned_and_unaligned() {
             warmer.wait();
 
             CHECK(!warmer.active());
+            CHECK(warmer.completed());
             // All chunks were released during warming, so active WS touched_bytes remains 0.
             CHECK(warmer.touched_bytes() == 0);
             CHECK(released.size() >= 3);
@@ -118,6 +120,7 @@ void test_no_release_mode_touched_and_idempotency() {
 
     size_t willneed_bytes = 0;
     PleWarmer warmer;
+    CHECK(!warmer.completed());
     CHECK(warmer.start(
         buf.data(), buf.size(), kPg, kChunk,
         [&](const uint8_t*, size_t n) { willneed_bytes += n; }, nullptr));
@@ -125,6 +128,7 @@ void test_no_release_mode_touched_and_idempotency() {
 
     CHECK(willneed_bytes == buf.size());
     CHECK(warmer.touched_bytes() == buf.size());
+    CHECK(warmer.completed());
 
     int drop_calls = 0;
     auto drop_fn = [&](const uint8_t* p, size_t n) -> size_t {
@@ -132,11 +136,12 @@ void test_no_release_mode_touched_and_idempotency() {
         return ple_interior_pages(p, n, kPg).bytes();
     };
 
-    // First drop advises once and resets touched_bytes to 0.
+    // First drop advises once and resets touched_bytes to 0 and completed() to false.
     const size_t freed1 = warmer.drop_pages(buf.data(), buf.size(), /*force=*/false, drop_fn);
     CHECK(drop_calls == 1);
     CHECK(freed1 == interior.bytes());
     CHECK(warmer.touched_bytes() == 0);
+    CHECK(!warmer.completed());
 
     // Second idle non-forced drop is a strict no-op (idempotent).
     const size_t freed2 = warmer.drop_pages(buf.data(), buf.size(), /*force=*/false, drop_fn);
@@ -198,7 +203,25 @@ void test_mid_warm_stop_drop_race_and_restart() {
     CHECK(!saw_overlap.load(std::memory_order_acquire));
     CHECK(drop_calls.load(std::memory_order_relaxed) == 1);
     CHECK(!warmer.active());
+    CHECK(!warmer.completed());
     CHECK(freed == 0); // release_chunk mode already released chunks; no false freed inflation
+
+    // Stopping early (without drop_pages) must leave completed() == false.
+    entered_release.store(false, std::memory_order_release);
+    CHECK(warmer.start(
+        buf.data(), buf.size(), kPg, kChunk, nullptr,
+        [&](const uint8_t*, size_t) {
+            entered_release.store(true, std::memory_order_release);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }));
+    const auto deadline_early = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!entered_release.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline_early) {
+        std::this_thread::yield();
+    }
+    warmer.stop();
+    CHECK(!warmer.active());
+    CHECK(!warmer.completed());
 
     // Concurrent stop() + drop_pages() from two threads must also serialize cleanly without double-join or hang.
     entered_release.store(false, std::memory_order_release);
@@ -234,11 +257,13 @@ void test_mid_warm_stop_drop_race_and_restart() {
     CHECK(warmer.start(buf.data(), buf.size(), kPg, kChunk, nullptr, nullptr));
     warmer.wait();
     CHECK(!warmer.active());
+    CHECK(warmer.completed());
     CHECK(warmer.touched_bytes() == buf.size());
     const size_t freed_after_restart =
         warmer.drop_pages(buf.data(), buf.size(), /*force=*/false,
                           [&](const uint8_t* p, size_t n) { return ple_interior_pages(p, n, kPg).bytes(); });
     CHECK(freed_after_restart == ple_interior_pages(buf.data(), buf.size(), kPg).bytes());
+    CHECK(!warmer.completed());
 }
 
 void test_real_os_file_mmap_standby_release() {
@@ -369,6 +394,147 @@ void test_real_os_file_mmap_standby_release() {
     fs::remove(path, ec);
 }
 
+void test_pause_resume_nested_and_underflow() {
+    constexpr size_t kPg = 4096;
+    constexpr size_t kChunk = 64 * 1024;
+    std::vector<uint8_t> buf(32 * kChunk, 0x4Bu);
+    const PlePageRange expected = ple_interior_pages(buf.data(), buf.size(), kPg);
+
+    PleWarmer warmer;
+    // Underflow guard: repeated resume() at depth 0 stays at 0 and does not wrap to UINT32_MAX.
+    CHECK(!warmer.paused());
+    CHECK(warmer.pause_depth() == 0);
+    warmer.resume();
+    warmer.resume();
+    CHECK(!warmer.paused());
+    CHECK(warmer.pause_depth() == 0);
+
+    // Null-pointer PauseGuard is a strict no-op.
+    {
+        PleWarmer::PauseGuard null_guard(static_cast<PleWarmer*>(nullptr));
+        CHECK(!warmer.paused());
+        CHECK(warmer.pause_depth() == 0);
+    }
+
+    // Nested ref-counted PauseGuard pauses active warming and only resumes once outer guard exits.
+    std::atomic<int> chunks_seen{0};
+    std::atomic<size_t> released_bytes{0};
+    CHECK(warmer.start(
+        buf.data(), buf.size(), kPg, kChunk,
+        [&](const uint8_t*, size_t) {
+            chunks_seen.fetch_add(1, std::memory_order_acq_rel);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        },
+        [&](const uint8_t*, size_t n) { released_bytes.fetch_add(n, std::memory_order_acq_rel); },
+        []() noexcept -> PleWarmerBackgroundGuard { return ple_warmer_enter_background(); }));
+
+    const auto d0 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (chunks_seen.load(std::memory_order_acquire) < 2 && std::chrono::steady_clock::now() < d0) {
+        std::this_thread::yield();
+    }
+    CHECK(chunks_seen.load(std::memory_order_acquire) >= 2);
+
+    {
+        PleWarmer::PauseGuard outer(warmer);
+        CHECK(warmer.paused());
+        CHECK(warmer.pause_depth() == 1);
+        {
+            PleWarmer::PauseGuard inner(&warmer);
+            CHECK(warmer.pause_depth() == 2);
+            // Allow any in-flight chunk sleep (2 ms) to reach the pause checkpoint.
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const int snap1 = chunks_seen.load(std::memory_order_acquire);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            CHECK(chunks_seen.load(std::memory_order_acquire) == snap1);
+        }
+        // Releasing inner guard decrements 2 -> 1; warmer MUST remain paused until outer exits.
+        CHECK(warmer.paused());
+        CHECK(warmer.pause_depth() == 1);
+        const int snap2 = chunks_seen.load(std::memory_order_acquire);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CHECK(chunks_seen.load(std::memory_order_acquire) == snap2);
+    }
+
+    CHECK(!warmer.paused());
+    CHECK(warmer.pause_depth() == 0);
+    warmer.wait();
+    CHECK(!warmer.active());
+    CHECK(chunks_seen.load(std::memory_order_acquire) == 32);
+    CHECK(released_bytes.load(std::memory_order_acquire) == expected.bytes());
+}
+
+void test_stop_and_drop_pages_while_paused_no_deadlock() {
+    constexpr size_t kPg = 4096;
+    constexpr size_t kChunk = 64 * 1024;
+    std::vector<uint8_t> buf(64 * kChunk, 0x2Du);
+
+    // 1. stop() while paused (with a PauseGuard held before start AND while blocked mid-warm) never deadlocks.
+    {
+        PleWarmer warmer;
+        std::atomic<int> scope_entered{0};
+        std::atomic<int> scope_exited{0};
+        struct CountingScope {
+            std::atomic<int>* entered = nullptr;
+            std::atomic<int>* exited = nullptr;
+            CountingScope(std::atomic<int>* en, std::atomic<int>* ex) noexcept : entered(en), exited(ex) {
+                entered->fetch_add(1, std::memory_order_acq_rel);
+            }
+            ~CountingScope() { exited->fetch_add(1, std::memory_order_acq_rel); }
+            CountingScope(const CountingScope&) = delete;
+            CountingScope& operator=(const CountingScope&) = delete;
+            CountingScope(CountingScope&&) = delete;
+            CountingScope& operator=(CountingScope&&) = delete;
+        };
+
+        PleWarmer::PauseGuard hold_pause(warmer);
+        CHECK(warmer.paused());
+        CHECK(warmer.start(
+            buf.data(), buf.size(), kPg, kChunk, nullptr, nullptr,
+            [&]() noexcept -> CountingScope { return CountingScope{&scope_entered, &scope_exited}; }));
+
+        const auto d = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (scope_entered.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < d) {
+            std::this_thread::yield();
+        }
+        CHECK(scope_entered.load(std::memory_order_acquire) == 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        // Warmer is blocked on pause_cv_ while PauseGuard is still held; stop() must wake and join cleanly.
+        warmer.stop();
+        CHECK(!warmer.active());
+        CHECK(scope_exited.load(std::memory_order_acquire) == 1);
+    }
+
+    // 2. drop_pages() while paused mid-warm never deadlocks and runs drop_fn cleanly after join.
+    {
+        PleWarmer warmer;
+        std::atomic<int> chunks_seen{0};
+        CHECK(warmer.start(
+            buf.data(), buf.size(), kPg, kChunk,
+            [&](const uint8_t*, size_t) {
+                chunks_seen.fetch_add(1, std::memory_order_acq_rel);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            },
+            nullptr));
+        const auto d = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (chunks_seen.load(std::memory_order_acquire) < 2 && std::chrono::steady_clock::now() < d) {
+            std::this_thread::yield();
+        }
+        CHECK(chunks_seen.load(std::memory_order_acquire) >= 2);
+        PleWarmer::PauseGuard hold_pause(warmer);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        int drop_calls = 0;
+        const size_t freed = warmer.drop_pages(buf.data(), buf.size(), /*force=*/false, [&](const uint8_t* p, size_t n) {
+            ++drop_calls;
+            CHECK(!warmer.active());
+            return ple_interior_pages(p, n, kPg).bytes();
+        });
+        CHECK(drop_calls == 1);
+        CHECK(!warmer.active());
+        CHECK(freed > 0);
+        CHECK(warmer.touched_bytes() == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -377,6 +543,8 @@ int main() {
     test_no_release_mode_touched_and_idempotency();
     test_mid_warm_stop_drop_race_and_restart();
     test_real_os_file_mmap_standby_release();
+    test_pause_resume_nested_and_underflow();
+    test_stop_and_drop_pages_while_paused_no_deadlock();
     if (g_failed) {
         std::fprintf(stderr, "poly_ple_warmer_test: %d failed\n", g_failed);
         return 1;

@@ -18,7 +18,7 @@ ACCEPTED = {"temperature", "top_p", "top_k", "min_p", "penalty_repeat", "penalty
 # gated by StrataEngine.extra_marks_key, grammar keys are dropped (StrataEngine.sampling_keys(..., split=True);
 # generate_batched disables grammar when split=True), and logprobs / allowed / logit_bias are refused with a 400 first
 # (refuse_for_split, logit_bias.validate_request)
-DROPPED = {"pen_from", "image_pad", "extra_marks", "req_id", "grammar", "gtrig", "gban", "gtool", "greplay"}  # (PolyStrata) image_pad is not put in a split engine's keys (Service._run); extra_marks/req_id/grammar keys are dropped for split engines
+DROPPED = {"pen_from", "image_pad", "extra_marks", "req_id", "bg", "grammar", "gtrig", "gban", "gtool", "greplay"}  # (PolyStrata) image_pad is not put in a split engine's keys (Service._run); extra_marks/req_id/bg/grammar keys are dropped for split engines
 REFUSED = {"logprobs", "allowed", "logit_bias"}
 # keys only other engines are sent: the prefill-only request of serve/split.py,
 # and hold (the thinking budget's GEN hold=N:ID): the server sends it only to an engine whose READY line says "hold" (a --batch engine: "holdb" too), which is the
@@ -40,6 +40,7 @@ def server_keys() -> set[str]:
     keys |= set(re.findall(r'" (\w+)=" \+', (ROOT / "serve" / "logit_bias.py").read_text(encoding="utf-8")))
     keys |= set(re.findall(r'keys \+= f" (\w+)=', text))
     keys |= set(re.findall(r'keys0 \+ f" (\w+)=', text))   # generate_batched adds the thinking budget's hold per leg (P2b)
+    keys |= set(re.findall(r'return " (\w+)=1"', text))     # _bg_gen_opt returns " bg=1" when opted in
     return keys
 
 
@@ -124,6 +125,22 @@ class SplitGenKeys(unittest.TestCase):
         self.assertEqual(engine.req_id_key(None), "")
         for bad in ("", "bad space", "bad\"quote", "bad\nline", "a=1", "x" * 65):
             self.assertEqual(engine.req_id_key(_Cancel(bad)), "", f"must reject {bad!r}")
+
+    def test_bg_gen_opt_dropped_for_split_and_hy4(self):
+        from serve import server
+
+        engine = object.__new__(server.StrataEngine)
+        engine.spawn = ("", [], None, None, {"STRATA_POLY_BG_PREFILL_CHUNK": "512"})
+        engine.split_engine = False
+        engine.hy4_engine = False
+        self.assertEqual(engine._bg_gen_opt(server.PRIORITY_BACKGROUND), " bg=1")
+        self.assertEqual(engine._bg_gen_opt(server.PRIORITY_FOREGROUND), "")
+        self.assertNotIn("bg", parser_keys())
+        engine.split_engine = True
+        self.assertEqual(engine._bg_gen_opt(server.PRIORITY_BACKGROUND), "")
+        engine.split_engine = False
+        engine.hy4_engine = True
+        self.assertEqual(engine._bg_gen_opt(server.PRIORITY_BACKGROUND), "")
 
     def test_a_split_engine_name_is_found_by_its_executable(self):
         from serve import server

@@ -2787,7 +2787,6 @@ int test_dflash2_batch_q6k_compact_head_a10() {
                                     bool enable_tile_q6k_n8, bool test_dense_fallback) -> int {
         int cbad = 0;
         ScopedEnv e_tile("STRATA_METAL_DF2_HEAD_TILE_Q6K_N8", enable_tile_q6k_n8 ? "1" : "0");
-        ScopedEnv e_solo("STRATA_METAL_DF2_A10_SOLO_HEAD", "1");
         ScopedEnv e_kv16("STRATA_POLY_DF2_KV_FP16", "1");
         ScopedEnv e_ab("STRATA_METAL_DF2_ATTN_BATCH", "1");
         p::metal_dense_a10_set_override(enable_dense_a10 ? 1 : 0);
@@ -3534,29 +3533,27 @@ int test_gdn_step_adjoint_policy_and_parity(g::Stream s) {
     check(p::gdn_step_adjoint_enabled() == expect_active, "override(-1) must roll back to env/tier default");
 
     // --- 14b. Eligibility predicate truth table ---
-    check(p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 1.0f, 4096, 2048, 4096, 2048, false, true, true),
+    check(p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 1.0f, 4096, 2048, 4096, 2048, true, true),
           "wo_eligible baseline must be true");
-    check(!p::gdn_step_adjoint_wo_eligible(false, true, false, false, true, 1.0f, 4096, 2048, 4096, 2048, false, true, true),
+    check(!p::gdn_step_adjoint_wo_eligible(false, true, false, false, true, 1.0f, 4096, 2048, 4096, 2048, true, true),
           "metal_optimize=false must reject");
-    check(!p::gdn_step_adjoint_wo_eligible(true, false, false, false, true, 1.0f, 4096, 2048, 4096, 2048, false, true, true),
+    check(!p::gdn_step_adjoint_wo_eligible(true, false, false, false, true, 1.0f, 4096, 2048, 4096, 2048, true, true),
           "rows_lt_stage=false must reject");
-    check(!p::gdn_step_adjoint_wo_eligible(true, true, true, false, true, 1.0f, 4096, 2048, 4096, 2048, false, true, true),
+    check(!p::gdn_step_adjoint_wo_eligible(true, true, true, false, true, 1.0f, 4096, 2048, 4096, 2048, true, true),
           "q_wo=true must reject");
-    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, true, true, 1.0f, 4096, 2048, 4096, 2048, false, true, true),
+    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, true, true, 1.0f, 4096, 2048, 4096, 2048, true, true),
           "dump=true must reject");
-    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, false, 1.0f, 4096, 2048, 4096, 2048, false, true, true),
+    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, false, 1.0f, 4096, 2048, 4096, 2048, true, true),
           "wo_valid=false must reject");
-    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 0.5f, 4096, 2048, 4096, 2048, false, true, true),
+    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 0.5f, 4096, 2048, 4096, 2048, true, true),
           "wo_scale!=1 must reject");
-    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 1.0f, 2048, 2048, 4096, 2048, false, true, true),
+    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 1.0f, 2048, 2048, 4096, 2048, true, true),
           "wo_n_in!=d_inner must reject");
-    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 1.0f, 4096, 1024, 4096, 2048, false, true, true),
+    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 1.0f, 4096, 1024, 4096, 2048, true, true),
           "wo_n_out!=n_embd must reject");
-    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 1.0f, 4096, 2048, 4096, 2048, true, true, true),
-          "planar_q8_registered=true must reject");
-    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 1.0f, 4096, 2048, 4096, 2048, false, false, true),
+    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 1.0f, 4096, 2048, 4096, 2048, false, true),
           "dense_fits=false must reject");
-    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 1.0f, 4096, 2048, 4096, 2048, false, true, false),
+    check(!p::gdn_step_adjoint_wo_eligible(true, true, false, false, true, 1.0f, 4096, 2048, 4096, 2048, true, false),
           "seqs_adjoint_enabled=false must reject");
 
     // --- 14c. Non-Apple10 fail-closed & 0-scratch-alloc check ---

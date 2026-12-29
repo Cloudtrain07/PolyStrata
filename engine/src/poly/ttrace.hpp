@@ -322,10 +322,6 @@ struct BcoDispatchInputs {
     bool reads_by_layer_ok = true;
     bool warm_resume_req = false;
     bool warm_resume_active = false;
-    bool chunk_req = false;
-    bool chunk_active = false;
-    bool chunk_blocked_by_batch_df2 = false;
-    bool chunk_blocked_by_basinkv_paged = false;
     bool fuse_first_step_req = false;
     bool fuse_first_step_active = false;
 };
@@ -339,12 +335,11 @@ inline DispatchPathState evaluate_bco_dispatch(const BcoDispatchInputs& in) {
     };
     DispatchPathState st{};
     st.name = "bco";
-    const bool any_explicit_req = in.warm_resume_req || in.chunk_req || in.fuse_first_step_req;
+    const bool any_explicit_req = in.warm_resume_req || in.fuse_first_step_req;
     if (!in.has_batch) {
         st.active = false;
         st.reason = "no_batch";
         if (in.warm_resume_req) join_detail(st.detail, "warm_resume");
-        if (in.chunk_req) join_detail(st.detail, "chunk");
         if (in.fuse_first_step_req) join_detail(st.detail, "fuse_first_step");
         st.is_downgrade = any_explicit_req;
         return st;
@@ -362,19 +357,10 @@ inline DispatchPathState evaluate_bco_dispatch(const BcoDispatchInputs& in) {
         st.is_downgrade = any_explicit_req;
         return st;
     }
-    const bool chunk_eligible = !in.chunk_blocked_by_batch_df2 && !in.chunk_blocked_by_basinkv_paged;
-    const bool eff_chunk_active = in.chunk_active && chunk_eligible;
     st.active = true;
     if (in.warm_resume_active || in.warm_resume_req) join_detail(st.detail, "warm_resume");
-    if (eff_chunk_active) join_detail(st.detail, "chunk");
     if (in.fuse_first_step_active) join_detail(st.detail, "fuse_first_step");
-    if (in.chunk_req && !chunk_eligible) {
-        st.reason = in.chunk_blocked_by_batch_df2 ? "chunk_excluded_by_batch_df2"
-                                                  : "chunk_excluded_by_basinkv_paged";
-        st.is_downgrade = true;
-    } else {
-        st.reason = "ok";
-    }
+    st.reason = "ok";
     return st;
 }
 
@@ -537,6 +523,64 @@ inline DispatchPathState evaluate_gr_norm_q8_dispatch(const GrNormQ8DispatchInpu
     return st;
 }
 
+/// Pure inputs for Metal startup moe_agg dispatch classification.
+struct MetalMoeAggDispatchInputs {
+    int total_experts = 0;
+    bool supports_moe_agg = false;
+    bool opt_moe_agg = false;
+    bool explicit_req = false;
+    bool opt_dump = false;
+    bool split_gpu = false;
+    bool reads_by_layer = true;
+    bool mm_rows_ok = true;
+    bool has_mmq = true;
+    bool read_rows_gt_rows = true;
+    bool all_cached = false;
+};
+
+/// Pure classification of Metal moe_agg dispatch state and downgrades.
+/// Whole-layer token-aggregated streaming MoE runs on both all-cached and partial-cache Metal Macs
+/// whenever the static Engine::read() admission gates hold.
+inline DispatchPathState evaluate_metal_moe_agg_dispatch(const MetalMoeAggDispatchInputs& in) {
+    DispatchPathState st{};
+    st.name = "moe_agg";
+    const bool eligible = (in.total_experts > 0 && in.supports_moe_agg);
+    if (!eligible) {
+        st.reason = "ineligible";
+        st.is_downgrade = in.explicit_req;
+    } else if (!in.opt_moe_agg) {
+        st.reason = "disabled_by_option";
+    } else if (in.opt_dump) {
+        st.reason = "disabled_by_option";
+        st.detail = "dump";
+        st.is_downgrade = true;
+    } else if (in.split_gpu) {
+        st.reason = "split_gpu";
+        st.is_downgrade = true;
+    } else if (!in.reads_by_layer) {
+        st.reason = "ineligible";
+        st.detail = "reads_by_layer";
+        st.is_downgrade = in.explicit_req;
+    } else if (!in.mm_rows_ok) {
+        st.reason = "ineligible";
+        st.detail = "mm_rows_off";
+        st.is_downgrade = in.explicit_req;
+    } else if (!in.has_mmq) {
+        st.reason = "ineligible";
+        st.detail = "no_mmq";
+        st.is_downgrade = in.explicit_req;
+    } else if (!in.read_rows_gt_rows) {
+        st.reason = "ineligible";
+        st.detail = "read_rows_cap";
+        st.is_downgrade = in.explicit_req;
+    } else {
+        st.active = true;
+        st.reason = "ok";
+        if (!in.all_cached) st.detail = "partial_cache";
+    }
+    return st;
+}
+
 /// Engine-wide startup dispatch summary emitted once under --trace-events / STRATA_TRACE_EVENTS=1.
 struct DispatchSummary {
     std::string backend;
@@ -645,6 +689,8 @@ inline std::string format_req_id_fields(const std::string& req_id,
 /// Payload fields for a TTRACE `pin_restore` event.
 /// `dur_ms` preserves pre-trim resume wall time for backward compatibility with TTRACE v1 consumers;
 /// `total_dur_ms` records full restore latency including `kv_trim_ms` and pre-`copy_seq_ms`.
+/// `park_ms` is an additive field recording `park()` wall time inside `resume()`; when `branch()` calls
+/// `park()`, `park_ms` overlaps with `branch_ms` (callers must not sum `park_ms` and `branch_ms`).
 struct PinRestoreTrace {
     double dur_ms = 0.0;
     double total_dur_ms = 0.0;
@@ -657,6 +703,7 @@ struct PinRestoreTrace {
     double gdn_restore_ms = 0.0;
     double copy_seq_ms = 0.0;
     double kv_trim_ms = 0.0;
+    double park_ms = 0.0;
     std::string req_id;
 };
 
@@ -671,25 +718,26 @@ inline std::string format_pin_restore_json(const PinRestoreTrace& ev, int64_t ts
     const double gdn = clean_ms(ev.gdn_restore_ms);
     const double copy_seq = clean_ms(ev.copy_seq_ms);
     const double kv_trim = clean_ms(ev.kv_trim_ms);
+    const double park = clean_ms(ev.park_ms);
     constexpr const char* kFmt =
         "{\"kind\":\"pin_restore\",\"ts_ms\":%lld,\"dur_ms\":%.2f,\"total_dur_ms\":%.2f,"
         "\"reused\":%lld,\"prompt_tokens\":%lld,"
         "\"branch_ms\":%.2f,\"cut_ms\":%.2f,\"kv_cow_hit\":%d,"
         "\"queue_wait_ms\":%.2f,\"gdn_restore_ms\":%.2f,"
-        "\"copy_seq_ms\":%.2f,\"kv_trim_ms\":%.2f";
+        "\"copy_seq_ms\":%.2f,\"kv_trim_ms\":%.2f,\"park_ms\":%.2f";
     constexpr const char* kFallback =
         "{\"kind\":\"pin_restore\",\"ts_ms\":0,\"dur_ms\":0.00,\"total_dur_ms\":0.00,"
         "\"reused\":0,\"prompt_tokens\":0,"
         "\"branch_ms\":0.00,\"cut_ms\":0.00,\"kv_cow_hit\":0,"
         "\"queue_wait_ms\":0.00,\"gdn_restore_ms\":0.00,"
-        "\"copy_seq_ms\":0.00,\"kv_trim_ms\":0.00";
+        "\"copy_seq_ms\":0.00,\"kv_trim_ms\":0.00,\"park_ms\":0.00";
     char buf[512];
     const int n = std::snprintf(
         buf, sizeof(buf), kFmt,
         static_cast<long long>(ts_ms), dur, total,
         static_cast<long long>(ev.reused), static_cast<long long>(ev.prompt_tokens),
         branch, cut, ev.kv_cow_hit ? 1 : 0,
-        qwait, gdn, copy_seq, kv_trim);
+        qwait, gdn, copy_seq, kv_trim, park);
     std::string out;
     if (n < 0) {
         out = kFallback;
@@ -702,7 +750,7 @@ inline std::string format_pin_restore_json(const PinRestoreTrace& ev, int64_t ts
             static_cast<long long>(ts_ms), dur, total,
             static_cast<long long>(ev.reused), static_cast<long long>(ev.prompt_tokens),
             branch, cut, ev.kv_cow_hit ? 1 : 0,
-            qwait, gdn, copy_seq, kv_trim);
+            qwait, gdn, copy_seq, kv_trim, park);
         if (n2 > 0 && static_cast<size_t>(n2) < out.size()) {
             out.resize(static_cast<size_t>(n2));
         } else {

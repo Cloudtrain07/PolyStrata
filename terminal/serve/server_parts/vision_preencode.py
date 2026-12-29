@@ -10,7 +10,10 @@ import threading
 import time
 from collections import OrderedDict
 
+from serve.server_parts import vision_shm
+
 PREFIX = "linger-blob://"
+VISION_SHM_PREFIX = "vision_shm://"
 MAX_FRAME = 4 << 20
 MAX_EXPANDED = 32 << 20
 
@@ -19,14 +22,18 @@ def frame_key(url: str) -> str:
     return hashlib.sha256(url.encode("ascii")).hexdigest()[:24]
 
 
-def checked_data(url):
+def checked_data_bytes(url) -> tuple[str, bytes]:
     if not isinstance(url, str) or len(url) > MAX_FRAME or not url.isascii():
         raise ValueError("expected an inline image up to 4 MiB")
     header, _, data = url.partition(",")
     if header not in ("data:image/jpeg;base64", "data:image/png;base64") or not data:
         raise ValueError("expected a JPEG or PNG data URL")
-    base64.b64decode(data, validate=True)
-    return url
+    raw = base64.b64decode(data, validate=True)
+    return url, raw
+
+
+def checked_data(url):
+    return checked_data_bytes(url)[0]
 
 
 def _header(headers, name: str) -> str:
@@ -119,6 +126,10 @@ class FrameStore:
                         continue
                     resolved = hit_url
                     to_replace.append((image, resolved))
+                elif url.startswith(VISION_SHM_PREFIX):
+                    if "blob_key" in image:
+                        to_strip.append(image)
+                    continue
                 elif "blob_key" in image:
                     key = image.get("blob_key")
                     to_strip.append(image)
@@ -177,8 +188,16 @@ def preencode(service, owner, req, cancel):
                 with status_lock:
                     if _foreground_busy_locked(service):
                         return 429, {"status": "busy"}
-            url = checked_data(req.get("image_url"))
-            prepared = reader.prepare_keys([url], cancel)
+            raw_url = req.get("image_url")
+            if isinstance(raw_url, str) and raw_url.startswith(VISION_SHM_PREFIX):
+                if not vision_shm.shm_enabled() or not vision_shm.shm_available():
+                    raise ValueError("vision_shm is unavailable")
+                raw_bytes, fmt, _, _ = vision_shm.read_input_shm_url(raw_url, max_bytes=MAX_FRAME)
+                prepared = reader.prepare_keys([raw_bytes], cancel)
+                url = f"data:image/{fmt};base64,{base64.b64encode(raw_bytes).decode('ascii')}"
+            else:
+                url, raw_bytes = checked_data_bytes(raw_url)
+                prepared = reader.prepare_keys([raw_bytes], cancel)
             key = frame_key(url)
             hit = reader.lookup_emb_cached(prepared[0][1])
             if hit is None:

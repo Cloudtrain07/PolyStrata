@@ -21,12 +21,8 @@ const std::string& df2_a10_source();
 const std::string& df2_a10_v2_source();
 
 /// Opt-in toggles & test overrides (-1 = env, 0 = force off, 1 = force on).
-/// All feature flags default OFF (0); STRATA_METAL_DF2_SPLITK is a rollback switch inside DF2_A10 (default 1 when DF2_A10=1).
 bool df2_a10_enabled() noexcept;
 void df2_a10_set_override(int v) noexcept;
-
-bool df2_splitk_enabled() noexcept;
-void df2_splitk_set_override(int v) noexcept;
 
 int df2_q8_v2_mode() noexcept;
 int df2_q8_v2_flag_val() noexcept;
@@ -87,11 +83,13 @@ void df2_baseline_gemm_q8(const void* const* w_q, const void* const* w_d, const 
                           float* const* ys, const int* n_outs, int n_mats, int n_in, int ncols,
                           const char* kname, void* stream);
 
-/// Pure selector for planar Q8_0 DFlash2 GEMM kernel and launch geometry (verified Apple9 + Apple10 tiers).
+/// Pure selector for planar Q8_0 DFlash2 GEMM kernel and launch geometry (verified Apple9 + Apple10 tiers,
+/// plus optional pure MSL 3.1 Apple7/8/9 generalization when m3_ops_opt == true).
 const char* df2_gemm_q8_kernel_name(const MetalHwTopo& topo, uint64_t ram_bytes, int env, bool autotune,
                                     bool optimize, int ncols, int n_in, int total_rows, bool all_mult8,
                                     uint32_t* rows_per_tg_out = nullptr,
-                                    uint32_t* threads_out = nullptr) noexcept;
+                                    uint32_t* threads_out = nullptr,
+                                    bool m3_ops_opt = false) noexcept;
 
 /// Opt-in Apple10 solo attention MPP and fast Tree16 selector toggles & test overrides (ALL default OFF = 0).
 const std::string& df2_attn_mpp_source();
@@ -102,6 +100,19 @@ bool df2_attn_mpp_compile_pipeline() noexcept;
 bool df2_select_fast_enabled() noexcept;
 void df2_select_fast_set_override(int v) noexcept;
 const char* df2_select_tree16_kernel_name(bool codebook_q4, int n4, int n5, int n6, int n7) noexcept;
+
+/// Tier-aware wide-row planar Q6_K_N8 draft-head dispatch toggle & test hook
+/// (STRATA_METAL_DF2_HEAD_Q6K_N8_WIDE; default ON on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE=1).
+bool df2_head_q6k_n8_wide_flag_on() noexcept;
+bool df2_head_q6k_n8_wide_enabled() noexcept;
+void df2_head_q6k_n8_wide_set_override(int v) noexcept;
+
+/// Tier-aware vectorized float4 Top-16 partition/merge toggle & test hook
+/// (STRATA_METAL_DF2_TOPK_VEC4; default ON on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE=1).
+bool df2_topk_vec4_enabled() noexcept;
+void df2_topk_vec4_set_override(int v) noexcept;
+void df2_test_topk_raw(const float* logits, int n, int stride, int rows, const int32_t* idx_map,
+                       void* topscratch, float* topval, int32_t* toptok, bool use_vec4, void* stream);
 
 /// Direct solo FP16 KV attention partition dispatchers (Apple10 MPP vs legacy reference, with optional n_spec/tag).
 bool df2_test_attn_part_f16_mpp(const float* q, const void* kring, const void* vring,

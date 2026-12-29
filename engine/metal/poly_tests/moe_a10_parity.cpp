@@ -1,5 +1,5 @@
-// metal/poly_tests/moe_a10_parity.cpp - Unit parity, Metal ICB Graph capture/replay, and A/B
-// micro-benchmark for Apple10 Metal 4 Routed MoE (moe_a10: Q4_K, Q5_K, Q6_K; opt-in Q3_K,
+// metal/poly_tests/moe_a10_parity.cpp - Unit parity and Metal ICB Graph capture/replay
+// for Apple10 Metal 4 Routed MoE (moe_a10: Q4_K, Q5_K, Q6_K; opt-in Q3_K,
 // IQ3_XXS, IQ3_S, IQ4_XS via STRATA_METAL_MOE_A10_Q3=1).
 //
 // Runs on all Macs:
@@ -10,13 +10,15 @@
 //    policy & geometry guards, isolated direct-gu & down (16 cols/TG + non-multiple-of-16/4 tails) parity,
 //    end-to-end live GPU parity vs exact FP32 CPU reference across Q4_K/Q6_K, Q5_K/Q5_K, Q4_K/Q4_K,
 //    Q6_K/Q6_K, Q6_K/Q4_K, plus opt-in Q3 formats (Q3_K, IQ3_XXS, IQ3_S, IQ4_XS, IQ3_S/Q4_K, Q3_K/IQ4_XS)
-//    over M in {1, 4, 8, 16, 24, 32}, 0xFF NaN output poisoning, ICB Graph capture & 3x bitwise-identical
-//    replay, and optional --bench / --bench-q3 SLC-cold A/B tables.
+//    over M in {1, 4, 8, 16, 24, 32}, 0xFF NaN output poisoning, and ICB Graph capture & 3x bitwise-identical
+//    replay.
 #include "test_utils.hpp"
 #include "../src/poly/dense_a10.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "../src/poly/moe_a10.hpp"
 #include "../src/poly/moe_mpp.hpp"
 #include "../src/poly/quantized.hpp"
+#include "../src/poly/repack.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -25,7 +27,6 @@
 #include "ggml.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -36,7 +37,6 @@
 #include <numeric>
 #include <random>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace p = strata::poly;
@@ -86,9 +86,24 @@ int check_compile_all_pipelines() {
             ++bad;
         }
     }
+    const auto& n16_src = md::moe_a10_n16_source();
+    constexpr const char* kN16Pipelines[] = {
+        "poly_a10_moe_gu_direct_n16_q4_K",
+        "poly_a10_moe_gu_direct_n16_q5_K",
+        "poly_a10_moe_dn_n16_q5_K",
+        "poly_a10_moe_dn_n16_q6_K",
+    };
+    for (const char* fn : kN16Pipelines) {
+        std::string err;
+        if (!g::metal::pipeline("poly_moe_a10_n16", n16_src.c_str(), fn, err)) {
+            std::printf("FAIL compile n16 %s: %s\n", fn, err.c_str());
+            ++bad;
+        }
+    }
     if (bad == 0) {
-        std::printf("PASS compile-check: %zu/%zu moe_a10.metal pipelines compiled\n",
-                    std::size(kAllPipelines), std::size(kAllPipelines));
+        std::printf("PASS compile-check: %zu/%zu moe_a10 + %zu/%zu moe_a10_n16 pipelines compiled\n",
+                    std::size(kAllPipelines), std::size(kAllPipelines),
+                    std::size(kN16Pipelines), std::size(kN16Pipelines));
     }
     return bad;
 }
@@ -296,7 +311,8 @@ struct ExpertBank {
     std::unique_ptr<Buffer> d_slots_blob;
     std::unique_ptr<Buffer> d_table;
 
-    static ExpertBank build(int gu_t, int d_t, int ni, int nf, int n_exp_, int n_tpl_, uint32_t seed) {
+    static ExpertBank build(int gu_t, int d_t, int ni, int nf, int n_exp_, int n_tpl_, uint32_t seed,
+                            bool planar_moe_n16 = false) {
         ExpertBank b;
         b.gu_type = gu_t;
         b.d_type = d_t;
@@ -305,13 +321,21 @@ struct ExpertBank {
         b.n_exp = n_exp_;
         b.n_tpl = n_tpl_;
         b.gu_bytes = q::row_bytes(gu_t, ni) * size_t(nf);
-        b.down_off = 2ULL * b.gu_bytes;
+        const size_t up_off = planar_moe_n16 ? ((b.gu_bytes + 15ULL) & ~15ULL) : b.gu_bytes;
+        b.down_off = planar_moe_n16 ? ((up_off + b.gu_bytes + 15ULL) & ~15ULL) : (2ULL * b.gu_bytes);
         b.d_bytes = q::row_bytes(d_t, nf) * size_t(ni);
         b.slot_stride = (b.down_off + b.d_bytes + 63ULL) & ~63ULL;
+
+        auto repack_n16 = [](int t, const void* src, void* dst, int r_ni, int r_no) {
+            if (t == 12)      p::repack_q4_k_to_n16_cpu(src, dst, r_ni, r_no);
+            else if (t == 13) p::repack_q5_k_to_n16_cpu(src, dst, r_ni, r_no);
+            else              p::repack_q6_k_to_n16_cpu(src, dst, r_ni, r_no);
+        };
 
         std::mt19937 rng(seed);
         b.host_slots.resize(size_t(n_tpl_));
         b.d_slots_blob = std::make_unique<Buffer>(b.slot_stride * size_t(n_tpl_));
+        std::vector<uint8_t> dev_slot(b.down_off + b.d_bytes, 0);
         for (int t = 0; t < n_tpl_; ++t) {
             auto wg = make_quant_weights(gu_t, ni, nf, rng);
             auto wu = make_quant_weights(gu_t, ni, nf, rng);
@@ -320,8 +344,17 @@ struct ExpertBank {
             std::memcpy(b.host_slots[size_t(t)].data(), wg.data(), b.gu_bytes);
             std::memcpy(b.host_slots[size_t(t)].data() + b.gu_bytes, wu.data(), b.gu_bytes);
             std::memcpy(b.host_slots[size_t(t)].data() + b.down_off, wd.data(), b.d_bytes);
-            ck(g::memcpy_sync(static_cast<uint8_t*>(b.d_slots_blob->ptr) + b.slot_stride * size_t(t),
-                              b.host_slots[size_t(t)].data(), b.down_off + b.d_bytes, g::kHostToDevice));
+            if (planar_moe_n16) {
+                std::fill(dev_slot.begin(), dev_slot.end(), uint8_t(0));
+                repack_n16(gu_t, wg.data(), dev_slot.data(), ni, nf);
+                repack_n16(gu_t, wu.data(), dev_slot.data() + up_off, ni, nf);
+                repack_n16(d_t,  wd.data(), dev_slot.data() + b.down_off, nf, ni);
+                ck(g::memcpy_sync(static_cast<uint8_t*>(b.d_slots_blob->ptr) + b.slot_stride * size_t(t),
+                                  dev_slot.data(), dev_slot.size(), g::kHostToDevice));
+            } else {
+                ck(g::memcpy_sync(static_cast<uint8_t*>(b.d_slots_blob->ptr) + b.slot_stride * size_t(t),
+                                  b.host_slots[size_t(t)].data(), b.down_off + b.d_bytes, g::kHostToDevice));
+            }
         }
 
         std::vector<const void*> h_tab(static_cast<size_t>(n_exp_));
@@ -559,15 +592,14 @@ int test_apple10_policy() {
     g::metal::set_optimize(true);
     expect(p::metal_moe_a10_enabled(), "optimize=true must re-enable moe_a10");
 
-    // Valid Q4_K / Q5_K / Q6_K combinations (A10_BATCH_R32=1 allows M=4..32 with rr<=256)
-    p::metal_a10_batch_r32_set_override(1);
+    // Valid Q4_K / Q5_K / Q6_K combinations (M=4..32 with rr<=256)
     expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 4, 8), "Q4_K/Q6_K M=4 must fit");
     expect(p::metal_moe_a10_fits(13, 13, 2048, 512, 16, 8), "Q5_K/Q5_K M=16 must fit");
     expect(p::metal_moe_a10_fits(14, 12, 4096, 2048, 16, 8), "Q6_K/Q4_K 4096/2048 M=16 must fit");
     expect(p::metal_moe_a10_fits(12, 12, 256, 256, 4, 4), "min 256/256 n_used=4 must fit");
-    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 20, 8), "Q4_K/Q6_K M=20 must fit under A10_BATCH_R32");
-    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 24, 8), "Q4_K/Q6_K M=24 must fit under A10_BATCH_R32");
-    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 32, 8), "Q4_K/Q6_K M=32 (rr=256) must fit under A10_BATCH_R32");
+    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 20, 8), "Q4_K/Q6_K M=20 must fit");
+    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 24, 8), "Q4_K/Q6_K M=24 must fit");
+    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 32, 8), "Q4_K/Q6_K M=32 (rr=256) must fit");
 
     // Default-OFF (mode 0) + STRATA_METAL_A10_SMALL_N mode 0/1/2/3 eligibility checks.
     p::metal_a10_small_n_set_override(0);
@@ -666,13 +698,6 @@ int test_apple10_policy() {
     expect(!p::metal_moe_a10_fits(12, 14, 2048, 4096, 16, 8), "mid_h > 512 KiB must be rejected");
     expect(!p::metal_moe_a10_fits(12, 14, 256, 256, 16, 17), "rr > 256 must be rejected");
     expect(p::metal_moe_a10_fits(12, 14, 4096, 512, 16, 16), "direct read must not require x_grp_h");
-
-    // A10_BATCH_R32=0 rollback must revert max decode rows to Checkpoint #4 (<=16).
-    p::metal_a10_batch_r32_set_override(0);
-    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 16, 8), "A10_BATCH_R32=0: M=16 must still fit");
-    expect(!p::metal_moe_a10_fits(12, 14, 2048, 512, 17, 8), "A10_BATCH_R32=0: M=17 must be rejected");
-    expect(!p::metal_moe_a10_fits(12, 14, 2048, 512, 32, 8), "A10_BATCH_R32=0: M=32 must be rejected");
-    p::metal_a10_batch_r32_set_override(-1);
 
     p::metal_a10_small_n_set_override(-1);
     p::metal_dense_a10_set_override(-1);
@@ -1319,202 +1344,6 @@ int test_apple10_q3_graph_replay(g::Stream s) {
     return bad;
 }
 
-void run_apple10_bench(g::Stream s) {
-    struct BenchFmt {
-        const char* label;
-        int gu_type;
-        int d_type;
-    };
-    const BenchFmt fmts[] = {
-        {"Q4_K/Q6_K", 12, 14},
-        {"Q5_K/Q5_K", 13, 13},
-    };
-    constexpr int kNi = 2048, kNFf = 512, kNExp = 256, kNUsed = 8;
-    constexpr int kCopies = 16;  // Rotate expert pools to stay cold in L2/SLC
-
-    std::printf("\n=== Apple10 moe_a10 vs cur_k1g_mma A/B (ni=%d, n_ff=%d, n_exp=%d, n_used=%d) ===\n",
-                kNi, kNFf, kNExp, kNUsed);
-    for (const auto& f : fmts) {
-        const size_t gu_b = q::row_bytes(f.gu_type, kNi) * size_t(kNFf);
-        const size_t down_off = 2ULL * gu_b;
-        const size_t d_b = q::row_bytes(f.d_type, kNFf) * size_t(kNi);
-        const size_t slot_stride = (down_off + d_b + 63ULL) & ~63ULL;
-        const size_t total_slots = size_t(kNExp);
-        // Build one full 256-expert pool (~300 MB for Q4_K/Q6_K) rotated across different routings.
-        std::mt19937 rng(4242 + uint32_t(f.gu_type));
-        auto wg = make_quant_weights(f.gu_type, kNi, kNFf, rng);
-        auto wu = make_quant_weights(f.gu_type, kNi, kNFf, rng);
-        auto wd = make_quant_weights(f.d_type, kNFf, kNi, rng);
-        std::vector<uint8_t> one_slot(down_off + d_b);
-        std::memcpy(one_slot.data(), wg.data(), gu_b);
-        std::memcpy(one_slot.data() + gu_b, wu.data(), gu_b);
-        std::memcpy(one_slot.data() + down_off, wd.data(), d_b);
-
-        Buffer d_pool(slot_stride * total_slots);
-        std::vector<const void*> h_tab(total_slots);
-        for (size_t e = 0; e < total_slots; ++e) {
-            uint8_t* dst = static_cast<uint8_t*>(d_pool.ptr) + e * slot_stride;
-            ck(g::memcpy_sync(dst, one_slot.data(), one_slot.size(), g::kHostToDevice));
-            h_tab[e] = dst;
-        }
-        Buffer d_table(total_slots * sizeof(void*));
-        d_table.put(h_tab.data(), total_slots * sizeof(void*));
-        ck(g::metal::register_indirect(d_table.ptr, h_tab.data(), total_slots));
-        const void* const* table = static_cast<const void* const*>(d_table.ptr);
-
-        auto x_host = make_unit_rms_x(16, kNi, 1234);
-        Buffer d_x(x_host);
-        Buffer d_xq(16ULL * k::native_q8_1_bytes(kNi));
-        Buffer d_q8(128ULL * k::native_q8_1_bytes(kNFf));
-        Buffer d_grp(k::kMmvqIdsGroupBytes);
-        Buffer d_out(128ULL * size_t(kNi) * sizeof(float));
-
-        std::printf("\nFormat %s (slot=%.1f KiB)\n", f.label, double(down_off + d_b) / 1024.0);
-        std::printf("%3s | %4s | %9s | %9s | %7s | %10s\n",
-                    "M", "uniq", "cur_us", "a10_us", "speedup", "a10_GB/s");
-
-        for (int M : {4, 8, 12, 15, 16}) {
-            const int rr = M * kNUsed;
-            std::vector<std::unique_ptr<Buffer>> d_ids_rot;
-            int sum_uniq = 0;
-            for (int r = 0; r < kCopies; ++r) {
-                auto ids = gen_routing(kNExp, kNUsed, M, 1.2, uint32_t(7000 + M * 100 + r));
-                std::vector<int32_t> u = ids;
-                std::sort(u.begin(), u.end());
-                u.erase(std::unique(u.begin(), u.end()), u.end());
-                sum_uniq += int(u.size());
-                auto buf = std::make_unique<Buffer>(size_t(rr) * sizeof(int32_t));
-                buf->put(ids.data(), size_t(rr) * sizeof(int32_t));
-                d_ids_rot.push_back(std::move(buf));
-            }
-            const double avg_uniq = double(sum_uniq) / double(kCopies);
-            const double dedup_bytes = avg_uniq * double(down_off + d_b);
-            const size_t xq_row = k::native_q8_1_bytes(kNi);
-            const size_t q8_row = k::native_q8_1_bytes(kNFf);
-
-            auto run_cur = [&](int r) {
-                const int32_t* ids_p = d_ids_rot[size_t(r % kCopies)]->as<int32_t>();
-                k::native_quantize_q8_1(d_x.as(), d_xq.ptr, kNi * M, 1, s);
-                k::native_mmvq_ids_group(ids_p, rr, d_grp.ptr, s);
-                const p::MmvqIdsGuSwiglu gu{table, ids_p, 0, gu_b, d_xq.ptr, xq_row, kNUsed, d_q8.ptr, d_grp.ptr, true};
-                p::native_mmvq_ids_gu_swiglu_q8(f.gu_type, gu, rr, kNi, kNFf, s);
-                const k::MmvqIds dn{table, ids_p, down_off, d_q8.ptr, q8_row, 1, d_out.as(), size_t(kNi), 0, d_grp.ptr, true};
-                k::native_mmvq_ids(f.d_type, dn, rr, kNFf, kNi, s);
-            };
-            auto run_a10 = [&](int r) {
-                const int32_t* ids_p = d_ids_rot[size_t(r % kCopies)]->as<int32_t>();
-                void* xh = p::metal_dense_a10_to_half(d_x.as(), kNi, M, s, false);
-                p::metal_moe_a10_group_sort_desc(ids_p, rr, d_grp.ptr, s);
-                p::metal_moe_a10_gu(f.gu_type, table, gu_b, d_grp.ptr, xh, kNi, kNFf, M, kNUsed, s);
-                p::metal_moe_a10_down(f.d_type, table, down_off, d_grp.ptr, d_out.as(), kNFf, kNi, M, kNUsed, s);
-            };
-
-            auto measure_us = [&](auto&& fn) {
-                for (int w = 0; w < 4; ++w) fn(w);
-                ck(g::stream_synchronize(s));
-                double best = 1e30;
-                const int reps = 48;
-                for (int rd = 0; rd < 3; ++rd) {
-                    const auto t0 = std::chrono::steady_clock::now();
-                    for (int i = 0; i < reps; ++i) fn(i);
-                    ck(g::stream_synchronize(s));
-                    const double us = std::chrono::duration<double, std::micro>(
-                                          std::chrono::steady_clock::now() - t0).count() / reps;
-                    best = std::min(best, us);
-                }
-                return best;
-            };
-
-            const double cur_us = measure_us(run_cur);
-            const double a10_us = measure_us(run_a10);
-            std::printf("%3d | %4.1f | %9.1f | %9.1f | %6.2fx | %10.1f\n",
-                        M, avg_uniq, cur_us, a10_us, cur_us / a10_us, dedup_bytes / a10_us / 1e3);
-        }
-
-        // Isolated SLC-cold tables for direct gu & 16-col dn
-        Buffer d_xh(16ULL * size_t(kNi) * sizeof(uint16_t));
-        md::dense_a10_f32_to_half_raw(d_x.as(), d_xh.ptr, 16 * kNi, s);
-        auto mid_seed = make_unit_rms_x(128, kNFf, 5678);
-        Buffer d_mid_f(mid_seed);
-        Buffer d_mid_h(128ULL * size_t(kNFf) * sizeof(uint16_t));
-        md::dense_a10_f32_to_half_raw(d_mid_f.as(), d_mid_h.ptr, 128 * kNFf, s);
-        ck(g::stream_synchronize(s));
-
-        const char* gu_tag = (f.gu_type == 12) ? "Q4_K" : (f.gu_type == 13 ? "Q5_K" : "Q6_K");
-        const char* dn_tag = (f.d_type == 14) ? "Q6_K" : (f.d_type == 13 ? "Q5_K" : "Q4_K");
-
-        struct DistSpec {
-            const char* name;
-            double zipf;
-        };
-        const DistSpec dists[] = {
-            {"skewed", 1.2},
-            {"uniform", 0.0},
-        };
-
-        std::printf("\n--- Isolated SLC-cold GU (%s) & DN (%s, 16-col) (ni=%d, n_ff=%d) ---\n",
-                    gu_tag, dn_tag, kNi, kNFf);
-        std::printf("%7s | %3s | %4s | %9s | %9s | %9s | %9s\n",
-                    "dist", "M", "uniq", "gu_us", "gu_GB/s", "dn_us", "dn_GB/s");
-
-        for (const auto& ds : dists) {
-            for (int M : {4, 8, 15}) {
-                const int rr = M * kNUsed;
-                std::vector<std::unique_ptr<Buffer>> d_grp_rot;
-                int sum_uniq = 0;
-                for (int r = 0; r < kCopies; ++r) {
-                    auto ids = gen_routing(kNExp, kNUsed, M, ds.zipf,
-                                           uint32_t(8000 + (ds.zipf > 0.0 ? 0 : 1000) + M * 50 + r));
-                    std::vector<int32_t> u = ids;
-                    std::sort(u.begin(), u.end());
-                    u.erase(std::unique(u.begin(), u.end()), u.end());
-                    sum_uniq += int(u.size());
-                    Buffer d_ids_tmp(size_t(rr) * sizeof(int32_t));
-                    d_ids_tmp.put(ids.data(), size_t(rr) * sizeof(int32_t));
-                    auto gb = std::make_unique<Buffer>(k::kMmvqIdsGroupBytes);
-                    md::moe_a10_group_sort_desc_raw(d_ids_tmp.as<int32_t>(), rr, gb->ptr, s);
-                    d_grp_rot.push_back(std::move(gb));
-                }
-                ck(g::stream_synchronize(s));
-                const double avg_uniq = double(sum_uniq) / double(kCopies);
-                const double gu_dedup_b = avg_uniq * 2.0 * double(gu_b);
-                const double dn_dedup_b = avg_uniq * double(d_b);
-
-                auto measure_us = [&](auto&& fn) {
-                    for (int w = 0; w < 4; ++w) fn(w);
-                    ck(g::stream_synchronize(s));
-                    double best = 1e30;
-                    const int reps = 48;
-                    for (int rd = 0; rd < 3; ++rd) {
-                        const auto t0 = std::chrono::steady_clock::now();
-                        for (int i = 0; i < reps; ++i) fn(i);
-                        ck(g::stream_synchronize(s));
-                        const double us = std::chrono::duration<double, std::micro>(
-                                              std::chrono::steady_clock::now() - t0).count() / reps;
-                        best = std::min(best, us);
-                    }
-                    return best;
-                };
-
-                const double gu_us = measure_us([&](int r) {
-                    void* gp = d_grp_rot[size_t(r % kCopies)]->ptr;
-                    md::moe_a10_gu_direct_raw(f.gu_type, table, 0ULL, gu_b, gp, d_xh.ptr, d_mid_h.ptr,
-                                              kNi, kNFf, M, rr, kNUsed, s);
-                });
-                const double dn_us = measure_us([&](int r) {
-                    void* gp = d_grp_rot[size_t(r % kCopies)]->ptr;
-                    md::moe_a10_down_raw(f.d_type, table, down_off, gp, d_mid_h.ptr, d_out.as(),
-                                         kNFf, kNi, rr, kNUsed, s);
-                });
-                std::printf("%7s | %3d | %4.1f | %9.1f | %9.1f | %9.1f | %9.1f\n",
-                            ds.name, M, avg_uniq,
-                            gu_us, gu_dedup_b / gu_us / 1e3,
-                            dn_us, dn_dedup_b / dn_us / 1e3);
-            }
-        }
-    }
-}
-
 int test_apple10_q3_moe_parity(g::Stream s) {
     struct FmtCase {
         const char* name;
@@ -1538,7 +1367,6 @@ int test_apple10_q3_moe_parity(g::Stream s) {
 
     p::metal_moe_a10_set_q3_override(1);
     p::metal_a10_small_n_set_override(3);
-    p::metal_a10_batch_r32_set_override(1);
 
     Buffer d_grp(k::kMmvqIdsGroupBytes);
     for (size_t fi = 0; fi < std::size(fmt_cases); ++fi) {
@@ -1946,7 +1774,6 @@ int test_apple10_q3_moe_parity(g::Stream s) {
         }
     }
 
-    p::metal_a10_batch_r32_set_override(-1);
     p::metal_a10_small_n_set_override(-1);
     p::metal_moe_a10_set_q3_override(-1);
 
@@ -1957,203 +1784,165 @@ int test_apple10_q3_moe_parity(g::Stream s) {
     return bad;
 }
 
-void run_apple10_q3_bench(g::Stream s) {
-    struct BenchFmt {
-        const char* label;
-        int gu_type;
-        int d_type;
-    };
-    const BenchFmt fmts[] = {
-        {"IQ3_S/IQ3_S",     21, 21},
-        {"IQ3_XXS/IQ3_XXS", 18, 18},
-        {"Q3_K/Q3_K",       11, 11},
-        {"IQ4_XS/IQ4_XS",   23, 23},
-        {"IQ3_S/Q4_K",      21, 12},
-        {"Q3_K/IQ4_XS",     11, 23},
-    };
-    constexpr int kNi = 2048, kNFf = 512, kNExp = 256, kNUsed = 8;
-    constexpr int kMaxM = 32, kMaxRR = kMaxM * kNUsed;
-    constexpr int kCopies = 16;  // Expert-ID rotated across 256 experts (~294-408 MiB) for SLC-cold A/B.
-
-    p::metal_moe_a10_set_q3_override(1);
-    p::metal_a10_small_n_set_override(3);
-    p::metal_a10_batch_r32_set_override(1);
-
-    std::printf("\n=== Apple10 moe_a10 Q3 Gate-0 SLC-cold A/B (ni=%d, n_ff=%d, n_exp=%d, n_used=%d) ===\n",
-                kNi, kNFf, kNExp, kNUsed);
-
-    for (const auto& f : fmts) {
-        const size_t gu_b = q::row_bytes(f.gu_type, kNi) * size_t(kNFf);
-        const size_t down_off = 2ULL * gu_b;
-        const size_t d_b = q::row_bytes(f.d_type, kNFf) * size_t(kNi);
-        const size_t slot_stride = (down_off + d_b + 63ULL) & ~63ULL;
-        const size_t total_slots = size_t(kNExp);
-
-        std::mt19937 rng(5100 + uint32_t(f.gu_type) * 31u + uint32_t(f.d_type));
-        auto wg = make_quant_weights(f.gu_type, kNi, kNFf, rng);
-        auto wu = make_quant_weights(f.gu_type, kNi, kNFf, rng);
-        auto wd = make_quant_weights(f.d_type, kNFf, kNi, rng);
-        std::vector<uint8_t> one_slot(down_off + d_b);
-        std::memcpy(one_slot.data(), wg.data(), gu_b);
-        std::memcpy(one_slot.data() + gu_b, wu.data(), gu_b);
-        std::memcpy(one_slot.data() + down_off, wd.data(), d_b);
-
-        Buffer d_pool(slot_stride * total_slots);
-        std::vector<const void*> h_tab(total_slots);
-        for (size_t e = 0; e < total_slots; ++e) {
-            uint8_t* dst = static_cast<uint8_t*>(d_pool.ptr) + e * slot_stride;
-            ck(g::memcpy_sync(dst, one_slot.data(), one_slot.size(), g::kHostToDevice));
-            h_tab[e] = dst;
+int test_apple10_planar_n16_parity_and_icb(g::Stream s) {
+    int bad = 0;
+    struct Guard {
+        Guard() {
+            p::metal_a10_small_n_set_override(3);
+            p::metal_planar_moe_n16_set_override(1);
         }
-        Buffer d_table(total_slots * sizeof(void*));
-        d_table.put(h_tab.data(), total_slots * sizeof(void*));
-        ck(g::metal::register_indirect(d_table.ptr, h_tab.data(), total_slots));
-        const void* const* table = static_cast<const void* const*>(d_table.ptr);
+        ~Guard() {
+            p::metal_planar_moe_n16_set_override(-1);
+            p::metal_a10_small_n_set_override(-1);
+        }
+    } guard;
 
-        auto x_host = make_unit_rms_x(kMaxM, kNi, 5234);
-        Buffer d_x(x_host);
-        Buffer d_xh(size_t(kMaxM) * size_t(kNi) * sizeof(uint16_t));
-        md::dense_a10_f32_to_half_raw(d_x.as(), d_xh.ptr, kMaxM * kNi, s);
-        auto mid_seed = make_unit_rms_x(kMaxRR, kNFf, 5678);
-        Buffer d_mid_f(mid_seed);
-        Buffer d_mid_h(size_t(kMaxRR) * size_t(kNFf) * sizeof(uint16_t));
-        md::dense_a10_f32_to_half_raw(d_mid_f.as(), d_mid_h.ptr, kMaxRR * kNFf, s);
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL moe_a10_n16: %s\n", msg);
+            ++bad;
+        }
+    };
 
-        Buffer d_xq(size_t(kMaxM) * k::native_q8_1_bytes(kNi));
-        Buffer d_g(size_t(kMaxRR) * 2ULL * size_t(kNFf) * sizeof(float));
-        Buffer d_q8(size_t(kMaxRR) * k::native_q8_1_bytes(kNFf));
-        Buffer d_grp(k::kMmvqIdsGroupBytes);
-        Buffer d_out(size_t(kMaxRR) * size_t(kNi) * sizeof(float));
-        ck(g::stream_synchronize(s));
+    // Fail-closed fits & mutual-exclusion guards
+    expect(p::metal_moe_a10_fits(12, 14, 2048, 512, 1, 8, /*planar_moe_n16=*/true), "Q4_K+Q6_K M=1 must fit");
+    expect(p::metal_moe_a10_fits(13, 13, 2048, 512, 15, 8, /*planar_moe_n16=*/true), "Q5_K+Q5_K M=15 must fit");
+    expect(!p::metal_moe_a10_fits(14, 14, 2048, 512, 8, 8, /*planar_moe_n16=*/true), "Q6_K GU must be rejected");
+    expect(!p::metal_moe_a10_fits(12, 12, 2048, 512, 8, 8, /*planar_moe_n16=*/true), "Q4_K Down must be rejected");
+    {
+        const auto* dummy_tab = reinterpret_cast<const void* const*>(uintptr_t(0x1000));
+        const auto* dummy_grp = reinterpret_cast<const void*>(uintptr_t(0x2000));
+        const auto* dummy_x   = reinterpret_cast<const void*>(uintptr_t(0x3000));
+        auto* dummy_out       = reinterpret_cast<float*>(uintptr_t(0x5000));
+        expect(!p::metal_moe_a10_down(14, dummy_tab, 0ULL, dummy_grp, dummy_out, 512, 2048, 4, 8, s,
+                                      /*planar_q6_n8=*/true, /*planar_moe_n16=*/true),
+               "planar_q6_n8 && planar_moe_n16 must fail closed");
+        expect(!p::metal_moe_a10_gu(12, dummy_tab, 8ULL, dummy_grp, dummy_x, 2048, 512, 4, 8, s, true),
+               "non-16B up_off must fail closed");
+        expect(!p::metal_moe_a10_down(14, dummy_tab, 8ULL, dummy_grp, dummy_out, 512, 2048, 4, 8, s, false, true),
+               "non-16B down_off must fail closed");
+    }
 
-        const bool fused_cur_gu = p::native_mmvq_ids_gu_swiglu_q8_supported(f.gu_type);
-        std::printf("\nFormat %s (slot=%.1f KiB, pool=%.1f MiB, baseline_gu=%s)\n",
-                    f.label, double(down_off + d_b) / 1024.0,
-                    double(slot_stride * total_slots) / (1024.0 * 1024.0),
-                    fused_cur_gu ? "k1g_gu_swiglu_q8" : "native_mmvq_ids+swiglu_q8");
-        std::printf("%3s | %4s | %9s | %8s | %9s | %8s | %7s | %8s | %8s | %8s | %8s\n",
-                    "M", "uniq", "cur_us", "cur_GB/s", "a10_us", "a10_GB/s", "speedup",
-                    "gu_us", "gu_GB/s", "dn_us", "dn_GB/s");
+    constexpr int kNi = 2048, kNFf = 512, kNUsed = 8;
+    constexpr float kRelTol = 3e-3f;
+    Buffer d_grp(k::kMmvqIdsGroupBytes);
+    int total_checks = 0;
+    float worst_rel = 0.0f;
 
-        for (int M : {1, 4, 8, 16, 32}) {
-            const int rr = M * kNUsed;
-            std::vector<std::unique_ptr<Buffer>> d_ids_rot;
-            std::vector<std::unique_ptr<Buffer>> d_grp_rot;
-            int sum_uniq = 0;
-            for (int r = 0; r < kCopies; ++r) {
-                auto ids = gen_routing(kNExp, kNUsed, M, 1.2, uint32_t(61000 + M * 100 + r));
-                // Rotate expert IDs per copy so hot Zipfian experts traverse the full 256-expert pool (SLC-cold).
-                const int shift = (r * (kNExp / kCopies)) % kNExp;
-                for (int32_t& eid : ids) eid = (eid + shift) % kNExp;
-                std::vector<int32_t> u = ids;
-                std::sort(u.begin(), u.end());
-                u.erase(std::unique(u.begin(), u.end()), u.end());
-                sum_uniq += int(u.size());
-                auto ibuf = std::make_unique<Buffer>(size_t(rr) * sizeof(int32_t));
-                ibuf->put(ids.data(), size_t(rr) * sizeof(int32_t));
-                auto gbuf = std::make_unique<Buffer>(k::kMmvqIdsGroupBytes);
-                md::moe_a10_group_sort_desc_raw(ibuf->as<int32_t>(), rr, gbuf->ptr, s);
-                d_ids_rot.push_back(std::move(ibuf));
-                d_grp_rot.push_back(std::move(gbuf));
+    const struct { const char* name; int gu; int dn; uint32_t seed; } fmts[] = {
+        {"Q4_K/Q6_K", 12, 14, 71001u},
+        {"Q5_K/Q5_K", 13, 13, 72001u},
+    };
+    for (const auto& fc : fmts) {
+        auto bank = ExpertBank::build(fc.gu, fc.dn, kNi, kNFf, 128, 8, fc.seed, /*planar_moe_n16=*/true);
+        const size_t up_off = (bank.gu_bytes + 15ULL) & ~15ULL;
+
+        struct RunSpec { const char* tag; int M; std::vector<int32_t> ids; };
+        std::vector<RunSpec> runs;
+        // Solo M=1 (all m==1) + small batches M in {2, 3, 4, 8, 12, 15}
+        {
+            std::vector<int32_t> solo_ids(8);
+            for (int i = 0; i < 8; ++i) solo_ids[size_t(i)] = i * 5 + 1;
+            runs.push_back({"solo_m1", 1, std::move(solo_ids)});
+        }
+        // Forced explicit group sizes m in {1, 2, 3, 4, 8, 12, 16} (sum=46 -> M=6, n_used=8, rr=48, +2 singletons)
+        {
+            const int sizes[] = {16, 12, 8, 4, 3, 2, 1, 1, 1};
+            std::vector<int32_t> fids;
+            int eid = 0;
+            for (int sz : sizes) {
+                for (int k = 0; k < sz; ++k) fids.push_back(eid);
+                ++eid;
+            }
+            runs.push_back({"forced_m_1_2_3_4_8_12_16", 6, std::move(fids)});
+        }
+        for (int M : {2, 3, 4, 8, 12, 15}) {
+            runs.push_back({"zipf", M, gen_routing(64, kNUsed, M, 1.2, fc.seed + uint32_t(M * 31))});
+        }
+
+        for (const auto& rs : runs) {
+            const int rr = rs.M * kNUsed;
+            auto x_host = make_unit_rms_x(rs.M, kNi, fc.seed + uint32_t(total_checks * 17 + 3));
+            auto ref = ref_moe_f32(bank, x_host, rs.ids, kNUsed);
+
+            Buffer d_x(x_host);
+            Buffer d_ids(size_t(rr) * sizeof(int32_t));
+            d_ids.put(rs.ids.data(), size_t(rr) * sizeof(int32_t));
+            Buffer d_out(size_t(rr) * size_t(kNi) * sizeof(float));
+
+            auto run_once = [&]() -> bool {
+                void* xh = p::metal_dense_a10_to_half(d_x.as(), kNi, rs.M, s, false);
+                if (!xh) return false;
+                p::metal_moe_a10_group_sort_desc(d_ids.as<int32_t>(), rr, d_grp.ptr, s);
+                if (!p::metal_moe_a10_gu(fc.gu, bank.table_ptr(), up_off, d_grp.ptr, xh,
+                                         kNi, kNFf, rs.M, kNUsed, s, /*planar_moe_n16=*/true)) {
+                    return false;
+                }
+                return p::metal_moe_a10_down(fc.dn, bank.table_ptr(), bank.down_off, d_grp.ptr,
+                                             d_out.as(), kNFf, kNi, rs.M, kNUsed, s,
+                                             /*planar_q6_n8=*/false, /*planar_moe_n16=*/true);
+            };
+
+            ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(kNi) * sizeof(float), s));
+            if (!run_once()) {
+                std::printf("FAIL moe_a10_n16 %s %s M=%d: dispatch returned false\n", fc.name, rs.tag, rs.M);
+                ++bad;
+                ++total_checks;
+                continue;
             }
             ck(g::stream_synchronize(s));
+            auto eager = d_out.read(size_t(rr) * size_t(kNi));
+            auto st = eval_l2_err(eager, ref);
+            worst_rel = std::max(worst_rel, st.rel_err);
+            ++total_checks;
+            if (!st.finite || st.rel_err >= kRelTol) {
+                std::printf("FAIL moe_a10_n16 %s %s M=%d: finite=%d max_abs=%g rel_err=%.3e (tol=%.1e)\n",
+                            fc.name, rs.tag, rs.M, int(st.finite), st.max_abs, st.rel_err, kRelTol);
+                ++bad;
+                continue;
+            }
 
-            const double avg_uniq = double(sum_uniq) / double(kCopies);
-            const double dedup_bytes = avg_uniq * double(down_off + d_b);
-            const double gu_dedup_bytes = avg_uniq * 2.0 * double(gu_b);
-            const double dn_dedup_bytes = avg_uniq * double(d_b);
-            const size_t xq_row = k::native_q8_1_bytes(kNi);
-            const size_t q8_row = k::native_q8_1_bytes(kNFf);
-
-            auto run_cur = [&](int r) {
-                const int32_t* ids_p = d_ids_rot[size_t(r % kCopies)]->as<int32_t>();
-                k::native_quantize_q8_1(d_x.as(), d_xq.ptr, kNi * M, 1, s);
-                void* grp_ptr = (M > 1) ? d_grp.ptr : nullptr;
-                if (grp_ptr) k::native_mmvq_ids_group(ids_p, rr, grp_ptr, s);
-                if (fused_cur_gu) {
-                    const p::MmvqIdsGuSwiglu gu{table, ids_p, 0, gu_b, d_xq.ptr, xq_row, kNUsed,
-                                                d_q8.ptr, grp_ptr, grp_ptr != nullptr};
-                    p::native_mmvq_ids_gu_swiglu_q8(f.gu_type, gu, rr, kNi, kNFf, s);
-                } else {
-                    const k::MmvqIds gate_up{table, ids_p, 0, d_xq.ptr, xq_row, kNUsed,
-                                             d_g.as(), 2ULL * size_t(kNFf), 0, grp_ptr, grp_ptr != nullptr};
-                    k::native_mmvq_ids(f.gu_type, gate_up, rr, kNi, 2 * kNFf, s);
-                    p::swiglu_rows_quantize_q8_1(d_g.as(), d_q8.ptr, kNFf, rr, s);
+            // ICB Graph capture & 3x bitwise-identical replay on solo M=1 and batched M=12
+            if (rs.M == 1 || rs.M == 12) {
+                ck(g::begin_capture(s));
+                const bool cap_ok = run_once();
+                g::Graph gr{};
+                ck(g::end_capture(s, &gr));
+                if (!cap_ok) {
+                    g::graph_destroy(gr);
+                    std::printf("FAIL moe_a10_n16 ICB capture %s M=%d\n", fc.name, rs.M);
+                    ++bad;
+                    continue;
                 }
-                const k::MmvqIds dn{table, ids_p, down_off, d_q8.ptr, q8_row, 1, d_out.as(),
-                                    size_t(kNi), 0, grp_ptr, grp_ptr != nullptr};
-                k::native_mmvq_ids(f.d_type, dn, rr, kNFf, kNi, s);
-            };
-
-            bool a10_ok = true;
-            auto run_a10 = [&](int r) {
-                const int32_t* ids_p = d_ids_rot[size_t(r % kCopies)]->as<int32_t>();
-                void* xh = p::metal_dense_a10_to_half(d_x.as(), kNi, M, s, false);
-                p::metal_moe_a10_group_sort_desc(ids_p, rr, d_grp.ptr, s);
-                const bool g_ok = xh && p::metal_moe_a10_gu(f.gu_type, table, gu_b, d_grp.ptr, xh,
-                                                            kNi, kNFf, M, kNUsed, s);
-                const bool d_ok = g_ok && p::metal_moe_a10_down(f.d_type, table, down_off, d_grp.ptr,
-                                                                d_out.as(), kNFf, kNi, M, kNUsed, s);
-                if (!d_ok) a10_ok = false;
-            };
-
-            auto measure_us = [&](auto&& fn) {
-                for (int w = 0; w < 4; ++w) fn(w);
-                ck(g::stream_synchronize(s));
-                double best = 1e30;
-                const int reps = 48;
-                for (int rd = 0; rd < 3; ++rd) {
-                    const auto t0 = std::chrono::steady_clock::now();
-                    for (int i = 0; i < reps; ++i) fn(i);
+                g::GraphExec ex{};
+                ck(g::graph_instantiate(&ex, gr));
+                for (int rep = 0; rep < 3; ++rep) {
+                    ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(kNi) * sizeof(float), s));
+                    ck(g::graph_launch(ex, s));
                     ck(g::stream_synchronize(s));
-                    const double us = std::chrono::duration<double, std::micro>(
-                                          std::chrono::steady_clock::now() - t0).count() / reps;
-                    best = std::min(best, us);
+                    auto got = d_out.read(size_t(rr) * size_t(kNi));
+                    if (std::memcmp(got.data(), eager.data(), eager.size() * sizeof(float)) != 0) {
+                        std::printf("FAIL moe_a10_n16 ICB replay %s M=%d rep=%d: mismatch vs eager\n",
+                                    fc.name, rs.M, rep);
+                        ++bad;
+                    }
                 }
-                return best;
-            };
-
-            const double cur_us = measure_us(run_cur);
-            const double a10_us = measure_us(run_a10);
-            const double gu_us = measure_us([&](int r) {
-                void* gp = d_grp_rot[size_t(r % kCopies)]->ptr;
-                md::moe_a10_gu_direct_raw(f.gu_type, table, 0ULL, gu_b, gp, d_xh.ptr, d_mid_h.ptr,
-                                          kNi, kNFf, M, rr, kNUsed, s);
-            });
-            const double dn_us = measure_us([&](int r) {
-                void* gp = d_grp_rot[size_t(r % kCopies)]->ptr;
-                md::moe_a10_down_raw(f.d_type, table, down_off, gp, d_mid_h.ptr, d_out.as(),
-                                     kNFf, kNi, rr, kNUsed, s);
-            });
-            if (!a10_ok) {
-                std::printf("%3d | %4.1f | ERROR: moe_a10 dispatch returned false!\n", M, avg_uniq);
-            } else {
-                std::printf("%3d | %4.1f | %9.1f | %8.1f | %9.1f | %8.1f | %6.2fx | %8.1f | %8.1f | %8.1f | %8.1f\n",
-                            M, avg_uniq,
-                            cur_us, dedup_bytes / cur_us / 1e3,
-                            a10_us, dedup_bytes / a10_us / 1e3,
-                            cur_us / a10_us,
-                            gu_us, gu_dedup_bytes / gu_us / 1e3,
-                            dn_us, dn_dedup_bytes / dn_us / 1e3);
+                g::graph_exec_destroy(ex);
+                g::graph_destroy(gr);
             }
         }
     }
 
-    p::metal_a10_batch_r32_set_override(-1);
-    p::metal_a10_small_n_set_override(-1);
-    p::metal_moe_a10_set_q3_override(-1);
+    if (bad == 0) {
+        std::printf("PASS Apple10 moe_a10 planar_n16 parity & ICB replay: %d/%d cases (M=1..15 + m=1,2,3,4,8,12,16), worst rel_err=%.3e\n",
+                    total_checks, total_checks, worst_rel);
+    }
+    return bad;
 }
 
 }  // namespace
 
-int main(int argc, char** argv) {
-    bool do_bench = false;
-    bool do_bench_q3 = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--bench") do_bench = true;
-        if (std::string_view(argv[i]) == "--bench-q3") do_bench_q3 = true;
-    }
-
+int main() {
     g::Stream s = nullptr;
     ck(g::stream_create(&s));
     g::metal::set_optimize(true);
@@ -2224,6 +2013,12 @@ int main(int argc, char** argv) {
         // Verify warm scratch allocates ONLY mid_h (512 KiB).
         p::warm_dense_a10_pipelines();
         p::warm_moe_a10_pipelines();
+        if (md::parse_optional_bool_env("STRATA_METAL_PLANAR_MOE_N16") <= 0 &&
+            md::moe_a10_warmed_n16_pipelines_for_test() != 0) {
+            std::printf("FAIL Apple10 warm: STRATA_METAL_PLANAR_MOE_N16 OFF warmed %zu N16 pipelines (expected 0)\n",
+                        md::moe_a10_warmed_n16_pipelines_for_test());
+            ++bad;
+        }
         const size_t warmed_bytes = md::moe_a10_scratch_allocated_bytes();
         if (warmed_bytes != kExpectedMidBytes) {
             std::printf("FAIL Apple10 warm scratch: got %zu bytes (expected %zu = 512 KiB)\n",
@@ -2248,6 +2043,7 @@ int main(int argc, char** argv) {
             bad += test_apple10_q3_moe_parity(s);
             bad += test_apple10_graph_replay(s);
             bad += test_apple10_q3_graph_replay(s);
+            bad += test_apple10_planar_n16_parity_and_icb(s);
 
             const size_t post_bytes = md::moe_a10_scratch_allocated_bytes();
             if (post_bytes != kExpectedMidBytes) {
@@ -2257,9 +2053,6 @@ int main(int argc, char** argv) {
             } else {
                 std::printf("PASS Apple10 post-run scratch: %zu bytes (512 KiB mid_h)\n", post_bytes);
             }
-
-            if (do_bench) run_apple10_bench(s);
-            if (do_bench_q3) run_apple10_q3_bench(s);
         } else {
             std::printf("FAIL Apple10: metal_moe_a10_enabled() remained false\n");
             ++bad;

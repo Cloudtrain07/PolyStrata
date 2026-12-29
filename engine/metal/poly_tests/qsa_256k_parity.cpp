@@ -15,7 +15,6 @@
 #include "ggml.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -136,9 +135,10 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
     p::q4_metal_qsa_score_simt_r_set_override(-1);
     p::set_qsa_decode_u16_for_test(-1);
 
-    auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+    auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib, bool a11 = false) {
         md::MetalHwTopo t{};
         t.is_apple10 = a10;
+        t.is_apple11 = a11;
         t.gpu_gen = gen;
         t.gpu_cores = cores;
         t.host_ram_bytes = ram_gib << 30;
@@ -148,32 +148,31 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
         make_topo(false, 16, 8, 16),
         make_topo(false, 16, 10, 16),
         make_topo(false, 16, 16, 24),
-        make_topo(false, 15, 8, 24),   // verified Apple9 M3 8c 24 GiB
-        make_topo(false, 15, 10, 24),  // verified Apple9 M3 10c 24 GiB
+        make_topo(false, 16, 20, 48),  // Apple9 M4 Pro (apple9-base)
+        make_topo(false, 15, 8, 24),   // Apple9 M3 8c 24 GiB
+        make_topo(false, 15, 10, 24),  // Apple9 M3 10c 24 GiB
+        make_topo(false, 15, 10, 16),  // Apple9 M3 16 GiB (apple9-stream-base)
+        make_topo(false, 15, 14, 18),  // Apple9 M3 Pro 14c (apple9-stream-base)
+        make_topo(false, 15, 40, 128), // Apple9 M3 Max (apple9-base)
     };
     const md::MetalHwTopo a9_unmeasured[] = {
-        make_topo(false, 15, 10, 16),  // M3 16 GiB (<= 18 GiB)
-        make_topo(false, 15, 10, 18),  // M3 18 GiB (<= 18 GiB boundary)
-        make_topo(false, 15, 14, 18),  // M3 Pro 14c 18 GiB (unmeasured)
-        make_topo(false, 15, 14, 24),  // M3 Pro 14c 24 GiB (> 10 cores)
-        make_topo(false, 15, 16, 24),  // M3 16c 24 GiB (> 10 cores)
-        make_topo(false, 15, 10, 32),  // M3 32 GiB (> 24 GiB)
-        make_topo(false, 15, 7, 24),   // M3 < 8 cores
-        make_topo(false, 14, 10, 24),  // M2 24 GiB (gen == 14)
-        make_topo(false, 16, 10, 32),  // M4 32G (> 24 GiB)
-        make_topo(false, 16, 20, 24),  // M4 20c (> 16 cores)
-        make_topo(false, 16, 7, 16),   // < 8 cores
-        make_topo(false, 16, 10, 0),   // unknown RAM
+        make_topo(false, 15, 7, 24),         // M3 < 8 cores
+        make_topo(false, 14, 10, 24),        // M2 24 GiB (gen == 14)
+        make_topo(false, 13, 32, 64),        // M1 Max (gen == 13)
+        make_topo(false, 16, 7, 16),         // M4 < 8 cores
+        make_topo(false, 16, 10, 16, true),  // is_apple11=true
     };
     const md::MetalHwTopo a10_tiers[] = {
-        make_topo(true, 17, 10, 16),   // unmeasured Apple10 Base (<16c, <64 GiB)
-        make_topo(true, 17, 20, 64),   // verified Apple10 Pro (apple10-64g+)
-        make_topo(true, 17, 40, 64),   // unmeasured Apple10 Max (40c)
-        make_topo(true, 17, 64, 256),  // verified Apple10 Ultra (apple10-ultra-96g+)
+        make_topo(true, 17, 10, 16),         // Apple10 Stream Base (apple10-stream-base)
+        make_topo(true, 17, 20, 48),         // Apple10 48 GiB (baseline)
+        make_topo(true, 17, 20, 64),         // Apple10 Pro (apple10-64g+)
+        make_topo(true, 17, 40, 64),         // Apple10 Max (apple10-base-64g+)
+        make_topo(true, 17, 64, 256),        // Apple10 Ultra (apple10-ultra-96g+)
+        make_topo(true, 18, 20, 64, true),   // Apple11 (baseline)
     };
 
-    // apple10_mode: 0 = OFF on all Apple10, 1 = ON on all Apple10 when m5_decode=1,
-    //               2 = ON only on verified Apple10 >= 64 GiB (is_apple10_verified_tier).
+    // apple10_mode: 0 = OFF on all Apple10, 1 = ON on Apple10 gen17 when m5_decode=1,
+    //               2 = ON on Layer 1/2 Apple10 tiers (metal_tier_defaults(t, true).qsa_topk_decode_par).
     auto check_a9_verified_policy = [&](const char* env_name, auto set_ov, auto fn, int apple10_mode) {
         const bool env_unset = (md::parse_optional_bool_env(env_name) < 0);
         const bool m5_unset = (md::parse_optional_bool_env("STRATA_METAL_M5_DECODE") < 0);
@@ -184,7 +183,7 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
             for (const auto& t : a9_verified_on) {
                 md::set_hw_topo_override_for_test(&t);
                 if (!fn()) {
-                    std::printf("FAIL policy %s: expected ON on verified Apple9 (gen=%d c=%d ram=%lluG)\n",
+                    std::printf("FAIL policy %s: expected ON on Apple9 base (gen=%d c=%d ram=%lluG)\n",
                                 env_name, t.gpu_gen, t.gpu_cores,
                                 static_cast<unsigned long long>(t.host_ram_bytes >> 30));
                     ++bad;
@@ -193,7 +192,7 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
             for (const auto& t : a9_unmeasured) {
                 md::set_hw_topo_override_for_test(&t);
                 if (fn()) {
-                    std::printf("FAIL policy %s: expected OFF on unmeasured Apple9 (gen=%d c=%d ram=%lluG)\n",
+                    std::printf("FAIL policy %s: expected OFF on excluded non-Apple9 (gen=%d c=%d ram=%lluG)\n",
                                 env_name, t.gpu_gen, t.gpu_cores,
                                 static_cast<unsigned long long>(t.host_ram_bytes >> 30));
                     ++bad;
@@ -201,17 +200,17 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
             }
             for (const auto& t : a10_tiers) {
                 md::set_hw_topo_override_for_test(&t);
-                const bool want_a10 = (apple10_mode == 1) ||
-                                      (apple10_mode == 2 && md::is_apple10_verified_tier(t));
+                const bool want_a10 = (apple10_mode == 1 && md::is_apple10_gen17(t)) ||
+                                      (apple10_mode == 2 && md::metal_tier_defaults(t, true).qsa_topk_decode_par);
                 if (fn() != want_a10) {
-                    std::printf("FAIL policy %s: expected %s on Apple10 (c=%d ram=%lluG)\n",
-                                env_name, want_a10 ? "ON" : "OFF", t.gpu_cores,
+                    std::printf("FAIL policy %s: expected %s on Apple10/11 (gen=%d c=%d ram=%lluG)\n",
+                                env_name, want_a10 ? "ON" : "OFF", t.gpu_gen, t.gpu_cores,
                                 static_cast<unsigned long long>(t.host_ram_bytes >> 30));
                     ++bad;
                 }
             }
             if (apple10_mode == 1) {
-                md::set_hw_topo_override_for_test(&a10_tiers[1]);
+                md::set_hw_topo_override_for_test(&a10_tiers[2]);
                 md::set_m5_decode_for_test(0);
                 if (fn()) {
                     std::printf("FAIL policy %s: expected OFF on Apple10 when m5_decode=0\n", env_name);
@@ -297,16 +296,17 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
     expect(md::q4_qsa_topk_dp_scratch_bytes() == 0, "prewarm when disabled must allocate 0 bytes");
 
     p::set_qsa_topk_decode_par_for_test(1);
-    // Zero-alloc check: <= 4096 and <= 16384 blocks must allocate 0 DP scratch bytes
+    // Zero-alloc check: <= 4096 and <= 16384 blocks (including wide rows=17/32/64) must allocate 0 DP scratch bytes
     for (int stride : {4096, 8192, 16384}) {
-        const int rows = 4, top_blocks = 64, idx_block = 4;
+        const int rows = (stride == 4096) ? 4 : 64;
+        const int top_blocks = 64, idx_block = 4;
         const int sel_cap = top_blocks * idx_block + idx_block;
         std::vector<float> h_s(size_t(rows) * size_t(stride), 0.25f);
         Buffer d_s(h_s);
         Buffer d_ids(size_t(rows) * size_t(sel_cap) * sizeof(int32_t));
         Buffer d_cnt(size_t(rows) * sizeof(int32_t));
         p::q4_qsa_topk(d_s.as<float>(), stride, d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
-                       top_blocks, idx_block, int64_t(stride) * idx_block - 1, rows, s);
+                       top_blocks, idx_block, int64_t(stride) * idx_block - rows - 1, rows, s);
         ck(g::stream_synchronize(s));
         expect(md::q4_qsa_topk_dp_scratch_bytes() == 0, "dp scratch must remain 0 for stride <= 16384");
     }
@@ -357,16 +357,25 @@ int test_topk_decode_par_parity(g::Stream s, std::mt19937& rng) {
     const int idx_block = 4;
     struct Case { int stride; int rows; int top_b; bool per_row; int pat; };
     const Case cases[] = {
-        // 1-dispatch bitset (4097..16384)
+        // 1-dispatch bitset (4097..16384, rows up to 256 with 0 B scratch)
         {4097,  1,   64, false, 0},
         {4097,  8,  512, false, 1},  // ties
         {8192,  4, 1024, true,  0},
+        {8192,  17, 512, true,  0},  // rows=17 wide fast path
+        {8192,  32, 512, true,  1},  // rows=32 ties
+        {8192,  64, 512, false, 0},  // rows=64 fast path
         {16384, 16, 512, false, 2},  // NaN / -inf mix
         {16384, 4,  512, true,  3},  // edge: n_blocks == 0 and <= top_blocks
-        // 2-stage hist+select (>16384)
+        {16384, 17, 512, true,  2},  // rows=17 NaN / -inf mix
+        {16384, 32, 512, true,  0},  // rows=32 fast path
+        {16384, 64, 512, true,  1},  // rows=64 ties
+        // 2-stage hist+select (>16384, rows up to 64 with 512 KiB scratch)
         {16385, 1,   64, false, 0},
         {16385, 8,  512, true,  1},  // ties + non-4-aligned
         {32768, 4, 1024, false, 2},  // NaN / -inf mix
+        {32768, 17, 512, true,  0},  // rows=17 2-stage
+        {32768, 32, 512, true,  1},  // rows=32 2-stage ties
+        {32768, 64, 512, true,  2},  // rows=64 2-stage NaN / -inf + mixed short/long
         {66250, 1,  512, false, 0},  // 256K scale non-4-aligned
         {66250, 8,  512, false, 1},  // 256K scale ties
         {66250, 4,  512, true,  3},  // 256K scale mixed short/long per_row_at
@@ -398,7 +407,7 @@ int test_topk_decode_par_parity(g::Stream s, std::mt19937& rng) {
 
         std::vector<long long> h_at;
         Buffer d_at(std::max<size_t>(64, size_t(c.rows) * 2u * sizeof(long long)));
-        const int64_t pos_fixed = int64_t(c.stride) * idx_block - 2;
+        const int64_t pos_fixed = int64_t(c.stride) * idx_block - c.rows - 1;
         if (c.per_row) {
             h_at.resize(size_t(c.rows) * 2u, 0);
             for (int r = 0; r < c.rows; ++r) {
@@ -438,6 +447,42 @@ int test_topk_decode_par_parity(g::Stream s, std::mt19937& rng) {
                            d_ids_ref.read<int32_t>(size_t(c.rows) * size_t(sel_cap)),
                            d_cnt_ref.read<int32_t>(size_t(c.rows)),
                            c.rows, sel_cap, lbl);
+
+        // Consecutive replay with a distinct score matrix for wide rows (17/32/64) to prove
+        // g_hist stays cleanly zeroed across calls with zero stale bin bleed.
+        if (c.rows >= 17) {
+            for (int r = 0; r < c.rows; ++r) {
+                float* rp = h_s.data() + size_t(r) * size_t(c.stride);
+                for (int b = 0; b < c.stride; ++b) {
+                    rp[b] = dist(rng);
+                }
+            }
+            d_s.put(h_s.data(), h_s.size() * sizeof(float));
+            p::set_qsa_topk_decode_par_for_test(0);
+            if (c.per_row) {
+                p::q4_qsa_topk_seqs_metal(d_s.as<float>(), c.stride, d_ids_ref.as<int32_t>(), sel_cap,
+                                          d_cnt_ref.as<int32_t>(), c.top_b, idx_block, d_at.as<long long>(), c.rows, s);
+            } else {
+                p::q4_qsa_topk(d_s.as<float>(), c.stride, d_ids_ref.as<int32_t>(), sel_cap,
+                               d_cnt_ref.as<int32_t>(), c.top_b, idx_block, pos_fixed, c.rows, s);
+            }
+            p::set_qsa_topk_decode_par_for_test(1);
+            if (c.per_row) {
+                p::q4_qsa_topk_seqs_metal(d_s.as<float>(), c.stride, d_ids_got.as<int32_t>(), sel_cap,
+                                          d_cnt_got.as<int32_t>(), c.top_b, idx_block, d_at.as<long long>(), c.rows, s);
+            } else {
+                p::q4_qsa_topk(d_s.as<float>(), c.stride, d_ids_got.as<int32_t>(), sel_cap,
+                               d_cnt_got.as<int32_t>(), c.top_b, idx_block, pos_fixed, c.rows, s);
+            }
+            ck(g::stream_synchronize(s));
+            std::snprintf(lbl, sizeof lbl, "dp_topk_replay2(stride=%d,M=%d,K=%d,per=%d)",
+                          c.stride, c.rows, c.top_b, int(c.per_row));
+            bad += compare_sel(d_ids_got.read<int32_t>(size_t(c.rows) * size_t(sel_cap)),
+                               d_cnt_got.read<int32_t>(size_t(c.rows)),
+                               d_ids_ref.read<int32_t>(size_t(c.rows) * size_t(sel_cap)),
+                               d_cnt_ref.read<int32_t>(size_t(c.rows)),
+                               c.rows, sel_cap, lbl);
+        }
     }
 
     // Verify eager 2-stage DP scratch frees cleanly to 0 bytes BEFORE any ICB graph captures it
@@ -467,8 +512,8 @@ int test_topk_decode_par_parity(g::Stream s, std::mt19937& rng) {
 
         p::set_qsa_topk_decode_par_for_test(1);
         p::q4_metal_qsa_topk_dp_prewarm(s);
-        if (md::q4_qsa_topk_dp_scratch_bytes() != 131072u) {
-            std::printf("FAIL dp_prewarm_256k: expected 131072 scratch bytes, got %zu\n",
+        if (md::q4_qsa_topk_dp_scratch_bytes() != 524288u) {
+            std::printf("FAIL dp_prewarm_256k: expected 524288 scratch bytes, got %zu\n",
                         md::q4_qsa_topk_dp_scratch_bytes());
             ++bad;
         }
@@ -480,7 +525,7 @@ int test_topk_decode_par_parity(g::Stream s, std::mt19937& rng) {
         ck(g::end_capture(s, &graph));
         // If capture fell back to large_2pass, captured_in_graph would still be false and release() would free to 0.
         md::release_qsa_topk_dp_scratch(s);
-        if (md::q4_qsa_topk_dp_scratch_bytes() != 131072u) {
+        if (md::q4_qsa_topk_dp_scratch_bytes() != 524288u) {
             std::printf("FAIL dp_prewarm_256k: ICB capture fell back to large_2pass (scratch=%zu)\n",
                         md::q4_qsa_topk_dp_scratch_bytes());
             ++bad;
@@ -1012,7 +1057,7 @@ int compare_f32_zero_ulp(const std::vector<float>& got, const std::vector<float>
     return 1;
 }
 
-int test_score_simt_r_parity_and_bench(g::Stream s, std::mt19937& rng) {
+int test_score_simt_r_parity(g::Stream s, std::mt19937& rng) {
     int bad = 0;
     const int idx_heads = 4, idx_dim = 128, idx_block = 4;
     const int kMaxRows = 4;
@@ -1229,61 +1274,8 @@ int test_score_simt_r_parity_and_bench(g::Stream s, std::mt19937& rng) {
         ck(g::graph_exec_destroy(exec));
     }
 
-    // 4) Microbenchmark: q4_qsa_score_batch_mma_f16 vs q4_qsa_score_f16_r2 at max_blocks=65536, rows=2
-    {
-        const int max_blocks = kMaxBlocks;
-        const int rows = 2;
-        const int64_t pos = int64_t(max_blocks - 4) * int64_t(idx_block) + 2;
-        const int kWarm = 5;
-        const int kReps = 30;
-        const double k_bytes = 2.0 * double(max_blocks) * double(idx_dim);
-        const double score_bytes = 4.0 * double(rows) * double(max_blocks);
-        const double total_bytes = k_bytes + score_bytes;
-
-        g::metal::set_optimize(true);
-        p::q4_metal_qsa_score_simt_r_set_override(0);
-        for (int w = 0; w < kWarm; ++w) {
-            p::q4_qsa_score_f16(d_q.as<float>(), d_pool_64k.as<uint16_t>(), d_sc_ref.as<float>(),
-                                max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, s);
-        }
-        ck(g::stream_synchronize(s));
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int rep = 0; rep < kReps; ++rep) {
-            p::q4_qsa_score_f16(d_q.as<float>(), d_pool_64k.as<uint16_t>(), d_sc_ref.as<float>(),
-                                max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, s);
-        }
-        ck(g::stream_synchronize(s));
-        const double mma_ms = std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - t0)
-                                  .count() /
-                              double(kReps);
-
-        p::q4_metal_qsa_score_simt_r_set_override(1);
-        for (int w = 0; w < kWarm; ++w) {
-            p::q4_qsa_score_f16(d_q.as<float>(), d_pool_64k.as<uint16_t>(), d_sc_got.as<float>(),
-                                max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, s);
-        }
-        ck(g::stream_synchronize(s));
-        const auto t1 = std::chrono::steady_clock::now();
-        for (int rep = 0; rep < kReps; ++rep) {
-            p::q4_qsa_score_f16(d_q.as<float>(), d_pool_64k.as<uint16_t>(), d_sc_got.as<float>(),
-                                max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, s);
-        }
-        ck(g::stream_synchronize(s));
-        const double simt_r_ms = std::chrono::duration<double, std::milli>(
-                                     std::chrono::steady_clock::now() - t1)
-                                     .count() /
-                                 double(kReps);
-
-        std::printf("qsa_score_256k_bench(M=%d,B=%d): mma_ms=%.4f (%.1f GB/s) simt_r2_ms=%.4f (%.1f GB/s, %.2fx)\n",
-                    rows, max_blocks,
-                    mma_ms, (total_bytes / (mma_ms * 1e-3)) / 1e9,
-                    simt_r_ms, (total_bytes / (simt_r_ms * 1e-3)) / 1e9,
-                    mma_ms / simt_r_ms);
-    }
-
     restore_env();
-    std::printf("score_simt_r_parity_and_bench (0-ULP r2 + rows=4 MMA + CoW + ICB + 256K bench): %s\n",
+    std::printf("score_simt_r_parity (0-ULP r2 + rows=4 MMA + CoW + ICB): %s\n",
                 bad ? "FAIL" : "OK");
     return bad;
 }
@@ -1302,7 +1294,7 @@ int main() {
     bad += test_topk_decode_par_parity(s, rng);
     bad += test_u16_topk_parity(s, rng);
     bad += test_nvfp4_stacking_and_u16_score(s, rng, is_a10);
-    bad += test_score_simt_r_parity_and_bench(s, rng);
+    bad += test_score_simt_r_parity(s, rng);
 
     ck(g::stream_destroy(s));
     std::printf("poly_qsa_256k_parity: %s\n", bad ? "FAIL" : "PASS");
