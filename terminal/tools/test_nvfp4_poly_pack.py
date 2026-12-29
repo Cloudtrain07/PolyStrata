@@ -750,15 +750,17 @@ class TestSyntheticQwen4EndToEnd(unittest.TestCase):
         self.assertLess(mid_free, s1_sz + s2_sz + PP._DISK_MARGIN_BYTES)
 
         real_stat = os.stat
-        tmp_resolved = cross_tmp.resolve()
+        tmp_real_st = real_stat(cross_tmp)
+        tmp_dev_ino = (tmp_real_st.st_dev, tmp_real_st.st_ino)
 
         def fake_stat(p, *args, **kwargs):
             st = real_stat(p, *args, **kwargs)
-            fake_dev = 999999 if Path(p).resolve() == tmp_resolved else 111111
-            return mock.Mock(st_dev=fake_dev, st_size=st.st_size, st_mode=st.st_mode)
+            fake_dev = 999999 if (st.st_dev, st.st_ino) == tmp_dev_ino else 111111
+            return mock.Mock(st_dev=fake_dev, st_ino=st.st_ino, st_size=st.st_size, st_mode=st.st_mode)
 
         def fake_du_cross(p):
-            if Path(p).resolve() == tmp_resolved:
+            du_st = real_stat(p)
+            if (du_st.st_dev, du_st.st_ino) == tmp_dev_ino:
                 return shutil._ntuple_diskusage(1 << 40, 0, mid_free)
             return shutil._ntuple_diskusage(1 << 40, 0, 1 << 39)
 

@@ -2,11 +2,13 @@
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/poly/kernels.hpp"
+#include "attn_flash_dec128_q8.hpp"
 #include "qwen4_kernels.hpp"
 #include "bell.cuh"
 #include "bell_limits.hpp"
 #include "bf16_wide_gemv.hpp"
 #include "cuda_hw_topo.hpp"
+#include "prefill_q8_fuse_policy.hpp"
 #include "cuda_moe_agg.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -22,6 +24,10 @@
 #include <cuda_bf16.h>
 #endif
 #include <cuda_runtime.h>
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__)
+#include "attn_flash_dec128_q8.cuh"
+#endif
 #if defined(STRATA_USE_HIP)
 #include "hip_prefill_gemm.cuh"
 #include "hip_split_attend.cuh"
@@ -4881,9 +4887,10 @@ void* blas_create(void* stream) {
     !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && defined(CUDART_VERSION) && CUDART_VERSION >= 11000
     // Warm up cuBLAS BF16 Tensor Core kernels during load strictly on verified sm120-96g-linux autotune tiers
     // (active_cuda_tier_defaults().default_prompt_batch >= 4096 is 0 on all other tiers and when STRATA_CUDA_AUTOTUNE=0,
-    // and stays header-inline so standalone kernels.cu test binaries do not need to link cuda_hw_topo.cpp).
+    // and stays header-inline so standalone kernels.cu test binaries do not need to link cuda_hw_topo.cpp),
+    // or when opt-in STRATA_POLY_CUDA_PREFILL_FUSE_Q8P=1 is enabled.
     if (const char* v = std::getenv("STRATA_POLY_WARMUP"); !(v && v[0] == '0') &&
-        cuda_detail::active_cuda_tier_defaults().default_prompt_batch >= 4096) {
+        (cuda_detail::active_cuda_tier_defaults().default_prompt_batch >= 4096 || prefill_q8_fuse_enabled())) {
         int dev = 0, maj = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj >= 8) {
@@ -6079,6 +6086,12 @@ void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int6
                                                                                   first, c, blocks, at, sinks, ml_out);
             }
         }
+        return;
+    }
+    if (dim == 128 && kq && vq &&
+        attn_flash_dec128_q8::try_launch(q, score, score_floats, out, rows, dim, n_head, kv_heads, pos, scale,
+                                         window, ring, whole, at, room, sinks, ml_out, kq8.codes, kq8.scales,
+                                         kq8.rs, kq8.ss, vq8.codes, vq8.scales, vq8.rs, vq8.ss, stream)) {
         return;
     }
     for (int first = 0; first < rows; first += chunk) {

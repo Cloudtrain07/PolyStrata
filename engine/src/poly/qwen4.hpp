@@ -278,7 +278,11 @@ protected:
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_step(int32_t token, int i) override;
     void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out,
-                       float* out_h = nullptr) override;
+                       float* out_h = nullptr, bool need_prob = true) override;
+    bool try_draft_many_chain_graph(const int* active_idx, const int* active_seqs,
+                                    const int64_t* active_pos0, const int32_t* active_toks,
+                                    int m, int max_depth,
+                                    int32_t* out_drafts_flat, int* out_n_drafts, int stride) override;
     bool try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_tok) override;
     size_t recurrent_floats() const override;
     void init_state_layout() override;
@@ -429,6 +433,7 @@ protected:
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     void slots_moved() override;
+    bool card_route_params(int il, int n, CardRouteParams& out) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     size_t direct_file_bytes() const override { return (ple_direct_ ? ple_table_bytes_ : 0) + gg_shadowed_ple_bytes_; }
     bool ple_direct_active() const noexcept override { return ple_direct_; }
@@ -778,15 +783,18 @@ private:
     GrWeights load_gr(int il, const char* prefix, bool need_inject);
     Dev load_hc_norm(const TensorInfo* t, const std::string& name);
     void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n,
-                 void** out_xh = nullptr, bool use_cached_part_ss = false);
+                 void** out_xh = nullptr, bool use_cached_part_ss = false,
+                 bool emit_xn_q8p = false, bool skip_mixed = false);
     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                              float* out_mixed, void* out_xq, float* out_inj, int n,
-                             const Q4GrMoeCombine* moe_combine = nullptr, void** out_xh = nullptr);
+                             const Q4GrMoeCombine* moe_combine = nullptr, void** out_xh = nullptr,
+                             bool emit_xn_q8p = false, bool skip_mixed = false);
     /// A prompt batch's HC up projection and gate mean as one kernel (q4_gr_up_mean_tc): the FP32 gate is never
     /// written.  The norm before it wrote gr_inv_; false, nothing done, where it does not apply.
     /// rs / w_norm: optional overrides for gr_inv_ and w.norm.
     bool gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, void* out_xq, int n,
-                     const float* rs = nullptr, const float* w_norm = nullptr);
+                     const float* rs = nullptr, const float* w_norm = nullptr,
+                     bool emit_xn_q8p = false, bool skip_mixed = false);
     bool gr_up_tc_ready(const GrWeights& w, int n) const;
     bool gr_up_fusable(const GrWeights& w, int n) const;
     bool gr_planes_mma_pair_ok(const GrWeights& w) const noexcept;
@@ -795,7 +803,23 @@ private:
     /// Opt-in CUDA fused HC/GR norm -> direct q8_planes activation quantization + DenseTc::mul_q8_prepared +
     /// gr_up_fused (STRATA_POLY_GR_NORM_Q8_FUSED=1), skipping dead FP32 gr_xn_ write.
     bool try_gr_norm_q8_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
-                              bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n);
+                              bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
+                              bool emit_xn_q8p = false, bool skip_mixed = false);
+    bool can_skip_attn_mixed_xn(const Block& B, int il, int n) const noexcept;
+    bool cuda_xn_q8p_matches(const float* x, int n, int n_in) const noexcept;
+    bool has_prepared_q8_act(const float* x, int n, int n_in) const noexcept override {
+        return cuda_xn_q8p_matches(x, n, n_in);
+    }
+    void reset_cuda_xn_q8p() noexcept {
+        cuda_xn_q8p_epoch_ = 0;
+        cuda_xn_q8p_rows_ = 0;
+        cuda_xn_q8p_ptr_ = nullptr;
+    }
+    void reset_cuda_sh_gate_fused() noexcept {
+        cuda_sh_gate_fused_layer_ = -1;
+        cuda_sh_gate_fused_rows_ = 0;
+        cuda_sh_gate_fused_xn_ = nullptr;
+    }
 #endif
     bool try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                       float* out_mixed, void* out_xq, float* out_inj, int n,
@@ -1047,6 +1071,7 @@ private:
     int8_t idx_pool_fp16_latched_ = -1;     ///< -1 = unlatched; 0 = FP32, 1 = FP16 (latched once in alloc_caches())
     int8_t idx_pool_fp16_tc_latched_ = -1;  ///< -1 = unlatched; 0 = off, 1 = TC latched alongside FP16 pool in alloc_caches()
     bool qsa_topk_v2_prepared_ = false;     ///< true once q4_qsa_topk_v2_prepare() ran and logged on this instance
+    bool qsa_topk_split_prepared_ = false;  ///< true once q4_qsa_topk_split_prepare() ran and logged on this instance
     int8_t gr_up_scratch_latched_ = -1;     ///< -1 = unlatched; 0 = omitted, 1 = allocated (latched at prompt scratch sizing)
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
     void* head2_scratch_ = nullptr;
@@ -1083,6 +1108,7 @@ private:
     bool attn_xq_skipped_ = false;     // true when hc_attn skipped Q8_1 quantization (Metal a10/simt_k8 or CUDA prefill opt)
     bool all_layers_moe_combine_ok_ = false;
     PleWarmer ple_warmer_;
+    int ple_inline_cooldown_ = 0;            ///< circuit breaker steps back to ple_workers_ after a slow inline PLE fault
     std::unique_ptr<Workers> ple_workers_;   ///< PLE row-gather pool: faults the table at a higher queue depth
     int prev_b6_rows_ = -1;
 
@@ -1459,6 +1485,7 @@ private:
     int32_t* shared_screen_dvocab_ = nullptr;
     int64_t shared_screen_rows_ = 0;
     bool mtp_screen_active_ = false;
+    int mtp_screen_max_cols_ = 0;
     void* mtp_screen_scratch_ = nullptr;
     float* mtp_top_val_ = nullptr;
     int32_t* mtp_top_tok_ = nullptr;
@@ -1483,12 +1510,30 @@ private:
     Q4StepIndirectMeta* h_step_meta_ = nullptr;
     QsaSegRowMap* d_draft_row_map_ = nullptr;
     QsaSegRowMap* h_draft_row_map_ = nullptr;
+    // Lazy Track 1b 1-graph chained draft staging (< 32 KiB total; allocated only when STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH=1)
+    QsaSegRowMap* d_chain_row_map_ = nullptr;
+    QsaSegRowMap* h_chain_row_map_ = nullptr;
+    long long* d_chain_at_ = nullptr;
+    long long* h_chain_at_ = nullptr;
+    int32_t* d_chain_toks_ = nullptr;
+    int32_t* h_chain_toks_ = nullptr;
+    Likeliest* d_chain_lk_ = nullptr;
+    std::map<std::vector<int>, void*> draft_chain_graphs_;
+    std::map<void*, uint64_t> draft_chain_graph_used_;
     const QsaSegRowMap* d_active_row_map_ = nullptr;
     bool step_indirect_meta_active_ = false;
     int step_indirect_meta_rows_ = 0;
+    int step_indirect_meta_segs_bucket_ = 0;
     int64_t draft_rows_graph_hits_ = 0;
     int64_t draft_rows_graph_captures_ = 0;
     int64_t draft_rows_graph_evictions_ = 0;
+    int cuda_sh_gate_fused_layer_ = -1;
+    int cuda_sh_gate_fused_rows_ = 0;
+    const float* cuda_sh_gate_fused_xn_ = nullptr;
+    uint64_t cuda_xn_q8p_epoch_ = 0;
+    int cuda_xn_q8p_rows_ = 0;
+    const float* cuda_xn_q8p_ptr_ = nullptr;
+    std::vector<void*> q8_pretransposed_scale_bufs_;
 #elif !defined(STRATA_GPU_SYCL)
     bool step_multi_seg_max_room_ok(int R) const noexcept;
 #endif
@@ -1598,6 +1643,7 @@ private:
 #if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
     // Graph-captured draft_rows_of() cache (Metal STRATA_METAL_MTP_CHAIN=1, CUDA STRATA_POLY_CUDA_DRAFT_GRAPH=1)
     std::map<std::vector<int>, void*> draft_rows_graphs_;
+    std::map<std::vector<int>, uint32_t> draft_rows_graph_seen_;
     std::map<void*, uint64_t> draft_rows_graph_used_;
     uint64_t draft_rows_graph_clock_ = 0;
 #endif
@@ -1650,9 +1696,11 @@ private:
         return kBatchRoMaxRows;
 #elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         if (cuda_chain_mtp_ro_needed() && !supports_batch_df2()) {
-            const int eff_rows = (rows_ > 0) ? rows_ : 64;
-            const int want =
-                poly::cuda_batch_mtp_alloc_rows(cuda_batch_mtp_cfg_, opt_.batch, eff_rows);
+            const int max_rows = cuda_batch_mtp_max_rows();
+            const int eff_rows = (rows_ > 0) ? rows_ : max_rows;
+            const int want = poly::cuda_batch_mtp_alloc_rows(cuda_batch_mtp_cfg_, opt_.batch, eff_rows,
+                                                             batch_mtp_chain_max_slots(), max_rows,
+                                                             cuda_batch_mtp_wide_auto());
             return std::max(1, std::min(eff_rows, want));
         }
         const int wide_slots = poly::cuda_batch_df2_wide_slots();

@@ -1454,8 +1454,12 @@ public:
     bool steps_multi_mtp() const;
     /// Active native batch MTP chain depth (1 = default legacy k=1; 2..3 = opt-in Metal/CUDA chained multi-way MTP).
     int batch_mtp_chain_k() const;
+    /// Maximum concurrent slots accepted by chained batch MTP (16 default; 64 on CUDA when STRATA_CUDA_BATCH_MTP_WIDE=1).
+    int batch_mtp_chain_max_slots() const noexcept;
     /// Per-concurrency chained MTP draft depth (2..3) under `row_budget`, or 0 to stay on legacy K=1 step().
     int batch_mtp_chain_k_for(int active_slots, int row_budget) const noexcept;
+    /// True iff CUDA grouped SM120 MoE-NVFP4 is active for routed experts on this model and device.
+    virtual bool moe_nvfp4_active() const noexcept;
     /// Cumulative probability cutoff for chained batch MTP hops j >= 1 (0.0 disables pruning; Metal default 0.35, CUDA default 0.0).
     float batch_mtp_chain_min_prob() const noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
@@ -2103,6 +2107,24 @@ protected:
                           int stride);
     /// card_moe() has put a new set of experts in VRAM on the card (d_slots_), before the call's launches.
     virtual void slots_moved() {}
+    /// Parameters for opt-in fused GPU routing inside NVFP4 SM120 MoE (`STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX=1`).
+    struct CardRouteParams {
+        int gate = 0;
+        float in_scale = 1.0f;
+        const float* bias = nullptr;
+        const float* escale = nullptr;
+        bool norm = true;
+        float w_scale = 0.0f;
+        int bias_from_rank = 0;
+    };
+
+    /// Returns true and fills `out` when `route_card(il, n, ...)` is a pure `route_rows()` call that can be fused
+    /// into `moe_nvfp4_sm120_run()`. Returning false keeps the standalone `route_card()` call.
+    virtual bool card_route_params(int il, int n, CardRouteParams& out) const {
+        (void) il, (void) n, (void) out;
+        return false;
+    }
+
     /// A prompt batch's routing on the card: n tokens' experts and weights from their scores in rl_, n_used_ a token
     /// into ids and w (on the card), what route() gives them up to the last bits of a weight.  False: the host routes.
     /// moe_card() routes a few tokens with it too (n < kStageRows), where --cache-bias applies as in route_cached().
@@ -2592,6 +2614,11 @@ protected:
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq,
                   bool xq_is_half = false, const void* xh_in = nullptr);
     void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);
+    /// True when `dense_tc_->q8_act_` already holds the exact prefill_q8 quantized activation plane for `(x, n, n_in)`.
+    virtual bool has_prepared_q8_act(const float* x, int n, int n_in) const noexcept {
+        (void) x; (void) n; (void) n_in;
+        return false;
+    }
     /// Fused residual add (optional) + RMS norm + projection input quantization (FP16 into mqx_ on Metal prefill,
     /// else Q8_1 into xq_q8). Returns the populated input buffer (or nullptr) and sets xq_is_half accordingly.
     const void* norm_proj_in(float* r, const float* add, const float* w, float* xn, void* xq_q8,
@@ -3036,6 +3063,7 @@ protected:
     size_t wddm_clamp_free_bytes(size_t free_b) const;
     size_t wddm_shared_guard_tax_bytes() const;
     size_t linux_hip_uma_clamp_free(size_t free_b, bool log = false) const;
+    size_t cuda_uma_clamp_free(size_t free_b, size_t total_b) const;
     size_t hip_uma_guard_free_bytes(size_t free_b, bool log = false) const;
     size_t vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece, size_t margin_bytes, const char* what,
                                 bool zero_pieces, size_t cliff_margin_bytes = 0);
@@ -3580,6 +3608,8 @@ protected:
 #endif
     /// step()'s layers and logits recorded as one: by its rows, each row's sequence, guess and head_key()s
     std::map<std::vector<int>, void*> step_passes_;
+    /// Per-wkey sight counts for opt-in 2-hit indirect CUDA Graph capture gating (STRATA_CUDA_BATCH_MTP_WIDE=1)
+    std::map<std::vector<int>, uint32_t> step_wkey_hits_;
     /// step_replay()'s recordings: the step that last launched each one (step_no_)
     std::map<void*, uint64_t> step_used_;
     uint64_t step_no_ = 0;          ///< step()s so far
@@ -3912,7 +3942,17 @@ protected:
         }
     }
     virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out,
-                               float* out_h = nullptr);
+                               float* out_h = nullptr, bool need_prob = true);
+    /// Opt-in 1-graph device-chained multi-hop batch draft (`STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH=1`, default OFF).
+    /// Returns true if all `m` active sequences were drafted across `max_depth` hops; false falls back to the loop.
+    virtual bool try_draft_many_chain_graph(const int* active_idx, const int* active_seqs,
+                                            const int64_t* active_pos0, const int32_t* active_toks,
+                                            int m, int max_depth,
+                                            int32_t* out_drafts_flat, int* out_n_drafts, int stride) {
+        (void) active_idx; (void) active_seqs; (void) active_pos0; (void) active_toks;
+        (void) m; (void) max_depth; (void) out_drafts_flat; (void) out_n_drafts; (void) stride;
+        return false;
+    }
     std::vector<int> step_seqs_, step_rows_, step_snap_idx_;   ///< the sequences of the step, row counts, and snap slots
     std::vector<int> step_first_;                              ///< row offset per sequence in step_multi()
     std::vector<int64_t> step_pos0_;                           ///< start pos per sequence in step_multi()
@@ -3921,6 +3961,8 @@ protected:
     int metal_batch_mtp_k_ = 1;                                ///< STRATA_METAL_BATCH_MTP_K (1 = default legacy; 2..3 = chained)
     float metal_batch_mtp_min_prob_ = 0.35f;                   ///< STRATA_METAL_BATCH_MTP_MIN_PROB (0.0 disables pruning)
     poly::CudaBatchMtpConfig cuda_batch_mtp_cfg_{};            ///< STRATA_CUDA_BATCH_MTP_K (kOff = default; kFixed 2|3 or kAuto)
+    int cuda_batch_mtp_max_rows() const noexcept;
+    bool cuda_batch_mtp_wide_auto() const noexcept;
     float cuda_batch_mtp_min_prob_ = 0.0f;                     ///< STRATA_CUDA_BATCH_MTP_MIN_PROB (0.0 = uniform fixed K)
     std::vector<int32_t> step_tok_;            ///< step() tokens/guesses, step_multi() native MTP tokens, or step_windows() flat verified tokens
     std::vector<int> step_win_tok_off_;        ///< step_windows() prefix offsets into step_tok_ per sequence
@@ -3957,8 +3999,8 @@ protected:
     int in_pass_mark_row_ = 0;        ///< > 0 while eval() captures an in-pass recurrent-state checkpoint at this row
     uint8_t* in_pass_mark_dst_ = nullptr; ///< staging/destination buffer for in-pass save_layer() + save_last()
     const Pack* active_pack_ = nullptr; ///< active Pack while Engine::layer_pack() runs (for co-read output taps)
-#if defined(__linux__) && defined(STRATA_USE_HIP)
-    std::vector<std::pair<const uint8_t*, size_t>> uma_uploaded_;  ///< mmap'd tensor ranges already copied to iGPU VRAM
+#if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    std::vector<std::pair<const uint8_t*, size_t>> uma_uploaded_;  ///< mmap'd tensor ranges already copied to UMA VRAM
     void drop_uma_uploaded_pages(bool include_cached_experts);
 #endif
     bool slots_table_dirty_ = true;   ///< true whenever L.slot changed since last d_slots_ upload in card_moe()
