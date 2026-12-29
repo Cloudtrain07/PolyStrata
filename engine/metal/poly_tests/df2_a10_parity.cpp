@@ -3,7 +3,7 @@
 //   - STRATA_METAL_DF2_CONV_VEC (vectorized conv_rms_quant for BOTH FP16/F32 and Q8_0!)
 //   - STRATA_POLY_DF2_KV_FP16 (FP16 KV rings in single-slot + multi-slot + copy_slot_ring + chain)
 //   - Direct FP16 producers (df2_f32_to_half, rms_quant, conv_quant, conv_rms_quant, swiglu_quant, attn_merge)
-//   - STRATA_METAL_DF2_A10 / STRATA_METAL_DF2_SPLITK / STRATA_METAL_DF2_Q8_V2 (policy/zero-VRAM on non-Apple10;
+//   - STRATA_METAL_DF2_A10 / STRATA_METAL_DF2_Q8_V2 (policy/zero-VRAM on non-Apple10;
 //     live Metal 4 COOP_K4 GEMM + Split-K + v2 M=17..32 + ICB Graph + synthetic E2E on Apple10)
 //   - Q4_0 fast-path regression check alongside DF2_CONV_VEC & DF2_KV_FP16
 #include "test_utils.hpp"
@@ -17,7 +17,6 @@
 #include "ggml.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -29,7 +28,6 @@
 #include <random>
 #include <sstream>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace p = strata::poly;
@@ -99,7 +97,6 @@ int compare_rel(const std::vector<float>& got, const std::vector<float>& ref,
 struct ResetOverrides {
     ~ResetOverrides() {
         md::df2_a10_set_override(-1);
-        md::df2_splitk_set_override(-1);
         md::df2_q8_v2_set_override(-1);
         md::df2_conv_vec_set_override(-1);
         md::df2_kv_fp16_set_override(-1);
@@ -127,9 +124,6 @@ int test_policy_and_zero_vram(bool is_a10) {
     const bool a10_opt = is_a10 && g::metal::optimize();
     if (!std::getenv("STRATA_METAL_DF2_A10")) {
         expect(md::df2_a10_enabled() == (a10_opt && td.df2_a10), "DF2_A10 default must match tier default");
-        if (!md::df2_a10_enabled()) {
-            expect(!md::df2_splitk_enabled(), "DF2_SPLITK must be inactive when DF2_A10=0");
-        }
     }
     if (!std::getenv("STRATA_METAL_DF2_Q8_V2")) {
         const int want_v2 = (md::df2_a10_enabled() && td.df2_q8_v2) ? 1 : 0;
@@ -148,7 +142,6 @@ int test_policy_and_zero_vram(bool is_a10) {
     md::set_metal_autotune_override_for_test(0);
     if (!std::getenv("STRATA_METAL_DF2_A10")) {
         expect(!md::df2_a10_enabled(), "DF2_A10 autotune=0 must roll back to OFF");
-        expect(!md::df2_splitk_enabled(), "DF2_SPLITK must be inactive under autotune=0");
     }
     if (!std::getenv("STRATA_METAL_DF2_Q8_V2")) expect(md::df2_q8_v2_mode() == 0, "DF2_Q8_V2 autotune=0 OFF");
     if (!std::getenv("STRATA_METAL_DF2_CONV_VEC")) expect(!md::df2_conv_vec_enabled(), "DF2_CONV_VEC autotune=0 OFF");
@@ -220,29 +213,25 @@ int test_policy_and_zero_vram(bool is_a10) {
     md::df2_kv_fp16_set_override(0);
     expect(!md::df2_kv_fp16_enabled(), "DF2_KV_FP16 override=0 must disable");
 
-    // Pick-label checks (Split-K rollback)
-    md::df2_splitk_set_override(1);
+    // Pick-label checks
     expect(std::strcmp(md::df2_a10_pick_label(8192, 2048), "16_k4_s4") == 0, "pick_label 8192x2048 sk=4");
     expect(std::strcmp(md::df2_a10_pick_label(2048, 2048), "16_k8_s2") == 0, "pick_label 2048x2048 sk=2");
-    md::df2_splitk_set_override(0);
-    expect(std::strcmp(md::df2_a10_pick_label(8192, 2048), "16_k8") == 0, "pick_label splitk=0 -> 16_k8");
+    expect(std::strcmp(md::df2_a10_pick_label(1024, 2048), "16_k8") == 0, "pick_label 1024x2048 -> 16_k8");
     p::metal_df2_batch_m32_nosk_set_override(0);
-    expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 2048, 24), "none") == 0,
-           "v2 pick_label splitk=0 m32_nosk=0 2048x2048 -> none");
+    expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 2048, 24), "pad_m32_16_k8_s2") == 0,
+           "v2 pick_label m32_nosk=0 2048x2048 -> pad_m32_16_k8_s2");
     p::metal_df2_batch_m32_nosk_set_override(-1);
     if (is_a10 && p::metal_df2_batch_m32_nosk_enabled()) {
         expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 2048, 24), "pad_m32_16_k8") == 0,
-               "v2 pick_label splitk=0 m32_nosk=on 2048x2048 -> pad_m32_16_k8");
+               "v2 pick_label m32_nosk=on 2048x2048 -> pad_m32_16_k8");
     }
     expect(std::strcmp(md::df2_a10_v2_pick_label(1, 2048, 12288, 24), "pad_m32_32_k4") == 0,
            "v2 pick_label 2048x12288 -> pad_m32_32_k4");
-    md::df2_splitk_set_override(-1);
 
     if (!is_a10) {
         md::df2_a10_set_override(1);
         md::df2_q8_v2_set_override(1);
         expect(!md::df2_a10_enabled(), "non-Apple10: DF2_A10 must remain OFF even with override=1");
-        expect(!md::df2_splitk_enabled(), "non-Apple10: DF2_SPLITK must remain OFF");
         expect(md::df2_q8_v2_mode() == 0, "non-Apple10: DF2_Q8_V2 must remain OFF");
         expect(md::df2_a10_scratch_allocated_bytes() == 0, "non-Apple10: Df2A10Scratch must remain 0 bytes");
     } else {
@@ -252,10 +241,6 @@ int test_policy_and_zero_vram(bool is_a10) {
         expect(md::df2_q8_v2_mode() == 0, "Apple10: DF2_A10=0 must disable Q8_V2");
         md::df2_a10_set_override(1);
         expect(md::df2_a10_enabled(), "Apple10: DF2_A10 override=1 must enable");
-        expect(md::df2_splitk_enabled(), "Apple10: DF2_SPLITK defaults ON inside DF2_A10=1");
-        md::df2_splitk_set_override(0);
-        expect(!md::df2_splitk_enabled(), "Apple10: DF2_SPLITK override=0 disables Split-K");
-        md::df2_splitk_set_override(1);
         expect(md::df2_q8_v2_mode() == 1, "Apple10: DF2_A10=1 + Q8_V2=1 must enable v2");
     }
 
@@ -910,7 +895,6 @@ int test_synthetic_drafter_e2e(std::mt19937& rng, bool is_a10) {
     // 4) Apple10 live E2E with DF2_A10=1 + DF2_Q8_V2=1 + DF2_CONV_VEC=1 (both KV_FP16=0 and KV_FP16=1)
     if (is_a10) {
         md::df2_a10_set_override(1);
-        md::df2_splitk_set_override(1);
         md::df2_q8_v2_set_override(1);
         md::df2_conv_vec_set_override(1);
         for (int kv16 = 0; kv16 < 2; ++kv16) {
@@ -959,7 +943,6 @@ int test_apple10_gemms(g::Stream s, std::mt19937& rng, bool is_a10) {
     int bad = 0;
     ResetOverrides guard;
     md::df2_a10_set_override(1);
-    md::df2_splitk_set_override(1);
     md::df2_q8_v2_set_override(1);
 
     if (!md::df2_a10_compile_all_pipelines() || !md::df2_a10_v2_compile_all_pipelines()) {
@@ -971,8 +954,7 @@ int test_apple10_gemms(g::Stream s, std::mt19937& rng, bool is_a10) {
     std::uniform_real_distribution<float> sdist(0.002f, 0.015f);
 
     auto run_shape = [&](int n_in, const std::vector<int>& n_outs_vec, const std::vector<int>& ncols_list,
-                         int splitk_ov, const char* tag) {
-        md::df2_splitk_set_override(splitk_ov);
+                         const char* tag) {
         const int n_mats = int(n_outs_vec.size());
         const int nb = n_in >> 5;
         int n_outs[3]{};
@@ -1041,19 +1023,18 @@ int test_apple10_gemms(g::Stream s, std::mt19937& rng, bool is_a10) {
         }
     };
 
-    // Cover all auto-selected v1 + v2 shapes + Split-K rollback + non-TN-multiple tail masking
-    run_shape(2048, {512, 1024, 256},  {4, 8, 16, 17, 24, 32}, 1, "std_2k_sk");         // 16_k8_sk + pad_m32_16_k8_sk
-    run_shape(8192, {512, 1024, 256},  {4, 8, 16},             1, "k8192_sk4");         // 16_k4_sk (sk=4)
-    run_shape(2048, {4096, 4096, 2048},{4, 8, 16, 24, 32},     1, "rows10240_tn32");    // 32_k4 + pad_m32_32_k4 (TN=32 hoisted)
-    run_shape(2048, {512, 256},        {8, 24, 32},            1, "rows768_pad_gz2");   // 16_k8_sk + pad_16_k8_sk (gz=2)
-    run_shape(2048, {512, 1024, 256},  {8, 16},                0, "sk0_16k8");          // splitk=0 -> 16_k8
-    run_shape(2048, {2048, 2048},      {8, 16},                0, "sk0_16k4");          // splitk=0 -> 16_k4 (total_rows=4096)
-    run_shape(192,  {512, 256},        {8},                    0, "sk0_16k2");          // splitk=0 -> 16_k2 (n_in%128!=0)
-    run_shape(2048, {515, 259},        {8, 24},                1, "tail_mask_tn16");    // non-16-multiple tail masking
-    run_shape(2048, {5123, 5125},      {8, 24},                1, "tail_mask_tn32");    // non-32-multiple TN=32 tail masking
+    // Cover all auto-selected v1 + v2 shapes + non-TN-multiple tail masking
+    run_shape(2048, {512, 1024, 256},  {4, 8, 16, 17, 24, 32}, "std_2k_sk");         // 16_k8_sk + pad_m32_16_k8_sk
+    run_shape(8192, {512, 1024, 256},  {4, 8, 16},             "k8192_sk4");         // 16_k4_sk (sk=4)
+    run_shape(2048, {4096, 4096, 2048},{4, 8, 16, 24, 32},     "rows10240_tn32");    // 32_k4 + pad_m32_32_k4 (TN=32 hoisted)
+    run_shape(2048, {512, 256},        {8, 24, 32},            "rows768_pad_gz2");   // 16_k8_sk + pad_16_k8_sk (gz=2)
+    run_shape(1024, {512, 1024, 256},  {8, 16},                "16k8");              // n_in < 2048 -> 16_k8
+    run_shape(2048, {2048, 2048},      {8, 16},                "16k4");              // total_rows=4096 -> 16_k4
+    run_shape(192,  {512, 256},        {8},                    "16k2");              // n_in%128!=0 -> 16_k2
+    run_shape(2048, {515, 259},        {8, 24},                "tail_mask_tn16");    // non-16-multiple tail masking
+    run_shape(2048, {5123, 5125},      {8, 24},                "tail_mask_tn32");    // non-32-multiple TN=32 tail masking
 
     // Explicitly exercise df2_a10_q8_16_k2_sk (sk=2 & sk=4) + multi-stream concurrent Split-K isolation
-    md::df2_splitk_set_override(1);
     {
         const int n_in = 1024, nb = n_in >> 5, ncols = 8;
         const int n_outs[2] = {512, 256};
@@ -1338,7 +1319,7 @@ int test_df2_gemm_q8_mma32_and_policy(g::Stream s, std::mt19937& rng) {
 }
 
 // ============================================================================
-// Apple10 DF2 Attn MPP + Fast Tree16 Select Parity Tests & --bench-df2-opt
+// Apple10 DF2 Attn MPP + Fast Tree16 Select Parity Tests
 // ============================================================================
 
 std::vector<uint8_t> pack_q4_codebook(const std::vector<uint16_t>& bf16, int n_rows, int rank) {
@@ -1904,186 +1885,9 @@ int test_df2_opt_select_fast_parity(g::Stream s, std::mt19937& rng) {
     return bad;
 }
 
-void run_bench_df2_opt(g::Stream s, std::mt19937& rng, bool is_a10) {
-    ResetOverrides guard;
-    if (g::metal::prof_level() != 0) {
-        std::printf("WARNING --bench-df2-opt: PROF=%d detected (set PROF=0 for accurate timing)\n",
-                    g::metal::prof_level());
-    }
-    constexpr int kWarmup = 20;
-    constexpr int kIters = 200;
-
-    auto time_ms_per_rd = [&](auto&& fn) -> double {
-        for (int w = 0; w < kWarmup; ++w) fn();
-        ck(g::stream_synchronize(s));
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int it = 0; it < kIters; ++it) fn();
-        ck(g::stream_synchronize(s));
-        const double total_ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        return total_ms / double(kIters);
-    };
-
-    std::printf("\n================================================================================\n");
-    std::printf("  Apple10 DF2 Attn MPP + Fast Tree16 Select Bench (PROF=%d, warmup=%d, iters=%d, A10=%d)\n",
-                g::metal::prof_level(), kWarmup, kIters, int(is_a10));
-    std::printf("================================================================================\n");
-
-    double attn_h16_base = 0.0, attn_h16_cand = 0.0;
-    double attn_h32_base = 0.0, attn_h32_cand = 0.0;
-    double sel_bf16_base = 0.0, sel_bf16_cand = 0.0;
-    double sel_q4_base = 0.0, sel_q4_cand = 0.0;
-
-    // 1) Solo FP16 KV attention MPP (5 layers x S=2048, B=8):
-    //    both (n_heads=16, n_kv=2, gqa=8, q_tiles=2) and (n_heads=32, n_kv=8, gqa=4, q_tiles=1)
-    if (is_a10) {
-        auto bench_attn_shape = [&](int kHeads, int kKv, double& out_base, double& out_cand) {
-            constexpr int kLayers = 5, kRing = 2064, kWin = 2048, kHd = 128, kBlk = 8;
-            const int q_tiles = (kHeads / kKv) / 4;
-            const int n_tiles = kKv * q_tiles;
-            const size_t q_el = size_t(kBlk) * size_t(kHeads) * size_t(kHd);
-            const size_t kv_ring_el = size_t(kKv) * size_t(kRing) * size_t(kHd);
-            const size_t kv_blk_el = size_t(kBlk) * size_t(kKv) * size_t(kHd);
-            const size_t part_el = 33u * size_t(n_tiles) * 32u * 130u;
-
-            Buffer d_q(rand_vec(q_el, rng, -1.0f, 1.0f));
-            Buffer d_kblk(rand_vec(kv_blk_el, rng, -1.0f, 1.0f));
-            Buffer d_vblk(rand_vec(kv_blk_el, rng, -1.0f, 1.0f));
-            Buffer d_part(part_el * sizeof(float));
-            const int32_t s_pos = 2048;
-            Buffer d_s(sizeof(s_pos));
-            d_s.put(&s_pos, sizeof(s_pos));
-
-            std::vector<std::unique_ptr<Buffer>> krings, vrings;
-            std::vector<uint16_t> init_kv(kv_ring_el, ggml_fp32_to_fp16(0.25f));
-            for (int l = 0; l < kLayers; ++l) {
-                krings.push_back(std::make_unique<Buffer>(kv_ring_el * sizeof(uint16_t)));
-                vrings.push_back(std::make_unique<Buffer>(kv_ring_el * sizeof(uint16_t)));
-                krings.back()->put(init_kv.data(), init_kv.size() * sizeof(uint16_t));
-                vrings.back()->put(init_kv.data(), init_kv.size() * sizeof(uint16_t));
-            }
-
-            out_base = time_ms_per_rd([&] {
-                for (int l = 0; l < kLayers; ++l) {
-                    md::df2_test_attn_part_f16_ref(
-                        d_q.as<float>(), krings[size_t(l)]->ptr, vrings[size_t(l)]->ptr,
-                        d_kblk.as<float>(), d_vblk.as<float>(), d_s.as<int32_t>(),
-                        nullptr, nullptr, nullptr, nullptr, d_part.as<float>(),
-                        kRing, kWin, kHeads, kKv, kBlk, 1, 0, s);
-                }
-            });
-            out_cand = time_ms_per_rd([&] {
-                for (int l = 0; l < kLayers; ++l) {
-                    if (!md::df2_test_attn_part_f16_mpp(
-                            d_q.as<float>(), krings[size_t(l)]->ptr, vrings[size_t(l)]->ptr,
-                            d_kblk.as<float>(), d_vblk.as<float>(), d_s.as<int32_t>(),
-                            nullptr, nullptr, nullptr, nullptr, d_part.as<float>(),
-                            kRing, kWin, kHeads, kKv, kBlk, 1, 0, s)) {
-                        throw std::runtime_error("bench-df2-opt: df2_attn_part_f16_mpp failed");
-                    }
-                }
-            });
-        };
-        bench_attn_shape(16, 2, attn_h16_base, attn_h16_cand);
-        bench_attn_shape(32, 8, attn_h32_base, attn_h32_cand);
-    } else {
-        std::printf("[attn_mpp] SKIP (non-Apple10)\n");
-    }
-
-    // 2) Tree16 candidate selector (realistic V=16384, rank=256, rows=7, target_nodes=12, W=3)
-    {
-        constexpr int kV = 16384, kRank = 256, kRows = 7, kTopK = 16;
-        auto h_hp = rand_vec(size_t(kRows) * size_t(kRank), rng, -0.5f, 0.5f);
-        auto h_unary = rand_vec(size_t(kRows) * size_t(kTopK), rng, -3.0f, 3.0f);
-        std::vector<int32_t> h_tok(size_t(kRows) * size_t(kTopK));
-        std::uniform_int_distribution<int> vdist(0, kV - 1);
-        for (auto& t : h_tok) t = vdist(rng);
-
-        std::vector<uint16_t> h_pred_bf16(size_t(kV) * size_t(kRank));
-        std::vector<uint16_t> h_succ_bf16(size_t(kV) * size_t(kRank));
-        {
-            std::uniform_real_distribution<float> cdist(-0.4f, 0.4f);
-            for (size_t i = 0; i < h_pred_bf16.size(); ++i) {
-                h_pred_bf16[i] = f32_to_bf16(cdist(rng));
-                h_succ_bf16[i] = f32_to_bf16(cdist(rng));
-            }
-        }
-        auto h_pred_q4 = pack_q4_codebook(h_pred_bf16, kV, kRank);
-        auto h_succ_q4 = pack_q4_codebook(h_succ_bf16, kV, kRank);
-
-        Buffer d_hp(h_hp), d_unary(h_unary);
-        Buffer d_tok(h_tok.size() * sizeof(int32_t));
-        d_tok.put(h_tok.data(), h_tok.size() * sizeof(int32_t));
-        Buffer d_pred_bf16(h_pred_bf16.size() * sizeof(uint16_t));
-        d_pred_bf16.put(h_pred_bf16.data(), h_pred_bf16.size() * sizeof(uint16_t));
-        Buffer d_succ_bf16(h_succ_bf16.size() * sizeof(uint16_t));
-        d_succ_bf16.put(h_succ_bf16.data(), h_succ_bf16.size() * sizeof(uint16_t));
-        Buffer d_pred_q4(h_pred_q4.size()), d_succ_q4(h_succ_q4.size());
-        d_pred_q4.put(h_pred_q4.data(), h_pred_q4.size());
-        d_succ_q4.put(h_succ_q4.data(), h_succ_q4.size());
-        const int32_t anchor = 123;
-        Buffer d_anc(sizeof(anchor));
-        d_anc.put(&anchor, sizeof(anchor));
-        Buffer d_ot(16u * sizeof(int32_t)), d_op(16u * sizeof(float)), d_tr(sizeof(p::PolyTreeSpec16));
-
-        sel_bf16_base = time_ms_per_rd([&] {
-            md::dispatch_df2_select_tree16_test(
-                false, d_hp.as<float>(), d_unary.as<float>(), d_tok.as<int32_t>(),
-                d_pred_bf16.ptr, d_succ_bf16.ptr, d_anc.as<int32_t>(),
-                d_ot.as<int32_t>(), d_op.as<float>(), d_tr.as<p::PolyTreeSpec16>(),
-                kV, kRank, kRows, 3, 12, 1.0f, 0.0f, 1.0f, 0.96f, s);
-        });
-        sel_bf16_cand = time_ms_per_rd([&] {
-            md::dispatch_df2_select_tree16_fast_test(
-                false, d_hp.as<float>(), d_unary.as<float>(), d_tok.as<int32_t>(),
-                d_pred_bf16.ptr, d_succ_bf16.ptr, d_anc.as<int32_t>(),
-                d_ot.as<int32_t>(), d_op.as<float>(), d_tr.as<p::PolyTreeSpec16>(),
-                kV, kRank, kRows, 3, 12, 1.0f, 0.0f, 1.0f, 0.96f, s);
-        });
-        sel_q4_base = time_ms_per_rd([&] {
-            md::dispatch_df2_select_tree16_test(
-                true, d_hp.as<float>(), d_unary.as<float>(), d_tok.as<int32_t>(),
-                d_pred_q4.ptr, d_succ_q4.ptr, d_anc.as<int32_t>(),
-                d_ot.as<int32_t>(), d_op.as<float>(), d_tr.as<p::PolyTreeSpec16>(),
-                kV, kRank, kRows, 3, 12, 1.0f, 0.0f, 1.0f, 0.96f, s);
-        });
-        sel_q4_cand = time_ms_per_rd([&] {
-            md::dispatch_df2_select_tree16_fast_test(
-                true, d_hp.as<float>(), d_unary.as<float>(), d_tok.as<int32_t>(),
-                d_pred_q4.ptr, d_succ_q4.ptr, d_anc.as<int32_t>(),
-                d_ot.as<int32_t>(), d_op.as<float>(), d_tr.as<p::PolyTreeSpec16>(),
-                kV, kRank, kRows, 3, 12, 1.0f, 0.0f, 1.0f, 0.96f, s);
-        });
-    }
-
-    auto print_row = [](const char* label, double base_ms, double cand_ms) {
-        const double delta = cand_ms - base_ms;
-        const double speedup = (cand_ms > 0.0) ? (base_ms / cand_ms) : 0.0;
-        std::printf("  %-32s %9.4f %9.4f %+10.4f %8.2fx\n",
-                    label, base_ms, cand_ms, delta, speedup);
-    };
-
-    std::printf("\n[Summary Table (ms/rd)]\n");
-    std::printf("  %-32s %9s %9s %10s %9s\n",
-                "Kernel", "Base_ms", "Cand_ms", "Delta_ms", "Speedup");
-    std::printf("  ----------------------------------------------------------------------------\n");
-    if (is_a10) {
-        print_row("1a. attn_mpp (5L H16/KV2 S2048)", attn_h16_base, attn_h16_cand);
-        print_row("1b. attn_mpp (5L H32/KV8 S2048)", attn_h32_base, attn_h32_cand);
-    }
-    print_row("2a. select_fast (bf16 N12)",     sel_bf16_base, sel_bf16_cand);
-    print_row("2b. select_fast (q4 N12)",       sel_q4_base,   sel_q4_cand);
-    std::printf("================================================================================\n\n");
-}
-
 }  // namespace
 
-int main(int argc, char** argv) {
-    bool bench_df2_opt = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--bench-df2-opt") bench_df2_opt = true;
-    }
-
+int main() {
     g::Stream s = nullptr;
     ck(g::stream_create(&s));
     g::metal::set_optimize(true);
@@ -2099,10 +1903,6 @@ int main(int argc, char** argv) {
     bad += test_apple10_gemms(s, rng, is_a10);
     bad += test_df2_opt_attn_mpp_parity(s, rng, is_a10);
     bad += test_df2_opt_select_fast_parity(s, rng);
-
-    if (bad == 0 && bench_df2_opt) {
-        run_bench_df2_opt(s, rng, is_a10);
-    }
 
     ck(g::stream_destroy(s));
     std::printf("poly_df2_a10_parity: %s\n", bad ? "FAIL" : "PASS");

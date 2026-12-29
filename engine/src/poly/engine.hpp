@@ -19,6 +19,7 @@
 #endif
 #include "batch_df2_policy.hpp"
 #include "bco_fold_last.hpp"
+#include "poly_env.hpp"
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
 #include "cuda_agg_defer_save.hpp"
@@ -93,8 +94,8 @@ enum class LinuxNumaReason : int;
 /// Opt-in cold-start phase latency profiler (`STRATA_STARTUP_PROF=1|true|on`; 0 overhead when OFF).
 inline bool startup_prof_enabled() noexcept {
     static const bool on = []() noexcept {
-        const char* v = std::getenv("STRATA_STARTUP_PROF");
-        if (!v || !*v) return false;
+        const char* v = env::env_nonempty_str("STRATA_STARTUP_PROF");
+        if (!v) return false;
         auto eq = [v](const char* lit) noexcept {
             for (size_t i = 0;; ++i) {
                 unsigned char a = static_cast<unsigned char>(v[i]);
@@ -379,7 +380,6 @@ struct Options {
     int prefill_cache_bias_max = 256;    ///< max unread prompt tokens for prefill_cache_bias (0 = unlimited, or
                                          ///< kPrefillBiasMinTokens..kPrefillBiasMaxTokens; --prefill-cache-bias-max)
     bool prefill_prefetch = false;       ///< opt-in async page prefetch advisory for cold prefill experts (--prefill-prefetch)
-    bool cold_expert_prefetch = false;   ///< opt-in whole-expert mmap prefetch before CPU expert calls (--cold-expert-prefetch)
     int cache_bias_from_rank = 0; ///< opt-in rank-gated --cache-bias (--cache-bias-from-rank K): keep Top-K [0..K-1]
                                   ///< completely unbiased and apply cache/consensus bias only to tail slots k >= K;
                                   ///< 0: legacy flat --cache-bias on all slots (default, byte-identical)
@@ -759,14 +759,6 @@ public:
         return !next_ && !split_ && all_cached();
 #endif
     }
-    /// True when `read(..., want_bco_logits=true)` can fold the final token of the lead and all
-    /// co-read sequences into the layer-major pass and evaluate their batched LM-head logits once
-    /// at the end of the last layer.
-    virtual bool can_bco_read_with_logits(int total_seqs) const noexcept {
-        return bco_fold_last_can_fit_logits(next_ != nullptr, split_, draft_, opt_.dump, co_reads(),
-                                            wlogits_ != nullptr && wlogits_host_ != nullptr, total_seqs,
-                                            wlogits_rows_, rows_, buf_rows_, streams(), n_embd_, n_vocab_);
-    }
     /// True when a short trailing segment after `mark_row` (e.g. 5-token chat `turn_at` header) can be merged
     /// into a single `call_rows` prefill pass with an in-pass recurrent-state snapshot at `mark_row` (avoiding a
     /// full second 40-layer pass over all model weights).
@@ -777,7 +769,7 @@ public:
     }
     bool read(const int32_t* tokens, int n, const Mark* marks = nullptr, int n_marks = 0,
               const std::function<bool(int, int)>* turn = nullptr, const CoRead* co = nullptr, int n_co = 0,
-              bool want_last_logits = false, bool want_bco_logits = false);
+              bool want_last_logits = false);
     /// Pre-grow the bound sequence's attention caches once for a prompt reaching `end` rows before a multi-chunk
     /// read() loop (Metal balanced + kv_grow only; no-op elsewhere or when `end` is out of range or already covered).
     void prepare_prompt_kv(int64_t end);
@@ -845,16 +837,7 @@ public:
     static bool prefer_metal_agg_over_mpp(int all_tokens, uint64_t total_ram_bytes,
                                           bool is_apple10, bool moe_mpp_explicit, bool autotune_on) noexcept;
     /// Resolve whether long-context Metal aggregation (prefer_agg_long) stays enabled given MoE layer A10 readiness.
-    /// When require_all_a10 is false (default), preserves legacy behavior (!any_a10_moe && want_agg_long).
-    /// When require_all_a10 is true, returns false if any MoE layer uses TileQ6K_N8 repacking (planar_q6_n8, which
-    /// moe_rows_agg() does not support), and otherwise keeps aggregation enabled unless at least one MoE layer exists
-    /// and ALL MoE layers in [lo_, hi_) are A10-ready (alignment checked via metal_moe_mpp_a10_off_aligned()).
-    /// Covers {Q4_K, Q5_K, Q6_K, Q8_0} and opt-in {Q3_K, IQ3_XXS, IQ3_S, IQ4_XS} (STRATA_METAL_PREFILL_A10_MOE_Q3=1),
-    /// preventing packs mixing A10-ready non-planar_q6_n8 layers with non-A10 layers (e.g. IQ3_S + IQ2_S) from
-    /// dropping non-A10 layers onto unaggregated mmq.
-    static bool prefer_metal_agg_over_mpp_layers(bool want_agg_long, bool require_all_a10,
-                                                 bool saw_moe, bool all_a10_moe, bool any_a10_moe,
-                                                 bool any_planar_q6_n8 = false,
+    static bool prefer_metal_agg_over_mpp_layers(bool want_agg_long, bool any_a10_moe,
                                                  bool any_planar_moe_n16 = false) noexcept;
     static int effective_metal_agg_window(int configured_window, bool explicit_env, bool all_cached,
                                           uint64_t total_ram_bytes, bool is_apple10, bool autotune_on,
@@ -1071,8 +1054,6 @@ public:
     virtual int draft_block_cap() const { return opt_.window; }
     /// True when the active block drafter supports self-speculative 2nd-block extension (Wave 2A: B=8 -> B=15).
     virtual bool can_draft_extend() const { return false; }
-    /// True when opt-in Metal solo DFlash2 2-block chaining calibration is active (STRATA_METAL_SOLO_DF2_CHAIN=1).
-    virtual bool solo_df2_chain_tuned() const { return false; }
     /// Default dcut minimum marginal slope (fraction of one_ per extra token) when STRATA_POLY_DCUT_MIN_SLOPE is unset.
     double default_dcut_min_slope() const noexcept;
     /// Hardware-tier auto DFlash2 cumulative confidence cutoff (same value used by `--dflash2-conf-cut auto`).
@@ -1263,7 +1244,6 @@ public:
     int prefill_cache_bias_max() const { return opt_.prefill_cache_bias_max; }
     float prefill_skip_weight() const { return opt_.prefill_skip_weight; }
     bool prefill_prefetch() const { return opt_.prefill_prefetch; }
-    bool cold_expert_prefetch() const { return cold_expert_prefetch_; }
 
     /// Request-level unread prompt token scope for opt-in short-increment prefill cache bias (propagates to next_).
     void set_prefill_request_tokens(int n) {
@@ -1565,34 +1545,6 @@ public:
     /// true only when all routed experts are resident in VRAM and the GPU is not pre-SM80 CUDA.
     static bool should_use_all_cached_policy(int cached_experts, int total_experts, bool pre_sm80) noexcept {
         return total_experts > 0 && cached_experts >= total_experts && !pre_sm80;
-    }
-    /// Parse opt-in STRATA_POLY_INSTANT_SAM15 mode:
-    /// 0 = greedy only (default; also returned for unset, empty, or invalid input),
-    /// 1 = also allow sampled instant SAM M=15 when all routed experts are cached on non-pre-SM80 GPUs,
-    /// 2 = allow sampled instant SAM M=15 unconditionally for benchmarking/ablation.
-    static int parse_instant_sam15_env(const char* v) noexcept {
-        if (!v) return 0;
-        const auto is_ws = [](char c) noexcept {
-            return c == ' ' || c == '\t' || c == '\r' || c == '\n';
-        };
-        while (*v && is_ws(*v)) ++v;
-        if (!*v) return 0;
-        if (v[0] != '1' && v[0] != '2') return 0;
-        const int mode = v[0] - '0';
-        for (const char* p = v + 1; *p; ++p) {
-            if (!is_ws(*p)) return 0;
-        }
-        return mode;
-    }
-    /// Whether instant SAM M=15 burst is permitted for the given mode, sampling temperature, and cache state.
-    /// Greedy (temperature <= 0) is always permitted regardless of mode; sampled decode requires opt-in mode 1
-    /// (all routed experts cached on non-pre-SM80 GPUs) or mode 2 (unconditional).
-    static bool should_allow_instant_sam15(int mode, float temperature,
-                                           int cached_experts, int total_experts, bool pre_sm80) noexcept {
-        if (temperature <= 0.0f) return true;
-        if (mode == 2) return true;
-        if (mode == 1) return should_use_all_cached_policy(cached_experts, total_experts, pre_sm80);
-        return false;
     }
     /// Whether this architecture's route_card() applies Options::cache_bias on the card (via slots_moved()),
     /// allowing bell_on() and picks_like_alone() when --cache-bias > 0.
@@ -2095,7 +2047,6 @@ protected:
     void refresh_wddm_prefill_kick_env() noexcept;
     void wddm_wait_with_kick(std::mutex& m, std::condition_variable& cv, const std::atomic<bool>& done,
                              const char* what) const;
-    void maybe_prefetch_cpu_experts(const Layer& L, const CpuExpert* host, int n_host) const;
     /// Whether two-pass batch-consensus routing is active for layer `il` and `n` decode rows (Contract S1: never in
     /// speculative guess steps `in_step_guesses_`, block passes, draft layer `il >= n_layer_`, prefill, or `all_cached()`).
     bool consensus_routing_active(int il, int n) const noexcept;
@@ -2185,8 +2136,6 @@ protected:
     /// + extend st_host_srcs_idle_ across step_windows()/keep_step() (STRATA_METAL_BATCH_OVERLAP=1, default OFF).
     static bool metal_batch_overlap_enabled() noexcept;
     bool metal_zero_blit_picks() const noexcept;
-    /// Opt-in zero-blit direct UMA host writes for Metal expert swaps (STRATA_METAL_UMA_SWAP=1, default OFF).
-    bool metal_uma_swap_enabled() const noexcept { return metal_uma_swap_; }
 #endif
     /// True: route_card() always succeeds for this architecture, so full-VRAM passes may pre-arm Layer::card=1
     /// before token 0 instead of recording throwaway per-layer graphs.
@@ -4520,7 +4469,6 @@ protected:
     bool metal_mul_at_ = false;   ///< collapse non-contiguous cached slots into one launch per class
 #if defined(STRATA_GPU_METAL)
     bool metal_zero_copy_res_ = false;
-    bool metal_uma_swap_ = false;
     size_t q8_bytes_ = 0;
     void pool_drain();
 #endif
@@ -4685,7 +4633,6 @@ protected:
     bool pool_uncached_ = false;          ///< cgroup limit or opt-in --pool-uncached: read_file() bypasses OS file cache
     bool stage_uncached_ = false;         ///< cyclic-scan uncached cold-expert prefill staging (F_NOCACHE / O_DIRECT)
     int stage_uncached_env_ = -1;         ///< STRATA_POLY_STAGE_UNCACHED (-1=auto, 0=off, 1=on)
-    bool cold_expert_prefetch_ = false;   ///< resolved opt_.cold_expert_prefetch or STRATA_POLY_COLD_EXPERT_PREFETCH
     uint8_t* pool_at(size_t v) const;
     size_t pool_slot_of(int il, const uint8_t* p) const;
     std::vector<uint8_t> pool_pin_;     ///< per slot: an upload to the card copies it (follow_loop())
@@ -4790,7 +4737,6 @@ protected:
     uint64_t images_set_ = 0;            ///< counts images(): what was derived from an earlier list is stale
     std::vector<int64_t> use_, prior_;   ///< routed count per (layer, expert): this run, and the profile's
     Stats stats_;
-    bool stream_stage_ = false;         ///< opt-in streaming CPU stores into the existing expert upload buffers
 
     // T-MAC bit-plane LUT store for RAM-resident cold experts (--cold-lut / --cold-q2-lut).
     struct ColdLutEntry {
