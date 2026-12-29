@@ -766,6 +766,7 @@ struct MetalEndReadReclaimInput {
     bool vm_valid = true;
     uint64_t swap_used_bytes = 0;
     bool settled_from_critical = false;
+    bool vision_grow_deferred = false;
 };
 
 struct MetalEndReadReclaimResult {
@@ -826,11 +827,12 @@ inline MetalEndReadReclaimResult metal_evaluate_end_read_reclaim_calc(
     const bool shrunk_during_prompt =
         in.unclamp && in.peak_cache_bytes > in.held_cache_bytes &&
         (in.peak_cache_bytes - in.held_cache_bytes) >= kMetalEndReadMinShrunkBytes;
-    if (in.freed_prompt_bytes < kMetalEndReadMinFreedBytes && !shrunk_during_prompt) {
+    if (in.freed_prompt_bytes < kMetalEndReadMinFreedBytes && !shrunk_during_prompt &&
+        !in.vision_grow_deferred) {
         return {false, in.held_cache_bytes, "below-trigger"};
     }
     size_t target = in.target_cache_bytes;
-    if (!in.unclamp) {
+    if (!in.unclamp && !in.vision_grow_deferred) {
         const size_t max_reclaim =
             in.held_cache_bytes > SIZE_MAX - in.freed_prompt_bytes
                 ? SIZE_MAX
@@ -847,7 +849,9 @@ inline MetalEndReadReclaimResult metal_evaluate_end_read_reclaim_calc(
     if (target <= in.held_cache_bytes || (target - in.held_cache_bytes) < kMetalEndReadMinGrowBytes) {
         return {false, in.held_cache_bytes, "no-headroom"};
     }
-    return {true, target, net_negative_cap ? "end-read-swap-reclaim" : "end-read-reclaim"};
+    return {true, target,
+            net_negative_cap ? "end-read-swap-reclaim"
+                             : (in.vision_grow_deferred ? "end-read-vision-reclaim" : "end-read-reclaim")};
 }
 
 // Gate uncaptured DqStore release in end_read() / dq_cache_free() via STRATA_METAL_DQ_STORE_RELEASE:
@@ -862,15 +866,20 @@ constexpr bool metal_dq_store_release_enabled_calc(uint64_t host_ram_bytes,
     return legacy_955_enabled;
 }
 
-// ---- Unified Closed-Loop AIMD UMA Memory Controller (STRATA_METAL_AIMD_UMA, opt-in default-OFF) ----
+// ---- Unified Closed-Loop AIMD UMA Memory Controller (STRATA_METAL_AIMD_UMA) ----
 
-// Strictly opt-in default-OFF and atomically disabled whenever STRATA_METAL_AUTOTUNE=0.
+// Default-ON on verified Layer 2 16 GiB tiers (tier_default = true), opt-in on all other tiers,
+// and atomically disabled whenever STRATA_METAL_AUTOTUNE=0.
 constexpr bool metal_aimd_uma_enabled_calc(bool metal_balanced,
                                            bool autotune_enabled,
-                                           int env_override) noexcept {
+                                           int env_override,
+                                           bool tier_default = false) noexcept {
     if (!metal_balanced || !autotune_enabled) return false;
-    return env_override > 0;
+    if (env_override >= 0) return env_override != 0;
+    return tier_default;
 }
+
+constexpr size_t kMetalAimdFlatPrefillExtraBytes = size_t(256) << 20;
 
 struct MetalAimdEnvelope {
     size_t calm_cap_bytes = SIZE_MAX;   // Clean-host ceiling on total eff_proc_fp
@@ -923,13 +932,15 @@ constexpr uint64_t metal_aimd_boot_os_wired_plus_comp_calc(const MetalVmSample& 
     return metal_sat_add_u64(os_wired, vm.compressor_bytes);
 }
 
-// Clamp the initial AIMD cap down to available boot-time host headroom and OS wired+compressor
-// budget so busy desktops or high-compressor OS configurations start safely below their swapout knee.
+// Clamp the initial AIMD cap down to available boot-time host headroom, OS wired+compressor
+// budget, and (on <= 18 GiB hosts with >= 4 GiB historical swap) the untrimmed 48% + 256 MiB
+// prefill envelope so busy desktops start safely below their swapout knee without boot-to-4K sawtooth.
 inline size_t metal_aimd_initial_cap_calc(const MetalAimdEnvelope& env,
                                           size_t boot_eff_proc_fp,
                                           std::optional<uint64_t> boot_avail_aimd,
                                           uint64_t total_ram_bytes = 0,
-                                          uint64_t boot_os_wired_plus_comp_bytes = 0) noexcept {
+                                          uint64_t boot_os_wired_plus_comp_bytes = 0,
+                                          uint64_t boot_swap_used_bytes = 0) noexcept {
     if (env.start_cap_bytes == SIZE_MAX) return SIZE_MAX;
     size_t cap = std::clamp(env.start_cap_bytes, env.safe_floor_bytes, env.calm_cap_bytes);
     if (boot_avail_aimd) {
@@ -943,6 +954,16 @@ inline size_t metal_aimd_initial_cap_calc(const MetalAimdEnvelope& env,
         const size_t boot_wc_bound = metal_clamp_u64_to_sz(
             metal_sat_sub_u64(metal_pct_u64(total_ram_bytes, 78), boot_os_wired_plus_comp_bytes));
         cap = std::min(cap, std::max(env.safe_floor_bytes, boot_wc_bound));
+    }
+    if (total_ram_bytes > 0 && total_ram_bytes <= kMetal16GbTierMaxBytes &&
+        boot_swap_used_bytes >= (uint64_t(4096) << 20)) {
+        const size_t base_small =
+            metal_small_ram_cap_for_calc(total_ram_bytes, /*swap_used_bytes=*/0, /*swap_growing=*/false,
+                                         kMetalVmPressureNormal);
+        if (base_small != SIZE_MAX) {
+            const size_t high_swap_bound = metal_sat_add_sz(base_small, kMetalAimdFlatPrefillExtraBytes);
+            cap = std::min(cap, std::max(env.safe_floor_bytes, high_swap_bound));
+        }
     }
     return std::clamp(cap, env.safe_floor_bytes, env.calm_cap_bytes);
 }
@@ -1465,6 +1486,19 @@ inline size_t metal_aimd_used_non_cache_calc(size_t eff_proc_fp_bytes,
     return std::max(tracked_non_cache, metal_sat_sub_sz(eff_proc_fp_bytes, held_cache_bytes));
 }
 
+// Temporary AIMD cap during active prompt prefill (in_read_ && metal_prompt_active_ or STRATA_METAL_HK_FLAT_PREFILL):
+// holds peak prefill working set (scratch + MMQ + flat KV + h_res + agg_*) near untrimmed 48% + 256 MiB
+// so 4K..200K prompts do not overshoot into XNU swapout spikes, then rebounds immediately to full
+// aimd_cap_bytes once prompt buffers release at end_read().
+constexpr size_t metal_aimd_effective_cap_calc(size_t aimd_cap_bytes,
+                                               size_t small_ram_cap_bytes,
+                                               bool prompt_prefill_active) noexcept {
+    if (!prompt_prefill_active || aimd_cap_bytes == SIZE_MAX || small_ram_cap_bytes == SIZE_MAX) {
+        return aimd_cap_bytes;
+    }
+    return std::min(aimd_cap_bytes, metal_sat_add_sz(small_ram_cap_bytes, kMetalAimdFlatPrefillExtraBytes));
+}
+
 // Two-layer KV admission cap under AIMD UMA: while expert cache is non-empty, enforce active
 // cap_bytes so expert slabs evict cleanly; once held_cache_bytes == 0, relax the soft cap to
 // calm_cap so only hard OS/hardware limits can reject KV growth.
@@ -1981,6 +2015,7 @@ struct MetalAimdEndReadReclaimInput {
     bool all_cached = false;
     bool unclamp = true;
     bool vm_valid = true;
+    bool vision_grow_deferred = false;
 };
 
 // Type 1 end_read() recovery under AIMD UMA: allows recovery on Calm/Hold (including steady-state
@@ -2005,11 +2040,12 @@ inline MetalEndReadReclaimResult metal_evaluate_aimd_end_read_reclaim_calc(
     const bool shrunk_during_prompt =
         in.unclamp && in.peak_cache_bytes > in.held_cache_bytes &&
         (in.peak_cache_bytes - in.held_cache_bytes) >= kMetalEndReadMinShrunkBytes;
-    if (in.freed_prompt_bytes < kMetalEndReadMinFreedBytes && !shrunk_during_prompt) {
+    if (in.freed_prompt_bytes < kMetalEndReadMinFreedBytes && !shrunk_during_prompt &&
+        !in.vision_grow_deferred) {
         return {false, in.held_cache_bytes, "aimd-below-trigger"};
     }
     size_t target = in.target_cache_bytes;
-    if (!in.unclamp) {
+    if (!in.unclamp && !in.vision_grow_deferred) {
         const size_t max_reclaim = metal_sat_add_sz(in.held_cache_bytes, in.freed_prompt_bytes);
         target = std::min(target, max_reclaim);
     }
@@ -2022,7 +2058,89 @@ inline MetalEndReadReclaimResult metal_evaluate_aimd_end_read_reclaim_calc(
     if (target <= in.held_cache_bytes || (target - in.held_cache_bytes) < kMetalEndReadMinGrowBytes) {
         return {false, in.held_cache_bytes, "aimd-no-headroom"};
     }
-    return {true, target, net_negative_cap ? "aimd-end-read-mild-reclaim" : "aimd-end-read-reclaim"};
+    return {true, target,
+            net_negative_cap ? "aimd-end-read-mild-reclaim"
+                             : (in.vision_grow_deferred ? "aimd-end-read-vision-reclaim" : "aimd-end-read-reclaim")};
+}
+
+constexpr bool metal_cstr_eq(const char* a, const char* b) noexcept {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (*a != *b) return false;
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
+// Reconcile reserve deltas when a synchronous `VRAM ... vision-return` fallback arrives after an
+// earlier `VRAM ... vision-return defer-grow` already dropped `old_ext` back to `new_ext`.
+struct MetalDeferredVisionReturnPlan {
+    bool is_deferred_restore = false;
+    bool is_vision_return_drop = false;
+    size_t effective_ext_released = 0;
+    size_t effective_old_ext = 0;
+    bool defer_this_grow = false;
+};
+
+inline MetalDeferredVisionReturnPlan metal_deferred_vision_return_plan_calc(
+    size_t old_ext,
+    size_t new_ext,
+    bool vision_return,
+    bool defer_grow,
+    bool was_grow_deferred,
+    size_t saved_deferred_ext_delta) noexcept {
+    MetalDeferredVisionReturnPlan p{};
+    p.is_deferred_restore = vision_return && !defer_grow && was_grow_deferred;
+    const size_t direct_released = old_ext > new_ext ? (old_ext - new_ext) : 0;
+    p.defer_this_grow =
+        vision_return && defer_grow && (direct_released > 0 || (old_ext == new_ext && was_grow_deferred));
+    p.effective_ext_released =
+        direct_released > 0
+            ? direct_released
+            : ((p.is_deferred_restore || p.defer_this_grow) ? saved_deferred_ext_delta : 0);
+    p.effective_old_ext = metal_sat_add_sz(new_ext, p.effective_ext_released);
+    p.is_vision_return_drop = vision_return && (direct_released > 0 || p.is_deferred_restore);
+    return p;
+}
+
+// Clear deferred vision grow in AIMD end_read() only when cache is full, growth actually ran,
+// or calm/hold evaluation confirmed no headroom; preserve across transient Mild/Severe/Emergency pauses.
+inline bool metal_aimd_end_read_should_clear_vision_defer_calc(
+    bool vision_grow_deferred,
+    bool all_cached,
+    bool grew,
+    bool grow_executed,
+    MetalAimdSignal post_sig,
+    const char* reclaim_reason) noexcept {
+    if (!vision_grow_deferred) return false;
+    if (all_cached || grew) return true;
+    if (post_sig == MetalAimdSignal::Calm || post_sig == MetalAimdSignal::Hold) {
+        if (grow_executed) return true;
+        if (reclaim_reason && metal_cstr_eq(reclaim_reason, "aimd-no-headroom")) return true;
+    }
+    return false;
+}
+
+// Clear deferred vision grow in legacy balanced end_read() only when cache is full, growth actually ran,
+// or non-critical non-swap-growing evaluation confirmed no headroom; preserve across transient pauses.
+inline bool metal_legacy_end_read_should_clear_vision_defer_calc(
+    bool vision_grow_deferred,
+    bool all_cached,
+    bool grew,
+    bool grow_executed,
+    bool can_attempt_reclaim,
+    uint32_t post_pressure,
+    bool swap_growing,
+    const char* reclaim_reason) noexcept {
+    if (!vision_grow_deferred) return false;
+    if (all_cached || grew) return true;
+    if (can_attempt_reclaim && post_pressure < kMetalVmPressureCritical && !swap_growing) {
+        if (grow_executed) return true;
+        if (reclaim_reason && metal_cstr_eq(reclaim_reason, "no-headroom")) return true;
+    }
+    return false;
 }
 
 }  // namespace strata::poly

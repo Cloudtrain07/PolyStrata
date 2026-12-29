@@ -2327,11 +2327,13 @@ void Engine::refresh_metal_logits_host() noexcept {
 
 void Engine::metal_proactive_prompt_headroom(size_t need_bytes) {
     if (!opt_.metal_balanced || need_bytes == 0 || freeze_experts_ || metal_cache_bytes_ == 0) return;
+    if (in_read_) metal_prompt_active_ = true;
     const size_t cur = metal_current_allocated_bytes();
     size_t deficit = 0;
     if (metal_aimd_uma_enabled()) {
         metal_aimd_ensure_init();
-        const size_t eff_cap = metal_effective_small_cap(metal_aimd_.cap_bytes, metal_external_reserve_bytes());
+        const size_t eff_cap =
+            metal_effective_small_cap(metal_aimd_active_cap_bytes(), metal_external_reserve_bytes());
         if (eff_cap != SIZE_MAX) {
             const MetalVmStats vm = metal_vm_stats();
             const size_t host_own = metal_host_footprint_bytes();
@@ -2366,7 +2368,6 @@ void Engine::metal_proactive_prompt_headroom(size_t need_bytes) {
     const size_t target_cache = metal_cache_bytes_ > deficit ? metal_cache_bytes_ - deficit : 0;
     const size_t before_cache = metal_cache_bytes_;
     const size_t prev_shrunk = metal_prompt_shrunk_bytes_;
-    metal_prompt_active_ = true;
     if (!metal_slabs_.empty()) {
         metal_shrink_cache(target_cache);
     } else {
@@ -2709,7 +2710,11 @@ void Engine::free_h_res() noexcept {
 
 void Engine::alloc_h_res(int need_rows, size_t r_bytes) {
 #if defined(STRATA_GPU_METAL)
-    metal_prompt_active_ = true;
+    if (in_read_) metal_prompt_active_ = true;
+    const size_t delta_bytes = h_res_buf_.planned_growth_bytes(need_rows, read_rows_, r_bytes);
+    if (delta_bytes > 0) {
+        metal_proactive_prompt_headroom(delta_bytes);
+    }
 #endif
     h_res_buf_.ensure(
         need_rows, read_rows_, r_bytes,
@@ -2998,7 +3003,20 @@ size_t Engine::metal_small_ram_cap() const {
 
 bool Engine::metal_aimd_uma_enabled() const noexcept {
     const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_AIMD_UMA");
-    return metal_aimd_uma_enabled_calc(opt_.metal_balanced, metal_detail::metal_autotune_enabled(), env);
+    return metal_aimd_uma_enabled_calc(
+        opt_.metal_balanced, metal_detail::metal_autotune_enabled(), env,
+        metal_detail::metal_tier_defaults_now().aimd_uma);
+}
+
+size_t Engine::metal_aimd_active_cap_bytes() const noexcept {
+    const bool prompt_prefill_active = (in_read_ && metal_prompt_active_) || metal_hk_flat_prefill_active_;
+    if (!prompt_prefill_active || metal_aimd_.cap_bytes == SIZE_MAX) {
+        return metal_aimd_.cap_bytes;
+    }
+    const size_t base_small_cap =
+        metal_small_ram_cap_for(metal_host_total_bytes(), /*swap_used_bytes=*/0, /*swap_growing=*/false,
+                                kMetalVmPressureNormal);
+    return metal_aimd_effective_cap_calc(metal_aimd_.cap_bytes, base_small_cap, prompt_prefill_active);
 }
 
 size_t Engine::metal_evictable_cache_bytes() const noexcept {
@@ -3122,8 +3140,8 @@ void Engine::metal_aimd_ensure_init() {
         (total_ram > 0 && boot_os_wc > 0)
             ? metal_clamp_u64_to_sz(metal_sat_sub_u64(metal_pct_u64(total_ram, 78), boot_os_wc))
             : SIZE_MAX;
-    const size_t init_cap =
-        metal_aimd_initial_cap_calc(metal_aimd_env_, boot_eff_fp, boot_avail, total_ram, boot_os_wc);
+    const size_t init_cap = metal_aimd_initial_cap_calc(
+        metal_aimd_env_, boot_eff_fp, boot_avail, total_ram, boot_os_wc, vm.valid ? vm.swap_used_bytes : 0);
     metal_aimd_.initialized = true;
     metal_aimd_.cap_bytes = init_cap;
     metal_aimd_.ssthresh_bytes = metal_aimd_env_.calm_cap_bytes;
@@ -3252,11 +3270,12 @@ Engine::MetalHeadroomBreakdown Engine::metal_host_headroom_breakdown(bool for_kv
             std::fprintf(stderr, "strata-poly: host memory is unavailable; balanced Metal uses the Metal budget only\n");
             metal_host_warning_ = true;
         }
+        const size_t active_cap = metal_aimd_active_cap_bytes();
         const size_t eff_cap =
             for_kv_admission
-                ? metal_aimd_kv_admission_cap_calc(metal_aimd_env_, metal_aimd_.cap_bytes, ext,
+                ? metal_aimd_kv_admission_cap_calc(metal_aimd_env_, active_cap, ext,
                                                    metal_evictable_cache_bytes())
-                : metal_effective_small_cap(metal_aimd_.cap_bytes, ext);
+                : metal_effective_small_cap(active_cap, ext);
         const size_t metal_used = metal_current_allocated_bytes();
         if (eff_cap != SIZE_MAX) {
             const size_t host_own = metal_host_footprint_bytes();
@@ -3426,7 +3445,8 @@ bool Engine::metal_predict_partial_cache() const {
             const size_t active_cap =
                 metal_aimd_.initialized
                     ? metal_aimd_.cap_bytes
-                    : metal_aimd_initial_cap_calc(env, eff_fp, host_mem, total_ram, boot_os_wc);
+                    : metal_aimd_initial_cap_calc(env, eff_fp, host_mem, total_ram, boot_os_wc,
+                                                  vm.valid ? vm.swap_used_bytes : 0);
             const size_t eff_cap = metal_effective_small_cap(active_cap, ext);
             if (eff_cap != SIZE_MAX) {
                 const size_t cap_room = eff_cap > eff_fp ? eff_cap - eff_fp : 0;
@@ -3799,7 +3819,7 @@ size_t Engine::metal_compute_target_cache_bytes(bool for_runtime_mind,
     if (metal_aimd_uma_enabled()) {
         metal_aimd_ensure_init();
         const size_t host_reserve = metal_aimd_env_.host_reserve_bytes;
-        const size_t eff_cap = metal_effective_small_cap(metal_aimd_.cap_bytes, ext);
+        const size_t eff_cap = metal_effective_small_cap(metal_aimd_active_cap_bytes(), ext);
         const MetalVmStats vm = metal_vm_stats();
         const auto file_backed = metal_host_available();
         const std::optional<uint64_t> host = metal_aimd_host_avail_from(vm, file_backed);
@@ -9128,7 +9148,7 @@ void Engine::ensure_stage() {
                 if (metal_aimd_uma_enabled()) {
                     metal_aimd_ensure_init();
                     const size_t eff_cap =
-                        metal_effective_small_cap(metal_aimd_.cap_bytes, metal_external_reserve_bytes());
+                        metal_effective_small_cap(metal_aimd_active_cap_bytes(), metal_external_reserve_bytes());
                     if (eff_cap != SIZE_MAX) {
                         const MetalVmStats vm = metal_vm_stats();
                         const size_t host_own = metal_host_footprint_bytes();
@@ -9582,11 +9602,11 @@ bool Engine::take_async_rank(int written, int n_free, std::vector<SwapPair>& out
 
 // The cache gives up what it has and is filled again for another reserve.  The experts on their way into it
 // arrive first: their slots are about to go.
-void Engine::resize_cache(int mib, bool vision_return) {
-    for (Engine* e = this; e; e = e->next_.get()) e->resize_card_cache(mib, vision_return);
+void Engine::resize_cache(int mib, bool vision_return, bool defer_grow) {
+    for (Engine* e = this; e; e = e->next_.get()) e->resize_card_cache(mib, vision_return, defer_grow);
 }
 
-void Engine::resize_card_cache(int mib, bool vision_return) {
+void Engine::resize_card_cache(int mib, bool vision_return, bool defer_grow) {
 #if defined(STRATA_GPU_METAL)
     const auto update_metal_vision_released = [&](size_t old_ext) {
         const size_t new_ext = metal_external_reserve_bytes();
@@ -9596,12 +9616,27 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
     const auto sync_metal_reserve_state = [&]() {
         const size_t old_ext = metal_external_reserve_bytes();
         opt_.vram_reserve_mib = mib < 0 ? asked_reserve_mib_ : mib;
+        const size_t new_ext = metal_external_reserve_bytes();
         update_metal_vision_released(old_ext);
+        if (!defer_grow || new_ext > old_ext) {
+            metal_vision_grow_deferred_ = false;
+            metal_deferred_vision_ext_delta_ = 0;
+            if (new_ext > old_ext || new_ext == 0) {
+                metal_has_pre_vision_vm_ = false;
+                metal_pre_vision_vm_ = {};
+            }
+        }
     };
+#else
+    (void) defer_grow;
 #endif
     if (!opt_.gpu_experts || n_moe_ == 0) {
 #if defined(STRATA_GPU_METAL)
         if (opt_.metal_balanced) sync_metal_reserve_state();
+        else if (!defer_grow) {
+            metal_vision_grow_deferred_ = false;
+            metal_deferred_vision_ext_delta_ = 0;
+        }
 #endif
         return;
     }
@@ -9610,6 +9645,10 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
     if (freeze_experts_ || expert_cap_ >= 0) {
 #if defined(STRATA_GPU_METAL)
         if (opt_.metal_balanced && !freeze_experts_) sync_metal_reserve_state();
+        else if (!defer_grow) {
+            metal_vision_grow_deferred_ = false;
+            metal_deferred_vision_ext_delta_ = 0;
+        }
 #endif
         return;
     }
@@ -9633,9 +9672,12 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
         opt_.vram_reserve_mib = mib < 0 ? asked_reserve_mib_ : mib;
         update_metal_vision_released(old_ext);
         const size_t new_ext = metal_external_reserve_bytes();
-        const bool has_pre = (old_ext > new_ext && vision_return) && metal_has_pre_vision_vm_;
+        const MetalDeferredVisionReturnPlan vr_plan = metal_deferred_vision_return_plan_calc(
+            old_ext, new_ext, vision_return, defer_grow,
+            metal_vision_grow_deferred_, metal_deferred_vision_ext_delta_);
+        const bool has_pre = vr_plan.is_vision_return_drop && metal_has_pre_vision_vm_;
         const MetalVmStats saved_pre = has_pre ? metal_pre_vision_vm_ : MetalVmStats{};
-        if ((old_ext > new_ext && vision_return) || new_ext > old_ext || new_ext == 0) {
+        if (!vr_plan.defer_this_grow && (vr_plan.is_vision_return_drop || new_ext > old_ext || new_ext == 0)) {
             metal_has_pre_vision_vm_ = false;
             metal_pre_vision_vm_ = {};
         }
@@ -9645,9 +9687,11 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
         const uint64_t now_ms = metal_now_ms();
 
         uint64_t lagging_vision_wired = 0;
-        if (vision_return && old_ext > new_ext && has_pre && saved_pre.valid && pre_vm.valid) {
+        if (vr_plan.is_vision_return_drop && vr_plan.effective_ext_released > 0 &&
+            has_pre && saved_pre.valid && pre_vm.valid) {
             lagging_vision_wired = std::min<uint64_t>(
-                uint64_t(old_ext - new_ext), metal_sat_sub_u64(pre_vm.wired_bytes, saved_pre.wired_bytes));
+                uint64_t(vr_plan.effective_ext_released),
+                metal_sat_sub_u64(pre_vm.wired_bytes, saved_pre.wired_bytes));
         }
         MetalAimdSignal pre_sig = MetalAimdSignal::Hold;
         MetalAimdTelemetry pre_tel{};
@@ -9691,7 +9735,9 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
 
         const bool allow_type1_grow =
             !pressure_retreat && (pre_sig == MetalAimdSignal::Calm || pre_sig == MetalAimdSignal::Hold);
-        const bool is_vision_teardown = (allow_type1_grow && old_ext > new_ext && vision_return);
+        const bool is_vision_teardown = (allow_type1_grow && vr_plan.is_vision_return_drop);
+        const bool defer_this_grow = vr_plan.defer_this_grow;
+        bool deferred_grow = false;
         size_t new_target = held;
         int before_exp = cached_;
         size_t before_slabs = metal_slabs_.size();
@@ -9700,7 +9746,7 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
             std::optional<MetalPendingFreeGuard> ext_free_guard;
             if (is_vision_teardown) {
                 const size_t returned_ext = metal_aimd_vision_return_bytes_calc(
-                    old_ext, new_ext, vision_return, pre_vm.valid, pre_sig,
+                    vr_plan.effective_old_ext, new_ext, vision_return, pre_vm.valid, pre_sig,
                     has_pre && saved_pre.valid, saved_pre.wired_bytes, pre_vm.wired_bytes);
                 if (returned_ext > 0) {
                     const MetalPendingFreeSnapshot snap = metal_compose_pending_free_snapshot(
@@ -9718,8 +9764,26 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
             t0 = Clock::now();
             before_exp = cached_;
             before_slabs = metal_slabs_.size();
-            if (new_target < held) metal_shrink_cache(new_target);
-            else if (new_target > held && allow_type1_grow) metal_grow_cache(new_target);
+            if (new_target < held) {
+                metal_shrink_cache(new_target);
+            } else if (new_target > held && allow_type1_grow) {
+                if (defer_this_grow) {
+                    deferred_grow = true;
+                } else {
+                    metal_grow_cache(new_target);
+                }
+            }
+            const bool next_deferred = defer_this_grow && !all_cached() && !(new_target < held);
+            metal_vision_grow_deferred_ = next_deferred;
+            if (next_deferred) {
+                metal_deferred_vision_ext_delta_ = vr_plan.effective_ext_released;
+            } else {
+                metal_deferred_vision_ext_delta_ = 0;
+                if (vr_plan.is_vision_return_drop || new_ext > old_ext || new_ext == 0) {
+                    metal_has_pre_vision_vm_ = false;
+                    metal_pre_vision_vm_ = {};
+                }
+            }
         }
         if (new_ext > old_ext) {
             const MetalVmStats post_shrink = metal_vm_stats();
@@ -9769,6 +9833,17 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
                 metal_proc_fp_prev_bytes_ = pre_vm.proc_phys_footprint_bytes;
                 metal_proc_fp_low_bytes_ = std::min(metal_proc_fp_low_bytes_, pre_vm.proc_phys_footprint_bytes);
             }
+        } else if (deferred_grow) {
+            metal_refresh_vm_baseline();
+            std::fprintf(stderr,
+                         "strata-poly: Metal cache grow deferred %d experts (%zu slabs, %.2f GiB) in %.1f ms "
+                         "[reason=vram-resize-deferred signal=%s cap=%zu ssthresh=%zu held=%zu target=%zu]\n",
+                         cached_, metal_slabs_.size(), cached_gib(), elapsed_ms,
+                         metal_aimd_signal_name(pre_sig),
+                         metal_aimd_.cap_bytes >> 20, metal_aimd_.ssthresh_bytes >> 20,
+                         held >> 20, new_target >> 20);
+        } else if (metal_vision_grow_deferred_) {
+            metal_refresh_vm_baseline();
         }
         fit_metal_stage();
         if (!metal_stage_temp_released_) ensure_stage();
@@ -9787,13 +9862,18 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
         metal_vision_released_ = metal_hk_flat_prefill_next_vision_released(
             metal_vision_released_, old_ext, new_ext, vision_return);
         const bool is_small = metal_small_ram_cap() != SIZE_MAX;
-        const bool has_pre = (old_ext > new_ext && vision_return) && metal_has_pre_vision_vm_;
+        const MetalDeferredVisionReturnPlan vr_plan = metal_deferred_vision_return_plan_calc(
+            old_ext, new_ext, vision_return, defer_grow,
+            metal_vision_grow_deferred_, metal_deferred_vision_ext_delta_);
+        const bool has_pre = vr_plan.is_vision_return_drop && metal_has_pre_vision_vm_;
         const MetalVmStats saved_pre = has_pre ? metal_pre_vision_vm_ : MetalVmStats{};
-        if ((old_ext > new_ext && vision_return) || new_ext > old_ext || new_ext == 0) {
+        if (!vr_plan.defer_this_grow && (vr_plan.is_vision_return_drop || new_ext > old_ext || new_ext == 0)) {
             metal_has_pre_vision_vm_ = false;
             metal_pre_vision_vm_ = {};
         }
         const size_t held = metal_cache_bytes_;
+        const bool defer_this_grow = vr_plan.defer_this_grow;
+        bool deferred_grow = false;
         size_t returned_ext = 0;
         bool skip_cushion = false;
         size_t new_target = 0;
@@ -9802,13 +9882,13 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
         Clock::time_point t0{};
         {
             std::optional<MetalPendingFreeGuard> ext_free_guard;
-            if (old_ext > new_ext && vision_return && is_small) {
+            if (vr_plan.is_vision_return_drop && is_small) {
                 const MetalVmStats pre_vm = metal_vm_stats();
                 skip_cushion = metal_elastic_vision_skip_cushion_calc(
-                    old_ext, new_ext, is_small, vision_return, pre_vm.valid,
+                    vr_plan.effective_old_ext, new_ext, is_small, vision_return, pre_vm.valid,
                     pre_vm.pressure_level, pre_vm.swap_used_bytes);
                 returned_ext = metal_elastic_vision_return_bytes_calc(
-                    old_ext, new_ext, is_small, vision_return, pre_vm.valid,
+                    vr_plan.effective_old_ext, new_ext, is_small, vision_return, pre_vm.valid,
                     pre_vm.pressure_level, pre_vm.swap_used_bytes,
                     has_pre && saved_pre.valid, saved_pre.wired_bytes, pre_vm.wired_bytes);
                 if (returned_ext > 0) {
@@ -9824,8 +9904,26 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
             t0 = Clock::now();
             before_exp = cached_;
             before_slabs = metal_slabs_.size();
-            if (new_target < held) metal_shrink_cache(new_target);
-            else if (new_target > held) metal_grow_cache(new_target);
+            if (new_target < held) {
+                metal_shrink_cache(new_target);
+            } else if (new_target > held) {
+                if (defer_this_grow) {
+                    deferred_grow = true;
+                } else {
+                    metal_grow_cache(new_target);
+                }
+            }
+            const bool next_deferred = defer_this_grow && !all_cached() && !(new_target < held);
+            metal_vision_grow_deferred_ = next_deferred;
+            if (next_deferred) {
+                metal_deferred_vision_ext_delta_ = vr_plan.effective_ext_released;
+            } else {
+                metal_deferred_vision_ext_delta_ = 0;
+                if (vr_plan.is_vision_return_drop || new_ext > old_ext || new_ext == 0) {
+                    metal_has_pre_vision_vm_ = false;
+                    metal_pre_vision_vm_ = {};
+                }
+            }
         }
         if (new_ext > old_ext && is_small) {
             const MetalVmStats post_shrink = metal_vm_stats();
@@ -9851,6 +9949,12 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
                          (unsigned long long) (host ? (*host >> 20) : 0ULL),
                          (unsigned long long) (vm.swap_used_bytes >> 20),
                          eff_p, held >> 20, new_target >> 20);
+        } else if (deferred_grow) {
+            std::fprintf(stderr,
+                         "strata-poly: Metal cache grow deferred %d experts (%zu slabs, %.2f GiB) in %.1f ms "
+                         "[reason=vram-resize-deferred held=%zu target=%zu]\n",
+                         cached_, metal_slabs_.size(), cached_gib(), elapsed_ms,
+                         held >> 20, new_target >> 20);
         }
         fit_metal_stage();
         if (!metal_stage_temp_released_) ensure_stage();
@@ -9862,6 +9966,7 @@ void Engine::resize_card_cache(int mib, bool vision_return) {
         }
         return;
     }
+    metal_vision_grow_deferred_ = false;
 #endif
 #if !defined(STRATA_GPU_METAL)
 #if !defined(STRATA_GPU_SYCL)
@@ -11726,10 +11831,21 @@ void Engine::end_read(bool allow_refill) {
     const bool can_refill =
         allow_refill && opt_.metal_balanced && opt_.gpu_experts && n_moe_ > 0 &&
         expert_cap_ < 0 && !freeze_experts_ && !all_cached();
+    const auto clear_deferred_vision_grow = [&]() {
+        metal_vision_grow_deferred_ = false;
+        metal_deferred_vision_ext_delta_ = 0;
+        metal_has_pre_vision_vm_ = false;
+        metal_pre_vision_vm_ = {};
+    };
+    const bool vision_grow_deferred = metal_vision_grow_deferred_;
+    if (allow_refill && all_cached()) {
+        clear_deferred_vision_grow();
+    }
     const bool shrunk_trigger =
         unclamp_reclaim && was_prompt_active && shrunk_during_prompt >= kMetalEndReadMinShrunkBytes;
 
-    if (want_free_prompt || want_release_stage || want_demote_flat_hk || (can_refill && shrunk_trigger)) {
+    if (want_free_prompt || want_release_stage || want_demote_flat_hk ||
+        (can_refill && (shrunk_trigger || vision_grow_deferred))) {
         std::optional<uint64_t> pre_file_backed;
         MetalVmStats pre_vm{};
         size_t before_alloc = 0;
@@ -11760,7 +11876,7 @@ void Engine::end_read(bool allow_refill) {
         if (can_refill) {
             const size_t after_alloc = metal_current_allocated_bytes();
             const size_t freed_prompt = before_alloc > after_alloc ? before_alloc - after_alloc : 0;
-            if (freed_prompt >= kMetalEndReadMinFreedBytes || shrunk_trigger) {
+            if (freed_prompt >= kMetalEndReadMinFreedBytes || shrunk_trigger || vision_grow_deferred) {
                 if (aimd_end_read) {
                     metal_aimd_ensure_init();
                     const MetalPendingFreeSnapshot end_free_snap = metal_compose_pending_free_snapshot(
@@ -11771,6 +11887,8 @@ void Engine::end_read(bool allow_refill) {
                     const Clock::time_point t0 = Clock::now();
                     size_t target_used = 0;
                     const char* grow_reason = "aimd-end-read-reclaim";
+                    const char* reclaim_reason = nullptr;
+                    bool grow_executed = false;
                     MetalAimdSignal post_sig = MetalAimdSignal::Hold;
                     MetalAimdTelemetry post_tel{};
                     MetalVmStats post_vm{};
@@ -11811,9 +11929,12 @@ void Engine::end_read(bool allow_refill) {
                         }
                         if (post_sig != MetalAimdSignal::Emergency && post_sig != MetalAimdSignal::Severe) {
                             const size_t held = metal_cache_bytes_;
+                            const bool skip_vision_cushion =
+                                vision_grow_deferred &&
+                                (post_sig == MetalAimdSignal::Calm || post_sig == MetalAimdSignal::Hold);
                             const size_t raw_target = metal_compute_target_cache_bytes(
-                                /*for_runtime_mind=*/false, /*force_refill_cushion=*/true,
-                                /*skip_refill_cushion=*/false);
+                                /*for_runtime_mind=*/false, /*force_refill_cushion=*/!skip_vision_cushion,
+                                /*skip_refill_cushion=*/skip_vision_cushion);
                             MetalAimdEndReadReclaimInput rin{};
                             rin.allow_refill = allow_refill;
                             rin.held_cache_bytes = held;
@@ -11825,11 +11946,14 @@ void Engine::end_read(bool allow_refill) {
                             rin.all_cached = all_cached();
                             rin.unclamp = unclamp_reclaim;
                             rin.vm_valid = post_vm.valid;
+                            rin.vision_grow_deferred = vision_grow_deferred;
                             const MetalEndReadReclaimResult rres = metal_evaluate_aimd_end_read_reclaim_calc(rin);
+                            reclaim_reason = rres.reason;
                             if (rres.should_grow) {
                                 target_used = rres.target_bytes;
                                 grow_reason = rres.reason;
                                 metal_resize_cache(rres.target_bytes);
+                                grow_executed = true;
                             }
                         }
                     } catch (const std::exception& e) {
@@ -11839,6 +11963,10 @@ void Engine::end_read(bool allow_refill) {
                     char tel_buf[256];
                     format_metal_aimd_telemetry(tel_buf, sizeof(tel_buf), post_tel);
                     const bool grew = (metal_cache_bytes_ > before_bytes || cached_ > before_exp);
+                    if (metal_aimd_end_read_should_clear_vision_defer_calc(
+                            vision_grow_deferred, all_cached(), grew, grow_executed, post_sig, reclaim_reason)) {
+                        clear_deferred_vision_grow();
+                    }
                     if (grew) {
                         const uint64_t now_ms = metal_now_ms();
                         metal_last_grow_ms_ = now_ms;
@@ -11921,6 +12049,9 @@ void Engine::end_read(bool allow_refill) {
                       (!settled_from_critical || metal_pressure_is_non_critical(post_pressure)) &&
                       freed_prompt >= kMetalEndReadSwapReclaimMinFreedBytes &&
                       post_vm.swap_used_bytes < metal_calm_swap_ceiling(post_pressure)));
+                bool legacy_grew = false;
+                bool legacy_grow_executed = false;
+                const char* legacy_reclaim_reason = nullptr;
                 if (can_attempt_reclaim) {
                     const MetalPendingFreeSnapshot end_free_snap = metal_compose_pending_free_snapshot(
                         metal_pending_free_, freed_prompt, /*pageable_freed_bytes=*/0, pre_file_backed, pre_vm);
@@ -11944,9 +12075,14 @@ void Engine::end_read(bool allow_refill) {
                             pre_file_backed &&
                             (*pre_file_backed < host_reserve) &&
                             (held < host_reserve - *pre_file_backed);
-                        const bool force_cushion = (held == 0 || pre_below_reserve);
-                        const size_t raw_target =
-                            metal_compute_target_cache_bytes(/*for_runtime_mind=*/false, force_cushion);
+                        const bool skip_vision_cushion =
+                            vision_grow_deferred && (small_cap != SIZE_MAX) && post_vm.valid &&
+                            metal_pressure_is_non_critical(post_vm.pressure_level) &&
+                            post_vm.swap_used_bytes < metal_calm_swap_ceiling(post_vm.pressure_level) &&
+                            !needs_swap_reclaim;
+                        const bool force_cushion = !skip_vision_cushion && (held == 0 || pre_below_reserve);
+                        const size_t raw_target = metal_compute_target_cache_bytes(
+                            /*for_runtime_mind=*/false, force_cushion, skip_vision_cushion);
                         MetalEndReadReclaimInput rin{};
                         rin.allow_refill = allow_refill;
                         rin.held_cache_bytes = held;
@@ -11962,18 +12098,21 @@ void Engine::end_read(bool allow_refill) {
                         rin.vm_valid = post_vm.valid;
                         rin.swap_used_bytes = post_vm.swap_used_bytes;
                         rin.settled_from_critical = settled_from_critical;
+                        rin.vision_grow_deferred = vision_grow_deferred;
                         const MetalEndReadReclaimResult rres = metal_evaluate_end_read_reclaim_calc(rin);
+                        legacy_reclaim_reason = rres.reason;
                         if (rres.should_grow) {
                             target_used = rres.target_bytes;
                             grow_reason = rres.reason;
                             metal_resize_cache(rres.target_bytes);
+                            legacy_grow_executed = true;
                         }
                     } catch (const std::exception& e) {
                         std::fprintf(stderr, "strata-poly: Metal expert cache end_read refill skipped: %s\n",
                                      e.what());
                     }
-                    const bool grew = (metal_cache_bytes_ > before_bytes || cached_ > before_exp);
-                    if (grew) {
+                    legacy_grew = (metal_cache_bytes_ > before_bytes || cached_ > before_exp);
+                    if (legacy_grew) {
                         const uint64_t now_ms = metal_now_ms();
                         metal_last_grow_ms_ = now_ms;
                         metal_last_mid_poll_ms_ = now_ms;
@@ -11987,6 +12126,11 @@ void Engine::end_read(bool allow_refill) {
                             (was_prompt_active ? shrunk_during_prompt : 0) >> 20,
                             before_bytes >> 20, target_used >> 20, unclamp_reclaim ? 1 : 0);
                     }
+                }
+                if (metal_legacy_end_read_should_clear_vision_defer_calc(
+                        vision_grow_deferred, all_cached(), legacy_grew, legacy_grow_executed,
+                        can_attempt_reclaim, post_pressure, swap_growing, legacy_reclaim_reason)) {
+                    clear_deferred_vision_grow();
                 }
                 }
             }
@@ -30619,7 +30763,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
 #if defined(STRATA_GPU_METAL)
-    metal_prompt_active_ = true;
+    if (!short_no_stage_read && (all >= kStageRows || n_co > 0)) {
+        metal_prompt_active_ = true;
+    }
 #endif
     if (n_co > 0 && opt_.basinkv_pool_mib != 0) {
         // Paged BasinKV: reserve all co-reads and the lead sequence together before mapping pages so a

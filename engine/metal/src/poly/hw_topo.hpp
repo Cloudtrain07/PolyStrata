@@ -347,6 +347,7 @@ struct MetalTierDefaults {
 
     // Apple10 INT8 / MPP Prefill Suite
     bool prefill_a10 = false;
+    bool prefill_gr_f16 = false;         // lossless FP16 GR up+gate-mean Metal 4 MPP (apple9-m4-16g)
     int prefill_a10_moe_mode = 2;        // pre-Phase-4 default 2; apple10-64g+ = 4
     bool gr_prefill_i8 = false;
     bool gr_prefill_i8_v2 = false;
@@ -356,6 +357,7 @@ struct MetalTierDefaults {
     bool qsa_prefill_v3_fast = false;
     bool qsa_score_v3 = false;
     bool qsa_score_v4 = false;
+    bool qsa_score_v3_stream = false;    // Metal 4 uint16 QSA score V3/V4 in attn_stream_qsa (apple9-m4-16g only)
     bool dense_i8_splitk_small_n = false;
     bool df2_ctx_mpp = false;
     bool align_cache_every = false;
@@ -400,6 +402,8 @@ struct MetalTierDefaults {
     bool hk_flat_prefill = false;         // STRATA_METAL_HK_FLAT_PREFILL (apple9-m4-16g, apple10-m5-16g)
     bool bco_multi_wave = false;          // STRATA_POLY_BCO_MULTI_WAVE (apple9-m4-16g, apple10-m5-16g)
     bool metal_agg_bco = false;           // STRATA_POLY_METAL_AGG_BCO (apple9-m4-16g, apple10-m5-16g)
+    bool aimd_uma = false;                // STRATA_METAL_AIMD_UMA (apple9-m4-16g only)
+    bool disk_kv_direct_mount = false;    // STRATA_METAL_DISK_KV_DIRECT_MOUNT (apple9-m4-16g only)
     int moe_agg_window = 0;               // STRATA_METAL_MOE_AGG_WINDOW tier default (0 = baseline 8192 / Apple10 high-RAM; apple9-m3-24g = 12288)
 
     // Apple10 Phase 4B Verified Suite (apple10-64g+ and apple10-ultra-96g+)
@@ -482,6 +486,12 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune) no
 
 /// Resolve tier defaults dynamically for the active hw_topo(), metal_autotune_enabled(), and metal_m3_broad_opt_enabled().
 MetalTierDefaults metal_tier_defaults_now() noexcept;
+
+/// Tri-state policy resolution for STRATA_METAL_DISK_KV_DIRECT_MOUNT (-1=auto, 0=off, 1=on).
+/// Explicit env overrides tier default; autotune=false forces OFF when env is unset; otherwise
+/// follows MetalTierDefaults::disk_kv_direct_mount (apple9-m4-16g only).
+bool metal_disk_kv_direct_mount_policy(int env_override, bool autotune_enabled,
+                                       const MetalHwTopo& topo, bool m3_broad_opt = false) noexcept;
 
 /// Resolve Metal STRATA_POLY_BCO_WARM_RESUME for a raw env value: explicit env > metal_tier_defaults_now().bco_warm_resume.
 inline bool metal_bco_warm_resume_enabled_for_env(const char* raw) noexcept {

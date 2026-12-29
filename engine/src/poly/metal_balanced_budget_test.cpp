@@ -863,6 +863,37 @@ void test_end_read_reclaim_policy() {
         CHECK(rsh.should_grow && rsh.target_bytes == size_t(1500) * MiB);
         shrunk_only.unclamp = false;
         CHECK(!metal_evaluate_end_read_reclaim_calc(shrunk_only).should_grow);
+
+        // Deferred vision grow with 0 freed_prompt and 0 shrink triggers cleanly even when unclamp=false,
+        // while still respecting CRITICAL pressure and swap_growing guards.
+        MetalEndReadReclaimInput vis_def = in;
+        vis_def.freed_prompt_bytes = 0;
+        vis_def.peak_cache_bytes = vis_def.held_cache_bytes;
+        vis_def.unclamp = false;
+        vis_def.vision_grow_deferred = true;
+        const MetalEndReadReclaimResult rvd = metal_evaluate_end_read_reclaim_calc(vis_def);
+        CHECK(rvd.should_grow && rvd.target_bytes == size_t(1500) * MiB &&
+              std::strcmp(rvd.reason, "end-read-vision-reclaim") == 0);
+        vis_def.eff_pressure = kMetalVmPressureCritical;
+        CHECK(!metal_evaluate_end_read_reclaim_calc(vis_def).should_grow);
+        vis_def.eff_pressure = kMetalVmPressureNormal;
+        vis_def.swap_growing = true;
+        CHECK(!metal_evaluate_end_read_reclaim_calc(vis_def).should_grow);
+
+        // Fix 3 (legacy): transient CRITICAL / swap_growing pauses MUST preserve vision_grow_deferred;
+        // clear only on all_cached, actual grow, or calm/non-critical non-swap-growing no-headroom.
+        CHECK(!metal_legacy_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, false, kMetalVmPressureCritical, false, nullptr));
+        CHECK(!metal_legacy_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, false, kMetalVmPressureWarn, true, nullptr));
+        CHECK(!metal_legacy_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, true, kMetalVmPressureWarn, true, "no-headroom"));
+        CHECK(metal_legacy_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, true, kMetalVmPressureWarn, false, "no-headroom"));
+        CHECK(metal_legacy_end_read_should_clear_vision_defer_calc(
+            true, false, true, true, true, kMetalVmPressureWarn, true, "end-read-swap-reclaim"));
+        CHECK(metal_legacy_end_read_should_clear_vision_defer_calc(
+            true, true, false, false, false, kMetalVmPressureCritical, true, nullptr));
     }
 }
 
@@ -1945,6 +1976,29 @@ void test_aimd_initial_cap_clamping() {
     CHECK(expected_wc_bound < env16.start_cap_bytes && expected_wc_bound > env16.safe_floor_bytes);
     CHECK(metal_aimd_initial_cap_calc(env16, size_t(1000) * MiB, 10 * GiB, 16 * GiB, 9000 * MiB) ==
           env16.safe_floor_bytes);
+
+    // 4. High-swap (>= 4 GiB) initial cap guard on <= 18 GiB hosts:
+    //    - Clean / moderate swap (< 4 GiB) stays at full start_cap (8622 MiB).
+    //    - High historical swap (>= 4 GiB, e.g. 4 GiB or 7.1 GiB) clamps to untrimmed 48% + 256 MiB (8120 MiB).
+    //    - 24 GiB+ hosts remain completely untouched even with >= 4 GiB swap.
+    const size_t expected_16g_high_swap_cap =
+        metal_sat_add_sz(metal_small_ram_cap_for_calc(16 * GiB, 0, false, kMetalVmPressureNormal),
+                         kMetalAimdFlatPrefillExtraBytes);
+    CHECK((expected_16g_high_swap_cap >> 20) == 8120);
+    CHECK(metal_aimd_initial_cap_calc(env16, size_t(2000) * MiB, 10 * GiB, 16 * GiB, 3500 * MiB, 3 * GiB) ==
+          env16.start_cap_bytes);
+    CHECK(metal_aimd_initial_cap_calc(env16, size_t(2000) * MiB, 10 * GiB, 16 * GiB, 3500 * MiB,
+                                      (uint64_t(4096) << 20) - 1) == env16.start_cap_bytes);
+    CHECK(metal_aimd_initial_cap_calc(env16, size_t(2000) * MiB, 10 * GiB, 16 * GiB, 3500 * MiB, 4 * GiB) ==
+          expected_16g_high_swap_cap);
+    CHECK(metal_aimd_initial_cap_calc(env16, size_t(2000) * MiB, 10 * GiB, 16 * GiB, 3500 * MiB, 7200 * MiB) ==
+          expected_16g_high_swap_cap);
+    // Still respects tighter boot_wc_bound when os_wc is already lower than 8120 MiB.
+    CHECK(metal_aimd_initial_cap_calc(env16, size_t(1000) * MiB, 10 * GiB, 16 * GiB, 6800 * MiB, 7200 * MiB) ==
+          expected_wc_bound);
+    // 24 GiB host (> 18 GiB tier max) is untouched by the <= 18 GiB high-swap guard.
+    CHECK(metal_aimd_initial_cap_calc(env24, size_t(3072) * MiB, 18 * GiB, 24 * GiB, 3500 * MiB, 8 * GiB) ==
+          env24.start_cap_bytes);
 }
 
 void test_aimd_four_signal_pressure_classifier() {
@@ -2503,6 +2557,83 @@ void test_aimd_state_machine_and_dirty_desktop_lifecycle() {
         er.signal = MetalAimdSignal::Emergency;
         CHECK(!metal_evaluate_aimd_end_read_reclaim_calc(er).should_grow);
 
+        // Deferred vision grow triggers on Calm/Hold even with 0 freed_prompt and unclamp=false,
+        // while still pausing on Mild (< 512 MiB freed), Severe, and Emergency.
+        MetalAimdEndReadReclaimInput vd = er;
+        vd.freed_prompt_bytes = 0;
+        vd.peak_cache_bytes = vd.held_cache_bytes;
+        vd.unclamp = false;
+        vd.vision_grow_deferred = true;
+        vd.signal = MetalAimdSignal::Calm;
+        const auto rvdc = metal_evaluate_aimd_end_read_reclaim_calc(vd);
+        CHECK(rvdc.should_grow && rvdc.target_bytes == size_t(5200) * MiB &&
+              std::strcmp(rvdc.reason, "aimd-end-read-vision-reclaim") == 0);
+        vd.signal = MetalAimdSignal::Hold;
+        CHECK(metal_evaluate_aimd_end_read_reclaim_calc(vd).should_grow);
+        vd.signal = MetalAimdSignal::Mild;
+        CHECK(!metal_evaluate_aimd_end_read_reclaim_calc(vd).should_grow);
+        vd.signal = MetalAimdSignal::Severe;
+        CHECK(!metal_evaluate_aimd_end_read_reclaim_calc(vd).should_grow);
+        vd.signal = MetalAimdSignal::Emergency;
+        CHECK(!metal_evaluate_aimd_end_read_reclaim_calc(vd).should_grow);
+
+        // Fix 3 (AIMD): transient Mild/Severe/Emergency pauses preserve vision_grow_deferred until next Calm/Hold;
+        // clear only on all_cached, actual growth, or Calm/Hold no-headroom/completed-grow.
+        CHECK(!metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, MetalAimdSignal::Emergency, nullptr));
+        CHECK(!metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, MetalAimdSignal::Severe, nullptr));
+        CHECK(!metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, MetalAimdSignal::Mild, "aimd-mild-below-min-freed"));
+        CHECK(!metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, MetalAimdSignal::Mild, "aimd-no-headroom"));
+        CHECK(!metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, false, true, MetalAimdSignal::Mild, "aimd-end-read-mild-reclaim"));
+        CHECK(!metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, MetalAimdSignal::Calm, "aimd-end-read-vision-reclaim"));  // e.g. resize threw
+        CHECK(metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, MetalAimdSignal::Calm, "aimd-no-headroom"));
+        CHECK(metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, false, false, MetalAimdSignal::Hold, "aimd-no-headroom"));
+        CHECK(metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, true, true, MetalAimdSignal::Mild, "aimd-end-read-mild-reclaim"));
+        CHECK(metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, false, false, true, MetalAimdSignal::Calm, "aimd-end-read-vision-reclaim"));
+        CHECK(metal_aimd_end_read_should_clear_vision_defer_calc(
+            true, true, false, false, MetalAimdSignal::Emergency, nullptr));
+
+        // Fix 1: deferred vision return preserves external delta & pre-vision VM credit across fallback restore
+        // on BOTH AIMD and legacy balanced paths, and clears cleanly on a new shrink.
+        {
+            const size_t ext_vis = size_t(1024) * MiB;
+            // Step 1: initial deferred vision return drops ext 1024 -> 0.
+            const auto p_def = metal_deferred_vision_return_plan_calc(ext_vis, 0, true, true, false, 0);
+            CHECK(!p_def.is_deferred_restore && p_def.is_vision_return_drop && p_def.defer_this_grow);
+            CHECK(p_def.effective_ext_released == ext_vis && p_def.effective_old_ext == ext_vis);
+
+            // Step 1b: idempotent repeat of defer-grow with ext 0 -> 0 preserves saved delta.
+            const auto p_rep = metal_deferred_vision_return_plan_calc(0, 0, true, true, true, p_def.effective_ext_released);
+            CHECK(!p_rep.is_deferred_restore && p_rep.defer_this_grow && p_rep.effective_ext_released == ext_vis);
+
+            // Step 2: fallback synchronous vision-return (ext already 0 -> 0, defer_grow=false) keeps full credit & skip_cushion.
+            const auto p_fb = metal_deferred_vision_return_plan_calc(0, 0, true, false, true, p_def.effective_ext_released);
+            CHECK(p_fb.is_deferred_restore && p_fb.is_vision_return_drop && !p_fb.defer_this_grow);
+            CHECK(p_fb.effective_ext_released == ext_vis && p_fb.effective_old_ext == ext_vis);
+            CHECK(metal_aimd_vision_return_bytes_calc(
+                      p_fb.effective_old_ext, 0, true, true, MetalAimdSignal::Calm,
+                      true, 6000 * MiB, 6800 * MiB) == size_t(800) * MiB);
+            CHECK(metal_elastic_vision_skip_cushion_calc(
+                      p_fb.effective_old_ext, 0, true, true, true, kMetalVmPressureWarn, 2048 * MiB));
+            CHECK(metal_elastic_vision_return_bytes_calc(
+                      p_fb.effective_old_ext, 0, true, true, true, kMetalVmPressureWarn, 2048 * MiB,
+                      true, 6000 * MiB, 6800 * MiB) == size_t(800) * MiB);
+
+            // Step 3: new shrink while previously deferred clears deferred restore state.
+            const auto p_sh = metal_deferred_vision_return_plan_calc(0, ext_vis, false, false, true, ext_vis);
+            CHECK(!p_sh.is_deferred_restore && !p_sh.is_vision_return_drop && !p_sh.defer_this_grow);
+            CHECK(p_sh.effective_ext_released == 0);
+        }
+
         // Vision return lagging-wired credit works on Calm/Hold regardless of static swap, blocked on Mild/Severe/Emergency.
         CHECK(metal_aimd_vision_return_bytes_calc(size_t(1024) * MiB, 0, true, true, MetalAimdSignal::Calm,
                                                   true, 6000 * MiB, 6800 * MiB) == size_t(800) * MiB);
@@ -2560,12 +2691,20 @@ void test_aimd_tier_predicate_and_default_off_gate() {
     CHECK(!metal_is_small_ram_tier(64 * GiB));
     CHECK(!metal_is_small_ram_tier(128 * GiB));
 
-    // 2. Opt-in default-OFF + atomic STRATA_METAL_AUTOTUNE=0 rollback gate.
+    // 2. Tier-default & opt-in gate + atomic STRATA_METAL_AUTOTUNE=0 rollback gate.
     CHECK(!metal_aimd_uma_enabled_calc(/*balanced=*/true, /*autotune=*/true, /*env=*/-1));
     CHECK(!metal_aimd_uma_enabled_calc(/*balanced=*/true, /*autotune=*/true, /*env=*/0));
     CHECK(!metal_aimd_uma_enabled_calc(/*balanced=*/true, /*autotune=*/false, /*env=*/1)); // atomic rollback!
     CHECK(!metal_aimd_uma_enabled_calc(/*balanced=*/false, /*autotune=*/true, /*env=*/1));
     CHECK(metal_aimd_uma_enabled_calc(/*balanced=*/true, /*autotune=*/true, /*env=*/1));
+    // 4-arg tier_default matrix: autotune=false overrides tier_default=true; explicit env wins over tier_default.
+    CHECK(metal_aimd_uma_enabled_calc(/*balanced=*/true, /*autotune=*/true, /*env=*/-1, /*tier_default=*/true));
+    CHECK(!metal_aimd_uma_enabled_calc(/*balanced=*/true, /*autotune=*/true, /*env=*/-1, /*tier_default=*/false));
+    CHECK(!metal_aimd_uma_enabled_calc(/*balanced=*/true, /*autotune=*/true, /*env=*/0, /*tier_default=*/true));
+    CHECK(metal_aimd_uma_enabled_calc(/*balanced=*/true, /*autotune=*/true, /*env=*/1, /*tier_default=*/false));
+    CHECK(!metal_aimd_uma_enabled_calc(/*balanced=*/true, /*autotune=*/false, /*env=*/-1, /*tier_default=*/true));
+    CHECK(!metal_aimd_uma_enabled_calc(/*balanced=*/true, /*autotune=*/false, /*env=*/1, /*tier_default=*/true));
+    CHECK(!metal_aimd_uma_enabled_calc(/*balanced=*/false, /*autotune=*/true, /*env=*/-1, /*tier_default=*/true));
 
     // 3. 0-env byte-identical preservation spot-checks on legacy arithmetic.
     CHECK(metal_small_ram_cap_for_calc(16 * GiB, 0, false, kMetalVmPressureNormal) ==
@@ -3947,6 +4086,43 @@ void test_aimd_double_external_hog_md_recovery_and_circuit_breaker() {
     }
 }
 
+void test_aimd_flat_prefill_effective_cap() {
+    constexpr size_t kAimdStart16 = size_t(8614) * MiB;
+    constexpr size_t kSmallCap16 = size_t(7864) * MiB;
+    constexpr size_t kExpectedFlatCap16 = kSmallCap16 + kMetalAimdFlatPrefillExtraBytes; // 8120 MiB
+    constexpr size_t kRetreatedCap = size_t(7000) * MiB;
+
+    static_assert(kMetalAimdFlatPrefillExtraBytes == (size_t(256) << 20),
+                  "flat-prefill AIMD cap extra must be 256 MiB");
+    static_assert(metal_aimd_effective_cap_calc(kAimdStart16, kSmallCap16, false) == kAimdStart16);
+    static_assert(metal_aimd_effective_cap_calc(kAimdStart16, kSmallCap16, true) == kExpectedFlatCap16);
+    static_assert(metal_aimd_effective_cap_calc(kRetreatedCap, kSmallCap16, true) == kRetreatedCap);
+    static_assert(metal_aimd_effective_cap_calc(SIZE_MAX, kSmallCap16, true) == SIZE_MAX);
+    static_assert(metal_aimd_effective_cap_calc(kAimdStart16, SIZE_MAX, true) == kAimdStart16);
+
+    // Runtime checks + saturation near SIZE_MAX.
+    CHECK(metal_aimd_effective_cap_calc(kAimdStart16, kSmallCap16, false) == kAimdStart16);
+    CHECK(metal_aimd_effective_cap_calc(kAimdStart16, kSmallCap16, true) == size_t(8120) * MiB);
+    CHECK(metal_aimd_effective_cap_calc(kRetreatedCap, kSmallCap16, true) == kRetreatedCap);
+    CHECK(metal_aimd_effective_cap_calc(SIZE_MAX, kSmallCap16, true) == SIZE_MAX);
+    CHECK(metal_aimd_effective_cap_calc(kAimdStart16, SIZE_MAX, true) == kAimdStart16);
+    CHECK(metal_aimd_effective_cap_calc(kAimdStart16, SIZE_MAX - MiB, true) == kAimdStart16);
+
+    // Two-layer KV admission interaction under active prompt prefill (4K..200K / flat prefill) on 16 GiB:
+    // - held_cache_bytes > 0 enforces temporary prefill cap (8120 MiB) so experts evict before prompt/KV growth.
+    // - held_cache_bytes == 0 still relaxes to calm_cap_bytes so KV growth does not hit spurious KvFull.
+    const MetalAimdEnvelope env16 = metal_aimd_envelope_calc(16 * GiB, 12124 * MiB);
+    const size_t active_cap = metal_aimd_effective_cap_calc(kAimdStart16, kSmallCap16, /*prompt_prefill_active=*/true);
+    CHECK(active_cap == size_t(8120) * MiB);
+    CHECK(metal_aimd_effective_cap_calc(kAimdStart16, kSmallCap16, /*prompt_prefill_active=*/false) == kAimdStart16);
+    CHECK(metal_aimd_kv_admission_cap_calc(env16, active_cap, /*ext=*/0, /*held_cache=*/size_t(2048) * MiB) ==
+          active_cap);
+    CHECK(metal_aimd_kv_admission_cap_calc(env16, active_cap, /*ext=*/0, /*held_cache=*/0) ==
+          env16.calm_cap_bytes);
+    CHECK(metal_aimd_kv_admission_cap_calc(env16, active_cap, /*ext=*/size_t(512) * MiB, /*held_cache=*/size_t(2048) * MiB) ==
+          active_cap - size_t(512) * MiB);
+}
+
 }  // namespace
 
 int main() {
@@ -3984,6 +4160,7 @@ int main() {
     test_aimd_external_wired_vs_self_fp_reconciliation();
     test_aimd_pool_reseed_memory_limit_and_evictable_cache();
     test_aimd_double_external_hog_md_recovery_and_circuit_breaker();
+    test_aimd_flat_prefill_effective_cap();
     std::printf("poly_metal_balanced_budget_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
