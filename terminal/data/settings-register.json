@@ -27040,7 +27040,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Pure Metal 3 (MSL 3.1) simdgroup_half8x8 chunkwise WY GDN prefill (dim == 128, chunk == 64, FP32 and BF16 state, leased DqStore scratch with zero persistent decode VRAM; prioritized below Metal 4 gdn_mpp). Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and Apple10 Pro >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE when the active matrix backend is Metal3Simdgroup; strictly OFF on Metal 4 (Metal4Mpp), scalar, and all unmeasured Metal tiers unless STRATA_METAL_M3_BROAD_OPT=1 or explicit =1 with --metal-optimize. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Pure Metal 3 (MSL 3.1) simdgroup_half8x8 chunkwise WY GDN prefill (dim == 128, chunk == 64, FP32 and BF16 state, leased DqStore scratch with zero persistent decode VRAM; prioritized below Metal 4 gdn_mpp). Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g, under both Metal3Simdgroup and Metal4Mpp) and Apple10 Pro >= 64 GiB (apple10-64g+, strictly under Metal3Simdgroup) when STRATA_METAL_AUTOTUNE is enabled; strictly OFF on Apple10 Metal 4 (Metal4Mpp), scalar, and all unmeasured Metal tiers unless STRATA_METAL_M3_BROAD_OPT=1 or explicit =1 with --metal-optimize. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -28097,7 +28097,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "engine",
-   "note": "Metal file-backed host-KV ephemeral flat prefill for cold solo long prompts (16K..256K nvfp4, 16K..128K q8_0, 16K..64K fp16), demoting layer-by-layer to the sparse cold file and shrinking back to the compact host-KV ring at end_read(). Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/on/true/auto to opt in on other Metal tiers.",
+   "note": "Metal file-backed host-KV ephemeral flat prefill for cold solo long prompts (16K..256K nvfp4, 16K..128K q8_0, 16K..64K fp16), demoting layer-by-layer to the sparse cold file and shrinking back to the compact host-KV ring at end_read(). Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/on/true/auto to opt in on other Metal tiers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -32736,6 +32736,39 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Opt-in ring-free Q8_0/NVFP4 fast variant of QSA Prefill V3 when ring == 0; default OFF. Default ON on Metal verified Apple10 tiers (apple10-m5-16g, apple10-64g+, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_SCORE_M3_U16",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 786,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Pure-MSL-3.1 32x32 simdgroup_half8x8 monotonic-uint16 QSA indexer score + uint16 top-K prefill path (0 B extra VRAM, prioritized below Apple10 Metal 4 STRATA_METAL_QSA_SCORE_V3); default OFF. Default ON strictly on Metal verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47961,7 +47994,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly-engine",
-   "note": "Admit long multi-sequence BCO batches exceeding a single engine.max_read() pass (4 waves on large max_read tiers; scaling up to 16 waves / 131,072 min total rows on smaller max_read tiers) and slice lead + followers across balanced window-aligned waves. Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/true/on/yes to opt in on other tiers.",
+   "note": "Admit long multi-sequence BCO batches exceeding a single engine.max_read() pass (4 waves on large max_read tiers; scaling up to 16 waves / 131,072 min total rows on smaller max_read tiers) and slice lead + followers across balanced window-aligned waves. Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/true/on/yes to opt in on other tiers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -48087,7 +48120,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly-engine",
-   "note": "Pass-0 warm GPU-resident follower resumption in batch co_read scheduling. Default ON on verified CUDA tiers (sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE) and verified Layer 2 Metal streaming tiers (apple9-m4-16g and apple9-m3-24g under STRATA_METAL_AUTOTUNE); OFF on Layer 1 base tiers, other Metal/CUDA tiers, Apple11, HIP, and SYCL. Set =0 (or STRATA_CUDA_AUTOTUNE=0 / STRATA_METAL_AUTOTUNE=0) to roll back; =1 to opt in on other tiers.",
+   "note": "Pass-0 warm GPU-resident follower resumption in batch co_read scheduling. Default ON on verified CUDA tiers (sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE) and verified Layer 2 Metal streaming tiers (apple9-m4-16g, apple9-m3-24g, and apple10-m5-16g under STRATA_METAL_AUTOTUNE); OFF on Layer 1 base tiers, other Metal/CUDA tiers, Apple11, HIP, and SYCL. Set =0 (or STRATA_CUDA_AUTOTUNE=0 / STRATA_METAL_AUTOTUNE=0) to roll back; =1 to opt in on other tiers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -55278,7 +55311,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly",
-   "note": "Metal token-aggregated MoE prefill (moe_rows_agg) for multi-sequence BCO co-read passes. Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) under STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/true/on/yes to opt in on other Metal tiers.",
+   "note": "Metal token-aggregated MoE prefill (moe_rows_agg) for multi-sequence BCO co-read passes. Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/true/on/yes to opt in on other Metal tiers.",
    "retire_after": "",
    "retired_in": ""
   },
