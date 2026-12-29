@@ -50823,6 +50823,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_CUDA_PREFILL_BF16_ACT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_q8_fuse_policy.hpp",
+     "line": 117,
+     "backend": "cuda",
+     "fn": "env_str"
+    }
+   ],
+   "parse": "flag",
+   "default_state": false,
+   "code_default": false,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in native BF16 prefill residual and activation intermediates (requires STRATA_POLY_CUDA_PREFILL_FUSE_Q8P=1; forced OFF atomically on STRATA_CUDA_AUTOTUNE=0; stores HC residual r_bf16 inside gr_gate_ with 0 B extra VRAM, StoreBF16 GEMM outputs for attn_wo/gdn_qkvz/qsa_qgk, BF16 xn_ router+shgate and NVFP4 quantize; keeps GDN recurrence state/hist/beta_alpha and attention KV values at native precision). Default OFF.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CUDA_PREFILL_FUSE_Q8P",
    "backends": [
     "cuda"
@@ -50830,7 +50858,7 @@
    "reads": [
     {
      "file": "engine/src/poly/prefill_q8_fuse_policy.hpp",
-     "line": 62,
+     "line": 75,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -51027,6 +51055,39 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Opt-in Linux integrated CUDA UMA (cudaDevAttrIntegrated != 0) tri-state memory guard: 0 (default OFF); 1 (clamp free memory to /proc/meminfo MemAvailable, skip eager full-context KV pre-map under --kv-grow, drop dense page cache when MemAvailable < 16 GiB); 2 (same as 1 plus always force posix_fadvise eviction including cached experts). Strictly a no-op on discrete GPUs and non-Linux hosts.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUDA_VMM_INPLACE_RESIZE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 990,
+     "backend": "cuda",
+     "fn": "env::env_tri"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "In-place O(delta) CUDA VMM expert-cache resize in Engine::resize_card_cache() with pinned double-buffered delta uploads in Engine::grow_cache() (graduation-candidate; engine/src/poly/cuda_vmm_inplace_resize.hpp, engine/src/poly/engine.cpp). Default ON strictly on sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in default OFF on all other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back to full-arena wipe+refill.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53542,9 +53603,9 @@
    "reads": [
     {
      "file": "engine/src/poly/gr_norm_q8_policy.hpp",
-     "line": 49,
+     "line": 73,
      "backend": "cuda",
-     "fn": "getenv"
+     "fn": "env_nonempty_str"
     }
    ],
    "parse": "flag",
