@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the PolyStrata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 251 folders and 3 loose files, 5133 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 252 folders and 3 loose files, 5141 files in all.
 
 
 ## 2026-09
@@ -277,6 +277,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-19-community-rtx-4050-laptop-gpu-qwen4-35b-a3b-ud-iq2-xs-standard-v1](2026-12-19-community-rtx-4050-laptop-gpu-qwen4-35b-a3b-ud-iq2-xs-standard-v1/) | Qwen4-35B-A3B UD-IQ2_XS — RTX 4050 Laptop | 9 |
 | [2026-12-19-community-rtx-4050-laptop-gpu-qwen4-35b-a3b-ud-iq2-xs-thinking-off-diagnostic](2026-12-19-community-rtx-4050-laptop-gpu-qwen4-35b-a3b-ud-iq2-xs-thinking-off-diagnostic/) | Qwen4-35B-A3B UD-IQ2_XS — Thinking-Off Diagnostic | 9 |
 | [2026-12-19-rtx2060-windows](2026-12-19-rtx2060-windows/) | [Benchmark] Single vs. dual RTX 2060 on Windows with Swift Qwen4 35B A3B | 10 |
+| [2026-12-29-rtx2060-windows-vs-linux](2026-12-29-rtx2060-windows-vs-linux/) | Compare Windows 11 and CachyOS Linux on dual RTX 2060 (PolyStrata poly.17) | 8 |
 
 ## Loose files
 
