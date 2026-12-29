@@ -285,7 +285,7 @@ if(STRATA_METAL_POLY)
   if(NOT TARGET strata_poly_xgrammar)
     add_subdirectory(${STRATA_ROOT}/third_party/xgrammar ${CMAKE_CURRENT_BINARY_DIR}/xgrammar EXCLUDE_FROM_ALL)
   endif()
-  target_sources(strata_poly_metal_kernels PRIVATE src/poly/repack.cpp src/poly/quantized.cpp src/poly/inkling.cpp src/poly/qwen4.cpp src/poly/qsa_a10.cpp src/poly/qsa_score_r256.cpp src/poly/qwen4_ple_mtp.cpp src/poly/dflash2_poly.cpp src/poly/dmtp_poly.cpp src/poly/basinkv.cpp src/poly/nemochonk_metal.cpp src/poly/unported.cpp)
+  target_sources(strata_poly_metal_kernels PRIVATE src/poly/repack.cpp src/poly/quantized.cpp src/poly/inkling.cpp src/poly/qwen4.cpp src/poly/qsa_a10.cpp src/poly/qsa_score_r256.cpp src/poly/qwen4_ple_mtp.cpp src/poly/draft_head_screen.cpp src/poly/dflash2_poly.cpp src/poly/dmtp_poly.cpp src/poly/basinkv.cpp src/poly/nemochonk_metal.cpp src/poly/unported.cpp)
   target_sources(strata_poly_metal_kernels PRIVATE src/poly/moe_mpp.cpp src/poly/moe_i8.cpp src/poly/moe_mpp_a10.cpp src/poly/gr_mpp_i8.cpp src/poly/gdn_mpp_v2.cpp src/poly/dense_a10.cpp src/poly/dense_a10_b32.cpp src/poly/dense_a10_b64.cpp src/poly/dense_a10_1pass.cpp src/poly/dense_a10_row_i8.cpp src/poly/gdn_a10.cpp src/poly/moe_a10.cpp src/poly/moe_a10_b64.cpp src/poly/gr_a10.cpp src/poly/gr_a10_b32.cpp src/poly/router_a10.cpp src/poly/df2_batch_a10.cpp src/poly/df2_attn_cow_pack2.cpp src/poly/qsa_a10_nvfp4_mpp.cpp src/poly/qsa_a10_q8_mpp.cpp src/poly/m41_prefill.cpp)
   if(NOT TARGET strata_quant)
     message(FATAL_ERROR "strata-poly on Metal needs the Strata quant layer (STRATA_OWN_CPU_QUANT=ON)")
@@ -296,6 +296,7 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_DEQUANT_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dequant.metal"
     STRATA_POLY_QUANT_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/quantized.metal"
     STRATA_POLY_REPACK_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/repack.metal"
+    STRATA_POLY_REPACK_Q6K_N16_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/repack_q6k_n16.metal"
     STRATA_POLY_EPILOGUE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/epilogue_fused.metal"
     STRATA_POLY_MOE_MPP_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/moe_mpp.metal"
     STRATA_POLY_MOE_MPP_A10_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/moe_mpp_a10.metal"
@@ -309,10 +310,13 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_DENSE_A10_1PASS_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dense_a10_1pass.metal"
     STRATA_POLY_DENSE_A10_ROW_I8_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dense_a10_row_i8.metal"
     STRATA_POLY_GDN_A10_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/gdn_a10.metal"
+    STRATA_POLY_GDN_A10_NAX_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/gdn_a10_nax.metal"
     STRATA_POLY_MOE_A10_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/moe_a10.metal"
     STRATA_POLY_MOE_A10_N16_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/moe_a10_n16.metal"
+    STRATA_POLY_MOE_A10_N16_OPT_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/moe_a10_n16_opt.metal"
     STRATA_POLY_MOE_A10_B64_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/moe_a10_b64.metal"
     STRATA_POLY_GR_A10_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/gr_a10.metal"
+    STRATA_POLY_GR_A10_SK2_4SG_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/gr_a10_sk2_4sg.metal"
     STRATA_POLY_GR_A10_B32_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/gr_a10_b32.metal"
     STRATA_POLY_ROUTER_A10_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/router_a10.metal"
     STRATA_POLY_MM_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/mm.metal"
@@ -326,6 +330,7 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_QSA_SCORE_R256_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qsa_score_r256.metal"
     STRATA_POLY_QWEN4_PLE_MTP_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qwen4_ple_mtp.metal"
     STRATA_POLY_DFLASH2_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dflash2.metal"
+    STRATA_POLY_DRAFT_HEAD_SCREEN_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/draft_head_screen.metal"
     STRATA_POLY_DF2_ATTN_COW_PACK2_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/df2_attn_cow_pack2.metal"
     STRATA_POLY_DMTP_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dmtp.metal"
     STRATA_POLY_BASINKV_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/basinkv.metal"
@@ -363,6 +368,9 @@ if(STRATA_METAL_POLY)
   add_executable(poly_dflash2_metal_test ${S}/poly/dflash2_poly_test.cu)
   target_include_directories(poly_dflash2_metal_test PRIVATE ${S}/poly)
   target_link_libraries(poly_dflash2_metal_test PRIVATE strata_poly_metal_kernels strata_quant)
+  add_executable(poly_draft_head_screen_test src/poly/draft_head_screen_test.cpp)
+  target_include_directories(poly_draft_head_screen_test PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_link_libraries(poly_draft_head_screen_test PRIVATE strata_poly_metal_kernels)
   set_source_files_properties(${S}/poly/dmtp_poly_test.cu PROPERTIES LANGUAGE CXX)
   add_executable(poly_dmtp_metal_test ${S}/poly/dmtp_poly_test.cu)
   target_include_directories(poly_dmtp_metal_test PRIVATE ${S}/poly)
@@ -412,6 +420,8 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_norm_q8_metal_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
     add_test(NAME poly_dflash2_metal_test COMMAND poly_dflash2_metal_test)
     set_tests_properties(poly_dflash2_metal_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
+    add_test(NAME poly_draft_head_screen_test COMMAND poly_draft_head_screen_test)
+    set_tests_properties(poly_draft_head_screen_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240)
     add_test(NAME poly_dmtp_metal_test COMMAND poly_dmtp_metal_test)
     set_tests_properties(poly_dmtp_metal_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 600)
     add_test(NAME poly_basinkv_parity COMMAND poly_basinkv_parity)
@@ -807,6 +817,8 @@ if(STRATA_METAL_POLY)
   target_include_directories(poly_batch_budget_test PRIVATE ${S}/poly)
   add_executable(poly_batch_df2_policy_test ${S}/poly/batch_df2_policy_test.cpp)
   target_include_directories(poly_batch_df2_policy_test PRIVATE ${S}/poly)
+  add_executable(poly_read_card_moe_policy_test ${S}/poly/read_card_moe_policy_test.cpp)
+  target_include_directories(poly_read_card_moe_policy_test PRIVATE ${S}/poly)
   add_executable(poly_kv_cow_2seg_parity poly_tests/kv_cow_2seg_parity.cpp)
   target_include_directories(poly_kv_cow_2seg_parity PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
   target_link_libraries(poly_kv_cow_2seg_parity PRIVATE strata_poly_metal_kernels ggml-base)
@@ -909,6 +921,8 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_batch_budget_test PROPERTIES LABELS "metal;cpu;poly" TIMEOUT 60)
     add_test(NAME poly_batch_df2_policy_test COMMAND poly_batch_df2_policy_test)
     set_tests_properties(poly_batch_df2_policy_test PROPERTIES LABELS "metal;cpu;poly" TIMEOUT 60)
+    add_test(NAME poly_read_card_moe_policy_test COMMAND poly_read_card_moe_policy_test)
+    set_tests_properties(poly_read_card_moe_policy_test PROPERTIES LABELS "metal;cpu;poly" TIMEOUT 60)
     add_test(NAME poly_kv_cow_2seg_parity COMMAND poly_kv_cow_2seg_parity)
     set_tests_properties(poly_kv_cow_2seg_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240
       ENVIRONMENT "STRATA_METAL_QSA_IDX_FP16=1")
