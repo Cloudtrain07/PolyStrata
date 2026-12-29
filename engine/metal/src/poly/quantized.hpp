@@ -65,8 +65,10 @@ bool mm_backend_is_m4() noexcept;
 const char* mm_backend_name();
 /// Test override: -1 = env/auto, 0 = None (scalar), 1 = Metal3Simdgroup, 2 = Metal4Mpp.
 void set_mm_backend_for_test(int mode) noexcept;
-/// Opt-in Metal 3 simdgroup_half8x8 fast path for GemmPrec::F16_BF16 (STRATA_METAL_M3_BF16_F16;
-/// explicit env > metal_tier_defaults_now().m3_bf16_f16, default OFF; STRATA_METAL_AUTOTUNE=0 rolls back).
+/// Metal 3 simdgroup_half8x8 fast path for GemmPrec::F16_BF16 (STRATA_METAL_M3_BF16_F16;
+/// explicit env > metal_tier_defaults_now().m3_bf16_f16, auto-ON on verified apple9-m4-16g and
+/// apple10-64g+ strictly under Metal3Simdgroup, OFF on Metal 4 / scalar / unmeasured tiers unless
+/// STRATA_METAL_M3_BROAD_OPT=1 or explicit =1; STRATA_METAL_AUTOTUNE=0 rolls back).
 bool metal_m3_bf16_f16_enabled() noexcept;
 /// Test override: -1 = env/tier default, 0 = off, 1 = on for STRATA_METAL_M3_BF16_F16.
 void set_metal_m3_bf16_f16_for_test(int mode) noexcept;
@@ -394,9 +396,10 @@ void prewarm_gdn_mpp();
 void prewarm_gdn_wy_m3();
 void prewarm_qsa_mpp();
 void prewarm_gr_mpp();
-/// Opt-in pure Metal 3 (MSL 3.1) chunkwise WY GDN prefill (STRATA_METAL_GDN_WY_M3; explicit env >
-/// metal_tier_defaults_now().gdn_wy_m3, default OFF; prioritized below Metal 4 gdn_mpp,
-/// STRATA_METAL_AUTOTUNE=0 rolls back).
+/// Pure Metal 3 (MSL 3.1) chunkwise WY GDN prefill (STRATA_METAL_GDN_WY_M3; explicit env >
+/// metal_tier_defaults_now().gdn_wy_m3, auto-ON on verified apple9-m4-16g and apple10-64g+ strictly
+/// under Metal3Simdgroup, OFF on Metal 4 / scalar / unmeasured tiers unless STRATA_METAL_M3_BROAD_OPT=1
+/// or explicit =1; prioritized below Metal 4 gdn_mpp, STRATA_METAL_AUTOTUNE=0 rolls back).
 bool metal_gdn_wy_m3_enabled() noexcept;
 /// Test hook: mode -1 = env/tier default, 0 = off, 1 = on for STRATA_METAL_GDN_WY_M3.
 void set_metal_gdn_wy_m3_for_test(int mode) noexcept;
@@ -442,4 +445,16 @@ void geglu_half(const float* gate, const float* up, uint16_t* out_h, int64_t n, 
 /// Test hooks: -1 = env/default, 0 = off, 1 = on.
 void set_fused_norm_q8_for_test(int mode) noexcept;
 void set_dense_gu_swiglu_for_test(int mode) noexcept;
+/// Pure env/override flag check for STRATA_METAL_FP16_SLICE_GEMM (default OFF on all tiers; never compiles pipelines).
+bool metal_fp16_slice_gemm_flag_on() noexcept;
+/// Lossless Apple10 Metal 4 FP16 N-slice + M-chunk prefill GEMM (STRATA_METAL_FP16_SLICE_GEMM, opt-in default OFF).
+/// Reuses bounded dq_store (<= 64 MiB, 0 B extra persistent memory).
+bool metal_fp16_slice_gemm_enabled() noexcept;
+/// Test-only override for STRATA_METAL_FP16_SLICE_GEMM: -1 = env default (off), 0 = off, 1 = on.
+void set_fp16_slice_gemm_for_test(int mode) noexcept;
+/// Test-only direct entrypoint for FP16 N-slice + M-chunk GEMM (bypasses half_bytes > kDqMax size gate when
+/// nr_slice_override > 0 or m_chunk_override > 0 so small/tail-N parity shapes exercise multi-slice paths).
+bool metal_fp16_slice_mul_for_test(const void* w, int type, int64_t nr, int64_t nc,
+                                   const void* x, int64_t total, float* y, void* stream,
+                                   int64_t nr_slice_override = 0, int64_t m_chunk_override = 0);
 }
