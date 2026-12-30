@@ -748,6 +748,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.cuda_draft_graph = true;
         d.wide_fast_n32 = true;
         d.cuda_step_r64 = !ctx.dump;
+        d.cuda_gpu_embed = !ctx.dump && !ctx.is_muse_glimmer && ctx.free_vram_bytes > (uint64_t(512) << 20);
         d.cuda_gr_prefill_opt = true;
         d.dense_tc_skip_output_note = true;
         d.dense_q8_requant = true;
@@ -757,8 +758,16 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.cuda_indirect_graph = true;
         d.cuda_copy_seq_batch = true;
         d.cuda_moe_iq3s_tc = true;
+        d.cuda_qsa_topk_v2 = true;
+        d.cuda_qsa_shared_pfx = true;
+        d.cuda_draft_rows_graph = true;
         d.coalesce_warm_unread = true;
         d.bco_cold_prefix_split = true;
+        d.align_cache_every = true;
+        if (!ctx.is_muse_glimmer) {
+            d.cuda_shexp_side_overlap = true;
+            d.cuda_gdn_mid_chain = true;
+        }
         if (topo.host_ram_bytes >= (uint64_t(32) << 30)) {
             d.cuda_pinned_park = true;
             d.cuda_pinned_park_mib = 1024;
@@ -817,6 +826,26 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.cuda_draft_graph = true;
         d.cuda_gr_prefill_opt = true;
         d.q8p_wide_tc = true;
+        d.cuda_bf16_wide_gemv = true;
+        d.draft_graph = true;
+        d.dense_tc_skip_output_note = true;
+        d.cuda_qsa_topk_v2 = true;
+        d.cuda_qsa_shared_pfx = true;
+        d.cuda_moe_agg = true;
+        d.cuda_agg_win_outer = 18432;
+        d.cuda_agg_ring_stage = 3;
+        d.cuda_agg_ring_stage_cap_mib = 192;
+        d.cuda_agg_embed_bcast = true;
+        d.cuda_agg_defer_save = true;
+        d.cuda_agg_async_stage = true;
+        d.cuda_agg_async_overlap = true;
+        d.cuda_agg_bco = true;
+        d.bco_cold_prefix_split = true;
+        d.bco_multi_wave = true;
+        d.bco_warm_resume = true;
+        d.stage_rest_coalesce = true;
+        d.qsa_gather_epoch_reuse = true;
+        d.cuda_kv_cow = true;
         return d;
     }
 
@@ -945,9 +974,10 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
 
     if (is_cuda_sm89_24g_linux_early(topo, split)) {
         d.vmm_big_pool = true;
+        d.dense_tc_skip_output_note = true;
+        d.cuda_kv_cow = true;
         if (!partial_cache_expected) {
-            d.dense_tc_skip_output_note = true;
-            d.cuda_kv_cow = true;
+            d.align_cache_every = true;
             if (is_muse_glimmer && !dump) {
                 d.muse_nvfp4_d128 = true;
                 const bool nv4_eff = !kv_nvfp4 || resolve_cuda_muse_nvfp4_d128_enabled(
