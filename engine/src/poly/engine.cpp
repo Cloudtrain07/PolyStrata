@@ -2060,7 +2060,12 @@ Engine::~Engine() {
         cudaGraphExecDestroy((cudaGraphExec_t) g);
     }
     blas_destroy(blas_);
-    if (side_st_) cudaStreamDestroy(cs(side_st_));
+    if (side_st_) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        prefill_q8::release_shexp_splitk(side_st_);
+#endif
+        cudaStreamDestroy(cs(side_st_));
+    }
     if (swap_st_) cudaStreamDestroy(cs(swap_st_));
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     if (save_st_) {
@@ -14333,8 +14338,8 @@ void Engine::load(const Options& o) {
 #endif
     asked_reserve_mib_ = o.vram_reserve_mib;
     if (opt_.max_context < 16) throw std::runtime_error("the context must be at least 16 tokens");
-    if (opt_.prompt_batch < 1 || opt_.prompt_batch > 4096)
-        throw std::runtime_error("a prompt batch is 1 to 4096 tokens");
+    if (opt_.prompt_batch < 1 || opt_.prompt_batch > 16384)
+        throw std::runtime_error("a prompt batch is 1 to 16384 tokens");
     if (opt_.stage_mib < 0) throw std::runtime_error("the staging buffer must be at least 1 MiB (0: the default)");
     if (opt_.stage_ahead < 0) throw std::runtime_error("the batch size to stage ahead from cannot be negative");
     if (opt_.expert_swaps < -1 || opt_.expert_swaps > 256)
@@ -14443,6 +14448,32 @@ void Engine::load(const Options& o) {
         const bool autotune = cuda_detail::cuda_autotune_enabled();
         bool partial_cache_expected = false;
         bool has_expert_count = false;
+        size_t early_free = 0, early_total = 0;
+        if (cudaMemGetInfo(&early_free, &early_total) != cudaSuccess) {
+            (void) cudaGetLastError();
+            early_free = 0;
+            early_total = 0;
+        } else {
+            early_free = sizing_free_bytes(early_free);
+            early_free = cuda_detail::cuda_uma_clamp_free_current_device(early_free, early_total);
+        }
+        uint64_t gpu_weight_bytes = 0;
+        uint64_t moe_layers = 0;
+        const auto has_suffix = [](const std::string& s, const char* suf) -> bool {
+            const size_t n = std::strlen(suf);
+            return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+        };
+        gg_->each([&](const TensorInfo& t) {
+            if (t.name == "token_embd.weight") return;
+            if (t.name.find("per_layer_token_embd") != std::string::npos ||
+                t.name.find("ple_") != std::string::npos) return;
+            gpu_weight_bytes += tensor_payload_bytes(t);
+            if (has_suffix(t.name, ".ffn_down_exps.weight")) {
+                ++moe_layers;
+            }
+        });
+        const uint64_t reserve_bytes =
+            opt_.vram_reserve_mib > 0 ? (static_cast<uint64_t>(opt_.vram_reserve_mib) << 20) : 0u;
         const MetaValue* exp_cnt = meta_in(*gg_, "expert_count");
         if (exp_cnt && exp_cnt->u > 0) {
             has_expert_count = true;
@@ -14451,28 +14482,6 @@ void Engine::load(const Options& o) {
                 // so never leak resident-only early tier defaults (e.g. sm120-96g-linux vmm_big_pool).
                 partial_cache_expected = true;
             } else if (topo.total_vram_bytes > 0) {
-                uint64_t gpu_weight_bytes = 0;
-                uint64_t moe_layers = 0;
-                const auto has_suffix = [](const std::string& s, const char* suf) -> bool {
-                    const size_t n = std::strlen(suf);
-                    return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
-                };
-                gg_->each([&](const TensorInfo& t) {
-                    if (t.name == "token_embd.weight") return;
-                    if (t.name.find("per_layer_token_embd") != std::string::npos ||
-                        t.name.find("ple_") != std::string::npos) return;
-                    gpu_weight_bytes += tensor_payload_bytes(t);
-                    if (has_suffix(t.name, ".ffn_down_exps.weight")) {
-                        ++moe_layers;
-                    }
-                });
-                size_t early_free = 0, early_total = 0;
-                if (cudaMemGetInfo(&early_free, &early_total) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    early_free = 0;
-                }
-                const uint64_t reserve_bytes =
-                    opt_.vram_reserve_mib > 0 ? (static_cast<uint64_t>(opt_.vram_reserve_mib) << 20) : 0u;
                 uint64_t total_moe_experts = 0;
                 if (moe_layers > 0) {
                     total_moe_experts =
@@ -14483,6 +14492,11 @@ void Engine::load(const Options& o) {
                     total_moe_experts);
             }
         }
+        const uint64_t avail_early = static_cast<uint64_t>(early_free);
+        const uint64_t need_weight_plus_res =
+            (gpu_weight_bytes <= (~uint64_t(0)) - reserve_bytes) ? (gpu_weight_bytes + reserve_bytes) : (~uint64_t(0));
+        const uint64_t post_weight_free =
+            (avail_early > need_weight_plus_res) ? (avail_early - need_weight_plus_res) : 0u;
         const bool has_expert_cap = (expert_cap_ >= 0);
         const bool allow_early_mtp_q8 = opt_.gpu_experts && !opt_.dump && !has_expert_cap && has_expert_count;
         const bool is_multi_gpu = cuda_detail::is_cuda_multi_gpu(split_, opt_.expert_gpu);
@@ -14492,7 +14506,9 @@ void Engine::load(const Options& o) {
         cuda_tier_guard.arm(this, owns_cuda_tier_defaults_);
         cuda_detail::register_cuda_tier_owner(this, early_d);
         const int prev_pb = opt_.prompt_batch;
-        opt_.prompt_batch = resolve_cuda_prompt_batch(opt_, early_d.default_prompt_batch, autotune);
+        opt_.prompt_batch = resolve_cuda_prompt_batch(
+            opt_, early_d.default_prompt_batch, autotune, early_d.default_solo_prompt_batch,
+            post_weight_free);
         early_pb_promoted = (opt_.prompt_batch != prev_pb);
         demote_reclaim_ = resolve_demote_reclaim_enabled();
     }
@@ -14890,10 +14906,22 @@ void Engine::load(const Options& o) {
     cudaStream_t st = nullptr;
     ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "cudaStreamCreate");
     st_ = st;
-#if defined(STRATA_POLY_HIP_F16_WMMA)
+#if defined(STRATA_POLY_HIP_F16_WMMA) || \
+    (!defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__))
     {
         cudaStream_t sst = nullptr;
+#if !defined(STRATA_POLY_HIP_F16_WMMA)
+        int lo_p = 0, hi_p = 0;
+        if (cudaDeviceGetStreamPriorityRange(&lo_p, &hi_p) == cudaSuccess && hi_p < lo_p) {
+            ck(cudaStreamCreateWithPriority(&sst, cudaStreamNonBlocking, hi_p), "cudaStreamCreateWithPriority side");
+        } else {
+            (void) cudaGetLastError();
+            ck(cudaStreamCreateWithFlags(&sst, cudaStreamNonBlocking), "cudaStreamCreate side");
+        }
+#else
         ck(cudaStreamCreateWithFlags(&sst, cudaStreamNonBlocking), "cudaStreamCreate side");
+#endif
         side_st_ = sst;
         cudaEvent_t ef = nullptr, ed = nullptr;
         ck(cudaEventCreateWithFlags(&ef, cudaEventDisableTiming), "cudaEventCreate side_fork");
@@ -20538,6 +20566,7 @@ void Engine::pool_read(const Layer& L, PoolRead& r) {
 // when experts were computed on the CPU: their sum waits in h_cpu_ for moe_add().  `first` is run once, by the
 // thread that hands the cached experts to the card and ahead of them.
 bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
+    flush_hip_sh_side();
 #if defined(STRATA_GPU_METAL)
     ffn_xh_ = nullptr;
     ffn_xh_layer_ = -1;
@@ -20978,7 +21007,10 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
 }
 
 // The CPU's experts of n tokens into the routed experts' sum.
-void Engine::moe_add(int n) { axpy(h_cpu_, 1.f, fo_, n * n_embd_, true, st_); }
+void Engine::moe_add(int n) {
+    flush_hip_sh_side();
+    axpy(h_cpu_, 1.f, fo_, n * n_embd_, true, st_);
+}
 
 bool Engine::can_defer_step(int il) const {
     if (opt_.defer_rank < 0 || all_cached() || il < lo_ || il >= hi_) return false;
@@ -21857,9 +21889,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     bool fused_done = false;
     if (L.mxfp8_slots && !(situ_beta_ > 0) && n >= 1 && n <= 16 && mxfp8_dec_x_ && mxfp8_dec_h_) {
-#if defined(STRATA_POLY_HIP_F16_WMMA)
         flush_hip_sh_side();
-#endif
         moe_mxfp8::quantize_act_f32(xn_, n, n_embd_, n_embd_, mxfp8_dec_x_, st_);
         moe_mxfp8::DecodeArgs gu{};
         gu.table = table;
@@ -22055,7 +22085,9 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     if (!fused_done)
 #endif
     {
+#if defined(STRATA_POLY_HIP_F16_WMMA)
     flush_hip_sh_side();
+#endif
     ProfNExpertScope prof_moe_scope(n_expert_, n_used_, n);
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_), ff = (size_t) n_ff_exp_;
 #if defined(STRATA_GPU_METAL)
@@ -24124,6 +24156,10 @@ void Engine::side_fork() {
 void Engine::side_join() {
     ck(cudaEventRecord((cudaEvent_t) ev_side_done_, cs(side_st_)), "side_join_rec");
     ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_side_done_, 0), "side_join_wait");
+}
+
+void* Engine::record_fn(const std::function<void()>& work, bool run_if_not) {
+    return record(work, run_if_not);
 }
 
 void Engine::side_join_nothrow() noexcept {
@@ -29877,6 +29913,10 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
                                    const PolyTreeSpec* tree, bool keep_logits, const PolyTreeSpec16* tree16,
                                    bool topk) {
 #if !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return try_cuda_window_full_graph(tokens, t, picks, want_fuse, tree, keep_logits, tree16, topk);
+#else
     (void) tokens;
     (void) t;
     (void) picks;
@@ -29886,6 +29926,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     (void) tree16;
     (void) topk;
     return false;
+#endif
 #else
     const bool was_synced = std::exchange(full_graph_synced_, false);
     if (!full_graph_enabled() || next_ || pass_ || block_pass_ || !opt_.graphs || !can_record(t) || opt_.dump ||

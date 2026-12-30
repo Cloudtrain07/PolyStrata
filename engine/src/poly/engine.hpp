@@ -1238,8 +1238,9 @@ public:
     /// Resolve effective Metal prompt_batch from options, small-RAM cap, hw_topo, and STRATA_METAL_AUTOTUNE.
     static int resolve_metal_prompt_batch(const Options& opt, size_t small_ram_cap) noexcept;
 #endif
-    /// Resolve effective CUDA prompt_batch from options, tier default_prompt_batch, and STRATA_CUDA_AUTOTUNE.
-    static int resolve_cuda_prompt_batch(const Options& opt, int auto_pb, bool autotune_on) noexcept;
+    /// Resolve effective CUDA prompt_batch from options, tier default_prompt_batch / solo ceiling, and STRATA_CUDA_AUTOTUNE.
+    static int resolve_cuda_prompt_batch(const Options& opt, int auto_pb, bool autotune_on,
+                                         int auto_solo_pb = 0, uint64_t post_weight_free_bytes = 0) noexcept;
     static constexpr int kBatchBlockRing = 1024;            ///< per-seq ring rows when --batch > 0 combines with --kv-block-cache
     static constexpr int kPrefillBiasMinTokens = 32;        ///< matches runtime.hpp's kStageRows
     static constexpr int kPrefillBiasMaxTokens = 1048576;   ///< upper bound for --prefill-cache-bias-max (0 = unlimited)
@@ -2712,6 +2713,8 @@ protected:
     bool try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_logits, bool topk = false);
     bool try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree,
                                bool keep_logits, const PolyTreeSpec16* tree16 = nullptr, bool topk = false);
+    bool try_cuda_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree,
+                                    bool keep_logits, const PolyTreeSpec16* tree16 = nullptr, bool topk = false);
     bool pick_way(int t);
     void took_way(int t, double ms);
     void layer(int il, int n);
@@ -2763,6 +2766,7 @@ protected:
     // unrecorded (run_direct()), unless `run_if_not` is false, when the caller runs it with run_direct() itself.
     template <class F>
     void* record(F&& work, bool run_if_not = true);
+    void* record_fn(const std::function<void()>& work, bool run_if_not = true);
     template <class F>
     void run_direct(F&& work);
     /// cudaGraphInstantiate, with VRAM given back first when the card has none for it (the step recordings, then

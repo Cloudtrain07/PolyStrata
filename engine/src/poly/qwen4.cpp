@@ -6,8 +6,8 @@
 #include "bf16_wide_gemv.hpp"
 #include "cuda_hw_topo.hpp"
 #include "cuda_sm120_decode_opt_policy.hpp"
+#include "cuda_sm120_solo_decode_policy.hpp"
 #include "decision.hpp"
-
 #include "draft_head_q4.hpp"
 #if !defined(STRATA_GPU_METAL)
 #include "draft_head_screen.hpp"
@@ -39,6 +39,7 @@
 #include "hc_fp8.hpp"
 #include "hc_fp8_gr_opt_policy.hpp"
 #include "moe_grouped.hpp"
+#include "prefill_i8_ws_tma_sm120.hpp"
 #include "prefill_q8_fuse_policy.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "q80_lm_head_tc.hpp"
@@ -1058,9 +1059,11 @@ Qwen4::~Qwen4() {
                          calls, (double) missed / (double) calls, qsa_sel_cap_ / 4, (double) bypassed / (double) calls);
     }
     if (bell_pending_) bell_unwind();
+    if (side_st_) cudaStreamSynchronize(cs(side_st_));
     if (st_) cudaStreamSynchronize(cs(st_));
     if (kv_stream_) cudaStreamSynchronize(cs(kv_stream_));
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    release_cuda_solo_decode_scratch();
     if (d_step_indirect_meta_) {
         cudaFree(d_step_indirect_meta_);
         d_step_indirect_meta_ = nullptr;
@@ -1120,7 +1123,7 @@ Qwen4::~Qwen4() {
         cudaFree(d_chain_lk_);
         d_chain_lk_ = nullptr;
     }
-    if (dense_tc_) dense_tc_->clear_pretransposed_scales();
+    if (dense_tc_) { dense_tc_->clear_pretransposed_scales(); dense_tc_->clear_prefill_grp_weights(); }
     for (void* p : q8_pretransposed_scale_bufs_) {
         if (p) {
             untrack_dev_alloc(p);
@@ -2541,180 +2544,174 @@ size_t Qwen4::repack_q8_planes() {
 #if !defined(STRATA_USE_HIP)
     std::vector<std::pair<Dev*, Dev*>> gr_pairs;
     if (cuda_gr_planes_ok) gr_pairs.reserve((size_t) n_layer_ * 2u + 1u);
+    std::vector<const Dev*> pre_list;
+    std::vector<const Dev*> dense_pre;
+    pre_list.reserve((size_t) n_layer_ * 12u);
+    dense_pre.reserve((size_t) n_layer_ * 10u);
+    auto is_q8p_dense = [&](const Dev& d) {
+        return dense_planes_ok && d.p != nullptr && d.type == prefill_q8::kTypeQ8Planes &&
+               d.n_in >= 256 && (d.n_in % 256) == 0 && d.n_out >= 32 && (d.n_out % 32) == 0;
+    };
+    auto add_dense = [&](Dev& d) {
+        if (ok_mat(d)) { targets.push_back(&d); dense_pre.push_back(&d); }
+        else if (is_q8p_dense(d)) { pre_list.push_back(&d); dense_pre.push_back(&d); }
+    };
+    auto add_pair = [&](Dev& a, Dev& b) {
+        if ((ok_mat(a) && ok_mat(b)) || (is_q8p_dense(a) && is_q8p_dense(b))) { add_dense(a); add_dense(b); }
+    };
+    auto add_gr_pair = [&](Dev& wd, Dev& wu, bool out_down) {
+        if ((out_down ? ok_gr_out_down(wd) : ok_gr_di(wd)) && ok_gr_up(wu)) { gr_pairs.emplace_back(&wd, &wu); }
+        else if (cuda_gr_planes_ok && wd.p && wu.p && wd.type == prefill_q8::kTypeQ8Planes &&
+                 wu.type == prefill_q8::kTypeQ8Planes && wd.scale == 1.0f && wu.scale == 1.0f &&
+                 wd.n_in == hc_dim_ && wd.n_out == (out_down ? hc_lr_ : hc_lr_ + hc_) &&
+                 wu.n_in == hc_lr_ && wu.n_out == hc_dim_) {
+            pre_list.push_back(&wd); pre_list.push_back(&wu);
+        }
+    };
+    auto add_hc_down = [&](Dev& d) {
+        if (ok_hc_down(d)) { targets.push_back(&d); }
+        else if (is_q8p_dense(d) && d.scale == 1.0f && ((reinterpret_cast<uintptr_t>(d.p) & 15u) == 0u)) {
+            pre_list.push_back(&d);
+        }
+    };
 #endif
     for (int il = 0; il < n_layer_; ++il) {
         if (!runs(il)) continue;
         Block& B = blocks_[(size_t) il];
         Layer& L = layers_[(size_t) il];
+#if !defined(STRATA_USE_HIP)
         if (B.gdn) {
             if (B.wqkv_gate.p) {
-                if (ok_mat(B.wqkv_gate)) {
-                    targets.push_back(&B.wqkv_gate);
-                    // Only repack beta_alpha when wqkv_gate is also repacked so lin_mixed stays 1-launch fused.
-                    if (ok_mat(B.beta_alpha)) targets.push_back(&B.beta_alpha);
+                if (ok_mat(B.wqkv_gate) || is_q8p_dense(B.wqkv_gate)) {
+                    add_dense(B.wqkv_gate);
+                    if (ok_mat(B.beta_alpha) || is_q8p_dense(B.beta_alpha)) add_dense(B.beta_alpha);
                 }
-            } else if (ok_mat(B.wqkv) && ok_mat(B.wz)) {
-                targets.push_back(&B.wqkv);
-                targets.push_back(&B.wz);
-            }
-            if (ok_mat(B.wo)) targets.push_back(&B.wo);
+            } else { add_pair(B.wqkv, B.wz); }
+            add_dense(B.wo);
         } else {
-            if (ok_mat(B.wq) && ok_mat(B.wk) && ok_mat(B.wv)) {
-                targets.push_back(&B.wq);
-                targets.push_back(&B.wk);
-                targets.push_back(&B.wv);
-                if (ok_mat(B.idx_q_proj) && ok_mat(B.idx_k_proj)) {
-                    targets.push_back(&B.idx_q_proj);
-                    targets.push_back(&B.idx_k_proj);
-                }
+            if ((ok_mat(B.wq) && ok_mat(B.wk) && ok_mat(B.wv)) ||
+                (is_q8p_dense(B.wq) && is_q8p_dense(B.wk) && is_q8p_dense(B.wv))) {
+                add_dense(B.wq); add_dense(B.wk); add_dense(B.wv);
+                add_pair(B.idx_q_proj, B.idx_k_proj);
             }
-            if (ok_mat(B.wo)) targets.push_back(&B.wo);
+            add_dense(B.wo);
         }
-        if (L.moe) {
-            if (ok_mat(L.sh_gate) && ok_mat(L.sh_up)) {
-                targets.push_back(&L.sh_gate);
-                targets.push_back(&L.sh_up);
-            }
-            if (ok_mat(L.sh_down)) targets.push_back(&L.sh_down);
-        }
-#if defined(STRATA_POLY_HIP_F16_WMMA)
-        if (ok_hc_di(B.hc_attn.down_inject) && ok_hc_up(B.hc_attn.up)) {
-            targets.push_back(&B.hc_attn.down_inject);
-            targets.push_back(&B.hc_attn.up);
-        }
-        if (ok_hc_di(B.hc_ffn.down_inject) && ok_hc_up(B.hc_ffn.up)) {
-            targets.push_back(&B.hc_ffn.down_inject);
-            targets.push_back(&B.hc_ffn.up);
-        }
-#elif !defined(STRATA_USE_HIP)
-        if (ok_gr_di(B.hc_attn.down_inject) && ok_gr_up(B.hc_attn.up)) {
-            gr_pairs.emplace_back(&B.hc_attn.down_inject, &B.hc_attn.up);
-        }
-        if (ok_gr_di(B.hc_ffn.down_inject) && ok_gr_up(B.hc_ffn.up)) {
-            gr_pairs.emplace_back(&B.hc_ffn.down_inject, &B.hc_ffn.up);
-        }
+        if (L.moe) { add_pair(L.sh_gate, L.sh_up); add_dense(L.sh_down); }
+        add_gr_pair(B.hc_attn.down_inject, B.hc_attn.up, false);
+        add_gr_pair(B.hc_ffn.down_inject, B.hc_ffn.up, false);
         if (dense_planes_ok &&
             (gr_norm_q8_fused_enabled() ||
              prefill_bf16_act_implies_gr_norm(prefill_bf16_act_enabled(), gr_norm_q8_fused_explicit_off())) &&
             gr_up_scratch_latched_ != 0) {
-            // Only repack unmerged down with separate inject (down_inject.p == nullptr && inject.p != nullptr):
-            // those projections never hit q4_gr_down_q8_mma or q4_gr_down_silu_quant in decode and cleanly use
-            // prefill_q8::mmvq in decode + q8_planes TMA in prefill. Merged down_inject and inject-less down stay
-            // Q8_0 so q4_gr_down_q8_mma (n=9..15) and q4_gr_down_silu_quant remain intact.
-            if (!B.hc_attn.down_inject.p && B.hc_attn.inject.p && ok_hc_down(B.hc_attn.down)) {
-                targets.push_back(&B.hc_attn.down);
-            }
-            if (!B.hc_ffn.down_inject.p && B.hc_ffn.inject.p && ok_hc_down(B.hc_ffn.down)) {
-                targets.push_back(&B.hc_ffn.down);
-            }
+            if (!B.hc_attn.down_inject.p && B.hc_attn.inject.p) add_hc_down(B.hc_attn.down);
+            if (!B.hc_ffn.down_inject.p && B.hc_ffn.inject.p) add_hc_down(B.hc_ffn.down);
         }
+#else
+        if (B.gdn) {
+            if (B.wqkv_gate.p) {
+                if (ok_mat(B.wqkv_gate)) {
+                    targets.push_back(&B.wqkv_gate);
+                    if (ok_mat(B.beta_alpha)) targets.push_back(&B.beta_alpha);
+                }
+            } else if (ok_mat(B.wqkv) && ok_mat(B.wz)) { targets.push_back(&B.wqkv); targets.push_back(&B.wz); }
+            if (ok_mat(B.wo)) targets.push_back(&B.wo);
+        } else {
+            if (ok_mat(B.wq) && ok_mat(B.wk) && ok_mat(B.wv)) {
+                targets.push_back(&B.wq); targets.push_back(&B.wk); targets.push_back(&B.wv);
+                if (ok_mat(B.idx_q_proj) && ok_mat(B.idx_k_proj)) { targets.push_back(&B.idx_q_proj); targets.push_back(&B.idx_k_proj); }
+            }
+            if (ok_mat(B.wo)) targets.push_back(&B.wo);
+        }
+        if (L.moe) {
+            if (ok_mat(L.sh_gate) && ok_mat(L.sh_up)) { targets.push_back(&L.sh_gate); targets.push_back(&L.sh_up); }
+            if (ok_mat(L.sh_down)) targets.push_back(&L.sh_down);
+        }
+        if (ok_hc_di(B.hc_attn.down_inject) && ok_hc_up(B.hc_attn.up)) { targets.push_back(&B.hc_attn.down_inject); targets.push_back(&B.hc_attn.up); }
+        if (ok_hc_di(B.hc_ffn.down_inject) && ok_hc_up(B.hc_ffn.up)) { targets.push_back(&B.hc_ffn.down_inject); targets.push_back(&B.hc_ffn.up); }
 #endif
     }
 #if !defined(STRATA_USE_HIP)
-    if (!out_hc_.down_inject.p && !out_hc_.inject.p && ok_gr_out_down(out_hc_.down) && ok_gr_up(out_hc_.up)) {
-        gr_pairs.emplace_back(&out_hc_.down, &out_hc_.up);
-    }
+    if (!out_hc_.down_inject.p && !out_hc_.inject.p) add_gr_pair(out_hc_.down, out_hc_.up, true);
     if (poly::cuda_q80_wide_tc_enabled() && draft_ && !opt_.dump &&
         (int) blocks_.size() > n_layer_ && (int) layers_.size() > n_layer_ && runs(n_layer_)) {
         Block& B = blocks_[(size_t) n_layer_];
         Layer& L = layers_[(size_t) n_layer_];
         if (!B.gdn) {
-            if (ok_mat(B.wq) && ok_mat(B.wk) && ok_mat(B.wv)) {
-                targets.push_back(&B.wq);
-                targets.push_back(&B.wk);
-                targets.push_back(&B.wv);
-                if (ok_mat(B.idx_q_proj) && ok_mat(B.idx_k_proj)) {
-                    targets.push_back(&B.idx_q_proj);
-                    targets.push_back(&B.idx_k_proj);
-                }
+            if ((ok_mat(B.wq) && ok_mat(B.wk) && ok_mat(B.wv)) ||
+                (is_q8p_dense(B.wq) && is_q8p_dense(B.wk) && is_q8p_dense(B.wv))) {
+                add_dense(B.wq); add_dense(B.wk); add_dense(B.wv);
+                add_pair(B.idx_q_proj, B.idx_k_proj);
             }
-            if (ok_mat(B.wo)) targets.push_back(&B.wo);
+            add_dense(B.wo);
         }
-        if (L.moe) {
-            if (ok_mat(L.sh_gate) && ok_mat(L.sh_up)) {
-                targets.push_back(&L.sh_gate);
-                targets.push_back(&L.sh_up);
-            }
-            if (ok_mat(L.sh_down)) targets.push_back(&L.sh_down);
-        }
-        if (ok_mat(d_proj_)) targets.push_back(&d_proj_);
-        if (ok_gr_di(B.hc_attn.down_inject) && ok_gr_up(B.hc_attn.up)) {
-            gr_pairs.emplace_back(&B.hc_attn.down_inject, &B.hc_attn.up);
-        }
-        if (ok_gr_di(B.hc_ffn.down_inject) && ok_gr_up(B.hc_ffn.up)) {
-            gr_pairs.emplace_back(&B.hc_ffn.down_inject, &B.hc_ffn.up);
-        }
-        if (!d_hc_head_.down_inject.p && !d_hc_head_.inject.p &&
-            ok_gr_out_down(d_hc_head_.down) && ok_gr_up(d_hc_head_.up)) {
-            gr_pairs.emplace_back(&d_hc_head_.down, &d_hc_head_.up);
-        }
+        if (L.moe) { add_pair(L.sh_gate, L.sh_up); add_dense(L.sh_down); }
+        add_dense(d_proj_);
+        add_gr_pair(B.hc_attn.down_inject, B.hc_attn.up, false);
+        add_gr_pair(B.hc_ffn.down_inject, B.hc_ffn.up, false);
+        if (!d_hc_head_.down_inject.p && !d_hc_head_.inject.p) add_gr_pair(d_hc_head_.down, d_hc_head_.up, true);
     }
-    if (targets.empty() && gr_pairs.empty()) return 0;
+    if (targets.empty() && gr_pairs.empty() && pre_list.empty() && dense_pre.empty()) return 0;
 #else
     if (targets.empty()) return 0;
 #endif
 
-    size_t max_bytes = 0;
-    size_t total_bytes = 0;
-    for (const Dev* d : targets) {
-        const size_t b = prefill_q8::q8_planes_bytes(d->n_out, d->n_in);
-        max_bytes = std::max(max_bytes, b);
-        total_bytes += b;
-    }
-#if !defined(STRATA_USE_HIP)
-    for (const auto& [wd, wu] : gr_pairs) {
-        const size_t bd = prefill_q8::q8_planes_bytes(wd->n_out, wd->n_in);
-        const size_t bu = prefill_q8::q8_planes_bytes(wu->n_out, wu->n_in);
-        max_bytes = std::max({max_bytes, bd, bu});
-        total_bytes += bd + bu;
-    }
-#endif
-    sync_st("q8_planes repack prep");
-    void* tmp = nullptr;
-    if (cudaMalloc(&tmp, max_bytes) != cudaSuccess) {
-        (void) cudaGetLastError();
-        std::fprintf(stderr,
-                     "strata-poly: qwen4: q8_planes repack skipped (could not allocate %.1f MiB temp scratch)\n",
-                     (double) max_bytes / 1048576.0);
-        return 0;
-    }
-    size_t repacked = 0;
-#if !defined(STRATA_USE_HIP)
-    std::vector<const Dev*> pre_list;
-    pre_list.reserve(targets.size() + gr_pairs.size() * 2u);
-#endif
-    for (Dev* d : targets) {
-        if (prefill_q8::repack_q8_0_to_planes_inplace(d->p, d->n_out, d->n_in, tmp, max_bytes, st_)) {
-            d->type = prefill_q8::kTypeQ8Planes;
-            ++repacked;
-#if !defined(STRATA_USE_HIP)
-            pre_list.push_back(d);
-#endif
-        }
-    }
+    size_t max_bytes = 0, total_bytes = 0, repacked = 0;
 #if !defined(STRATA_USE_HIP)
     size_t repacked_gr_pairs = 0;
-    for (auto& [wd, wu] : gr_pairs) {
-        const bool ok_d = prefill_q8::repack_q8_0_to_planes_inplace(wd->p, wd->n_out, wd->n_in, tmp, max_bytes, st_);
-        const bool ok_u =
-            ok_d && prefill_q8::repack_q8_0_to_planes_inplace(wu->p, wu->n_out, wu->n_in, tmp, max_bytes, st_);
-        if (ok_d && ok_u) {
-            wd->type = prefill_q8::kTypeQ8Planes;
-            wu->type = prefill_q8::kTypeQ8Planes;
-            repacked += 2;
-            ++repacked_gr_pairs;
-            pre_list.push_back(wd);
-            pre_list.push_back(wu);
-        } else if (ok_d) {
-            // Keep pair atomic: restore down matrix to raw Q8_0 if up repack failed.
-            const size_t bd = prefill_q8::q8_planes_bytes(wd->n_out, wd->n_in);
-            prefill_q8::unpack_planes_to_q8_0(wd->p, wd->n_out, wd->n_in, tmp, st_);
-            (void) cudaMemcpyAsync(wd->p, tmp, bd, cudaMemcpyDeviceToDevice, cs(st_));
-        }
-    }
 #endif
-    sync_st("q8_planes repack done");
-    cudaFree(tmp);
+    if (!targets.empty()
+#if !defined(STRATA_USE_HIP)
+        || !gr_pairs.empty()
+#endif
+    ) {
+        for (const Dev* d : targets) {
+            const size_t b = prefill_q8::q8_planes_bytes(d->n_out, d->n_in);
+            max_bytes = std::max(max_bytes, b);
+            total_bytes += b;
+        }
+#if !defined(STRATA_USE_HIP)
+        for (const auto& [wd, wu] : gr_pairs) {
+            const size_t bd = prefill_q8::q8_planes_bytes(wd->n_out, wd->n_in);
+            const size_t bu = prefill_q8::q8_planes_bytes(wu->n_out, wu->n_in);
+            max_bytes = std::max({max_bytes, bd, bu});
+            total_bytes += bd + bu;
+        }
+#endif
+        sync_st("q8_planes repack prep");
+        void* tmp = nullptr;
+        if (cudaMalloc(&tmp, max_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "strata-poly: qwen4: q8_planes repack skipped (could not allocate %.1f MiB temp scratch)\n",
+                         (double) max_bytes / 1048576.0);
+            return 0;
+        }
+        for (Dev* d : targets) {
+            if (prefill_q8::repack_q8_0_to_planes_inplace(d->p, d->n_out, d->n_in, tmp, max_bytes, st_)) {
+                d->type = prefill_q8::kTypeQ8Planes;
+                ++repacked;
+#if !defined(STRATA_USE_HIP)
+                pre_list.push_back(d);
+#endif
+            }
+        }
+#if !defined(STRATA_USE_HIP)
+        for (auto& [wd, wu] : gr_pairs) {
+            const bool ok_d = prefill_q8::repack_q8_0_to_planes_inplace(wd->p, wd->n_out, wd->n_in, tmp, max_bytes, st_);
+            const bool ok_u = ok_d && prefill_q8::repack_q8_0_to_planes_inplace(wu->p, wu->n_out, wu->n_in, tmp, max_bytes, st_);
+            if (ok_d && ok_u) {
+                wd->type = prefill_q8::kTypeQ8Planes; wu->type = prefill_q8::kTypeQ8Planes;
+                repacked += 2; ++repacked_gr_pairs;
+                pre_list.push_back(wd); pre_list.push_back(wu);
+            } else if (ok_d) {
+                const size_t bd = prefill_q8::q8_planes_bytes(wd->n_out, wd->n_in);
+                prefill_q8::unpack_planes_to_q8_0(wd->p, wd->n_out, wd->n_in, tmp, st_);
+                (void) cudaMemcpyAsync(wd->p, tmp, bd, cudaMemcpyDeviceToDevice, cs(st_));
+            }
+        }
+#endif
+        sync_st("q8_planes repack done");
+        cudaFree(tmp);
+    }
 #if !defined(STRATA_USE_HIP)
     if (prefill_q8_fuse_enabled() && dense_tc_ && !pre_list.empty()) {
         std::vector<const Dev*> to_pre;
@@ -2759,14 +2756,20 @@ size_t Qwen4::repack_q8_planes() {
                     for (const auto& kv : pending_regs) {
                         dense_tc_->register_pretransposed_scale(kv.first, kv.second);
                     }
-                    std::fprintf(stderr,
-                                 "strata-poly: qwen4: pre-transposed %zu q8_planes scale tables (%.1f MiB VRAM)\n",
+                    std::fprintf(stderr, "strata-poly: qwen4: pre-transposed %zu q8_planes scale tables (%.1f MiB VRAM)\n",
                                  to_pre.size(), (double) total_sc_bytes / 1048576.0);
                 } else {
                     (void) cudaGetLastError();
                 }
             }
         }
+    }
+    if (prefill_q8::ws_tma_i8_enabled() && dense_tc_ && !dense_pre.empty()) {
+        std::vector<DenseTc::PrefillGrpSpec> specs;
+        specs.reserve(dense_pre.size());
+        for (const Dev* d : dense_pre)
+            if (d && d->p && d->type == prefill_q8::kTypeQ8Planes) specs.push_back({d->p, d->n_out, d->n_in});
+        dense_tc_->build_prefill_grp_cache(specs.data(), specs.size(), st_);
     }
     if (dense_planes_ok) {
         prefill_q8::warm_mmvq();
@@ -4810,6 +4813,7 @@ void Qwen4::reset_call() {
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     reset_cuda_bf16_flags_only();
+    cuda_gdn_mid_flags_ready_ = false;
 #endif
     if (hip_sh_side_pending_) side_join_nothrow();
     ple_prepared_rows_ = 0;
@@ -5793,46 +5797,6 @@ bool Qwen4::can_use_prefill_bf16_act(int il, int n) const noexcept {
            gr_up_scratch_latched_ == 1 &&
            dense_tc_ != nullptr &&
            n <= buf_rows_;
-}
-
-void Qwen4::flush_cuda_r_bf16() {
-    if (!cuda_r_bf16_live_) return;
-    const int n = cuda_r_bf16_rows_;
-    float* r_dst = cuda_r_bf16_r_ptr_ ? cuda_r_bf16_r_ptr_ : r_;
-    cuda_r_bf16_live_ = false;
-    cuda_r_bf16_rows_ = 0;
-    cuda_r_bf16_r_ptr_ = nullptr;
-    if (n > 0 && r_dst && gr_gate_) {
-        q4_bf16_to_f32(gr_gate_, r_dst, (size_t) n * (size_t) hc_dim_, st_);
-    }
-}
-
-void Qwen4::flush_cuda_ao_bf16() {
-    if (!cuda_ao_bf16_live_) return;
-    const int n = cuda_ao_bf16_rows_;
-    cuda_ao_bf16_live_ = false;
-    cuda_ao_bf16_rows_ = 0;
-    if (n > 0 && ao_) {
-        void* scratch = (gr_xn_ != nullptr && n <= buf_rows_) ? static_cast<void*>(gr_xn_) : nullptr;
-        q4_bf16_to_f32_inplace(ao_, scratch, (size_t) n * (size_t) n_embd_, st_);
-    }
-}
-
-void Qwen4::flush_cuda_xn_bf16() {
-    if (!cuda_xn_bf16_live_) return;
-    const int n = cuda_xn_bf16_rows_;
-    cuda_xn_bf16_live_ = false;
-    cuda_xn_bf16_rows_ = 0;
-    if (n > 0 && xn_) {
-        void* scratch = (gr_xn_ != nullptr && n <= buf_rows_) ? static_cast<void*>(gr_xn_) : nullptr;
-        q4_bf16_to_f32_inplace(xn_, scratch, (size_t) n * (size_t) n_embd_, st_);
-    }
-}
-
-void Qwen4::flush_cuda_bf16_all() {
-    flush_cuda_r_bf16();
-    flush_cuda_ao_bf16();
-    flush_cuda_xn_bf16();
 }
 
 bool Qwen4::cuda_xn_q8p_matches(const float* x, int n, int n_in) const noexcept {
@@ -7024,7 +6988,9 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
             };
             const bool ple_warmed = !ple_warmer_.active() && ple_warmer_.completed();
             const bool try_inline_ple = !ple_direct_ && ple_table_ != nullptr && n <= 32 &&
-                                        all_cached() && poly::cuda_low_cta_occ_enabled() && ple_warmed;
+                                        all_cached() &&
+                                        (poly::cuda_low_cta_occ_enabled() || poly::cuda_window_full_graph_enabled()) &&
+                                        ple_warmed;
             if (try_inline_ple && ple_inline_cooldown_ == 0) {
                 const auto t0 = std::chrono::steady_clock::now();
                 for (int t = 0; t < n; ++t) dequant_tok(t);
@@ -7809,7 +7775,7 @@ void Qwen4::on_loaded() {
             std::getenv("STRATA_PLE_GLOBAL_PREFETCH"), /*is_metal=*/false, ple_direct_, /*host_ram_bytes=*/0,
             cuda_detail::active_cuda_tier_defaults().ple_global_prefetch);
     }
-    if (q4_gr_planes_mma_enabled() ||
+    if (q4_gr_planes_mma_enabled() || prefill_q8_fuse_enabled() || prefill_q8::ws_tma_i8_enabled() ||
         ((gr_norm_q8_fused_enabled() ||
           prefill_bf16_act_implies_gr_norm(prefill_bf16_act_enabled(), gr_norm_q8_fused_explicit_off())) &&
          gr_up_scratch_latched_ != 0)) {
@@ -8560,6 +8526,9 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         (n < 16 || (!rows_of_ && wide_ro_gdn)) && (!rows_of_ || n <= SeqStates::kMax)
 #endif
     ) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        if (try_cuda_gdn_mid_chain_ro(B, S, n)) return;
+#endif
         const Dev* ws[2] = {&B.wqkv_gate, &B.beta_alpha};
         float* ys[2] = {qkv_gate_, beta_alpha_};
         if (!lin_mixed(ws, ys, 2, n, attn_xh_)) {
@@ -11967,6 +11936,7 @@ void Qwen4::on_before_capture() {
     if (prefill_q8::q8p_wide_tc_enabled()) prefill_q8::warmup_wide_tc(device_);
     prefill_q8::warm_shexp_splitk(st_);
     if (poly::cuda_qsa_topk_split_enabled() && n_qsa_slots_ > 0) (void) q4_qsa_topk_split_prepare(st_);
+    prepare_cuda_solo_decode_for_capture();
 #endif
 #endif
     for (auto& p : basinkvs_) {
@@ -11977,6 +11947,10 @@ void Qwen4::on_before_capture() {
 }
 
 void Qwen4::on_end_capture() {
+    if (hip_sh_side_pending_) side_join_nothrow();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    cuda_gdn_mid_flags_ready_ = false;
+#endif
     for (auto& p : basinkvs_) if (p) p->join_bg_in_capture(st_);
 }
 
@@ -20614,6 +20588,9 @@ void Qwen4::restore_whole_from_host(int64_t pos) {
 
 void Qwen4::on_eval_abort() {
     invalidate_qsa_gather_epoch();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    cuda_gdn_mid_flags_ready_ = false;
+#endif
     if (hip_sh_side_pending_) side_join_nothrow();
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "abort kv_stream");
     prefetched_il_ = -1;
@@ -24243,6 +24220,9 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
         (!recording_ && fused_layer == il && fused_rows == n && fused_xn == xn_);
 #endif
     const bool q_down = mat_uses_q8_1(L.sh_down, n) && (n_ff_shexp_ % 32 == 0);
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (try_cuda_shexp_side_overlap(L, il, n)) return;
+#endif
 #if defined(STRATA_POLY_HIP_F16_WMMA)
     // HIP Wave32 fused SharedExpert Gate+Up+SwiGLU+clamp->Q8_1 + optional side_st_ overlap with routed MoE:
     // eliminates g_/u_ DRAM traffic and q4_swiglu_clamp_q8_1 launch; when overlapping on side_st_, stages Q8_1
@@ -24310,9 +24290,8 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
     // Wave 2 Invention #2: Fused Gate+Up q8_planes INT8 TC + SwiGLU + clamp + Q8_1 single launch
     // (eliminates 40x/round g_/u_ HBM round-trips and q4_swiglu_clamp_q8_1 launches).
     static const int shexp_fused_mode = [] {
-        const char* v = std::getenv("STRATA_POLY_SHEXP_FUSED");
-        if (v && *v) return std::atoi(v);
-        return 1;  // 0=off, 1=default (ncols 4..16, or 4..64 with STRATA_POLY_Q8P_WIDE_TC=1), 2=all ncols from 1
+        // 0=off, 1=default (ncols 4..16, or 4..64 with STRATA_POLY_Q8P_WIDE_TC=1; "overlap" -> 1), 2=all ncols from 1
+        return poly::parse_shexp_fused_mode_env(strata::poly::env::env_str("STRATA_POLY_SHEXP_FUSED"));
     }();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     const int rmax_sh = poly::cuda_step_rmax_limit();

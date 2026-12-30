@@ -558,7 +558,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       set(_strata_poly_fp4_archs ${CMAKE_CUDA_ARCHITECTURES})
       list(TRANSFORM _strata_poly_fp4_archs REPLACE "^(12[0-9])$" "\\1a")
       list(TRANSFORM _strata_poly_fp4_archs REPLACE "^(12[0-9])-(real|virtual)$" "\\1a-\\2")
-      add_library(strata_poly_nvfp4_x2 OBJECT src/poly/mmq_nvfp4_x2.cu)
+      add_library(strata_poly_nvfp4_x2 OBJECT src/poly/mmq_nvfp4_x2.cu src/poly/mmq_nvfp4_x2_sm120.cu)
       set_target_properties(strata_poly_nvfp4_x2 PROPERTIES CUDA_ARCHITECTURES "${_strata_poly_fp4_archs}")
       target_sources(strata_poly_mmq PRIVATE $<TARGET_OBJECTS:strata_poly_nvfp4_x2>)
       target_compile_definitions(strata_poly_mmq PRIVATE STRATA_POLY_X2=1)
@@ -722,7 +722,9 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   if(STRATA_ENABLE_CUDA)
     target_sources(strata_poly_kernels PRIVATE $<TARGET_OBJECTS:strata_poly_fp8_mxfp8_obj>
                                                src/poly/bf16_tc_decode.cu
-                                               src/poly/q80_lm_head_tc.cu)
+                                               src/poly/prefill_i8_ws_tma_sm120.cu
+                                               src/poly/q80_lm_head_tc.cu
+                                               src/poly/qwen4_gdn_mid_chain.cu)
   else()
     target_sources(strata_poly_kernels PRIVATE src/poly/hc_fp8.cu src/poly/moe_mxfp8.cu)
   endif()
@@ -815,10 +817,12 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       src/poly/engine_dispatch_summary.cpp
       src/poly/engine_mirror_stage.cpp
       src/poly/engine_vmm.cpp
-      src/poly/engine_moe_prefill.cpp)
+      src/poly/engine_moe_prefill.cpp
+      src/poly/cuda_window_graph.cpp)
   set(STRATA_POLY_QWEN4_SPLIT_SRCS
       src/poly/qwen4_state_io.cpp
-      src/poly/qwen4_draft_head.cpp)
+      src/poly/qwen4_draft_head.cpp
+      src/poly/qwen4_cuda_solo_decode.cpp)
   if(MSVC)
     set_source_files_properties(src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} PROPERTIES COMPILE_OPTIONS "/bigobj")
   endif()
@@ -1113,6 +1117,13 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       target_link_libraries(poly_nvfp4_down_scatter_test PRIVATE strata_poly_mmq ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
       add_test(NAME poly_nvfp4_down_scatter_test COMMAND poly_nvfp4_down_scatter_test)
       set_tests_properties(poly_nvfp4_down_scatter_test PROPERTIES SKIP_RETURN_CODE 77)
+
+      add_executable(poly_nvfp4_x2_sm120_test src/poly/mmq_nvfp4_x2_sm120_test.cu)
+      target_include_directories(poly_nvfp4_x2_sm120_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                 ${_strata_gpu_include_directories})
+      target_link_libraries(poly_nvfp4_x2_sm120_test PRIVATE strata_poly_mmq ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+      add_test(NAME poly_nvfp4_x2_sm120_test COMMAND poly_nvfp4_x2_sm120_test)
+      set_tests_properties(poly_nvfp4_x2_sm120_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     endif()
   endif()
   # a prompt product of each path (the card's, and the BLAS path with STRATA_POLY_PROMPT_BLAS=1) against a double-precision
@@ -1551,6 +1562,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_test(NAME poly_prefill_q8_fuse_test COMMAND poly_prefill_q8_fuse_test)
     set_tests_properties(poly_prefill_q8_fuse_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+    add_executable(poly_prefill_i8_ws_tma_test src/poly/prefill_i8_ws_tma_test.cu)
+    target_include_directories(poly_prefill_i8_ws_tma_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                   ${_strata_gpu_include_directories})
+    target_link_libraries(poly_prefill_i8_ws_tma_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib}
+                                                               ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME poly_prefill_i8_ws_tma_test COMMAND poly_prefill_i8_ws_tma_test)
+    set_tests_properties(poly_prefill_i8_ws_tma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
     add_executable(prefill_q8_wide_tc_test src/poly/prefill_q8_wide_tc_test.cu)
     target_include_directories(prefill_q8_wide_tc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
@@ -1569,6 +1589,16 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                            ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME qwen4_gr_planes_mma_test COMMAND qwen4_gr_planes_mma_test)
     set_tests_properties(qwen4_gr_planes_mma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    # Cross-gen CUDA SM80+/SM120 persistent 1-kernel GDN mid-chain parity, dynamic grid, and CUDA Graph replay test
+    add_executable(poly_gdn_mid_chain_test src/poly/qwen4_gdn_mid_chain_test.cu)
+    target_include_directories(poly_gdn_mid_chain_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                               ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                               ${_strata_gpu_include_directories})
+    target_link_libraries(poly_gdn_mid_chain_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib}
+                                                          ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME poly_gdn_mid_chain_test COMMAND poly_gdn_mid_chain_test)
+    set_tests_properties(poly_gdn_mid_chain_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
     # Opt-in CUDA R=128/256 batch width & 1-pass wide Q8/GR/indirect-meta GPU parity + CUDA Graph test
     add_executable(poly_cuda_step_rmax_test src/poly/cuda_step_rmax_test.cu)

@@ -7,6 +7,7 @@
 #include "cuda_agg_defer_save.hpp"
 #include "cuda_hw_topo.hpp"
 #include "cuda_moe_agg.hpp"
+#include "cuda_sm120_solo_decode_policy.hpp"
 #include "cuda_step_r64.hpp"
 #include "cuda_vmm_inplace_resize.hpp"
 #include "dense_tc_note_policy.hpp"
@@ -169,6 +170,14 @@ bool defaults_equal(const CudaTierDefaults& a, const CudaTierDefaults& b) noexce
            a.bco_multi_wave == b.bco_multi_wave &&
            a.bulk_pin_hot_rank == b.bulk_pin_hot_rank &&
            a.direct_bulk_swap == b.direct_bulk_swap &&
+           a.cuda_window_full_graph == b.cuda_window_full_graph &&
+           a.cuda_shexp_side_overlap == b.cuda_shexp_side_overlap &&
+           a.cuda_gdn_mid_chain == b.cuda_gdn_mid_chain &&
+           a.prefill_q8_fuse == b.prefill_q8_fuse &&
+           a.prefill_bf16_act == b.prefill_bf16_act &&
+           a.nvfp4_scatter_strip == b.nvfp4_scatter_strip &&
+           a.nvfp4_x2_sm120 == b.nvfp4_x2_sm120 &&
+           a.q8_ws_tma_bk128 == b.q8_ws_tma_bk128 &&
            a.cuda_agg_win_outer == b.cuda_agg_win_outer &&
            a.cuda_agg_ring_stage == b.cuda_agg_ring_stage &&
            a.cuda_agg_ring_stage_cap_mib == b.cuda_agg_ring_stage_cap_mib &&
@@ -177,6 +186,7 @@ bool defaults_equal(const CudaTierDefaults& a, const CudaTierDefaults& b) noexce
            a.cuda_pinned_park_mib == b.cuda_pinned_park_mib &&
            a.win_pvm_stage == b.win_pvm_stage &&
            a.default_prompt_batch == b.default_prompt_batch &&
+           a.default_solo_prompt_batch == b.default_solo_prompt_batch &&
            a.q8_prefill_grp == b.q8_prefill_grp &&
            a.mtp_draft_tier0_rows == b.mtp_draft_tier0_rows &&
            a.solo_dcut_min_slope == b.solo_dcut_min_slope;
@@ -753,16 +763,26 @@ void test_tier_whitelist_matrix() {
         CHECK(d.q8_tma_bk64);
         CHECK(d.align_cache_every);
         CHECK(d.default_prompt_batch == 4096);
+        CHECK(d.default_solo_prompt_batch == 16384);
         CHECK(d.nvfp4_swiglu_fuse);
         CHECK(d.nvfp4_down_scatter);
         CHECK(d.nvfp4_gpu_group);
         CHECK(d.cuda_moe_nvfp4_fused_aux);
         CHECK(d.solo_leviathan_dcut);
         CHECK(d.solo_dcut_min_slope == 0.02);
-        CHECK(count_active_cuda_tier_features(d) == 41);
+        CHECK(d.cuda_window_full_graph);
+        CHECK(d.cuda_shexp_side_overlap);
+        CHECK(d.cuda_gdn_mid_chain);
+        CHECK(d.prefill_q8_fuse);
+        CHECK(d.prefill_bf16_act);
+        CHECK(d.nvfp4_scatter_strip);
+        CHECK(d.nvfp4_x2_sm120);
+        CHECK(d.q8_ws_tma_bk128);
+        CHECK(d.q8_prefill_grp == 1);
+        CHECK(count_active_cuda_tier_features(d) == 51);
 
         // Early defaults on sm120-96g-linux: vmm_big_pool, mtp_bf16_to_q8, cuda_kv_cow,
-        // gr_norm_q8_fused, align_cache_every, and default_prompt_batch (before load_moe/alloc).
+        // gr_norm_q8_fused, align_cache_every, default_prompt_batch, and default_solo_prompt_batch.
         CHECK(is_cuda_sm120_96g_linux_early(topo, false, /*partial_cache_expected=*/false));
         CHECK(!is_cuda_sm120_96g_linux_early(topo, false, /*partial_cache_expected=*/true));
         CHECK(!is_cuda_sm120_96g_linux_early(topo, true, /*partial_cache_expected=*/false));
@@ -773,6 +793,7 @@ void test_tier_whitelist_matrix() {
         CHECK(de96.gr_norm_q8_fused);
         CHECK(de96.align_cache_every);
         CHECK(de96.default_prompt_batch == 4096);
+        CHECK(de96.default_solo_prompt_batch == 16384);
         CHECK(!de96.cuda_qsa_topk_v2);
         CHECK(!de96.cuda_qsa_shared_pfx);
         CHECK(!de96.cuda_draft_rows_graph);
@@ -781,9 +802,18 @@ void test_tier_whitelist_matrix() {
         CHECK(!de96.bco_multi_wave);
         CHECK(!de96.cuda_moe_nvfp4_fused_aux);
         CHECK(!de96.solo_leviathan_dcut);
+        CHECK(!de96.cuda_window_full_graph);
+        CHECK(!de96.cuda_shexp_side_overlap);
+        CHECK(!de96.cuda_gdn_mid_chain);
+        CHECK(!de96.prefill_q8_fuse);
+        CHECK(!de96.prefill_bf16_act);
+        CHECK(!de96.nvfp4_scatter_strip);
+        CHECK(!de96.nvfp4_x2_sm120);
+        CHECK(!de96.q8_ws_tma_bk128);
+        CHECK(de96.q8_prefill_grp == 0);
         CHECK(de96.solo_dcut_min_slope == 0.0);
-        CHECK(count_active_cuda_tier_features(de96) == 6);
-        // allow_early_mtp_q8 = false disables only mtp_bf16_to_q8 while keeping the other 5 early fields.
+        CHECK(count_active_cuda_tier_features(de96) == 7);
+        // allow_early_mtp_q8 = false disables only mtp_bf16_to_q8 while keeping the other 6 early fields.
         const CudaTierDefaults de96_no_mtp =
             cuda_tier_defaults_early(topo, false, /*partial_cache_expected=*/false, true, /*allow_early_mtp_q8=*/false);
         CHECK(de96_no_mtp.vmm_big_pool);
@@ -792,7 +822,8 @@ void test_tier_whitelist_matrix() {
         CHECK(de96_no_mtp.gr_norm_q8_fused);
         CHECK(de96_no_mtp.align_cache_every);
         CHECK(de96_no_mtp.default_prompt_batch == 4096);
-        CHECK(count_active_cuda_tier_features(de96_no_mtp) == 5);
+        CHECK(de96_no_mtp.default_solo_prompt_batch == 16384);
+        CHECK(count_active_cuda_tier_features(de96_no_mtp) == 6);
         // partial_cache_expected == true (including --no-expert-cache on a MoE model) MUST suppress all
         // sm120-96g-linux early defaults so resident-only fields never leak into baseline runs.
         const CudaTierDefaults de96_partial =
@@ -1514,8 +1545,16 @@ void test_active_defaults_roundtrip() {
         &CudaTierDefaults::bco_multi_wave,
         &CudaTierDefaults::bulk_pin_hot_rank,
         &CudaTierDefaults::direct_bulk_swap,
+        &CudaTierDefaults::cuda_window_full_graph,
+        &CudaTierDefaults::cuda_shexp_side_overlap,
+        &CudaTierDefaults::cuda_gdn_mid_chain,
+        &CudaTierDefaults::prefill_q8_fuse,
+        &CudaTierDefaults::prefill_bf16_act,
+        &CudaTierDefaults::nvfp4_scatter_strip,
+        &CudaTierDefaults::nvfp4_x2_sm120,
+        &CudaTierDefaults::q8_ws_tma_bk128,
     };
-    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 74, "all 74 boolean fields must be tested");
+    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 82, "all 82 boolean fields must be tested");
     for (auto mem : kBoolFields) {
         CudaTierDefaults d{};
         d.*mem = !(d.*mem);
@@ -1665,6 +1704,46 @@ void test_active_defaults_roundtrip() {
         cuda_detail::detail::unpack_cuda_tier_flags_hi(packed_dbs_hi, unpacked_dbs);
         CHECK(defaults_equal(unpacked_dbs, d_dbs));
 
+        CudaTierDefaults d_wfg{};
+        d_wfg.cuda_window_full_graph = true;
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags(d_wfg) == (uint64_t(1) << 11));
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags_hi(d_wfg) == (uint64_t(1) << 11));
+
+        CudaTierDefaults d_shs{};
+        d_shs.cuda_shexp_side_overlap = true;
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags(d_shs) == (uint64_t(1) << 11));
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags_hi(d_shs) == (uint64_t(1) << 12));
+
+        CudaTierDefaults d_gmc{};
+        d_gmc.cuda_gdn_mid_chain = true;
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags(d_gmc) == (uint64_t(1) << 11));
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags_hi(d_gmc) == (uint64_t(1) << 13));
+
+        CudaTierDefaults d_pq8f{};
+        d_pq8f.prefill_q8_fuse = true;
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags(d_pq8f) == (uint64_t(1) << 11));
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags_hi(d_pq8f) == (uint64_t(1) << 14));
+
+        CudaTierDefaults d_pbf16{};
+        d_pbf16.prefill_bf16_act = true;
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags(d_pbf16) == (uint64_t(1) << 11));
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags_hi(d_pbf16) == (uint64_t(1) << 15));
+
+        CudaTierDefaults d_nvs{};
+        d_nvs.nvfp4_scatter_strip = true;
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags(d_nvs) == (uint64_t(1) << 11));
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags_hi(d_nvs) == (uint64_t(1) << 16));
+
+        CudaTierDefaults d_nvx2{};
+        d_nvx2.nvfp4_x2_sm120 = true;
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags(d_nvx2) == (uint64_t(1) << 11));
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags_hi(d_nvx2) == (uint64_t(1) << 17));
+
+        CudaTierDefaults d_wstma{};
+        d_wstma.q8_ws_tma_bk128 = true;
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags(d_wstma) == (uint64_t(1) << 11));
+        CHECK(cuda_detail::detail::pack_cuda_tier_flags_hi(d_wstma) == (uint64_t(1) << 18));
+
         CudaTierDefaults d_all_hi{};
         d_all_hi.nvfp4_gpu_group = true;
         d_all_hi.cuda_moe_kquant_tc = true;
@@ -1677,12 +1756,18 @@ void test_active_defaults_roundtrip() {
         d_all_hi.bco_multi_wave = true;
         d_all_hi.bulk_pin_hot_rank = true;
         d_all_hi.direct_bulk_swap = true;
+        d_all_hi.cuda_window_full_graph = true;
+        d_all_hi.cuda_shexp_side_overlap = true;
+        d_all_hi.cuda_gdn_mid_chain = true;
+        d_all_hi.prefill_q8_fuse = true;
+        d_all_hi.prefill_bf16_act = true;
+        d_all_hi.nvfp4_scatter_strip = true;
+        d_all_hi.nvfp4_x2_sm120 = true;
+        d_all_hi.q8_ws_tma_bk128 = true;
         const uint64_t packed_all_lo = cuda_detail::detail::pack_cuda_tier_flags(d_all_hi);
         const uint64_t packed_all_hi = cuda_detail::detail::pack_cuda_tier_flags_hi(d_all_hi);
         CHECK(packed_all_lo == (uint64_t(1) << 11));
-        CHECK(packed_all_hi == ((uint64_t(1) << 0) | (uint64_t(1) << 1) | (uint64_t(1) << 2) | (uint64_t(1) << 3) |
-                                (uint64_t(1) << 4) | (uint64_t(1) << 5) | (uint64_t(1) << 6) | (uint64_t(1) << 7) |
-                                (uint64_t(1) << 8) | (uint64_t(1) << 9) | (uint64_t(1) << 10)));
+        CHECK(packed_all_hi == ((uint64_t(1) << 19) - 1u));
         CudaTierDefaults unpacked_all{};
         cuda_detail::detail::unpack_cuda_tier_flags(packed_all_lo, unpacked_all);
         cuda_detail::detail::unpack_cuda_tier_flags_hi(packed_all_hi, unpacked_all);
@@ -1704,13 +1789,14 @@ void test_active_defaults_roundtrip() {
         custom.cuda_pinned_park_mib = 1024;
         custom.win_pvm_stage = 1;
         custom.default_prompt_batch = 4096;
+        custom.default_solo_prompt_batch = 16384;
         custom.q8_prefill_grp = 256;
         custom.mtp_draft_tier0_rows = 40960;
         custom.solo_dcut_min_slope = 0.02;
         custom.nvfp4_fast = false;
         set_active_cuda_tier_defaults(custom);
         CHECK(defaults_equal(active_cuda_tier_defaults(), custom));
-        CHECK(count_active_cuda_tier_features(active_cuda_tier_defaults()) == 16);
+        CHECK(count_active_cuda_tier_features(active_cuda_tier_defaults()) == 17);
 
         CudaTierDefaults pvm_only{};
         pvm_only.win_pvm_stage = 1;
@@ -3034,6 +3120,9 @@ void test_active_defaults_seqlock_stress() {
                     (snap.bulk_pin_hot_rank != snap.direct_bulk_swap) ||
                     (snap.bulk_pin_hot_rank != snap.bulk_pin_mirror) ||
                     (snap.cuda_agg_async_return && snap.bulk_pin_hot_rank) ||
+                    (snap.cuda_window_full_graph != snap.solo_leviathan_dcut) ||
+                    (snap.cuda_shexp_side_overlap != snap.solo_leviathan_dcut) ||
+                    (snap.cuda_gdn_mid_chain != snap.solo_leviathan_dcut) ||
                     (snap.bulk_pin_mirror && (snap.win_pvm_stage == 1 || snap.win_low_ram_policy))) {
                     torn_reads.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -3147,7 +3236,8 @@ void test_format_cuda_tier_precision_switches() {
         CHECK(format_cuda_tier_precision_switches(d96, empty_env) ==
               "qsa_pair_nvfp4,qsa_pair_q8,nvfp4_swiglu_fuse,nvfp4_down_scatter,nvfp4_gpu_group,"
               "q8_tma_bk64,cuda_gr_planes_mma,q8p_wide_tc,cuda_bf16_tc_decode,"
-              "gr_norm_q8_fused,mtp_bf16_to_q8,cuda_moe_hybrid_tc,cuda_fuse_sh_gate_wide,wide_fast_n64");
+              "gr_norm_q8_fused,mtp_bf16_to_q8,cuda_moe_hybrid_tc,cuda_fuse_sh_gate_wide,wide_fast_n64,"
+              "prefill_bf16_act,q8_prefill_grp=row");
         CHECK(format_cuda_tier_precision_switches(
                   d96, lookup_from({{"STRATA_POLY_CUDA_BF16_TC_DECODE", "0"},
                                     {"STRATA_POLY_CUDA_MOE_HYBRID_TC", "0"},
@@ -3155,13 +3245,14 @@ void test_format_cuda_tier_precision_switches() {
                                     {"STRATA_POLY_Q8_TMA_BK64", "0"},
                                     {"STRATA_POLY_QSA_PAIR_Q8", "0"},
                                     {"STRATA_POLY_QSA_PAIR_NVFP4", "0"},
-                                    {"STRATA_POLY_NVFP4_GPU_GROUP", "0"}})) ==
+                                    {"STRATA_POLY_NVFP4_GPU_GROUP", "0"},
+                                    {"STRATA_POLY_CUDA_PREFILL_BF16_ACT", "0"}})) ==
               "nvfp4_swiglu_fuse,nvfp4_down_scatter,"
               "cuda_gr_planes_mma,q8p_wide_tc,mtp_bf16_to_q8,cuda_fuse_sh_gate_wide,wide_fast_n64");
         // Verify exact per-switch runtime env parser alignment in precision log:
         // - hybrid_tc uses exact "1" ("true" is inactive -> omitted)
         // - fuse_sh_gate_wide / wide_fast_n64 / qsa_pair_* use v[0] != '0' ("false" is active -> still reported)
-        // - gr_norm_q8_fused / q8_tma_bk64 use kOptBool ("false" is inactive -> omitted)
+        // - gr_norm_q8_fused / q8_tma_bk64 use kOptBool ("false" is inactive -> omitted, also suppresses q8_prefill_grp=row)
         // - mtp_bf16_to_q8 trims ASCII whitespace (" 1 " is active -> still reported; "   " is omitted)
         CHECK(format_cuda_tier_precision_switches(
                   d96, lookup_from({{"STRATA_POLY_CUDA_MOE_HYBRID_TC", "true"},
@@ -3172,13 +3263,15 @@ void test_format_cuda_tier_precision_switches() {
                                     {"STRATA_POLY_MTP_BF16_TO_Q8", " 1 "}})) ==
               "qsa_pair_nvfp4,qsa_pair_q8,nvfp4_swiglu_fuse,nvfp4_down_scatter,nvfp4_gpu_group,"
               "cuda_gr_planes_mma,q8p_wide_tc,cuda_bf16_tc_decode,"
-              "mtp_bf16_to_q8,cuda_fuse_sh_gate_wide,wide_fast_n64");
+              "mtp_bf16_to_q8,cuda_fuse_sh_gate_wide,wide_fast_n64,prefill_bf16_act");
         CHECK(format_cuda_tier_precision_switches(
                   d96, lookup_from({{"STRATA_POLY_MTP_BF16_TO_Q8", "   "},
-                                    {"STRATA_POLY_WIDE_FAST_N64", "0"}})) ==
+                                    {"STRATA_POLY_WIDE_FAST_N64", "0"},
+                                    {"STRATA_POLY_Q8_PREFILL_GRP", "256"},
+                                    {"STRATA_POLY_CUDA_PREFILL_FUSE_Q8P", "0"}})) ==
               "qsa_pair_nvfp4,qsa_pair_q8,nvfp4_swiglu_fuse,nvfp4_down_scatter,nvfp4_gpu_group,"
               "q8_tma_bk64,cuda_gr_planes_mma,q8p_wide_tc,cuda_bf16_tc_decode,"
-              "gr_norm_q8_fused,cuda_moe_hybrid_tc,cuda_fuse_sh_gate_wide");
+              "gr_norm_q8_fused,cuda_moe_hybrid_tc,cuda_fuse_sh_gate_wide,q8_prefill_grp=256");
     }
 
     // 4. sm89-24g-linux-resident
@@ -3334,21 +3427,27 @@ void test_format_cuda_tier_precision_switches() {
               "dense_q8_requant");
         CHECK(format_cuda_tier_precision_switches(d_grp, lookup_from({{"STRATA_POLY_DENSE_TC", "0"}})) ==
               "dense_q8_requant");
-        // Verify opt-in defaults keep q8_prefill_grp == 0 across all verified tiers.
+        // Verify sm120-96g-linux sets q8_prefill_grp=1 (Per-Row) while all other tiers remain strictly 0.
         CudaTierContext ctx_res{};
         ctx_res.all_cached = true;
         ctx_res.free_vram_bytes = 20 * kGiB;
         CudaTierContext ctx_part{};
         ctx_part.all_cached = false;
-        const CudaTierDefaults tiers[] = {
+        CHECK(cuda_tier_defaults(make_linux96g_topo(), ctx_res, true).q8_prefill_grp == 1);
+        const CudaTierDefaults non_96g_tiers[] = {
             cuda_tier_defaults(make_win8g_topo(), ctx_part, true),
             cuda_tier_defaults(make_win8g_topo(8 * kGiB, 16 * kGiB), ctx_part, true, true),
-            cuda_tier_defaults(make_linux96g_topo(), ctx_res, true),
             cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_res, true),
             cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_part, true),
         };
-        for (const auto& td : tiers) {
+        for (const auto& td : non_96g_tiers) {
             CHECK(td.q8_prefill_grp == 0);
+            CHECK(!td.prefill_q8_fuse);
+            CHECK(!td.prefill_bf16_act);
+            CHECK(!td.nvfp4_scatter_strip);
+            CHECK(!td.nvfp4_x2_sm120);
+            CHECK(!td.q8_ws_tma_bk128);
+            CHECK(td.default_solo_prompt_batch == 0);
         }
     }
 }
@@ -3598,6 +3697,31 @@ void test_resolve_cuda_prompt_batch() {
     const CudaTierDefaults de89 =
         cuda_tier_defaults_early(make_sm89_24g_linux_topo(), /*split=*/false, /*partial_cache_expected=*/false, true);
     CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 131072, de89.default_prompt_batch, true) == 1024);
+
+    // 9. Solo prompt_batch lift on sm120-96g-linux (batch == 0 only; post-weight, post-reserve VRAM-guarded
+    //    >=30 GiB -> 16384, >=18 GiB -> 8192, <18 GiB -> 4096; batch > 0 stays 4096).
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 131072, de96.default_prompt_batch, true,
+                                          /*batch=*/0, de96.default_solo_prompt_batch, 37 * kGiB) == 16384);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 16384, de96.default_prompt_batch, true,
+                                          /*batch=*/0, de96.default_solo_prompt_batch, 30 * kGiB) == 16384);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 131072, de96.default_prompt_batch, true,
+                                          /*batch=*/0, de96.default_solo_prompt_batch, 29 * kGiB) == 8192);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 131072, de96.default_prompt_batch, true,
+                                          /*batch=*/0, de96.default_solo_prompt_batch, 18 * kGiB) == 8192);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 16383, de96.default_prompt_batch, true,
+                                          /*batch=*/0, de96.default_solo_prompt_batch, 37 * kGiB) == 8192);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 131072, de96.default_prompt_batch, true,
+                                          /*batch=*/0, de96.default_solo_prompt_batch, 17 * kGiB) == 4096);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 131072, de96.default_prompt_batch, true,
+                                          /*batch=*/0, de96.default_solo_prompt_batch, 0) == 4096);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 8191, de96.default_prompt_batch, true,
+                                          /*batch=*/0, de96.default_solo_prompt_batch, 37 * kGiB) == 4096);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 131072, de96.default_prompt_batch, true,
+                                          /*batch=*/16, de96.default_solo_prompt_batch, 37 * kGiB) == 4096);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 131072, de96.default_prompt_batch, false,
+                                          /*batch=*/0, de96.default_solo_prompt_batch, 37 * kGiB) == 1024);
+    CHECK(resolve_cuda_prompt_batch_value(4096, true, false, 131072, de96.default_prompt_batch, true,
+                                          /*batch=*/0, de96.default_solo_prompt_batch, 37 * kGiB) == 4096);
 }
 
 void test_wide_mmvq_type_supported() {
@@ -3732,10 +3856,171 @@ void test_resolve_cuda_default_dcut_min_slope() {
     for (const auto& td : non96_tiers) {
         CHECK(!td.cuda_moe_nvfp4_fused_aux);
         CHECK(!td.solo_leviathan_dcut);
+        CHECK(!td.cuda_window_full_graph);
+        CHECK(!td.cuda_shexp_side_overlap);
+        CHECK(!td.cuda_gdn_mid_chain);
         CHECK(td.solo_dcut_min_slope == 0.0);
         CHECK(resolve_cuda_default_dcut_min_slope(td, true) == 0.16);
         CHECK(resolve_cuda_default_dcut_min_slope(td, false) == 0.16);
     }
+}
+
+void test_sm120_solo_decode_policy() {
+    // 1. Pure parser & resolver truth table (zero new env names; reuses existing registered switches).
+    CHECK(parse_cuda_window_full_graph_env(nullptr) == -1);
+    CHECK(parse_cuda_window_full_graph_env("") == -1);
+    CHECK(parse_cuda_window_full_graph_env("1") == -1);
+    CHECK(parse_cuda_window_full_graph_env("0") == 0);
+    CHECK(parse_cuda_window_full_graph_env("2") == 1);
+    CHECK(parse_cuda_window_full_graph_env("window") == 1);
+    CHECK(parse_cuda_window_full_graph_env("WINDOW") == 1);
+    CHECK(resolve_cuda_window_full_graph("window", true, false));
+    CHECK(!resolve_cuda_window_full_graph("window", false, true));
+    CHECK(!resolve_cuda_window_full_graph("0", true, true));
+    CHECK(resolve_cuda_window_full_graph("1", true, true));
+    CHECK(!resolve_cuda_window_full_graph("1", true, false));
+
+    CHECK(parse_cuda_shexp_side_overlap_env(nullptr) == -1);
+    CHECK(parse_cuda_shexp_side_overlap_env("") == -1);
+    CHECK(parse_cuda_shexp_side_overlap_env("1") == -1);
+    CHECK(parse_cuda_shexp_side_overlap_env("2") == -1);
+    CHECK(parse_cuda_shexp_side_overlap_env("0") == 0);
+    CHECK(parse_cuda_shexp_side_overlap_env("3") == 1);
+    CHECK(parse_cuda_shexp_side_overlap_env("overlap") == 1);
+    CHECK(parse_cuda_shexp_side_overlap_env("OVERLAP") == 1);
+    CHECK(resolve_cuda_shexp_side_overlap("3", true, false));
+    CHECK(!resolve_cuda_shexp_side_overlap("3", false, true));
+    CHECK(!resolve_cuda_shexp_side_overlap("0", true, true));
+    CHECK(resolve_cuda_shexp_side_overlap("1", true, true));
+    CHECK(!resolve_cuda_shexp_side_overlap("2", true, false));
+
+    // STRATA_POLY_SHEXP_FUSED="overlap" must NOT degrade shexp_fused_mode to 0 via atoi("overlap").
+    CHECK(parse_shexp_fused_mode_env(nullptr) == 1);
+    CHECK(parse_shexp_fused_mode_env("") == 1);
+    CHECK(parse_shexp_fused_mode_env("0") == 0);
+    CHECK(parse_shexp_fused_mode_env("1") == 1);
+    CHECK(parse_shexp_fused_mode_env("2") == 2);
+    CHECK(parse_shexp_fused_mode_env("3") == 3);
+    CHECK(parse_shexp_fused_mode_env("overlap") == 1);
+    CHECK(parse_shexp_fused_mode_env("OVERLAP") == 1);
+    CHECK(parse_shexp_fused_mode_env(" -2") == -2);
+    CHECK(parse_shexp_fused_mode_env("bogus") == 0);
+
+    CHECK(parse_cuda_gdn_mid_chain_env(nullptr) == -1);
+    CHECK(parse_cuda_gdn_mid_chain_env("") == -1);
+    CHECK(parse_cuda_gdn_mid_chain_env("0") == -1);
+    CHECK(parse_cuda_gdn_mid_chain_env("1") == -1);
+    CHECK(parse_cuda_gdn_mid_chain_env("no_midchain") == 0);
+    CHECK(parse_cuda_gdn_mid_chain_env("NO_MIDCHAIN") == 0);
+    CHECK(parse_cuda_gdn_mid_chain_env("2") == 1);
+    CHECK(parse_cuda_gdn_mid_chain_env("midchain") == 1);
+    CHECK(parse_cuda_gdn_mid_chain_env("MidChain") == 1);
+    CHECK(resolve_cuda_gdn_mid_chain("midchain", true, false));
+    CHECK(!resolve_cuda_gdn_mid_chain("midchain", false, true));
+    CHECK(!resolve_cuda_gdn_mid_chain("no_midchain", true, true));
+    CHECK(resolve_cuda_gdn_mid_chain("0", true, true));
+    CHECK(!resolve_cuda_gdn_mid_chain("1", true, false));
+
+    // 2. Non-target tier isolation (split=true, !all_cached, Win8G, SM89).
+    {
+        CudaTierContext ctx_split{};
+        ctx_split.all_cached = true;
+        ctx_split.split = true;
+        const CudaTierDefaults d_split = cuda_tier_defaults(make_linux96g_topo(), ctx_split, true);
+        CHECK(!d_split.cuda_window_full_graph && !d_split.cuda_shexp_side_overlap && !d_split.cuda_gdn_mid_chain);
+
+        CudaTierContext ctx_partial{};
+        ctx_partial.all_cached = false;
+        ctx_partial.split = false;
+        const CudaTierDefaults d_part = cuda_tier_defaults(make_linux96g_topo(), ctx_partial, true);
+        CHECK(!d_part.cuda_window_full_graph && !d_part.cuda_shexp_side_overlap && !d_part.cuda_gdn_mid_chain);
+    }
+
+#if TEST_CUDA_POLICY_ACTIVE
+    {
+        ScopedEnv e_fg("STRATA_POLY_FULL_GRAPH");
+        ScopedEnv e_sh("STRATA_POLY_SHEXP_FUSED");
+        ScopedEnv e_gdn("STRATA_POLY_CUDA_GDN_RO_WIDE");
+        test_set_env("STRATA_POLY_FULL_GRAPH", nullptr);
+        test_set_env("STRATA_POLY_SHEXP_FUSED", nullptr);
+        test_set_env("STRATA_POLY_CUDA_GDN_RO_WIDE", nullptr);
+        cuda_sm120_solo_decode_reset_env_cache_for_test();
+        cuda_window_full_graph_override(-1);
+        cuda_shexp_side_overlap_override(-1);
+        cuda_gdn_mid_chain_override(-1);
+
+        // Baseline / SM89 active defaults: all 3 OFF by default.
+        set_cuda_autotune_override_for_test(1);
+        CudaTierContext ctx_res{};
+        ctx_res.all_cached = true;
+        ctx_res.free_vram_bytes = 20 * kGiB;
+        set_active_cuda_tier_defaults(cuda_tier_defaults(make_sm89_24g_linux_topo(), ctx_res, true));
+        CHECK(!cuda_window_full_graph_enabled());
+        CHECK(!cuda_shexp_side_overlap_enabled());
+        CHECK(!cuda_gdn_mid_chain_enabled());
+
+        // Existing registered env opt-ins work on SM89 when autotune is ON, and roll back when autotune=0.
+        test_set_env("STRATA_POLY_FULL_GRAPH", "window");
+        test_set_env("STRATA_POLY_SHEXP_FUSED", "3");
+        test_set_env("STRATA_POLY_CUDA_GDN_RO_WIDE", "midchain");
+        cuda_sm120_solo_decode_reset_env_cache_for_test();
+        CHECK(cuda_window_full_graph_enabled());
+        CHECK(cuda_shexp_side_overlap_enabled());
+        CHECK(cuda_gdn_mid_chain_enabled());
+
+        set_cuda_autotune_override_for_test(0);
+        CHECK(!cuda_window_full_graph_enabled());
+        CHECK(!cuda_shexp_side_overlap_enabled());
+        CHECK(!cuda_gdn_mid_chain_enabled());
+
+        // Verified sm120-96g-linux tier defaults: all 3 ON with unset env, OFF under STRATA_CUDA_AUTOTUNE=0.
+        test_set_env("STRATA_POLY_FULL_GRAPH", nullptr);
+        test_set_env("STRATA_POLY_SHEXP_FUSED", nullptr);
+        test_set_env("STRATA_POLY_CUDA_GDN_RO_WIDE", nullptr);
+        cuda_sm120_solo_decode_reset_env_cache_for_test();
+        set_active_cuda_tier_defaults(cuda_tier_defaults(make_linux96g_topo(), ctx_res, true));
+        CHECK(!cuda_window_full_graph_enabled());
+        CHECK(!cuda_shexp_side_overlap_enabled());
+        CHECK(!cuda_gdn_mid_chain_enabled());
+        set_cuda_autotune_override_for_test(1);
+        CHECK(cuda_window_full_graph_enabled());
+        CHECK(cuda_shexp_side_overlap_enabled());
+        CHECK(cuda_gdn_mid_chain_enabled());
+
+        // Explicit rollback env values disable even on sm120-96g-linux.
+        test_set_env("STRATA_POLY_FULL_GRAPH", "0");
+        test_set_env("STRATA_POLY_SHEXP_FUSED", "0");
+        test_set_env("STRATA_POLY_CUDA_GDN_RO_WIDE", "no_midchain");
+        cuda_sm120_solo_decode_reset_env_cache_for_test();
+        CHECK(!cuda_window_full_graph_enabled());
+        CHECK(!cuda_shexp_side_overlap_enabled());
+        CHECK(!cuda_gdn_mid_chain_enabled());
+
+        // C++ override(0)/(1)/(-1) precedence.
+        cuda_window_full_graph_override(1);
+        cuda_shexp_side_overlap_override(1);
+        cuda_gdn_mid_chain_override(1);
+        CHECK(cuda_window_full_graph_enabled());
+        CHECK(cuda_shexp_side_overlap_enabled());
+        CHECK(cuda_gdn_mid_chain_enabled());
+        cuda_window_full_graph_override(0);
+        cuda_shexp_side_overlap_override(0);
+        cuda_gdn_mid_chain_override(0);
+        CHECK(!cuda_window_full_graph_enabled());
+        CHECK(!cuda_shexp_side_overlap_enabled());
+        CHECK(!cuda_gdn_mid_chain_enabled());
+
+        cuda_window_full_graph_override(-1);
+        cuda_shexp_side_overlap_override(-1);
+        cuda_gdn_mid_chain_override(-1);
+        test_set_env("STRATA_POLY_FULL_GRAPH", nullptr);
+        test_set_env("STRATA_POLY_SHEXP_FUSED", nullptr);
+        test_set_env("STRATA_POLY_CUDA_GDN_RO_WIDE", nullptr);
+        cuda_sm120_solo_decode_reset_env_cache_for_test();
+        set_cuda_autotune_override_for_test(-1);
+        reset_active_cuda_tier_defaults();
+    }
+#endif
 }
 
 }  // namespace
@@ -3753,6 +4038,7 @@ int main() {
     test_log_cuda_hw_topo_diagnostics();
     test_resolve_cuda_prompt_batch();
     test_resolve_cuda_default_dcut_min_slope();
+    test_sm120_solo_decode_policy();
     test_wide_mmvq_type_supported();
     test_cuda_uma_effective_free_bytes();
     test_overrides_and_probe_safety();
