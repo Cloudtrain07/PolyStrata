@@ -1922,15 +1922,17 @@ struct StageNextTestAccess {
                     break;
                 }
                 // Immediately quiesce swaps and capture a graph on st_ while follow_loop() is racing to process s->freed.
-                e.quiesce_swaps_for_capture();
-                if (cudaStreamBeginCapture((cudaStream_t) e.st_, cudaStreamCaptureModeThreadLocal) != cudaSuccess)
-                    throw std::runtime_error("begin capture");
-                const cudaError_t m_rc = cudaMemsetAsync(d_cap, pat_cap, 4096, (cudaStream_t) e.st_);
                 cudaGraph_t g = nullptr;
-                const cudaError_t end_rc = cudaStreamEndCapture((cudaStream_t) e.st_, &g);
-                if (m_rc != cudaSuccess || end_rc != cudaSuccess || !g) {
-                    if (g) cudaGraphDestroy(g);
-                    throw std::runtime_error("end capture");
+                {
+                    const auto cap_lk = e.quiesce_swaps_for_capture();
+                    if (cudaStreamBeginCapture((cudaStream_t) e.st_, cudaStreamCaptureModeThreadLocal) != cudaSuccess)
+                        throw std::runtime_error("begin capture");
+                    const cudaError_t m_rc = cudaMemsetAsync(d_cap, pat_cap, 4096, (cudaStream_t) e.st_);
+                    const cudaError_t end_rc = cudaStreamEndCapture((cudaStream_t) e.st_, &g);
+                    if (m_rc != cudaSuccess || end_rc != cudaSuccess || !g) {
+                        if (g) cudaGraphDestroy(g);
+                        throw std::runtime_error("end capture");
+                    }
                 }
                 const cudaError_t inst_rc = cudaGraphInstantiateWithFlags(&exec, g, 0);
                 cudaGraphDestroy(g);
@@ -1976,6 +1978,59 @@ struct StageNextTestAccess {
                 if (got_verify[i] != pat_slot) bytes_ok = false;
             if (!bytes_ok || cudaGetLastError() != cudaSuccess) record_race_ok = false;
         }
+
+        // 2b) #1333 deterministic regression: block swap_st_ with cudaLaunchHostFunc, then verify
+        //     quiesce_swaps_for_capture() returns immediately without draining swap_st_ (cudaErrorNotReady),
+        //     graph capture on st_ succeeds while swap_st_ stays actively blocked, and swap_st_ finishes
+        //     cleanly once the host gate is released.
+#if !defined(STRATA_USE_HIP)
+        if (record_race_ok) {
+            struct Gate1333 {
+                std::atomic<bool> release{false};
+                std::atomic<bool> timed_out{false};
+                static void CUDART_CB cb(void* ud) {
+                    auto* g = static_cast<Gate1333*>(ud);
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                    while (!g->release.load(std::memory_order_acquire)) {
+                        if (std::chrono::steady_clock::now() >= deadline) {
+                            g->timed_out.store(true, std::memory_order_release);
+                            return;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+            } gate;
+            if (cudaLaunchHostFunc((cudaStream_t) e.swap_st_, &Gate1333::cb, &gate) != cudaSuccess) {
+                record_race_ok = false;
+            } else {
+                try {
+                    {
+                        const auto cap_lk = e.quiesce_swaps_for_capture();
+                        if (cudaStreamQuery((cudaStream_t) e.swap_st_) != cudaErrorNotReady)
+                            throw std::runtime_error("#1333 quiesce unexpectedly drained swap_st_");
+                        if (cudaStreamBeginCapture((cudaStream_t) e.st_, cudaStreamCaptureModeThreadLocal) != cudaSuccess)
+                            throw std::runtime_error("#1333 begin capture");
+                        const cudaError_t m_rc = cudaMemsetAsync(d_cap, 0x77, 4096, (cudaStream_t) e.st_);
+                        cudaGraph_t g = nullptr;
+                        const cudaError_t end_rc = cudaStreamEndCapture((cudaStream_t) e.st_, &g);
+                        if (g) cudaGraphDestroy(g);
+                        if (m_rc != cudaSuccess || end_rc != cudaSuccess) throw std::runtime_error("#1333 end capture");
+                        if (cudaStreamQuery((cudaStream_t) e.swap_st_) != cudaErrorNotReady)
+                            throw std::runtime_error("#1333 swap_st_ drained during capture");
+                    }
+                    gate.release.store(true, std::memory_order_release);
+                    e.settle_swaps();
+                    if (gate.timed_out.load(std::memory_order_acquire))
+                        throw std::runtime_error("#1333 host gate timed out (quiesce blocked swap_st_)");
+                } catch (const std::exception& ex) {
+                    gate.release.store(true, std::memory_order_release);
+                    (void) cudaStreamSynchronize((cudaStream_t) e.swap_st_);
+                    std::fprintf(stderr, "  #1333 non-blocking quiesce threw: %s\n", ex.what());
+                    record_race_ok = false;
+                }
+            }
+        }
+#endif
 
         // 3) End-to-end eval() with graphs=true and partial expert cache exercises Engine::run() -> follow() -> record().
         if (record_race_ok) {

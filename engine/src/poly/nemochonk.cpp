@@ -1705,23 +1705,24 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
             fn();
             return;
         }
-        quiesce_swaps_for_capture();
         cudaGraph_t g = nullptr;
-        if (cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-            (void) cudaGetLastError();
-            dec_g_failed_ = true;
-            fn();
-            return;
+        cudaError_t ee = cudaSuccess;
+        bool begin_ok = false;
+        {
+            const auto swap_cap_lk = quiesce_swaps_for_capture();
+            begin_ok = (cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+            if (begin_ok) {
+                try {
+                    fn();
+                } catch (...) {
+                    if (cudaStreamEndCapture(cs(st_), &g) == cudaSuccess && g) (void) cudaGraphDestroy(g);
+                    (void) cudaGetLastError();
+                    throw;
+                }
+                ee = cudaStreamEndCapture(cs(st_), &g);
+            }
         }
-        try {
-            fn();
-        } catch (...) {
-            if (cudaStreamEndCapture(cs(st_), &g) == cudaSuccess && g) (void) cudaGraphDestroy(g);
-            (void) cudaGetLastError();
-            throw;
-        }
-        const cudaError_t ee = cudaStreamEndCapture(cs(st_), &g);
-        if (ee != cudaSuccess || !g) {
+        if (!begin_ok || ee != cudaSuccess || !g) {
             if (g) (void) cudaGraphDestroy(g);
             (void) cudaGetLastError();
             dec_g_failed_ = true;

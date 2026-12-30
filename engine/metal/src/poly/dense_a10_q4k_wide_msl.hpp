@@ -55,6 +55,18 @@ static inline uint4 q4k_wide_pack_h8(half4 lo, half4 hi) {
                  as_type<uint>(hi.xy), as_type<uint>(hi.zw));
 }
 
+static inline half4 q4k_wide_lo_nib_h4(uint q) {
+    const half2 p02 = as_type<half2>((q & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 p13 = as_type<half2>(((q >> 8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    return half4(p02.x, p13.x, p02.y, p13.y);
+}
+
+static inline half4 q4k_wide_hi_nib_h4(uint q) {
+    const half2 p02 = as_type<half2>(((q >> 4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 p13 = as_type<half2>(((q >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    return half4(p02.x, p13.x, p02.y, p13.y);
+}
+
 static inline void q4k_wide_unpack_scales_h4(uint4 hdr,
                                              thread half4& d_lo, thread half4& d_hi,
                                              thread half4& nm_lo, thread half4& nm_hi) {
@@ -167,16 +179,16 @@ static inline void q4k_wide_tgsm_32_accum(device const uchar* w_base, ulong row_
                 const uint4 q4 = valid
                     ? *reinterpret_cast<device const uint4*>(bl + 16u + uint(g) * 32u + half16 * 16u)
                     : uint4(0u);
-                const half4 a0 = fma(half4(as_type<uchar4>(q4.x & 0x0F0F0F0Fu)), dl0, nm0);
-                const half4 a1 = fma(half4(as_type<uchar4>(q4.y & 0x0F0F0F0Fu)), dl0, nm0);
-                const half4 a2 = fma(half4(as_type<uchar4>(q4.z & 0x0F0F0F0Fu)), dl0, nm0);
-                const half4 a3 = fma(half4(as_type<uchar4>(q4.w & 0x0F0F0F0Fu)), dl0, nm0);
+                const half4 a0 = fma(q4k_wide_lo_nib_h4(q4.x), dl0, nm0);
+                const half4 a1 = fma(q4k_wide_lo_nib_h4(q4.y), dl0, nm0);
+                const half4 a2 = fma(q4k_wide_lo_nib_h4(q4.z), dl0, nm0);
+                const half4 a3 = fma(q4k_wide_lo_nib_h4(q4.w), dl0, nm0);
                 dst_lo[0] = q4k_wide_pack_h8(a0, a1);
                 dst_lo[1] = q4k_wide_pack_h8(a2, a3);
-                const half4 b0 = fma(half4(as_type<uchar4>((q4.x >> 4u) & 0x0F0F0F0Fu)), dl1, nm1);
-                const half4 b1 = fma(half4(as_type<uchar4>((q4.y >> 4u) & 0x0F0F0F0Fu)), dl1, nm1);
-                const half4 b2 = fma(half4(as_type<uchar4>((q4.z >> 4u) & 0x0F0F0F0Fu)), dl1, nm1);
-                const half4 b3 = fma(half4(as_type<uchar4>((q4.w >> 4u) & 0x0F0F0F0Fu)), dl1, nm1);
+                const half4 b0 = fma(q4k_wide_hi_nib_h4(q4.x), dl1, nm1);
+                const half4 b1 = fma(q4k_wide_hi_nib_h4(q4.y), dl1, nm1);
+                const half4 b2 = fma(q4k_wide_hi_nib_h4(q4.z), dl1, nm1);
+                const half4 b3 = fma(q4k_wide_hi_nib_h4(q4.w), dl1, nm1);
                 dst_hi[0] = q4k_wide_pack_h8(b0, b1);
                 dst_hi[1] = q4k_wide_pack_h8(b2, b3);
                 simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -223,22 +235,22 @@ static inline void q4k_wide_tgsm_32_accum(device const uchar* w_base, ulong row_
                 device const uint4* qp = reinterpret_cast<device const uint4*>(bl + 16u + uint(g) * 32u);
                 const uint4 q0 = valid ? qp[0] : uint4(0u);
                 const uint4 q1 = valid ? qp[1] : uint4(0u);
-                dst_lo[0] = q4k_wide_pack_h8(fma(half4(as_type<uchar4>(q0.x & 0x0F0F0F0Fu)), dl0, nm0),
-                                             fma(half4(as_type<uchar4>(q0.y & 0x0F0F0F0Fu)), dl0, nm0));
-                dst_lo[1] = q4k_wide_pack_h8(fma(half4(as_type<uchar4>(q0.z & 0x0F0F0F0Fu)), dl0, nm0),
-                                             fma(half4(as_type<uchar4>(q0.w & 0x0F0F0F0Fu)), dl0, nm0));
-                dst_lo[2] = q4k_wide_pack_h8(fma(half4(as_type<uchar4>(q1.x & 0x0F0F0F0Fu)), dl0, nm0),
-                                             fma(half4(as_type<uchar4>(q1.y & 0x0F0F0F0Fu)), dl0, nm0));
-                dst_lo[3] = q4k_wide_pack_h8(fma(half4(as_type<uchar4>(q1.z & 0x0F0F0F0Fu)), dl0, nm0),
-                                             fma(half4(as_type<uchar4>(q1.w & 0x0F0F0F0Fu)), dl0, nm0));
-                dst_hi[0] = q4k_wide_pack_h8(fma(half4(as_type<uchar4>((q0.x >> 4u) & 0x0F0F0F0Fu)), dl1, nm1),
-                                             fma(half4(as_type<uchar4>((q0.y >> 4u) & 0x0F0F0F0Fu)), dl1, nm1));
-                dst_hi[1] = q4k_wide_pack_h8(fma(half4(as_type<uchar4>((q0.z >> 4u) & 0x0F0F0F0Fu)), dl1, nm1),
-                                             fma(half4(as_type<uchar4>((q0.w >> 4u) & 0x0F0F0F0Fu)), dl1, nm1));
-                dst_hi[2] = q4k_wide_pack_h8(fma(half4(as_type<uchar4>((q1.x >> 4u) & 0x0F0F0F0Fu)), dl1, nm1),
-                                             fma(half4(as_type<uchar4>((q1.y >> 4u) & 0x0F0F0F0Fu)), dl1, nm1));
-                dst_hi[3] = q4k_wide_pack_h8(fma(half4(as_type<uchar4>((q1.z >> 4u) & 0x0F0F0F0Fu)), dl1, nm1),
-                                             fma(half4(as_type<uchar4>((q1.w >> 4u) & 0x0F0F0F0Fu)), dl1, nm1));
+                dst_lo[0] = q4k_wide_pack_h8(fma(q4k_wide_lo_nib_h4(q0.x), dl0, nm0),
+                                             fma(q4k_wide_lo_nib_h4(q0.y), dl0, nm0));
+                dst_lo[1] = q4k_wide_pack_h8(fma(q4k_wide_lo_nib_h4(q0.z), dl0, nm0),
+                                             fma(q4k_wide_lo_nib_h4(q0.w), dl0, nm0));
+                dst_lo[2] = q4k_wide_pack_h8(fma(q4k_wide_lo_nib_h4(q1.x), dl0, nm0),
+                                             fma(q4k_wide_lo_nib_h4(q1.y), dl0, nm0));
+                dst_lo[3] = q4k_wide_pack_h8(fma(q4k_wide_lo_nib_h4(q1.z), dl0, nm0),
+                                             fma(q4k_wide_lo_nib_h4(q1.w), dl0, nm0));
+                dst_hi[0] = q4k_wide_pack_h8(fma(q4k_wide_hi_nib_h4(q0.x), dl1, nm1),
+                                             fma(q4k_wide_hi_nib_h4(q0.y), dl1, nm1));
+                dst_hi[1] = q4k_wide_pack_h8(fma(q4k_wide_hi_nib_h4(q0.z), dl1, nm1),
+                                             fma(q4k_wide_hi_nib_h4(q0.w), dl1, nm1));
+                dst_hi[2] = q4k_wide_pack_h8(fma(q4k_wide_hi_nib_h4(q1.x), dl1, nm1),
+                                             fma(q4k_wide_hi_nib_h4(q1.y), dl1, nm1));
+                dst_hi[3] = q4k_wide_pack_h8(fma(q4k_wide_hi_nib_h4(q1.z), dl1, nm1),
+                                             fma(q4k_wide_hi_nib_h4(q1.w), dl1, nm1));
                 simdgroup_barrier(mem_flags::mem_threadgroup);
                 const int k_lo = k_sb + g * 64;
                 const int k_hi = k_lo + 32;
@@ -482,16 +494,16 @@ kernel void poly_a10_q4k_wide_tgsm_64x16_k4(constant DenseA10Q4kWideArgs& a [[bu
             const uint4 q4 = valid
                 ? *reinterpret_cast<device const uint4*>(bl + 16u + uint(g) * 32u + half16 * 16u)
                 : uint4(0u);
-            const half4 a0 = fma(half4(as_type<uchar4>(q4.x & 0x0F0F0F0Fu)), dl0, nm0);
-            const half4 a1 = fma(half4(as_type<uchar4>(q4.y & 0x0F0F0F0Fu)), dl0, nm0);
-            const half4 a2 = fma(half4(as_type<uchar4>(q4.z & 0x0F0F0F0Fu)), dl0, nm0);
-            const half4 a3 = fma(half4(as_type<uchar4>(q4.w & 0x0F0F0F0Fu)), dl0, nm0);
+            const half4 a0 = fma(q4k_wide_lo_nib_h4(q4.x), dl0, nm0);
+            const half4 a1 = fma(q4k_wide_lo_nib_h4(q4.y), dl0, nm0);
+            const half4 a2 = fma(q4k_wide_lo_nib_h4(q4.z), dl0, nm0);
+            const half4 a3 = fma(q4k_wide_lo_nib_h4(q4.w), dl0, nm0);
             dst_lo[0] = q4k_wide_pack_h8(a0, a1);
             dst_lo[1] = q4k_wide_pack_h8(a2, a3);
-            const half4 b0 = fma(half4(as_type<uchar4>((q4.x >> 4u) & 0x0F0F0F0Fu)), dl1, nm1);
-            const half4 b1 = fma(half4(as_type<uchar4>((q4.y >> 4u) & 0x0F0F0F0Fu)), dl1, nm1);
-            const half4 b2 = fma(half4(as_type<uchar4>((q4.z >> 4u) & 0x0F0F0F0Fu)), dl1, nm1);
-            const half4 b3 = fma(half4(as_type<uchar4>((q4.w >> 4u) & 0x0F0F0F0Fu)), dl1, nm1);
+            const half4 b0 = fma(q4k_wide_hi_nib_h4(q4.x), dl1, nm1);
+            const half4 b1 = fma(q4k_wide_hi_nib_h4(q4.y), dl1, nm1);
+            const half4 b2 = fma(q4k_wide_hi_nib_h4(q4.z), dl1, nm1);
+            const half4 b3 = fma(q4k_wide_hi_nib_h4(q4.w), dl1, nm1);
             dst_hi[0] = q4k_wide_pack_h8(b0, b1);
             dst_hi[1] = q4k_wide_pack_h8(b2, b3);
             simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -836,14 +848,14 @@ kernel void poly_a10_q4k_wide_rw_t(constant DenseA10Q4kWideArgs& a [[buffer(0)]]
                     q1b = *reinterpret_cast<device const uint*>(p1 + 16u);
                 }
 
-                const half4 lo0a = fma(half4(as_type<uchar4>(q0a & 0x0F0F0F0Fu)), d0a, m0a);
-                const half4 lo1a = fma(half4(as_type<uchar4>(q1a & 0x0F0F0F0Fu)), d1a, m1a);
-                const half4 lo0b = fma(half4(as_type<uchar4>(q0b & 0x0F0F0F0Fu)), d0a, m0a);
-                const half4 lo1b = fma(half4(as_type<uchar4>(q1b & 0x0F0F0F0Fu)), d1a, m1a);
-                const half4 hi0a = fma(half4(as_type<uchar4>((q0a >> 4u) & 0x0F0F0F0Fu)), d0b, m0b);
-                const half4 hi1a = fma(half4(as_type<uchar4>((q1a >> 4u) & 0x0F0F0F0Fu)), d1b, m1b);
-                const half4 hi0b = fma(half4(as_type<uchar4>((q0b >> 4u) & 0x0F0F0F0Fu)), d0b, m0b);
-                const half4 hi1b = fma(half4(as_type<uchar4>((q1b >> 4u) & 0x0F0F0F0Fu)), d1b, m1b);
+                const half4 lo0a = fma(q4k_wide_lo_nib_h4(q0a), d0a, m0a);
+                const half4 lo1a = fma(q4k_wide_lo_nib_h4(q1a), d1a, m1a);
+                const half4 lo0b = fma(q4k_wide_lo_nib_h4(q0b), d0a, m0a);
+                const half4 lo1b = fma(q4k_wide_lo_nib_h4(q1b), d1a, m1a);
+                const half4 hi0a = fma(q4k_wide_hi_nib_h4(q0a), d0b, m0b);
+                const half4 hi1a = fma(q4k_wide_hi_nib_h4(q1a), d1b, m1b);
+                const half4 hi0b = fma(q4k_wide_hi_nib_h4(q0b), d0b, m0b);
+                const half4 hi1b = fma(q4k_wide_hi_nib_h4(q1b), d1b, m1b);
 
                 rw[0]  = lo0a.x; rw[1]  = lo0a.y; rw[2]  = lo0a.z; rw[3]  = lo0a.w;
                 rw[4]  = lo1a.x; rw[5]  = lo1a.y; rw[6]  = lo1a.z; rw[7]  = lo1a.w;
@@ -1105,14 +1117,14 @@ kernel void poly_a10_q4k_wide_rw_32x32_k32_k4(constant DenseA10Q4kWideArgs& a [[
                 }
 
                 {
-                    const half4 w0a = fma(half4(as_type<uchar4>(q0a & 0x0F0F0F0Fu)), d0a, m0a);
-                    const half4 w1a = fma(half4(as_type<uchar4>(q1a & 0x0F0F0F0Fu)), d1a, m1a);
-                    const half4 w2a = fma(half4(as_type<uchar4>(q2a & 0x0F0F0F0Fu)), d2a, m2a);
-                    const half4 w3a = fma(half4(as_type<uchar4>(q3a & 0x0F0F0F0Fu)), d3a, m3a);
-                    const half4 w0b = fma(half4(as_type<uchar4>(q0b & 0x0F0F0F0Fu)), d0a, m0a);
-                    const half4 w1b = fma(half4(as_type<uchar4>(q1b & 0x0F0F0F0Fu)), d1a, m1a);
-                    const half4 w2b = fma(half4(as_type<uchar4>(q2b & 0x0F0F0F0Fu)), d2a, m2a);
-                    const half4 w3b = fma(half4(as_type<uchar4>(q3b & 0x0F0F0F0Fu)), d3a, m3a);
+                    const half4 w0a = fma(q4k_wide_lo_nib_h4(q0a), d0a, m0a);
+                    const half4 w1a = fma(q4k_wide_lo_nib_h4(q1a), d1a, m1a);
+                    const half4 w2a = fma(q4k_wide_lo_nib_h4(q2a), d2a, m2a);
+                    const half4 w3a = fma(q4k_wide_lo_nib_h4(q3a), d3a, m3a);
+                    const half4 w0b = fma(q4k_wide_lo_nib_h4(q0b), d0a, m0a);
+                    const half4 w1b = fma(q4k_wide_lo_nib_h4(q1b), d1a, m1a);
+                    const half4 w2b = fma(q4k_wide_lo_nib_h4(q2b), d2a, m2a);
+                    const half4 w3b = fma(q4k_wide_lo_nib_h4(q3b), d3a, m3a);
                     rw[0]  = w0a.x; rw[1]  = w0a.y; rw[2]  = w0a.z; rw[3]  = w0a.w;
                     rw[4]  = w1a.x; rw[5]  = w1a.y; rw[6]  = w1a.z; rw[7]  = w1a.w;
                     rw[8]  = w2a.x; rw[9]  = w2a.y; rw[10] = w2a.z; rw[11] = w2a.w;
@@ -1130,14 +1142,14 @@ kernel void poly_a10_q4k_wide_rw_32x32_k32_k4(constant DenseA10Q4kWideArgs& a [[
                     }
                 }
                 {
-                    const half4 w0a = fma(half4(as_type<uchar4>((q0a >> 4u) & 0x0F0F0F0Fu)), d0b, m0b);
-                    const half4 w1a = fma(half4(as_type<uchar4>((q1a >> 4u) & 0x0F0F0F0Fu)), d1b, m1b);
-                    const half4 w2a = fma(half4(as_type<uchar4>((q2a >> 4u) & 0x0F0F0F0Fu)), d2b, m2b);
-                    const half4 w3a = fma(half4(as_type<uchar4>((q3a >> 4u) & 0x0F0F0F0Fu)), d3b, m3b);
-                    const half4 w0b = fma(half4(as_type<uchar4>((q0b >> 4u) & 0x0F0F0F0Fu)), d0b, m0b);
-                    const half4 w1b = fma(half4(as_type<uchar4>((q1b >> 4u) & 0x0F0F0F0Fu)), d1b, m1b);
-                    const half4 w2b = fma(half4(as_type<uchar4>((q2b >> 4u) & 0x0F0F0F0Fu)), d2b, m2b);
-                    const half4 w3b = fma(half4(as_type<uchar4>((q3b >> 4u) & 0x0F0F0F0Fu)), d3b, m3b);
+                    const half4 w0a = fma(q4k_wide_hi_nib_h4(q0a), d0b, m0b);
+                    const half4 w1a = fma(q4k_wide_hi_nib_h4(q1a), d1b, m1b);
+                    const half4 w2a = fma(q4k_wide_hi_nib_h4(q2a), d2b, m2b);
+                    const half4 w3a = fma(q4k_wide_hi_nib_h4(q3a), d3b, m3b);
+                    const half4 w0b = fma(q4k_wide_hi_nib_h4(q0b), d0b, m0b);
+                    const half4 w1b = fma(q4k_wide_hi_nib_h4(q1b), d1b, m1b);
+                    const half4 w2b = fma(q4k_wide_hi_nib_h4(q2b), d2b, m2b);
+                    const half4 w3b = fma(q4k_wide_hi_nib_h4(q3b), d3b, m3b);
                     rw[0]  = w0a.x; rw[1]  = w0a.y; rw[2]  = w0a.z; rw[3]  = w0a.w;
                     rw[4]  = w1a.x; rw[5]  = w1a.y; rw[6]  = w1a.z; rw[7]  = w1a.w;
                     rw[8]  = w2a.x; rw[9]  = w2a.y; rw[10] = w2a.z; rw[11] = w2a.w;

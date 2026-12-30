@@ -5373,14 +5373,20 @@ bool Engine::st_is_capturing() const {
 #endif
 }
 
-// #1066: drain any in-flight follow_loop() / swap_st_ work (including cudaStreamWaitEvent(swap_st_, s->freed))
-// before beginning CUDA/HIP graph capture on st_, without claiming arrivals into layers_[il].slot mid-pass.
-void Engine::quiesce_swaps_for_capture() {
+// #1066 & #1333: isolate CUDA/HIP graph capture on st_ from follow_loop() / swap_st_ activity
+// without claiming arrivals into layers_[il].slot mid-pass.
+// On NVIDIA CUDA, follow() submits cudaStreamWaitEvent(swap_st_, s->freed) synchronously on the
+// main thread before waking follow_loop(), and this helper returns a held unique_lock on swap_st_m_
+// for the caller to hold across cudaStreamBeginCapture..cudaStreamEndCapture, avoiding the full
+// kAsked drain and cudaStreamSynchronize(swap_st_) stall that regressed partial-cache decode by
+// 15-27% (#1333). On AMD HIP, retain the conservative stream drain.
+std::unique_lock<std::mutex> Engine::quiesce_swaps_for_capture() {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
-    return;
+    return {};
 #else
-    if (n_swap_ == 0 || !swap_st_ || !follower_.joinable()) return;
+    if (n_swap_ == 0 || !swap_st_ || !follower_.joinable()) return {};
     OnCard here(device_, split_);
+#if defined(STRATA_USE_HIP)
     std::string err;
     {
         std::unique_lock<std::mutex> lk(swap_m_);
@@ -5388,7 +5394,7 @@ void Engine::quiesce_swaps_for_capture() {
             if (swap_quit_ || !swap_error_.empty()) return true;
             if (swap_busy_) return false;
             for (int j = 0; j < n_swap_; ++j)
-                if (swap_[(size_t) j].at.load() == Swap::kAsked) return false;
+                if (swap_[(size_t) j].at.load(std::memory_order_acquire) == Swap::kAsked) return false;
             return true;
         });
         err = swap_error_;
@@ -5399,6 +5405,22 @@ void Engine::quiesce_swaps_for_capture() {
         throw std::runtime_error(msg);
     }
     ck(cudaStreamSynchronize(cs(swap_st_)), "expert upload");
+    return {};
+#else
+    std::string err;
+    {
+        std::lock_guard<std::mutex> lk(swap_m_);
+        err = swap_error_;
+    }
+    if (!err.empty()) {
+        const std::string msg = "expert upload: " + err;
+        if (is_fatal_gpu_error_text(err.c_str())) throw FatalGpuError(msg);
+        throw std::runtime_error(msg);
+    }
+    // Hold swap_st_m_ across cudaStreamBeginCapture..cudaStreamEndCapture so follow_loop()
+    // cannot submit swap_st_ runtime calls concurrently with capture on st_.
+    return std::unique_lock<std::mutex>(swap_st_m_);
+#endif
 #endif
 }
 
@@ -13583,47 +13605,10 @@ void Engine::follow_loop() {
         };
         cudaError_t err = cudaSuccess;
         uint8_t* const h = swap_pin_[b];
-        {
-        PhaseProfScope prof_swap(ProfPhase::AuxOverlap, ProfQueue::Transfer, 0, true);
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        prof_swap.attach_stream(cs(swap_st_));
-#endif
-        // the expert whose slot this is, back into the mirror before the upload takes its place there
-        if (wait_freed) err = cudaStreamWaitEvent(cs(swap_st_), s->freed, 0);
-        if (err == cudaSuccess && spare) {
-#if defined(STRATA_GPU_METAL)
-            if (L.planar_q6_n8 || L.planar_moe_n16) {
-                std::fprintf(stderr,
-                             "FATAL: swap thread D2H copy attempted on in-place planar layer %d\n", s->il);
-                std::fflush(stderr);
-                std::abort();
-            }
-#endif
-            err = cudaMemcpyAsync(spare, s->slot, L.slot_bytes, cudaMemcpyDeviceToHost, cs(swap_st_));
-            if (err == cudaSuccess) prof_swap.add_bytes(uint64_t(L.slot_bytes));
-        }
-        if (err == cudaSuccess && mirrored) {
-#if defined(STRATA_GPU_METAL)
-            metal_detail::metal_dense_i8_wcache_invalidate_range(s->slot, gu2 + L.d_bytes);
-#endif
-            err = cudaMemcpyAsync(s->slot, mirrored, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cs(swap_st_));
-            if (err == cudaSuccess) {
-                prof_swap.add_bytes(uint64_t(gu2 + L.d_bytes));
-                swap_htod_bytes_.fetch_add((int64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
-                swap_htod_count_.fetch_add(1, std::memory_order_relaxed);
-                if (from_warm) warm_pin_swaps_.fetch_add(1, std::memory_order_relaxed);
-            }
-        } else if (err == cudaSuccess && bulk_pin_has(s->il, s->e)) {
-            err = cudaMemcpyAsync(s->slot, bulk_pin_gu(s->il, s->e), gu2, cudaMemcpyHostToDevice, cs(swap_st_));
-            if (err == cudaSuccess)
-                err = cudaMemcpyAsync(s->slot + gu2, bulk_pin_d(s->il, s->e), L.d_bytes, cudaMemcpyHostToDevice,
-                                      cs(swap_st_));
-            if (err == cudaSuccess) {
-                prof_swap.add_bytes(uint64_t(gu2 + L.d_bytes));
-                swap_htod_bytes_.fetch_add((int64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
-                swap_htod_count_.fetch_add(2, std::memory_order_relaxed);
-            }
-        } else if (err == cudaSuccess && (err = cudaEventSynchronize((cudaEvent_t) swap_pin_ev_[b])) == cudaSuccess) {
+        const bool use_bulk_pin = !mirrored && bulk_pin_has(s->il, s->e);
+        const bool use_staging_pin = !mirrored && !use_bulk_pin;
+        // Prepare staging host buffer h outside swap_st_m_ so slow disk/RAM reads never block CUDA graph capture.
+        if (use_staging_pin && (err = cudaEventSynchronize((cudaEvent_t) swap_pin_ev_[b])) == cudaSuccess) {
             // h's last upload has left it
             const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n) {
                 if (mapped || !read_file(dst, src, n)) std::memcpy(dst, src, n);
@@ -13639,21 +13624,64 @@ void Engine::follow_loop() {
                 }
                 get(h + gu2, L.exp_down + e * L.d_bytes, L.d_bytes);
             }
-#if defined(STRATA_GPU_METAL)
-            metal_detail::metal_dense_i8_wcache_invalidate_range(s->slot, gu2 + L.d_bytes);
+        }
+        {
+            std::lock_guard<std::mutex> st_lk(swap_st_m_);
+            PhaseProfScope prof_swap(ProfPhase::AuxOverlap, ProfQueue::Transfer, 0, true);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            prof_swap.attach_stream(cs(swap_st_));
 #endif
-            err = cudaMemcpyAsync(s->slot, h, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cs(swap_st_));
-            if (err == cudaSuccess) {
-                prof_swap.add_bytes(uint64_t(gu2 + L.d_bytes));
-                swap_htod_bytes_.fetch_add((int64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
-                swap_htod_count_.fetch_add(1, std::memory_order_relaxed);
+            // the expert whose slot this is, back into the mirror before the upload takes its place there
+            if (err == cudaSuccess && wait_freed) err = cudaStreamWaitEvent(cs(swap_st_), s->freed, 0);
+            if (err == cudaSuccess && spare) {
+#if defined(STRATA_GPU_METAL)
+                if (L.planar_q6_n8 || L.planar_moe_n16) {
+                    std::fprintf(stderr,
+                                 "FATAL: swap thread D2H copy attempted on in-place planar layer %d\n", s->il);
+                    std::fflush(stderr);
+                    std::abort();
+                }
+#endif
+                err = cudaMemcpyAsync(spare, s->slot, L.slot_bytes, cudaMemcpyDeviceToHost, cs(swap_st_));
+                if (err == cudaSuccess) prof_swap.add_bytes(uint64_t(L.slot_bytes));
             }
+            if (err == cudaSuccess && mirrored) {
+#if defined(STRATA_GPU_METAL)
+                metal_detail::metal_dense_i8_wcache_invalidate_range(s->slot, gu2 + L.d_bytes);
+#endif
+                err = cudaMemcpyAsync(s->slot, mirrored, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cs(swap_st_));
+                if (err == cudaSuccess) {
+                    prof_swap.add_bytes(uint64_t(gu2 + L.d_bytes));
+                    swap_htod_bytes_.fetch_add((int64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
+                    swap_htod_count_.fetch_add(1, std::memory_order_relaxed);
+                    if (from_warm) warm_pin_swaps_.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else if (err == cudaSuccess && use_bulk_pin) {
+                err = cudaMemcpyAsync(s->slot, bulk_pin_gu(s->il, s->e), gu2, cudaMemcpyHostToDevice, cs(swap_st_));
+                if (err == cudaSuccess)
+                    err = cudaMemcpyAsync(s->slot + gu2, bulk_pin_d(s->il, s->e), L.d_bytes, cudaMemcpyHostToDevice,
+                                          cs(swap_st_));
+                if (err == cudaSuccess) {
+                    prof_swap.add_bytes(uint64_t(gu2 + L.d_bytes));
+                    swap_htod_bytes_.fetch_add((int64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
+                    swap_htod_count_.fetch_add(2, std::memory_order_relaxed);
+                }
+            } else if (err == cudaSuccess && use_staging_pin) {
+#if defined(STRATA_GPU_METAL)
+                metal_detail::metal_dense_i8_wcache_invalidate_range(s->slot, gu2 + L.d_bytes);
+#endif
+                err = cudaMemcpyAsync(s->slot, h, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cs(swap_st_));
+                if (err == cudaSuccess) {
+                    prof_swap.add_bytes(uint64_t(gu2 + L.d_bytes));
+                    swap_htod_bytes_.fetch_add((int64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
+                    swap_htod_count_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (err == cudaSuccess) err = cudaEventRecord(s->done, cs(swap_st_));
+            if (err == cudaSuccess) err = cudaEventRecord((cudaEvent_t) swap_pin_ev_[b], cs(swap_st_));
+            if (err != cudaSuccess) prof_swap.cancel();
         }
         if (err == cudaSuccess && takes >= 0) enqueue_takes();
-        if (err == cudaSuccess) err = cudaEventRecord(s->done, cs(swap_st_));
-        if (err == cudaSuccess) err = cudaEventRecord((cudaEvent_t) swap_pin_ev_[b], cs(swap_st_));
-        if (err != cudaSuccess) prof_swap.cancel();
-        }
         lk.lock();
         if (err != cudaSuccess) {
             swap_error_ = cudaGetErrorString(err);
@@ -14015,10 +14043,12 @@ void Engine::follow(int written) {
             s->spare = nullptr;
             s->out = -1;
         }
-        // #573 & #1066: fence swap_st_ behind any in-flight st_ kernels still reading the evicted s->slot
+        // #573 & #1066 & #1333: fence swap_st_ behind any in-flight st_ kernels still reading the evicted s->slot
         // (regardless of card_far_ or mirror spares) before follow_loop overwrites s->slot via H2D.
-        // Skip the cross-stream event when st_ is already idle (e.g. immediately after sync_st()); when st_ is
-        // busy, quiesce_swaps_for_capture() drains swap_st_ before any graph capture begins on st_.
+        // Skip the cross-stream event when st_ is already idle (e.g. immediately after sync_st()). On NVIDIA CUDA,
+        // submit cudaStreamWaitEvent(swap_st_, s->freed) synchronously on the main thread under swap_st_m_ so
+        // follow_loop() never touches st_'s events concurrently with CUDA graph capture while preserving FIFO
+        // #573 WAR ordering without draining swap_st_ before every graph capture.
         if (s->freed) {
             bool st_busy = true;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
@@ -14028,7 +14058,17 @@ void Engine::follow(int written) {
 #endif
             if (st_busy) {
                 ck(cudaEventRecord(s->freed, cs(st_)), "expert upload");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+                if (swap_st_) {
+                    std::lock_guard<std::mutex> st_lk(swap_st_m_);
+                    ck(cudaStreamWaitEvent(cs(swap_st_), s->freed, 0), "expert upload");
+                    s->wait_freed = false;
+                } else {
+                    s->wait_freed = true;
+                }
+#else
                 s->wait_freed = true;
+#endif
             } else {
                 s->wait_freed = false;
             }
@@ -14079,25 +14119,28 @@ void Engine::follow(int written) {
                 const size_t gu2 = Li.gu2();
                 cudaError_t err = cudaSuccess;
                 const char* err_tag = "direct bulk swap";
-                if (s->wait_freed) {
-                    err_tag = "direct bulk swap wait";
-                    err = cudaStreamWaitEvent(cs(swap_st_), s->freed, 0);
-                    s->wait_freed = false;
-                }
                 bool gu_enqueued = false;
-                if (err == cudaSuccess) {
-                    err_tag = "direct bulk swap gu";
-                    err = cudaMemcpyAsync(s->slot, bulk_pin_gu(in_il, in_e), gu2, cudaMemcpyHostToDevice, cs(swap_st_));
-                    if (err == cudaSuccess) gu_enqueued = true;
-                }
-                if (err == cudaSuccess) {
-                    err_tag = "direct bulk swap d";
-                    err = cudaMemcpyAsync(s->slot + gu2, bulk_pin_d(in_il, in_e), Li.d_bytes, cudaMemcpyHostToDevice,
-                                          cs(swap_st_));
-                }
-                if (err == cudaSuccess) {
-                    err_tag = "direct bulk swap done";
-                    err = cudaEventRecord(s->done, cs(swap_st_));
+                {
+                    std::lock_guard<std::mutex> st_lk(swap_st_m_);
+                    if (s->wait_freed) {
+                        err_tag = "direct bulk swap wait";
+                        err = cudaStreamWaitEvent(cs(swap_st_), s->freed, 0);
+                        s->wait_freed = false;
+                    }
+                    if (err == cudaSuccess) {
+                        err_tag = "direct bulk swap gu";
+                        err = cudaMemcpyAsync(s->slot, bulk_pin_gu(in_il, in_e), gu2, cudaMemcpyHostToDevice, cs(swap_st_));
+                        if (err == cudaSuccess) gu_enqueued = true;
+                    }
+                    if (err == cudaSuccess) {
+                        err_tag = "direct bulk swap d";
+                        err = cudaMemcpyAsync(s->slot + gu2, bulk_pin_d(in_il, in_e), Li.d_bytes, cudaMemcpyHostToDevice,
+                                              cs(swap_st_));
+                    }
+                    if (err == cudaSuccess) {
+                        err_tag = "direct bulk swap done";
+                        err = cudaEventRecord(s->done, cs(swap_st_));
+                    }
                 }
                 if (err != cudaSuccess) {
                     if (!gu_enqueued) {
@@ -15478,10 +15521,9 @@ void Engine::load(const Options& o) {
             }
         }
 #endif
-        {
-            const char* agg_env = env::env_nonempty_str("STRATA_POLY_CUDA_MOE_AGG");
-            cuda_moe_agg_enabled_ = (opt_.stage_next && !agg_env) ? false : resolve_cuda_moe_agg_enabled();
-        }
+        cuda_moe_agg_enabled_ = (opt_.stage_next && !env::env_nonempty_str("STRATA_POLY_CUDA_MOE_AGG"))
+                                    ? false
+                                    : resolve_cuda_moe_agg_enabled();
         cuda_agg_ring_stage_ = resolve_cuda_agg_ring_stage();
         cuda_agg_ring_stage_cap_mib_ = resolve_cuda_agg_ring_stage_cap_mib();
         cuda_agg_win_outer_cap_ = resolve_cuda_agg_win_outer_cap(cuda_agg_ring_stage_);
@@ -24178,25 +24220,27 @@ void* Engine::record(F&& work, bool run_if_not) {
     const auto rec_t0 = std::chrono::steady_clock::now();
     cudaGraph_t g = nullptr;
     hip_xn_f16_rows_ = 0;
-    quiesce_swaps_for_capture();
     on_before_capture();
-    ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
-    recording_ = recorded_ = true;
     PhaseProfGraphCaptureScope prof_cap;
-    try {
-        work();
-    } catch (...) {
+    {
+        const auto swap_cap_lk = quiesce_swaps_for_capture();
+        ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
+        recording_ = recorded_ = true;
+        try {
+            work();
+        } catch (...) {
+            recording_ = false;
+            hip_xn_f16_rows_ = 0;
+            try { on_end_capture(); } catch (...) {}
+            if (cudaStreamEndCapture(cs(st_), &g) == cudaSuccess && g) cudaGraphDestroy(g);
+            cudaGetLastError();   // a capture the failure broke does not end cleanly: the work's exception says why
+            throw;
+        }
+        on_end_capture();
         recording_ = false;
         hip_xn_f16_rows_ = 0;
-        try { on_end_capture(); } catch (...) {}
-        if (cudaStreamEndCapture(cs(st_), &g) == cudaSuccess && g) cudaGraphDestroy(g);
-        cudaGetLastError();   // a capture the failure broke does not end cleanly: the work's exception says why
-        throw;
+        ck(cudaStreamEndCapture(cs(st_), &g), "cudaStreamEndCapture");
     }
-    on_end_capture();
-    recording_ = false;
-    hip_xn_f16_rows_ = 0;
-    ck(cudaStreamEndCapture(cs(st_), &g), "cudaStreamEndCapture");
     void* exec = nullptr;
 #if defined(STRATA_GPU_METAL)
     cudaGraphExec_t made = nullptr;
@@ -24482,25 +24526,27 @@ void* Engine::record_step(const std::function<void()>& work) {
     const auto rec_t0 = std::chrono::steady_clock::now();
     cudaGraph_t g = nullptr;
     hip_xn_f16_rows_ = 0;
-    quiesce_swaps_for_capture();
     on_before_capture();
-    ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
-    recording_ = recorded_ = true;
     PhaseProfGraphCaptureScope prof_cap;
-    try {
-        work();
-    } catch (...) {
+    {
+        const auto swap_cap_lk = quiesce_swaps_for_capture();
+        ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
+        recording_ = recorded_ = true;
+        try {
+            work();
+        } catch (...) {
+            recording_ = false;
+            hip_xn_f16_rows_ = 0;
+            try { on_end_capture(); } catch (...) {}
+            if (cudaStreamEndCapture(cs(st_), &g) == cudaSuccess && g) cudaGraphDestroy(g);
+            cudaGetLastError();
+            throw;
+        }
+        on_end_capture();
         recording_ = false;
         hip_xn_f16_rows_ = 0;
-        try { on_end_capture(); } catch (...) {}
-        if (cudaStreamEndCapture(cs(st_), &g) == cudaSuccess && g) cudaGraphDestroy(g);
-        cudaGetLastError();
-        throw;
+        ck(cudaStreamEndCapture(cs(st_), &g), "cudaStreamEndCapture");
     }
-    on_end_capture();
-    recording_ = false;
-    hip_xn_f16_rows_ = 0;
-    ck(cudaStreamEndCapture(cs(st_), &g), "cudaStreamEndCapture");
     const bool forced = fail_every > 0 && ++step_tries_ % (uint64_t) fail_every == 0;
     size_t f0 = 0, f1 = 0, total = 0;
     ck(cudaMemGetInfo(&f0, &total), "cudaMemGetInfo");
@@ -32220,8 +32266,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         const int lp = p - w.p0;
                         return lp < 2 ? (r0 + (size_t) lp * part) : (cuda_agg_r_ + (size_t) (lp - 2) * part);
                     };
-                    bool win_embed_bcast_ok = cuda_agg_embed_bcast_enabled() && streams() > 1 && cur_ != nullptr &&
-                                              h_r_ != nullptr && rows_ > 0 && buf_rows_ >= rows_ && n_embd_ > 0;
+                    bool win_embed_bcast_ok = cuda_agg_embed_bcast_enabled() &&
+                                              streams() > 1 && cur_ != nullptr && h_r_ != nullptr && rows_ > 0 &&
+                                              buf_rows_ >= rows_ && n_embd_ > 0;
                     if (win_embed_bcast_ok) {
                         for (int p = w.p0; p < w.p1; ++p) {
                             const Pack& pk = packs_[(size_t) p];

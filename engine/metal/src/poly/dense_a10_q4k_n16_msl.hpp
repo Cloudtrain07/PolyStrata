@@ -69,6 +69,20 @@ static inline uint4 n16_pack_h8(half4 lo, half4 hi) {
                  as_type<uint>(hi.xy), as_type<uint>(hi.zw));
 }
 
+// IEEE-754 FP16 magic-bias 0x6400 (1024.0h) nibble decode (0-ULP bit-exact for all n in 0..15):
+// eliminates uchar->half i2f instructions in inner Q4_K decode loops.
+static inline half4 n16_u32_lo_nib_h4(uint q) {
+    const half2 p02 = as_type<half2>((q & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 p13 = as_type<half2>(((q >> 8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    return half4(p02.x, p13.x, p02.y, p13.y);
+}
+
+static inline half4 n16_u32_hi_nib_h4(uint q) {
+    const half2 p02 = as_type<half2>(((q >> 4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 p13 = as_type<half2>(((q >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    return half4(p02.x, p13.x, p02.y, p13.y);
+}
+
 // Clamp unpacked scales to FP16 range in FP32 to guarantee zero FP16 overflow.
 static inline void a10_unpack_k45_scales_u4(uint4 h,
                                             thread half4& d_lo, thread half4& d_hi,
@@ -303,7 +317,20 @@ kernel void poly_a10_q4k_n16_gu_swiglu_m1_kh4(constant DenseA10Q4kN16GuArgs& a [
     rw[24] = (W0D).x; rw[25] = (W0D).y; rw[26] = (W0D).z; rw[27] = (W0D).w; \
     rw[28] = (W1D).x; rw[29] = (W1D).y; rw[30] = (W1D).z; rw[31] = (W1D).w;
 
-#define PLANAR_DECODE_Q4K_STEP(QU4, D0A, NM0A, D0B, NM0B, D1A, NM1A, D1B, NM1B) \
+#define PLANAR_DECODE_Q4K_STEP_MAGIC(QU4, D0A, NM0A, D0B, NM0B, D1A, NM1A, D1B, NM1B) \
+    do { \
+        const half4 _w0a = fma(n16_u32_lo_nib_h4((QU4).x), (D0A), (NM0A)); \
+        const half4 _w0b = fma(n16_u32_lo_nib_h4((QU4).y), (D0A), (NM0A)); \
+        const half4 _w0c = fma(n16_u32_hi_nib_h4((QU4).x), (D0B), (NM0B)); \
+        const half4 _w0d = fma(n16_u32_hi_nib_h4((QU4).y), (D0B), (NM0B)); \
+        const half4 _w1a = fma(n16_u32_lo_nib_h4((QU4).z), (D1A), (NM1A)); \
+        const half4 _w1b = fma(n16_u32_lo_nib_h4((QU4).w), (D1A), (NM1A)); \
+        const half4 _w1c = fma(n16_u32_hi_nib_h4((QU4).z), (D1B), (NM1B)); \
+        const half4 _w1d = fma(n16_u32_hi_nib_h4((QU4).w), (D1B), (NM1B)); \
+        PLANAR_RW_STORE_M1(_w0a, _w0b, _w0c, _w0d, _w1a, _w1b, _w1c, _w1d) \
+    } while (0)
+
+#define PLANAR_DECODE_Q4K_STEP_U8(QU4, D0A, NM0A, D0B, NM0B, D1A, NM1A, D1B, NM1B) \
     do { \
         const half4 _w0a = fma(half4(as_type<uchar4>((QU4).x & 0x0F0F0F0Fu)),         (D0A), (NM0A)); \
         const half4 _w0b = fma(half4(as_type<uchar4>((QU4).y & 0x0F0F0F0Fu)),         (D0A), (NM0A)); \
@@ -314,6 +341,15 @@ kernel void poly_a10_q4k_n16_gu_swiglu_m1_kh4(constant DenseA10Q4kN16GuArgs& a [
         const half4 _w1c = fma(half4(as_type<uchar4>(((QU4).z >> 4u) & 0x0F0F0F0Fu)), (D1B), (NM1B)); \
         const half4 _w1d = fma(half4(as_type<uchar4>(((QU4).w >> 4u) & 0x0F0F0F0Fu)), (D1B), (NM1B)); \
         PLANAR_RW_STORE_M1(_w0a, _w0b, _w0c, _w0d, _w1a, _w1b, _w1c, _w1d) \
+    } while (0)
+
+#define PLANAR_DECODE_Q4K_STEP(USE_MAGIC, QU4, D0A, NM0A, D0B, NM0B, D1A, NM1A, D1B, NM1B) \
+    do { \
+        if constexpr (USE_MAGIC) { \
+            PLANAR_DECODE_Q4K_STEP_MAGIC(QU4, D0A, NM0A, D0B, NM0B, D1A, NM1A, D1B, NM1B); \
+        } else { \
+            PLANAR_DECODE_Q4K_STEP_U8(QU4, D0A, NM0A, D0B, NM0B, D1A, NM1A, D1B, NM1B); \
+        } \
     } while (0)
 
 #define PLANAR_CHECK_LANE_PAIR_N8(LANE_OK_VAR) \
@@ -367,17 +403,17 @@ kernel void poly_a10_q4k_n16_gu_swiglu_m1_kh4(constant DenseA10Q4kN16GuArgs& a [
                     a10_unpack_k45_scales_u4(_h0, _d0l, _d0h, _m0l, _m0h); \
                     a10_unpack_k45_scales_u4(_h1, _d1l, _d1h, _m1l, _m1h); \
                     uint4 _q_nxt = _tile[48u + _slot]; \
-                    PLANAR_DECODE_Q4K_STEP(_q_cur, _d0l.x, _m0l.x, _d0l.y, _m0l.y, _d1l.x, _m1l.x, _d1l.y, _m1l.y); \
+                    PLANAR_DECODE_Q4K_STEP(kUseMagicNib, _q_cur, _d0l.x, _m0l.x, _d0l.y, _m0l.y, _d1l.x, _m1l.x, _d1l.y, _m1l.y); \
                     RUN_STEP(_sb, 0) \
                     _q_cur = _tile[80u + _slot]; \
-                    PLANAR_DECODE_Q4K_STEP(_q_nxt, _d0l.z, _m0l.z, _d0l.w, _m0l.w, _d1l.z, _m1l.z, _d1l.w, _m1l.w); \
+                    PLANAR_DECODE_Q4K_STEP(kUseMagicNib, _q_nxt, _d0l.z, _m0l.z, _d0l.w, _m0l.w, _d1l.z, _m1l.z, _d1l.w, _m1l.w); \
                     RUN_STEP(_sb, 1) \
                     _q_nxt = _tile[112u + _slot]; \
-                    PLANAR_DECODE_Q4K_STEP(_q_cur, _d0h.x, _m0h.x, _d0h.y, _m0h.y, _d1h.x, _m1h.x, _d1h.y, _m1h.y); \
+                    PLANAR_DECODE_Q4K_STEP(kUseMagicNib, _q_cur, _d0h.x, _m0h.x, _d0h.y, _m0h.y, _d1h.x, _m1h.x, _d1h.y, _m1h.y); \
                     RUN_STEP(_sb, 2) \
                     _tile += 144ul; \
                     if (_sb + 1 < (SB1)) { _h0 = _tile[_np]; _h1 = _tile[_np + 8u]; _q_cur = _tile[16u + _slot]; } \
-                    PLANAR_DECODE_Q4K_STEP(_q_nxt, _d0h.z, _m0h.z, _d0h.w, _m0h.w, _d1h.z, _m1h.z, _d1h.w, _m1h.w); \
+                    PLANAR_DECODE_Q4K_STEP(kUseMagicNib, _q_nxt, _d0h.z, _m0h.z, _d0h.w, _m0h.w, _d1h.z, _m1h.z, _d1h.w, _m1h.w); \
                     RUN_STEP(_sb, 3) \
                 } \
             } \
@@ -410,6 +446,7 @@ kernel void poly_a10_q4k_n16_rw_t(constant DenseA10Q4kN16Args& a [[buffer(0)]],
                                   ushort lane [[thread_index_in_simdgroup]]) {
     constexpr int TN = 16;
     constexpr int TK = 64;
+    constexpr bool kUseMagicNib = (TM >= 32) || (K_SG <= 6);
     static_assert(K_SG * TM * TN * 4 <= 16384, "epilogue reduction TGSM must fit in <= 16 KiB");
 
     int j = -1;
@@ -526,6 +563,7 @@ kernel void poly_a10_q4k_n16_gu_swiglu_16x16_k64_kh4(constant DenseA10Q4kN16GuAr
     constexpr int TN = 16;
     constexpr int TK = 64;
     constexpr int K_HALF = 4;
+    constexpr bool kUseMagicNib = false;
 
     const int tile_g = int(tg.x);
     const int n0 = tile_g * TN;
@@ -618,6 +656,7 @@ kernel void poly_a10_q4k_n16_gu_swiglu_32x16_k64_kh4(constant DenseA10Q4kN16GuAr
     constexpr int TN = 16;
     constexpr int TK = 64;
     constexpr int K_HALF = 4;
+    constexpr bool kUseMagicNib = true;
 
     const int tile_g = int(tg.x);
     const int n0 = tile_g * TN;
@@ -750,6 +789,8 @@ kernel void poly_a10_q4k_n16_gu_swiglu_32x16_k64_kh4(constant DenseA10Q4kN16GuAr
 #undef PLANAR_N16_K64_PIPE_LOOP
 #undef PLANAR_CHECK_LANE_PAIR_N8
 #undef PLANAR_DECODE_Q4K_STEP
+#undef PLANAR_DECODE_Q4K_STEP_U8
+#undef PLANAR_DECODE_Q4K_STEP_MAGIC
 #undef PLANAR_RW_STORE_M1
 
 // =================================================================================================
@@ -881,6 +922,18 @@ static inline float n16_swiglu(float g, float u) {
     return sig * u;
 }
 
+static inline half4 n16_u32_lo_nib_h4(uint q) {
+    const half2 p02 = as_type<half2>((q & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 p13 = as_type<half2>(((q >> 8u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    return half4(p02.x, p13.x, p02.y, p13.y);
+}
+
+static inline half4 n16_u32_hi_nib_h4(uint q) {
+    const half2 p02 = as_type<half2>(((q >> 4u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 p13 = as_type<half2>(((q >> 12u) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    return half4(p02.x, p13.x, p02.y, p13.y);
+}
+
 static inline void a10_unpack_k45_scales_u4(uint4 h,
                                             thread half4& d_lo, thread half4& d_hi,
                                             thread half4& nm_lo, thread half4& nm_hi) {
@@ -908,7 +961,20 @@ static inline void a10_unpack_k45_scales_u4(uint4 h,
     rw[24] = (W0D).x; rw[25] = (W0D).y; rw[26] = (W0D).z; rw[27] = (W0D).w; \
     rw[28] = (W1D).x; rw[29] = (W1D).y; rw[30] = (W1D).z; rw[31] = (W1D).w;
 
-#define W4_DECODE_Q4K_STEP(QU4, D0A, NM0A, D0B, NM0B, D1A, NM1A, D1B, NM1B) \
+#define W4_DECODE_Q4K_STEP_MAGIC(QU4, D0A, NM0A, D0B, NM0B, D1A, NM1A, D1B, NM1B) \
+    do { \
+        const half4 _w0a = fma(n16_u32_lo_nib_h4((QU4).x), (D0A), (NM0A)); \
+        const half4 _w0b = fma(n16_u32_lo_nib_h4((QU4).y), (D0A), (NM0A)); \
+        const half4 _w0c = fma(n16_u32_hi_nib_h4((QU4).x), (D0B), (NM0B)); \
+        const half4 _w0d = fma(n16_u32_hi_nib_h4((QU4).y), (D0B), (NM0B)); \
+        const half4 _w1a = fma(n16_u32_lo_nib_h4((QU4).z), (D1A), (NM1A)); \
+        const half4 _w1b = fma(n16_u32_lo_nib_h4((QU4).w), (D1A), (NM1A)); \
+        const half4 _w1c = fma(n16_u32_hi_nib_h4((QU4).z), (D1B), (NM1B)); \
+        const half4 _w1d = fma(n16_u32_hi_nib_h4((QU4).w), (D1B), (NM1B)); \
+        W4_RW_STORE_M1(_w0a, _w0b, _w0c, _w0d, _w1a, _w1b, _w1c, _w1d) \
+    } while (0)
+
+#define W4_DECODE_Q4K_STEP_U8(QU4, D0A, NM0A, D0B, NM0B, D1A, NM1A, D1B, NM1B) \
     do { \
         const half4 _w0a = fma(half4(as_type<uchar4>((QU4).x & 0x0F0F0F0Fu)),         (D0A), (NM0A)); \
         const half4 _w0b = fma(half4(as_type<uchar4>((QU4).y & 0x0F0F0F0Fu)),         (D0A), (NM0A)); \
@@ -919,6 +985,15 @@ static inline void a10_unpack_k45_scales_u4(uint4 h,
         const half4 _w1c = fma(half4(as_type<uchar4>(((QU4).z >> 4u) & 0x0F0F0F0Fu)), (D1B), (NM1B)); \
         const half4 _w1d = fma(half4(as_type<uchar4>(((QU4).w >> 4u) & 0x0F0F0F0Fu)), (D1B), (NM1B)); \
         W4_RW_STORE_M1(_w0a, _w0b, _w0c, _w0d, _w1a, _w1b, _w1c, _w1d) \
+    } while (0)
+
+#define W4_DECODE_Q4K_STEP(USE_MAGIC, QU4, D0A, NM0A, D0B, NM0B, D1A, NM1A, D1B, NM1B) \
+    do { \
+        if constexpr (USE_MAGIC) { \
+            W4_DECODE_Q4K_STEP_MAGIC(QU4, D0A, NM0A, D0B, NM0B, D1A, NM1A, D1B, NM1B); \
+        } else { \
+            W4_DECODE_Q4K_STEP_U8(QU4, D0A, NM0A, D0B, NM0B, D1A, NM1A, D1B, NM1B); \
+        } \
     } while (0)
 
 #define W4_N16_K64_PIPE_LOOP_FAST(W_BASE, TILE_G, N_SB, SB0, SB1, RUN_STEP) \
@@ -937,17 +1012,17 @@ static inline void a10_unpack_k45_scales_u4(uint4 h,
                 a10_unpack_k45_scales_u4(_h0, _d0l, _d0h, _m0l, _m0h); \
                 a10_unpack_k45_scales_u4(_h1, _d1l, _d1h, _m1l, _m1h); \
                 uint4 _q_nxt = _tile[48u + _slot]; \
-                W4_DECODE_Q4K_STEP(_q_cur, _d0l.x, _m0l.x, _d0l.y, _m0l.y, _d1l.x, _m1l.x, _d1l.y, _m1l.y); \
+                W4_DECODE_Q4K_STEP(kUseMagicNib, _q_cur, _d0l.x, _m0l.x, _d0l.y, _m0l.y, _d1l.x, _m1l.x, _d1l.y, _m1l.y); \
                 RUN_STEP(_sb, 0) \
                 _q_cur = _tile[80u + _slot]; \
-                W4_DECODE_Q4K_STEP(_q_nxt, _d0l.z, _m0l.z, _d0l.w, _m0l.w, _d1l.z, _m1l.z, _d1l.w, _m1l.w); \
+                W4_DECODE_Q4K_STEP(kUseMagicNib, _q_nxt, _d0l.z, _m0l.z, _d0l.w, _m0l.w, _d1l.z, _m1l.z, _d1l.w, _m1l.w); \
                 RUN_STEP(_sb, 1) \
                 _q_nxt = _tile[112u + _slot]; \
-                W4_DECODE_Q4K_STEP(_q_cur, _d0h.x, _m0h.x, _d0h.y, _m0h.y, _d1h.x, _m1h.x, _d1h.y, _m1h.y); \
+                W4_DECODE_Q4K_STEP(kUseMagicNib, _q_cur, _d0h.x, _m0h.x, _d0h.y, _m0h.y, _d1h.x, _m1h.x, _d1h.y, _m1h.y); \
                 RUN_STEP(_sb, 2) \
                 _tile += 144ul; \
                 if (_sb + 1 < (SB1)) { _h0 = _tile[_np]; _h1 = _tile[_np + 8u]; _q_cur = _tile[16u + _slot]; } \
-                W4_DECODE_Q4K_STEP(_q_nxt, _d0h.z, _m0h.z, _d0h.w, _m0h.w, _d1h.z, _m1h.z, _d1h.w, _m1h.w); \
+                W4_DECODE_Q4K_STEP(kUseMagicNib, _q_nxt, _d0h.z, _m0h.z, _d0h.w, _m0h.w, _d1h.z, _m1h.z, _d1h.w, _m1h.w); \
                 RUN_STEP(_sb, 3) \
             } \
         } \
@@ -977,6 +1052,7 @@ kernel void poly_a10_q4k_n16_rw_fast_t(constant DenseA10Q4kN16Args& a [[buffer(0
                                        ushort lane [[thread_index_in_simdgroup]]) {
     constexpr int TN = 16;
     constexpr int TK = 64;
+    constexpr bool kUseMagicNib = (TM >= 32) || (K_SG <= 6);
 
     int j = 0, tile_g = 0;
     if (!n16_find_mat(a, tg.x, j, tile_g)) return;
@@ -1077,6 +1153,7 @@ kernel void poly_a10_q4k_n16_gu_swiglu_fast_t(constant DenseA10Q4kN16GuArgs& a [
                                               ushort lane [[thread_index_in_simdgroup]]) {
     constexpr int TN = 16;
     constexpr int TK = 64;
+    constexpr bool kUseMagicNib = true;
 
     const int tile_g = int(tg.x);
     const int n0 = tile_g * TN;
@@ -1227,6 +1304,8 @@ kernel decltype(poly_a10_q4k_n16_w4_probe_t<32>) poly_a10_q4k_n16_w4_probe_t<32>
 
 #undef W4_N16_K64_PIPE_LOOP_FAST
 #undef W4_DECODE_Q4K_STEP
+#undef W4_DECODE_Q4K_STEP_U8
+#undef W4_DECODE_Q4K_STEP_MAGIC
 #undef W4_RW_STORE_M1
 )MSL";
 
