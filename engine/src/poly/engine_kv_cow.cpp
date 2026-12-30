@@ -64,7 +64,12 @@ void* Engine::kv_alloc(size_t bytes, int per) {
 #if defined(STRATA_POLY_HAS_KV_COW) && !defined(STRATA_GPU_METAL)
     size_t kv_idx = SIZE_MAX;
 #endif
-    if (!vmm_ || !opt_.kv_grow) {
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    const bool win_hip_plain = vmm_ && all <= grain_;
+#else
+    const bool win_hip_plain = false;
+#endif
+    if (!vmm_ || !opt_.kv_grow || win_hip_plain) {
         p = dmalloc(all, "the attention cache");
         if (alloc_for_draft_ && all) zero_vram(p, all);
     } else {
@@ -114,7 +119,12 @@ void* Engine::kv_alloc_lazy(size_t bytes, int per) {
     if (again_ != SIZE_MAX) return bufs_.at(again_++).p;
     const size_t all = (size_t) ((opt_.max_context + per - 1) / per) * bytes;
     void* p = nullptr;
-    if (!vmm_ || !opt_.kv_grow) {
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    const bool win_hip_plain = vmm_ && all <= grain_;
+#else
+    const bool win_hip_plain = false;
+#endif
+    if (!vmm_ || !opt_.kv_grow || win_hip_plain) {
         p = dmalloc(all, "the indexer pool");
     } else {
         Kv k;
