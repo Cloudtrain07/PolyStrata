@@ -18936,7 +18936,14 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         constexpr bool hip_prefer_vec = false;
         constexpr int f32_bf16_min_n = kStageRows;
 #endif
-        if (!hip_prefer_vec && !skip_bf16_gemm && !skip_cuda_rec && n >= f32_bf16_min_n && w.n_out > 1 &&
+#if defined(STRATA_USE_HIP)
+        const bool allow_f32_gemm_nout = (w.n_out > 1);
+#else
+        // #1570: keep 1-row F32/BF16 projections (e.g. Qwen4 ffn_gate_inp_shexp) on gemm_f32
+        // on CUDA unless opt-in STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE=1 routes them to gemv_vec1_kernel.
+        const bool allow_f32_gemm_nout = (w.n_out > 1 || !strata::poly::cuda_fuse_sh_gate_wide_enabled());
+#endif
+        if (!hip_prefer_vec && !skip_bf16_gemm && !skip_cuda_rec && n >= f32_bf16_min_n && allow_f32_gemm_nout &&
             (w.type == kTypeF32 || (wf_ && count <= bf16_max_))) {
 #if defined(STRATA_POLY_HIP_F16_WMMA)
             if ((w.type == kTypeF32 || w.type == kTypeBF16) && !prompt_lent_ && !work_lent_ && mqx_ &&
