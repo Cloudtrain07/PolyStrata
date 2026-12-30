@@ -867,6 +867,7 @@ void Nemochonk::metal_load_card_rows(const uint8_t* src, int64_t from, int64_t c
     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
         throw std::logic_error("load_rows: the rows are outside what was saved");
     if (!has_attn_ || n == 0) return;
+    cover(first + n);
     sync_st("load rows");
     const size_t kv_dim = (size_t) n_kv_attn_ * (size_t) head_dim_;
     const size_t idx_row = (size_t) idx_dim_ * sizeof(uint16_t);

@@ -47,6 +47,7 @@ struct NemochonkTestAccess {
             if (L.moe) return false;
         return true;
     }
+    static bool has_vmm(const Engine& e) { return e.vmm_; }
 };
 }  // namespace strata::poly
 
@@ -507,6 +508,63 @@ void test_kv_q8_and_snapshot_roundtrip(const fs::path& model_path, const fs::pat
     std::printf("PASS: --kv q8_0 forward and snapshot round-trip\n");
 }
 
+void test_restore_after_kv_trim(const fs::path& model_path) {
+    // Regression test for #1295: with growing KV (o.kv_grow = true) and partial expert caching (!all_cached()),
+    // trim_kv() unmaps trailing VMM granules after two short requests; Nemochonk::load_card_rows() must call
+    // cover(first + n) before cudaMemcpy so restoring a previously parked long conversation does not fail with
+    // "load rows: invalid argument".
+    ScopedEnv cap("STRATA_GPU_EXPERTS", "20");
+    for (const KvFmt fmt : {KvFmt::kQ8_0, KvFmt::kFp16}) {
+        Options o = base_opts(model_path);
+        o.max_context = 16384;
+        o.prompt_batch = 512;
+        o.kv_grow = true;
+        o.kv_format = fmt;
+        auto e = Engine::open(o);
+
+        // 8448 rows exceeds one 2 MiB VMM granule even for Q8_0 (256 B/row -> > 2 MiB) and FP16 (512 B/row -> > 4 MiB).
+        constexpr int kLong = 8448;
+        std::vector<int32_t> long_prompt(kLong);
+        for (int i = 0; i < kLong; ++i) long_prompt[(size_t) i] = (i * 11 + 3) % (int) kVocab;
+        for (int off = 0; off < kLong; off += 512) {
+            const int chunk = std::min(512, kLong - off);
+            e->eval(long_prompt.data() + off, chunk, off + chunk == kLong);
+        }
+        const int64_t pos = e->pos();
+        CHECK(pos == kLong, "#1295: long prompt reached 8448 tokens");
+
+        std::vector<uint8_t> rows_buf((size_t) pos * e->row_bytes(), 0);
+        std::vector<uint8_t> state_buf(e->state_bytes(), 0);
+        e->save_rows(0, pos, rows_buf.data());
+        e->save_state(state_buf.data());
+
+        const int32_t tok = most_likely(e->logits(), kVocab);
+        std::vector<float> ref_logits(kVocab);
+        e->eval(&tok, 1, true);
+        std::memcpy(ref_logits.data(), e->logits(), kVocab * sizeof(float));
+
+        // Two short unrelated turns followed by trim_kv() lower both kv_reach_ and previous reach, shrinking VMM pages.
+        const std::vector<int32_t> short_prompt = {1, 2, 3, 4, 5, 6, 7, 8};
+        size_t freed = 0;
+        for (int turn = 0; turn < 2; ++turn) {
+            e->reset();
+            e->eval(short_prompt.data(), (int) short_prompt.size(), true);
+            freed += e->trim_kv((int64_t) short_prompt.size());
+        }
+        if (NemochonkTestAccess::has_vmm(*e))
+            CHECK(freed > 0, "#1295: trim_kv() actually unmapped KV pages before restore");
+
+        // Restore the long conversation; must re-cover VMM pages and produce bit-exact logits.
+        e->reset();
+        e->load_rows(rows_buf.data(), 0, pos, 0, pos);
+        e->load_state(state_buf.data(), pos);
+        e->eval(&tok, 1, true);
+        const float d = max_abs_diff(ref_logits.data(), e->logits(), kVocab);
+        CHECK(d == 0.0f, "#1295: load_rows() after trim_kv() restores bit-exact logits");
+    }
+    std::printf("PASS: #1295 NemoChonk load_rows() after trim_kv() (Q8_0 & FP16 growing KV)\n");
+}
+
 void test_basinkv_batch_gt_1(const fs::path& model_path) {
     // Regression test for @troed's batch > 1 BasinKV crash: 3 sequences sharing a prefix via copy_seq(),
     // advancing to distinct positions, then running concurrent Engine::step({0, 1, 2}, ...) without
@@ -871,6 +929,7 @@ int main() {
     test_forward_splits_and_cache_lifecycle(model_path, draft_path);
     test_mtp_window_rollback_and_draft_step(model_path, draft_path);
     test_kv_q8_and_snapshot_roundtrip(model_path, draft_path);
+    test_restore_after_kv_trim(model_path);
     test_basinkv_batch_gt_1(model_path);
     test_idx_select_smem_and_layer_split(model_path);
     test_ro_verify_and_look32_burst(model_path);
