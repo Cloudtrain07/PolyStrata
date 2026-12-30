@@ -128,11 +128,15 @@ int main() {
     }
     try {
         run_case(1, 0, 2048, 1, false);
+        run_case(1, 511, 2048, 1, false);      // n_pool < n_top fast path
+        run_case(1, 2047, 2048, 1, true);      // n_pool == n_top exact boundary
         run_case(1, 9999, 2048, 1, true);
         run_case(1, 9999, 2048, 4, true);
         run_case(5, 100, 32, 4, true);
         run_case(9, 14336, 2048, 1, true);
         run_case(7, 40000, 2048, 1, true);
+        run_case(3, 65536, 2048, 1, false);    // 65K+ continuous scores (early-exit radix)
+        run_case(2, 100000, 2048, 1, true);    // 100K+ heavy ties (full 3-pass radix + tie-break)
         bench(1, 45000, 1);
         bench(1, 100000, 1);
         bench(64, 18000, 1);

@@ -1780,101 +1780,193 @@ __device__ __forceinline__ int block_before(int x, int* part, int* all) {
 }
 
 // A token's n_top pools with the highest scores, the lower pool first among equals, as rows of its list in that
-// order, then the rows no pool has yet.  One block of IDX_SELECT a token.  The cut, the n_top-th highest key, comes
-// a byte at a time: each warp counts the next byte of the keys that agree with it so far.  Then a thread has a run
-// of the token's pools.  The block's shared memory holds the chosen pools and then their keys, n_top each.
+// order, then the rows no pool has yet.  One block of IDX_SELECT a token.  Uses a 3-pass 11+11+10-bit descending
+// radix histogram (8 KiB static SMEM vs 32 KiB per-warp 8-bit tables), 16-byte vectorized float4 global loads,
+// parallel O(1) prefix search via block_before, exact early-exit when the cut bucket fits `want` exactly, and an
+// O(n_pool) fast path when n_pool <= n_top.  Output is 0-ULP bit-identical to the prior 4-pass 8-bit kernel.
 __global__ void __launch_bounds__(IDX_SELECT)
     idx_select_kernel(const float* __restrict__ score, int score_stride, int32_t* __restrict__ sel, int sel_stride,
                       int n_top, int kpool, long long pos) {
-    // The chosen pools are packed as (ordered score key << 32) | ~pool index in this dynamic shared array, padded
-    // to a power of two with ~0 and bitonic-sorted descending by score (ties: lower pool index first).  That order
-    // is what the previous O(n_top^2) rank loop produced, in O(n_top log^2 n_top).
+    // The chosen pools are packed as (~ordered score key << 32) | pool index in this dynamic shared array, padded
+    // to a power of two with ~0 and bitonic-sorted ascending (= descending score, lower pool index first on tie).
     extern __shared__ uint64_t chosen[];
-    __shared__ int hist[IDX_SELECT / WARP][256], part[IDX_SELECT / WARP], pick[2];
+    __shared__ int hist[2048];
+    __shared__ int part[IDX_SELECT / WARP];
+    __shared__ int pick[3];
     const long long at = pos + blockIdx.x;
     const int n_pool = int((at + 1) / kpool);
     const float* s = score + size_t(blockIdx.x) * score_stride;
-    const int lane = threadIdx.x % WARP, wid = threadIdx.x / WARP;
-    uint32_t cut = 0, mask = 0;
-    int want = n_top;   // the cut's place among the keys that agree with it on mask
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int d = lane; d < 256; d += WARP) hist[wid][d] = 0;
-        __syncwarp();
-        for (int i = threadIdx.x; i < n_pool; i += blockDim.x) {
-            const uint32_t k = idx_key(s[i]);
-            if ((k & mask) == cut) atomicAdd(&hist[wid][(k >> shift) & 255], 1);
-        }
+    const int tid = (int) threadIdx.x;
+
+    if (n_top > 0) {
+        int npow = 1;
+        while (npow < n_top) npow <<= 1;
+        for (int i = tid; i < npow; i += IDX_SELECT) chosen[i] = ~uint64_t(0);
         __syncthreads();
-        if (threadIdx.x < 256) {
-            int t = 0;
-            for (int k = 0; k < IDX_SELECT / WARP; ++k) t += hist[k][threadIdx.x];
-            hist[0][threadIdx.x] = t;   // a thread reads and writes its own column only
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            int d = 255, above = 0;
-            for (; d > 0 && above + hist[0][d] < want; --d) above += hist[0][d];
-            pick[0] = d;
-            pick[1] = above;
-        }
-        __syncthreads();
-        cut |= uint32_t(pick[0]) << shift;
-        mask |= 255u << shift;
-        want -= pick[1];
-        __syncthreads();
-    }
-    int npow = 1;
-    while (npow < n_top) npow <<= 1;
-    for (int i = (int) threadIdx.x; i < npow; i += (int) blockDim.x) chosen[i] = ~uint64_t(0);
-    __syncthreads();
-    // the pools above the cut, and of those on it the lowest, in pool order
-    const int per = (n_pool + int(blockDim.x) - 1) / int(blockDim.x);
-    const int lo = threadIdx.x * per, hi = min(lo + per, n_pool);
-    int g = 0, e = 0;
-    for (int i = lo; i < hi; ++i) {
-        const uint32_t k = idx_key(s[i]);
-        g += k > cut;
-        e += k == cut;
-    }
-    int g_all, e_all;   // above and on the cut in all the threads
-    const int g0 = block_before(g, part, &g_all);   // in the threads before this one
-    int e0 = block_before(e, part, &e_all);
-    const int need = n_top - g_all;
-    const int out0 = g0 + min(e0, need);
-    int out = out0;
-    for (int i = lo; i < hi; ++i) {
-        const uint32_t k = idx_key(s[i]);
-        if (k > cut || (k == cut && e0++ < need))
-            chosen[out++] = ((uint64_t) (~k) << 32) | uint32_t(i);
-    }
-    __syncthreads();
-    // Bitonic sort ascending over (~key, pool): higher score first, the lower pool first on a tie; padding ~0 last.
-    for (int k = 2; k <= npow; k <<= 1) {
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            for (int i = (int) threadIdx.x; i < npow; i += (int) blockDim.x) {
-                const int ixj = i ^ j;
-                if (ixj > i) {
-                    uint64_t* a = &chosen[i];
-                    uint64_t* b = &chosen[ixj];
-                    const uint64_t va = *a, vb = *b;
-                    const bool up = ((i & k) == 0);
-                    if (up ? (va > vb) : (va < vb)) {
-                        *a = vb;
-                        *b = va;
+
+        if (n_pool <= n_top) {
+            for (int i = tid; i < n_pool; i += IDX_SELECT) {
+                const uint32_t k = idx_key(s[i]);
+                chosen[i] = ((uint64_t) (~k) << 32) | uint32_t(i);
+            }
+            __syncthreads();
+        } else {
+            uint32_t cut = 0, mask = 0;
+            int want = n_top;
+            constexpr int kShifts[3] = {21, 10, 0};
+            constexpr int kBins[3] = {2048, 2048, 1024};
+            constexpr uint32_t kBMask[3] = {2047u, 2047u, 1023u};
+
+            const uintptr_t s_addr = reinterpret_cast<uintptr_t>(s);
+            const int align_rem = (int) ((s_addr >> 2) & 3u);
+            const int head_end = (align_rem == 0) ? 0 : min(4 - align_rem, n_pool);
+            const int vec_n = (n_pool - head_end) >> 2;
+            const int tail_start = head_end + (vec_n << 2);
+            const float4* s4 = reinterpret_cast<const float4*>(s + head_end);
+
+            for (int pass = 0; pass < 3; ++pass) {
+                const int shift = kShifts[pass];
+                const int nbins = kBins[pass];
+                const uint32_t bmask = kBMask[pass];
+
+                hist[tid] = 0;
+                if (nbins > IDX_SELECT) hist[tid + IDX_SELECT] = 0;
+                __syncthreads();
+
+                if (pass == 0) {
+                    if (tid < head_end) {
+                        const uint32_t b = (idx_key(s[tid]) >> shift) & bmask;
+                        atomicAdd(&hist[b], 1);
+                    }
+                    for (int vi = tid; vi < vec_n; vi += IDX_SELECT) {
+                        const float4 v = s4[vi];
+                        const uint32_t b0 = (idx_key(v.x) >> shift) & bmask;
+                        const uint32_t b1 = (idx_key(v.y) >> shift) & bmask;
+                        const uint32_t b2 = (idx_key(v.z) >> shift) & bmask;
+                        const uint32_t b3 = (idx_key(v.w) >> shift) & bmask;
+                        if (b0 == b1 && b0 == b2 && b0 == b3) {
+                            atomicAdd(&hist[b0], 4);
+                        } else {
+                            atomicAdd(&hist[b0], 1);
+                            atomicAdd(&hist[b1], 1);
+                            atomicAdd(&hist[b2], 1);
+                            atomicAdd(&hist[b3], 1);
+                        }
+                    }
+                    if (tail_start + tid < n_pool) {
+                        const uint32_t b = (idx_key(s[tail_start + tid]) >> shift) & bmask;
+                        atomicAdd(&hist[b], 1);
+                    }
+                } else {
+                    if (tid < head_end) {
+                        const uint32_t k = idx_key(s[tid]);
+                        if ((k & mask) == cut) atomicAdd(&hist[(k >> shift) & bmask], 1);
+                    }
+                    for (int vi = tid; vi < vec_n; vi += IDX_SELECT) {
+                        const float4 v = s4[vi];
+                        const uint32_t k0 = idx_key(v.x);
+                        const uint32_t k1 = idx_key(v.y);
+                        const uint32_t k2 = idx_key(v.z);
+                        const uint32_t k3 = idx_key(v.w);
+                        if ((k0 & mask) == cut) atomicAdd(&hist[(k0 >> shift) & bmask], 1);
+                        if ((k1 & mask) == cut) atomicAdd(&hist[(k1 >> shift) & bmask], 1);
+                        if ((k2 & mask) == cut) atomicAdd(&hist[(k2 >> shift) & bmask], 1);
+                        if ((k3 & mask) == cut) atomicAdd(&hist[(k3 >> shift) & bmask], 1);
+                    }
+                    if (tail_start + tid < n_pool) {
+                        const uint32_t k = idx_key(s[tail_start + tid]);
+                        if ((k & mask) == cut) atomicAdd(&hist[(k >> shift) & bmask], 1);
                     }
                 }
+                __syncthreads();
+
+                int total_all = 0;
+                if (nbins == 2048) {
+                    const int b0 = 2047 - (tid << 1);
+                    const int b1 = b0 - 1;
+                    const int c0 = hist[b0];
+                    const int c1 = hist[b1];
+                    const int before = block_before(c0 + c1, part, &total_all);
+                    if (before < want && before + c0 >= want) {
+                        pick[0] = b0;
+                        pick[1] = before;
+                        pick[2] = c0;
+                    } else if (before + c0 < want && before + c0 + c1 >= want) {
+                        pick[0] = b1;
+                        pick[1] = before + c0;
+                        pick[2] = c1;
+                    }
+                } else {
+                    const int b0 = 1023 - tid;
+                    const int c0 = hist[b0];
+                    const int before = block_before(c0, part, &total_all);
+                    if (before < want && before + c0 >= want) {
+                        pick[0] = b0;
+                        pick[1] = before;
+                        pick[2] = c0;
+                    }
+                }
+                __syncthreads();
+
+                cut |= uint32_t(pick[0]) << shift;
+                mask |= bmask << shift;
+                want -= pick[1];
+                const int bucket_cnt = pick[2];
+                __syncthreads();
+                if (bucket_cnt == want) break;
+            }
+
+            // the pools above the cut (under mask), and of those on it the lowest, in pool order
+            const int per = (n_pool + IDX_SELECT - 1) / IDX_SELECT;
+            const int lo = tid * per, hi = min(lo + per, n_pool);
+            int g = 0, e = 0;
+            for (int i = lo; i < hi; ++i) {
+                const uint32_t km = idx_key(s[i]) & mask;
+                g += km > cut;
+                e += km == cut;
+            }
+            int g_all = 0, e_all = 0;
+            const int g0 = block_before(g, part, &g_all);
+            int e0 = block_before(e, part, &e_all);
+            const int need = n_top - g_all;
+            int out = g0 + min(e0, need);
+            for (int i = lo; i < hi; ++i) {
+                const uint32_t k = idx_key(s[i]);
+                const uint32_t km = k & mask;
+                if (km > cut || (km == cut && e0++ < need))
+                    chosen[out++] = ((uint64_t) (~k) << 32) | uint32_t(i);
             }
             __syncthreads();
         }
+
+        // Bitonic sort ascending over (~key, pool): higher score first, the lower pool first on a tie; padding ~0 last.
+        for (int k = 2; k <= npow; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int i = tid; i < npow; i += IDX_SELECT) {
+                    const int ixj = i ^ j;
+                    if (ixj > i) {
+                        uint64_t* a = &chosen[i];
+                        uint64_t* b = &chosen[ixj];
+                        const uint64_t va = *a, vb = *b;
+                        const bool up = ((i & k) == 0);
+                        if (up ? (va > vb) : (va < vb)) {
+                            *a = vb;
+                            *b = va;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        int32_t* dst = sel + size_t(blockIdx.x) * sel_stride;
+        for (int c = tid; c < n_top; c += IDX_SELECT) {
+            const int pool = (int) (uint32_t) chosen[c];
+            int32_t* row = dst + size_t(c) * kpool;
+            for (int j = 0; j < kpool; ++j) row[j] = int32_t(pool) * kpool + j;
+        }
     }
-    int32_t* dst = sel + size_t(blockIdx.x) * sel_stride;
-    for (int c = (int) threadIdx.x; c < n_top; c += (int) blockDim.x) {
-        const int pool = (int) (uint32_t) chosen[c];
-        int32_t* row = dst + size_t(c) * kpool;
-        for (int j = 0; j < kpool; ++j) row[j] = int32_t(pool) * kpool + j;
-    }
-    if (threadIdx.x != 0) return;
-    int32_t* tail = dst + size_t(n_top) * kpool;
+    if (tid != 0) return;
+    int32_t* tail = sel + size_t(blockIdx.x) * sel_stride + size_t(n_top) * kpool;
     for (long long p = (long long) n_pool * kpool; p <= at; ++p) *tail++ = int32_t(p);
 }
 
