@@ -1118,6 +1118,59 @@ class ReviewRegressionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pb._extract_tar_safely(bad_tar, base / "esc-out", allow_symlinks=True, allow_parent_symlinks=True)
 
+            # PoC1: Chained symlink escape MUST be rejected without touching out-of-root victim!
+            victim = base / "victim.txt"
+            victim.write_text("do-not-touch", encoding="utf-8")
+            chain_tar = base / "chained-escape.tar.gz"
+            with tarfile.open(chain_tar, "w:gz") as tf:
+                for nm, lnk in (("x/a/b/c", "../.."), ("x/a/b/c/d", "../.."), ("x/d/victim.txt", "pwned")):
+                    ti = tarfile.TarInfo(name=nm)
+                    ti.type = tarfile.SYMTYPE
+                    ti.linkname = lnk
+                    tf.addfile(ti)
+            chain_dest = base / "chain-dest"
+            chain_dest.mkdir()
+            with self.assertRaises(ValueError):
+                pb._extract_tar_safely(chain_tar, chain_dest, allow_symlinks=True, allow_parent_symlinks=True)
+            self.assertFalse(victim.is_symlink())
+            self.assertEqual(victim.read_text(encoding="utf-8"), "do-not-touch")
+
+            # PoC2: Directory symlink with '..' MUST be rejected by _materialize_parent_symlinks!
+            dirsym_root = base / "dirsym-root"
+            (dirsym_root / "a").mkdir(parents=True)
+            (dirsym_root / "b").mkdir(parents=True)
+            os.symlink("../a", dirsym_root / "b" / "link_to_a")
+            with self.assertRaises(ValueError):
+                pb._materialize_parent_symlinks(dirsym_root)
+
+            # PoC3: Cyclic symlink MUST raise ValueError (not uncaught RuntimeError)!
+            cyc_tar = base / "cyclic.tar.gz"
+            with tarfile.open(cyc_tar, "w:gz") as tf:
+                for nm, lnk in (("a/x", "../b/y"), ("b/y", "../a/x")):
+                    ti = tarfile.TarInfo(name=nm)
+                    ti.type = tarfile.SYMTYPE
+                    ti.linkname = lnk
+                    tf.addfile(ti)
+            cyc_dest = base / "cyc-dest"
+            cyc_dest.mkdir()
+            with self.assertRaises(ValueError):
+                pb._extract_tar_safely(cyc_tar, cyc_dest, allow_symlinks=True, allow_parent_symlinks=True)
+
+            # PoC5: Directory replaced by symlink MUST raise ValueError (not IsADirectoryError)!
+            dirrep_tar = base / "dirrep.tar.gz"
+            with tarfile.open(dirrep_tar, "w:gz") as tf:
+                td_info = tarfile.TarInfo(name="python/sub")
+                td_info.type = tarfile.DIRTYPE
+                tf.addfile(td_info)
+                ts_info = tarfile.TarInfo(name="python/sub")
+                ts_info.type = tarfile.SYMTYPE
+                ts_info.linkname = "other"
+                tf.addfile(ts_info)
+            dirrep_dest = base / "dirrep-dest"
+            dirrep_dest.mkdir()
+            with self.assertRaises(ValueError):
+                pb._extract_tar_safely(dirrep_tar, dirrep_dest, allow_symlinks=True, allow_parent_symlinks=True)
+
 
 if __name__ == "__main__":
     unittest.main()

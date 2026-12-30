@@ -570,6 +570,16 @@ def validate_engine_binary_file(path: Path, platform: str) -> str | None:
     return validate_binary_bytes(head, platform, str(path.name))
 
 
+def _assert_no_symlink_ancestors(root_resolved: Path, target_path: Path, label: str) -> None:
+    """Fail closed if any ancestor between root_resolved and target_path is a symlink."""
+    rel = target_path.relative_to(root_resolved)
+    cur = root_resolved
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"symlink ancestor traversal rejected for {label}: {cur}")
+
+
 def _extract_tar_safely(
     archive_path: Path,
     dest_dir: Path,
@@ -598,37 +608,80 @@ def _extract_tar_safely(
                 target = (dest_resolved / norm).resolve()
                 if target != dest_resolved and dest_resolved not in target.parents:
                     raise ValueError(f"member escapes extraction root: {member.name}")
+
+        # Pass 2a: extract directories and regular files first (with strict non-symlink ancestor checks).
+        deferred_parent_symlinks: list[tuple[str, tarfile.TarInfo]] = []
         for member in members:
             norm = _norm_member(member.name)
             if not norm or any(is_ignored_name(part) for part in norm.split("/") if part):
                 continue
+            dst = dest_resolved / norm
+            _assert_no_symlink_ancestors(dest_resolved, dst, member.name)
             if member.issym() and allow_parent_symlinks:
-                # Python 3.10's backported tarfile.data_filter mis-resolves `..` symlinks
-                # relative to dest_dir instead of dirname(member.name). We already verified
-                # in-tree containment above, so materialize the symlink safely here.
-                dst = dest_resolved / norm
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                if dst.exists() or dst.is_symlink():
-                    dst.unlink()
-                os.symlink(member.linkname, dst)
+                deferred_parent_symlinks.append((norm, member))
                 continue
             if _TAR_HAS_FILTER:
                 tf.extract(member, path=dest_dir, set_attrs=True, filter="data")
             else:
                 tf.extract(member, path=dest_dir, set_attrs=True)
 
+        # Pass 2b: create validated symlinks only after regular files/dirs exist, rejecting any
+        # symlink-ancestor traversal, directory replacement, or post-creation root escape/cycle.
+        for norm, member in deferred_parent_symlinks:
+            dst = dest_resolved / norm
+            _assert_no_symlink_ancestors(dest_resolved, dst, member.name)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            parent_resolved = dst.parent.resolve()
+            if parent_resolved != dest_resolved and dest_resolved not in parent_resolved.parents:
+                raise ValueError(f"symlink parent escapes extraction root: {member.name}")
+            if dst.is_dir() and not dst.is_symlink():
+                raise ValueError(f"cannot replace directory with symlink: {member.name}")
+            try:
+                resolved_target = (parent_resolved / member.linkname).resolve()
+            except RuntimeError as exc:
+                raise ValueError(f"cyclic symlink in {archive_path}: {member.name} -> {member.linkname}") from exc
+            if resolved_target != dest_resolved and dest_resolved not in resolved_target.parents:
+                raise ValueError(f"symlink escapes extraction root: {member.name} -> {member.linkname}")
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink()
+            os.symlink(member.linkname, dst)
+
+        # Final post-extraction containment re-check for chained symlinks created in Pass 2b.
+        for norm, member in deferred_parent_symlinks:
+            dst = dest_resolved / norm
+            try:
+                resolved_target = dst.resolve()
+            except RuntimeError as exc:
+                raise ValueError(f"cyclic symlink after extraction: {member.name} -> {member.linkname}") from exc
+            if resolved_target != dest_resolved and dest_resolved not in resolved_target.parents:
+                raise ValueError(f"chained symlink escapes extraction root: {member.name} -> {member.linkname}")
+
 
 def _materialize_parent_symlinks(root: Path) -> int:
-    """Replace in-tree symlinks containing `..` segments with regular file copies.
+    """Replace in-tree file symlinks containing `..` segments with regular file copies.
 
     Upstream Linux python-build-standalone ships `share/terminfo/<x>/<name> -> ../<y>/<target>`.
     Materializing them inside `python/` keeps terminfo working while guaranteeing the final
     tarball contains zero `..` symlinks for `polystrata-install.sh`'s `check_tar_links()`.
+    Any directory symlink containing `..`, cyclic symlink, or escaping target fails closed.
     """
     root_resolved = root.resolve()
     replaced = 0
-    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         cur = Path(dirpath)
+        for dname in sorted(dirnames):
+            dpath = cur / dname
+            if not dpath.is_symlink():
+                continue
+            linkname = os.readlink(dpath)
+            if ".." in [seg for seg in linkname.replace("\\", "/").split("/") if seg]:
+                raise ValueError(f"directory symlink containing '..' is not allowed: {dpath} -> {linkname}")
+            try:
+                dtarget = dpath.resolve()
+            except RuntimeError as exc:
+                raise ValueError(f"cyclic directory symlink: {dpath} -> {linkname}") from exc
+            if dtarget != root_resolved and root_resolved not in dtarget.parents:
+                raise ValueError(f"directory symlink escapes runtime root: {dpath} -> {linkname}")
         for fname in sorted(filenames):
             fpath = cur / fname
             if not fpath.is_symlink():
@@ -636,7 +689,10 @@ def _materialize_parent_symlinks(root: Path) -> int:
             linkname = os.readlink(fpath)
             if ".." not in [seg for seg in linkname.replace("\\", "/").split("/") if seg]:
                 continue
-            target = fpath.resolve()
+            try:
+                target = fpath.resolve()
+            except RuntimeError as exc:
+                raise ValueError(f"cyclic parent symlink: {fpath} -> {linkname}") from exc
             if target != root_resolved and root_resolved not in target.parents:
                 raise ValueError(f"parent symlink escapes runtime root: {fpath} -> {linkname}")
             if not target.is_file():
