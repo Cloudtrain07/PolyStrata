@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace strata::poly::cuda_detail {
 
@@ -262,6 +264,9 @@ inline bool is_cuda_sm120_8g_wddm_early(const CudaHwTopo& t, bool split, bool pa
 
 /// Centralized, declarative per-tier defaults for CUDA Bucket A features.
 /// All fields default-initialize to the exact pre-Phase-4 origin/main baseline.
+/// Note: every `bool` field in this struct must have a matching `FLAG(<field>)` entry in
+/// `STRATA_CUDA_TIER_FLAG_SLOTS` below. Append new `bool` fields strictly at the tail of
+/// that list — bit indices and multi-word storage grow automatically without manual bit numbering.
 struct CudaTierDefaults {
     // Win8G merged Bucket A fields (sm120-8g-wddm-32g)
     int win_mirror_default = -1;       // -1 = legacy default; 0 = disable bounce-only win_direct mirror
@@ -428,6 +433,12 @@ struct CudaTierDefaults {
     // Graduated sm121-gb10-128g-uma Qwen4 narrow-M BK=64 TMA hook (flags_hi bit 54 / logical bit 118)
     bool q8_tma_bk64_narrow = false;        // STRATA_POLY_Q8_TMA_BK64_NARROW (flags_hi bit 54)
 
+    // Graduated sm121-gb10-128g-uma Qwen4 high-concurrency HTTP & NVFP4 MoE hooks
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers and on Muse-Glimmer)
+    bool cuda_moe_nvfp4 = false;            // STRATA_POLY_CUDA_MOE_NVFP4
+    bool pack_head_batch = false;           // STRATA_POLY_PACK_HEAD_BATCH
+    bool bco_fuse_first_step = false;       // STRATA_POLY_BCO_FUSE_FIRST_STEP
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g, 20480 on sm89-24g-linux-partial)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -437,7 +448,7 @@ struct CudaTierDefaults {
     int cuda_pinned_park_mib = 0;           // STRATA_POLY_CUDA_PINNED_PARK_MIB (0=legacy default; 1024 on sm89-24g-linux-resident >=32 GiB RAM)
     int win_pvm_stage = 0;                  // STRATA_POLY_WIN_PVM_STAGE (0=off; 1=batched PVM in stage_rest/Engine::stage + plan_ahead sort on sm120-8g-wddm-16g)
     int default_prompt_batch = 0;           // 0 = legacy 1024; 4096 on sm120-96g-linux
-    int default_solo_prompt_batch = 0;      // 0 = off; 16384 on sm120-96g-linux when batch==0 and free VRAM headroom allows
+    int default_solo_prompt_batch = 0;      // 0 = off; 16384 on sm120-96g-linux & sm121-gb10-128g-uma, 2048 on sm89-24g-linux-resident when batch==0 and post-weight/post-KV VRAM headroom allows
     int q8_prefill_grp = 0;                 // STRATA_POLY_Q8_PREFILL_GRP (0=default 32, 1=row, 128, 256)
     int mtp_draft_tier0_rows = 0;           // 0 = off; 40960 on sm120-8g-wddm-32g & sm89-16g-wddm-32g (2-tier curated MTP draft vocab)
     int flash128_v2_mode = 0;               // Muse Flash128V2 attention mode (0=off, 1=safe lossless, 2=fp8)
@@ -510,13 +521,151 @@ inline constexpr double resolve_cuda_default_dcut_min_slope(const CudaTierDefaul
     return (autotune_on && d.solo_dcut_min_slope > 0.0) ? d.solo_dcut_min_slope : 0.16;
 }
 
+/// Overflow-safe saturating uint64_t arithmetic helpers for early VRAM/KV estimation.
+namespace detail {
+inline constexpr uint64_t sat_add_u64(uint64_t a, uint64_t b) noexcept {
+    constexpr uint64_t kMax = ~uint64_t(0);
+    return a > kMax - b ? kMax : (a + b);
+}
+
+inline constexpr uint64_t sat_mul_u64(uint64_t a, uint64_t b) noexcept {
+    if (a == 0u || b == 0u) return 0u;
+    constexpr uint64_t kMax = ~uint64_t(0);
+    return a > kMax / b ? kMax : (a * b);
+}
+}  // namespace detail
+
+/// Estimate effective CUDA VRAM reserve in bytes before `reserve_mib_` is finalized.
+/// Matches `engine.cpp::default_reserve_mib(total_b, ram_tight)` when `opt_vram_reserve_mib < 0`
+/// (CLI default unset), and enforces `engine.cpp`'s 256 MiB floor on explicit `opt_vram_reserve_mib >= 0`.
+inline constexpr uint64_t estimate_cuda_early_reserve_bytes(uint64_t total_vram_bytes, int opt_vram_reserve_mib,
+                                                            bool ram_tight) noexcept {
+    if (opt_vram_reserve_mib >= 0) {
+        const uint64_t mib = static_cast<uint64_t>(opt_vram_reserve_mib < 256 ? 256 : opt_vram_reserve_mib);
+        return mib << 20;
+    }
+    if (total_vram_bytes == 0u) {
+        return (ram_tight ? uint64_t(512) : uint64_t(256)) << 20;
+    }
+    if (ram_tight) {
+        const uint64_t raw = total_vram_bytes >> 24;
+        const uint64_t mib = raw < 512u ? 512u : (raw > 1024u ? 1024u : raw);
+        return mib << 20;
+    }
+    const uint64_t raw = total_vram_bytes >> 25;
+    const uint64_t mib = raw < 256u ? 256u : (raw > 768u ? 768u : raw);
+    return mib << 20;
+}
+
+/// Compute overflow-safe post-weight, post-reserve free VRAM bytes during early load,
+/// applying optional `--max-vram-mib` ceiling and deducting both main and loaded draft GGUF weights.
+inline constexpr uint64_t compute_cuda_early_post_weight_free_bytes(
+    uint64_t early_free_bytes, uint64_t early_total_bytes, uint64_t gpu_weight_bytes,
+    uint64_t draft_weight_bytes, int opt_vram_reserve_mib, int opt_max_vram_mib,
+    bool ram_tight) noexcept {
+    uint64_t avail = early_free_bytes;
+    if (opt_max_vram_mib > 0) {
+        const uint64_t cap = static_cast<uint64_t>(opt_max_vram_mib) << 20;
+        if (cap < avail) avail = cap;
+    }
+    const uint64_t eff_reserve =
+        estimate_cuda_early_reserve_bytes(early_total_bytes, opt_vram_reserve_mib, ram_tight);
+    const uint64_t need =
+        detail::sat_add_u64(detail::sat_add_u64(gpu_weight_bytes, draft_weight_bytes), eff_reserve);
+    return (avail > need) ? (avail - need) : 0u;
+}
+
+/// True when an external drafter (e.g. DFlash2 `--draft-model` without `dg_`, or DMTP via `--dmtp` /
+/// `STRATA_POLY_DMTP_DIR`) will allocate additional unmodeled VRAM weights/caches after early load.
+inline constexpr bool has_cuda_early_external_drafter(
+    bool has_draft_model_path, bool has_dg_loaded, bool draft_enabled, int window,
+    bool has_dmtp_dir, bool has_dmtp_env) noexcept {
+    return (has_draft_model_path && !has_dg_loaded && draft_enabled && window != 1) ||
+           has_dmtp_dir || has_dmtp_env;
+}
+
+/// Self-contained KV cache format kind for early pre-allocation VRAM estimation.
+enum class EarlyKvFmtKind : uint8_t {
+    kFp16 = 0,
+    kQ8_0 = 1,
+    kQ4_0 = 2,
+    kNvfp4 = 3,
+    kK8V4 = 4,
+};
+
+/// Overflow-safe early estimate of VRAM KV cache + optional QSA indexer pool bytes.
+/// Fail-safe conservative:
+/// - unknown/auto formats default to FP16 footprint;
+/// - `kK8V4` matches flat `Q8_0` VRAM storage;
+/// - `kNvfp4` uses `18 B / 32-elem` (`36 B / 64-elem`);
+/// - `kQ4_0` prices both `Q4_0` (`18 B / 32-elem`) and dequantized flat `Q8_0` shadow planes (`34 B / 32-elem`)
+///   allocated together in VRAM by `Qwen4::alloc_caches()` / `Qwen35::alloc_caches()`.
+inline constexpr uint64_t estimate_cuda_early_kv_bytes(int n_attn_layers, int n_kv, int k_dim, int v_dim,
+                                                       int kv_rows, EarlyKvFmtKind fmt,
+                                                       int idx_layers = 0, int idx_dim = 0, int idx_block = 0,
+                                                       int idx_context_rows = 0,
+                                                       bool idx_pool_fp16 = false) noexcept {
+    uint64_t kv_bytes = 0u;
+    if (n_attn_layers > 0 && n_kv > 0 && k_dim > 0 && v_dim > 0 && kv_rows > 0) {
+        const uint64_t h = static_cast<uint64_t>(n_kv);
+        const uint64_t kd = static_cast<uint64_t>(k_dim);
+        const uint64_t vd = static_cast<uint64_t>(v_dim);
+        uint64_t per_tok = 0u;
+        if (fmt == EarlyKvFmtKind::kQ8_0 || fmt == EarlyKvFmtKind::kK8V4) {
+            const uint64_t k_nb = (kd + 31u) / 32u;
+            const uint64_t v_nb = (vd + 31u) / 32u;
+            const uint64_t k_row = detail::sat_add_u64(detail::sat_mul_u64(h, kd),
+                                                       detail::sat_mul_u64(detail::sat_mul_u64(h, k_nb), 2u));
+            const uint64_t v_row = detail::sat_add_u64(detail::sat_mul_u64(h, vd),
+                                                       detail::sat_mul_u64(detail::sat_mul_u64(h, v_nb), 2u));
+            per_tok = detail::sat_add_u64(k_row, v_row);
+        } else if (fmt == EarlyKvFmtKind::kNvfp4) {
+            const uint64_t k_nb = (kd + 31u) / 32u;
+            const uint64_t v_nb = (vd + 31u) / 32u;
+            const uint64_t k_row = detail::sat_mul_u64(detail::sat_mul_u64(h, k_nb), 18u);
+            const uint64_t v_row = detail::sat_mul_u64(detail::sat_mul_u64(h, v_nb), 18u);
+            per_tok = detail::sat_add_u64(k_row, v_row);
+        } else if (fmt == EarlyKvFmtKind::kQ4_0) {
+            const uint64_t k_nb = (kd + 31u) / 32u;
+            const uint64_t v_nb = (vd + 31u) / 32u;
+            const uint64_t k_q4 = detail::sat_mul_u64(detail::sat_mul_u64(h, k_nb), 18u);
+            const uint64_t v_q4 = detail::sat_mul_u64(detail::sat_mul_u64(h, v_nb), 18u);
+            const uint64_t k_q8 = detail::sat_add_u64(detail::sat_mul_u64(h, kd),
+                                                      detail::sat_mul_u64(detail::sat_mul_u64(h, k_nb), 2u));
+            const uint64_t v_q8 = detail::sat_add_u64(detail::sat_mul_u64(h, vd),
+                                                      detail::sat_mul_u64(detail::sat_mul_u64(h, v_nb), 2u));
+            per_tok = detail::sat_add_u64(detail::sat_add_u64(k_q4, v_q4), detail::sat_add_u64(k_q8, v_q8));
+        } else {
+            per_tok = detail::sat_mul_u64(
+                detail::sat_add_u64(detail::sat_mul_u64(h, kd), detail::sat_mul_u64(h, vd)), 2u);
+        }
+        kv_bytes = detail::sat_mul_u64(
+            detail::sat_mul_u64(static_cast<uint64_t>(n_attn_layers), per_tok),
+            static_cast<uint64_t>(kv_rows));
+    }
+
+    uint64_t idx_bytes = 0u;
+    if (idx_layers > 0 && idx_dim > 0 && idx_block > 0 && idx_context_rows > 0) {
+        const uint64_t n_blocks =
+            (static_cast<uint64_t>(idx_context_rows) + static_cast<uint64_t>(idx_block) - 1u) /
+            static_cast<uint64_t>(idx_block);
+        const uint64_t elem_bytes = idx_pool_fp16 ? 2u : 4u;
+        idx_bytes = detail::sat_mul_u64(
+            detail::sat_mul_u64(static_cast<uint64_t>(idx_layers), n_blocks),
+            detail::sat_mul_u64(static_cast<uint64_t>(idx_dim), elem_bytes));
+    }
+    return detail::sat_add_u64(kv_bytes, idx_bytes);
+}
+
 /// Pure policy resolver for CUDA prompt_batch auto-promotion.
 /// `post_weight_free_bytes` is the post-weight, post-reserve free VRAM headroom (after NVML/UMA clamping).
+/// `est_kv_bytes` is the estimated max_context VRAM KV + QSA indexer pool footprint (0 when unknown).
 inline constexpr int resolve_cuda_prompt_batch_value(int prompt_batch, bool prompt_batch_explicit,
                                                      bool dump, int max_context, int auto_pb,
                                                      bool autotune_on,
                                                      int batch = 0, int auto_solo_pb = 0,
-                                                     uint64_t post_weight_free_bytes = 0) noexcept {
+                                                     uint64_t post_weight_free_bytes = 0,
+                                                     uint64_t est_kv_bytes = 0) noexcept {
     if (dump || prompt_batch_explicit || prompt_batch != 1024 || !autotune_on) {
         return prompt_batch;
     }
@@ -526,6 +675,15 @@ inline constexpr int resolve_cuda_prompt_batch_value(int prompt_batch, bool prom
         }
         if (auto_solo_pb >= 8192 && max_context >= 8192 && post_weight_free_bytes >= (uint64_t(18) << 30)) {
             return 8192;
+        }
+        constexpr uint64_t kSoloPb2048MinPostWeight = uint64_t(2560) << 20;  // 2.5 GiB post-weight+reserve floor
+        constexpr uint64_t kSoloPb2048MinPostKv = uint64_t(1792) << 20;      // 1.75 GiB after max_context KV (pb=2048 scratch + safety)
+        const uint64_t post_kv_free =
+            (post_weight_free_bytes > est_kv_bytes) ? (post_weight_free_bytes - est_kv_bytes) : 0u;
+        if (auto_solo_pb >= 2048 && auto_pb < 2048 && max_context >= 2048 &&
+            post_weight_free_bytes >= kSoloPb2048MinPostWeight &&
+            post_kv_free >= kSoloPb2048MinPostKv) {
+            return 2048;
         }
     }
     if (auto_pb > prompt_batch && max_context >= auto_pb) {
@@ -905,13 +1063,27 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_moe_kquant_nt512 = true;
             d.cuda_bmtp_r64 = !ctx.dump;
             d.cuda_bmtp_gdn_ro = !ctx.dump;
+            d.coalesce_warm_unread = true;
+            d.pack_head_batch = !ctx.dump;
+            d.bco_fuse_first_step = !ctx.dump;
+            if (!ctx.dump) {
+                d.shared_hn_scratch = true;
+                d.cuda_q80_wide_tc = true;
+                d.cuda_gdn_ro_wide = true;
+                d.cuda_draft_chain_graph = true;
+                d.cuda_batch_mtp_wide = true;
+                d.cuda_batch_mtp_k_mode = 2;  // kAuto (verified fastest on both UD-Q4_K_XL and RadixArk-NVFP4-Q8D)
+                d.cuda_step_rmax = 256;
+                d.cuda_moe_nvfp4 = true;
+                d.cuda_moe_nvfp4_fused_aux = true;
+            }
             // Explicitly OFF on GB10 (measured regressions or neutrals/no-ops on sm_121a 48-SM UMA):
-            // pinned_row_ring_mib=0, cuda_copy_seq_batch=false, coalesce_warm_unread=false,
-            // cuda_bf16_tc_decode=false, cuda_fuse_sh_gate_wide=false, wide_fast_n64=false,
+            // pinned_row_ring_mib=0, cuda_copy_seq_batch=false, cuda_bf16_tc_decode=false,
+            // cuda_bf16_tc_r128=false, cuda_fuse_sh_gate_wide=false, wide_fast_n64=false,
             // cuda_window_full_graph=false, cuda_shexp_side_overlap=false, cuda_gdn_mid_chain=false,
             // solo_leviathan_dcut=false, solo_dcut_min_slope=0.0, q8_prefill_grp=0,
             // q8_ws_tma_bk128=false, nvfp4_no_streamk=false, nvfp4_min_rows=0,
-            // cuda_q80_wide_tc=false, shared_hn_scratch=false, cuda_step_rmax=64.
+            // nvfp4_x2_sm120=false, nvfp4_gpu_group=false.
         }
         return d;
     }
@@ -948,6 +1120,11 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.nvfp4_swiglu_fuse = true;
             d.cuda_window_full_graph = true;
             d.cuda_shexp_side_overlap = true;
+            d.prefill_q8_fuse = true;
+            d.prefill_bf16_act = true;
+            d.gr_norm_q8_fused = true;
+            d.gr_q8_down_inject_pair = true;
+            d.default_solo_prompt_batch = 2048;
         }
         if (ctx.is_muse_glimmer && !ctx.dump) {
             d.muse_nvfp4_d128 = true;
@@ -1021,6 +1198,12 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.batch_partial_gdn_ro = true;
         d.bulk_pin_cuda_agg_loan = true;
         d.vram_reserve_cap_mib = (topo.host_ram_bytes >= (uint64_t(48) << 30)) ? 768 : 0;
+        if (!ctx.is_muse_glimmer && !ctx.dump) {
+            d.prefill_q8_fuse = true;
+            d.prefill_bf16_act = true;
+            d.gr_norm_q8_fused = true;
+            d.gr_q8_down_inject_pair = true;
+        }
         // Kept strictly OFF on sm89-24g-linux-partial based on hardware measurements:
         // cuda_agg_async_stage / cuda_agg_async_overlap (regresses prefill with pinned bulk mirror),
         // coalesce_warm_unread (regresses multi-turn warm-prefix TTFT), and stage_lend_decode /
@@ -1063,9 +1246,17 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.partial_writing_chunk = (ctx.batch >= 2 && ctx.kv_block_cache) ? 4096 : 0;
         d.batch_partial_gdn_ro = true;
         d.mtp_draft_tier0_rows = 40960;
+        // Native Ada sm_89 NVFP4 W4A16 Tensor Core prefill defaults activate strictly when
+        // !ctx.is_muse_glimmer && !ctx.dump (Muse-Glimmer stays opt-in-only; --dump stays reference).
+        if (!ctx.is_muse_glimmer && !ctx.dump) {
+            d.nvfp4_gpu_group = true;
+            d.nvfp4_down_scatter = true;
+            d.nvfp4_swiglu_fuse = true;
+        }
         // Kept strictly OFF/legacy on sm89-16g-wddm-32g based on hardware measurements:
         // win_mirror_default=-1 and bulk_pin_mirror=false (cache-less Direct I/O mirror covers all cold experts
         // without triggering Windows 32 GiB host-RAM trim; bulk_pin_mirror regressed cold decode and triggered trim),
+        // cuda_window_full_graph and cuda_shexp_side_overlap (resident-only on sm89-24g-linux),
         // cuda_agg_async_stage/overlap/return, stage_lend_decode, demote_reclaim, wide_fast_n32, idx_pool_fp16/tc,
         // draft_cache_boost, q8_prefill_grp, qsa_pair_q8/nvfp4, q8_tma_bk64, bell_prearm, vram_reserve_cap_mib.
         return d;
@@ -1209,12 +1400,28 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
             d.align_cache_every = true;
             d.default_prompt_batch = 4096;
             d.default_solo_prompt_batch = 16384;
+            if (!dump) {
+                d.shared_hn_scratch = true;
+                d.cuda_batch_mtp_wide = true;
+                d.cuda_batch_mtp_k_mode = 2;
+                d.cuda_step_rmax = 256;
+                d.cuda_moe_nvfp4 = true;
+            }
         }
         return d;
     }
 
     if (is_cuda_sm89_24g_linux_early(topo, split)) {
         d.vmm_big_pool = true;
+        if (!is_muse_glimmer && !dump) {
+            d.prefill_q8_fuse = true;
+            d.prefill_bf16_act = true;
+            d.gr_norm_q8_fused = true;
+            d.gr_q8_down_inject_pair = true;
+            if (allow_early_mtp_q8) {
+                d.default_solo_prompt_batch = 2048;
+            }
+        }
         if (!partial_cache_expected) {
             d.dense_tc_skip_output_note = true;
             d.cuda_kv_cow = true;
@@ -1567,6 +1774,8 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
          EnvParserKind::kNonZeroFirst},
         {"wide_fast_n64", "STRATA_POLY_WIDE_FAST_N64", &CudaTierDefaults::wide_fast_n64,
          EnvParserKind::kNonZeroFirst},
+        {"cuda_moe_nvfp4", "STRATA_POLY_CUDA_MOE_NVFP4", &CudaTierDefaults::cuda_moe_nvfp4,
+         EnvParserKind::kOptBool},
     };
 
     auto on_true_one = [](const char* raw) noexcept -> bool {
@@ -1829,6 +2038,9 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_bmtp_gdn_ro != base.cuda_bmtp_gdn_ro) ++n;
     if (d.win_persistent_mirror != base.win_persistent_mirror) ++n;
     if (d.q8_tma_bk64_narrow != base.q8_tma_bk64_narrow) ++n;
+    if (d.cuda_moe_nvfp4 != base.cuda_moe_nvfp4) ++n;
+    if (d.pack_head_batch != base.pack_head_batch) ++n;
+    if (d.bco_fuse_first_step != base.bco_fuse_first_step) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -1860,257 +2072,292 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
 
 namespace detail {
 
-inline uint64_t pack_cuda_tier_flags(const CudaTierDefaults& d) noexcept {
-    uint64_t f = 0;
-    if (d.bell_spin_backoff) f |= (uint64_t(1) << 0);
-    if (d.idx_pool_fp16) f |= (uint64_t(1) << 1);
-    if (d.idx_pool_fp16_tc) f |= (uint64_t(1) << 2);
-    if (d.demote_reclaim) f |= (uint64_t(1) << 3);
-    if (d.vmm_big_pool) f |= (uint64_t(1) << 4);
-    if (d.stage_rest_coalesce) f |= (uint64_t(1) << 5);
-    if (d.nvfp4_swiglu_fuse) f |= (uint64_t(1) << 6);
-    if (d.ple_global_prefetch) f |= (uint64_t(1) << 7);
-    if (d.qsa_pair_nvfp4) f |= (uint64_t(1) << 8);
-    if (d.stage_lend_decode) f |= (uint64_t(1) << 9);
-    if (d.q8_tma_bk64) f |= (uint64_t(1) << 10);
-    if (d.nvfp4_fast) f |= (uint64_t(1) << 11);
-    if (d.fast_topp) f |= (uint64_t(1) << 12);
-    if (d.cuda_gr_planes_mma) f |= (uint64_t(1) << 14);
-    if (d.q8p_wide_tc) f |= (uint64_t(1) << 15);
-    if (d.cuda_bf16_wide_gemv) f |= (uint64_t(1) << 16);
-    if (d.cuda_moe_tiled) f |= (uint64_t(1) << 17);
-    if (d.cuda_indirect_graph) f |= (uint64_t(1) << 18);
-    if (d.lazy_kv_compact) f |= (uint64_t(1) << 19);
-    if (d.cuda_canon_wkey) f |= (uint64_t(1) << 20);
-    if (d.wide_fast_n32) f |= (uint64_t(1) << 21);
-    if (d.gpu_topk) f |= (uint64_t(1) << 22);
-    if (d.bco_warm_resume) f |= (uint64_t(1) << 23);
-    if (d.cuda_draft_graph) f |= (uint64_t(1) << 24);
-    if (d.cuda_step_r64) f |= (uint64_t(1) << 25);
-    if (d.cuda_gpu_embed) f |= (uint64_t(1) << 26);
-    if (d.cuda_bf16_tc_decode) f |= (uint64_t(1) << 27);
-    if (d.cuda_moe_agg) f |= (uint64_t(1) << 28);
-    if (d.cuda_agg_embed_bcast) f |= (uint64_t(1) << 29);
-    if (d.cuda_agg_async_return) f |= (uint64_t(1) << 30);
-    if (d.cuda_agg_defer_save) f |= (uint64_t(1) << 31);
-    if (d.nvfp4_down_scatter) f |= (uint64_t(1) << 32);
-    if (d.bulk_pin_mirror) f |= (uint64_t(1) << 33);
-    if (d.bell_prearm) f |= (uint64_t(1) << 34);
-    if (d.draft_graph) f |= (uint64_t(1) << 35);
-    if (d.dense_q8_requant) f |= (uint64_t(1) << 36);
-    if (d.cuda_gr_prefill_opt) f |= (uint64_t(1) << 37);
-    if (d.cpu_nvfp4_avx512) f |= (uint64_t(1) << 38);
-    if (d.host_ram_guard_opt) f |= (uint64_t(1) << 39);
-    if (d.dense_tc_skip_output_note) f |= (uint64_t(1) << 40);
-    if (d.gr_q8_down_inject_pair) f |= (uint64_t(1) << 41);
-    if (d.gr_norm_q8_fused) f |= (uint64_t(1) << 42);
-    if (d.hc_fp8_gr_opt) f |= (uint64_t(1) << 43);
-    if (d.hc_fp8_up_tc) f |= (uint64_t(1) << 44);
-    if (d.cuda_kv_cow) f |= (uint64_t(1) << 45);
-    if (d.cuda_copy_seq_batch) f |= (uint64_t(1) << 46);
-    if (d.mtp_bf16_to_q8) f |= (uint64_t(1) << 47);
-    if (d.cuda_moe_hybrid_tc) f |= (uint64_t(1) << 48);
-    if (d.coalesce_warm_unread) f |= (uint64_t(1) << 49);
-    if (d.cuda_fuse_sh_gate_wide) f |= (uint64_t(1) << 50);
-    if (d.wide_fast_n64) f |= (uint64_t(1) << 51);
-    if (d.qsa_pair_q8) f |= (uint64_t(1) << 52);
-    if (d.cuda_moe_iq3s_tc) f |= (uint64_t(1) << 53);
-    if (d.cuda_qsa_topk_v2) f |= (uint64_t(1) << 54);
-    if (d.cuda_qsa_shared_pfx) f |= (uint64_t(1) << 55);
-    if (d.cuda_draft_rows_graph) f |= (uint64_t(1) << 56);
-    if (d.bco_cold_prefix_split) f |= (uint64_t(1) << 57);
-    if (d.cpu_iq3_fast_vbmi) f |= (uint64_t(1) << 58);
-    if (d.cuda_agg_async_stage) f |= (uint64_t(1) << 59);
-    if (d.qsa_gather_epoch_reuse) f |= (uint64_t(1) << 60);
-    if (d.cuda_pinned_park) f |= (uint64_t(1) << 61);
-    if (d.win_low_ram_policy) f |= (uint64_t(1) << 62);
-    if (d.align_cache_every) f |= (uint64_t(1) << 63);
-    return f;
+// Single source of truth for all CUDA tier boolean flag bit positions.
+// Append new bool fields strictly at the tail via FLAG(<field>) so bit indices auto-increment
+// and multi-word pack/unpack/storage expand automatically with zero manual bit numbers.
+// Do not reorder existing entries: slot 13 is a retired historical gap preserved so bits
+// 0..63 and 64..118 remain byte-identical with legacy pack_cuda_tier_flags[_hi] layouts.
+#define STRATA_CUDA_TIER_FLAG_SLOTS(FLAG, RESERVED) \
+    FLAG(bell_spin_backoff)                         \
+    FLAG(idx_pool_fp16)                             \
+    FLAG(idx_pool_fp16_tc)                          \
+    FLAG(demote_reclaim)                            \
+    FLAG(vmm_big_pool)                              \
+    FLAG(stage_rest_coalesce)                       \
+    FLAG(nvfp4_swiglu_fuse)                         \
+    FLAG(ple_global_prefetch)                       \
+    FLAG(qsa_pair_nvfp4)                            \
+    FLAG(stage_lend_decode)                         \
+    FLAG(q8_tma_bk64)                               \
+    FLAG(nvfp4_fast)                                \
+    FLAG(fast_topp)                                 \
+    RESERVED(reserved_legacy_13)                    \
+    FLAG(cuda_gr_planes_mma)                        \
+    FLAG(q8p_wide_tc)                               \
+    FLAG(cuda_bf16_wide_gemv)                       \
+    FLAG(cuda_moe_tiled)                            \
+    FLAG(cuda_indirect_graph)                       \
+    FLAG(lazy_kv_compact)                           \
+    FLAG(cuda_canon_wkey)                           \
+    FLAG(wide_fast_n32)                             \
+    FLAG(gpu_topk)                                  \
+    FLAG(bco_warm_resume)                           \
+    FLAG(cuda_draft_graph)                          \
+    FLAG(cuda_step_r64)                             \
+    FLAG(cuda_gpu_embed)                            \
+    FLAG(cuda_bf16_tc_decode)                       \
+    FLAG(cuda_moe_agg)                              \
+    FLAG(cuda_agg_embed_bcast)                      \
+    FLAG(cuda_agg_async_return)                     \
+    FLAG(cuda_agg_defer_save)                       \
+    FLAG(nvfp4_down_scatter)                        \
+    FLAG(bulk_pin_mirror)                           \
+    FLAG(bell_prearm)                               \
+    FLAG(draft_graph)                               \
+    FLAG(dense_q8_requant)                          \
+    FLAG(cuda_gr_prefill_opt)                       \
+    FLAG(cpu_nvfp4_avx512)                          \
+    FLAG(host_ram_guard_opt)                        \
+    FLAG(dense_tc_skip_output_note)                 \
+    FLAG(gr_q8_down_inject_pair)                    \
+    FLAG(gr_norm_q8_fused)                          \
+    FLAG(hc_fp8_gr_opt)                             \
+    FLAG(hc_fp8_up_tc)                              \
+    FLAG(cuda_kv_cow)                               \
+    FLAG(cuda_copy_seq_batch)                       \
+    FLAG(mtp_bf16_to_q8)                            \
+    FLAG(cuda_moe_hybrid_tc)                        \
+    FLAG(coalesce_warm_unread)                      \
+    FLAG(cuda_fuse_sh_gate_wide)                    \
+    FLAG(wide_fast_n64)                             \
+    FLAG(qsa_pair_q8)                               \
+    FLAG(cuda_moe_iq3s_tc)                          \
+    FLAG(cuda_qsa_topk_v2)                          \
+    FLAG(cuda_qsa_shared_pfx)                       \
+    FLAG(cuda_draft_rows_graph)                     \
+    FLAG(bco_cold_prefix_split)                     \
+    FLAG(cpu_iq3_fast_vbmi)                         \
+    FLAG(cuda_agg_async_stage)                      \
+    FLAG(qsa_gather_epoch_reuse)                    \
+    FLAG(cuda_pinned_park)                          \
+    FLAG(win_low_ram_policy)                        \
+    FLAG(align_cache_every)                         \
+    FLAG(nvfp4_gpu_group)                           \
+    FLAG(cuda_moe_kquant_tc)                        \
+    FLAG(win_read_cached_normal)                    \
+    FLAG(cuda_agg_async_overlap)                    \
+    FLAG(cuda_vmm_inplace_resize)                   \
+    FLAG(cuda_moe_nvfp4_fused_aux)                  \
+    FLAG(solo_leviathan_dcut)                       \
+    FLAG(cuda_agg_bco)                              \
+    FLAG(bco_multi_wave)                            \
+    FLAG(bulk_pin_hot_rank)                         \
+    FLAG(direct_bulk_swap)                          \
+    FLAG(cuda_window_full_graph)                    \
+    FLAG(cuda_shexp_side_overlap)                   \
+    FLAG(cuda_gdn_mid_chain)                        \
+    FLAG(prefill_q8_fuse)                           \
+    FLAG(prefill_bf16_act)                          \
+    FLAG(nvfp4_scatter_strip)                       \
+    FLAG(nvfp4_x2_sm120)                            \
+    FLAG(q8_ws_tma_bk128)                           \
+    FLAG(muse_kv_cow)                               \
+    FLAG(muse_cascade_attn)                         \
+    FLAG(muse_pack_prefill)                         \
+    FLAG(muse_wide_fast)                            \
+    FLAG(fast_head_norm_rope)                       \
+    FLAG(df2_b16_fast)                              \
+    FLAG(draft_screen)                              \
+    FLAG(df2_gpu_embed)                             \
+    FLAG(muse_nvfp4_d128)                           \
+    FLAG(nvfp4_keep_scratch)                        \
+    FLAG(muse_df2_gpu_ring)                         \
+    FLAG(df2_ctx_cublas)                            \
+    FLAG(muse_dcut_low_slope)                       \
+    FLAG(muse_q8_decode_v2)                         \
+    FLAG(nvfp4_no_streamk)                          \
+    FLAG(wide_fast_n64_gt32)                        \
+    FLAG(cuda_uma_drop)                             \
+    FLAG(dense_solo_full_piece)                     \
+    FLAG(cuda_muse_batch_df2)                       \
+    FLAG(muse_nvfp4_dense)                          \
+    FLAG(cuda_muse_batch_df2_nvfp4_only)            \
+    FLAG(cuda_bf16_tc_r128)                         \
+    FLAG(shared_hn_scratch)                         \
+    FLAG(cuda_q80_wide_tc)                          \
+    FLAG(cuda_gdn_ro_wide)                          \
+    FLAG(cuda_draft_chain_graph)                    \
+    FLAG(cuda_batch_mtp_wide)                       \
+    FLAG(batch_partial_gdn_ro)                      \
+    FLAG(bulk_pin_cuda_agg_loan)                    \
+    FLAG(cuda_cpasync_ca)                           \
+    FLAG(wide_q6k_cpasync)                          \
+    FLAG(cuda_moe_kquant_nt512)                     \
+    FLAG(cuda_bmtp_r64)                             \
+    FLAG(cuda_bmtp_gdn_ro)                          \
+    FLAG(win_persistent_mirror)                     \
+    FLAG(q8_tma_bk64_narrow)                        \
+    FLAG(cuda_moe_nvfp4)                            \
+    FLAG(pack_head_batch)                           \
+    FLAG(bco_fuse_first_step)
+
+enum class CudaTierFlagBit : uint32_t {
+#define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,
+#define STRATA_CUDA_TIER_FLAG_ENUM_RESERVED(name) name,
+    STRATA_CUDA_TIER_FLAG_SLOTS(STRATA_CUDA_TIER_FLAG_ENUM_FIELD, STRATA_CUDA_TIER_FLAG_ENUM_RESERVED)
+#undef STRATA_CUDA_TIER_FLAG_ENUM_FIELD
+#undef STRATA_CUDA_TIER_FLAG_ENUM_RESERVED
+    kCount
+};
+
+inline constexpr size_t kCudaTierFlagCount = static_cast<size_t>(CudaTierFlagBit::kCount);
+inline constexpr size_t kCudaTierFlagMinWords = 3u;  // 192 bits immediately available; auto-expands past 192.
+
+inline constexpr size_t cuda_tier_flag_word_count(size_t flag_bit_count) noexcept {
+    const size_t needed = (flag_bit_count + 63u) / 64u;
+    return needed < kCudaTierFlagMinWords ? kCudaTierFlagMinWords : needed;
 }
 
-inline uint64_t pack_cuda_tier_flags_hi(const CudaTierDefaults& d) noexcept {
-    uint64_t f = 0;
-    if (d.nvfp4_gpu_group) f |= (uint64_t(1) << 0);
-    if (d.cuda_moe_kquant_tc) f |= (uint64_t(1) << 1);
-    if (d.win_read_cached_normal) f |= (uint64_t(1) << 2);
-    if (d.cuda_agg_async_overlap) f |= (uint64_t(1) << 3);
-    if (d.cuda_vmm_inplace_resize) f |= (uint64_t(1) << 4);
-    if (d.cuda_moe_nvfp4_fused_aux) f |= (uint64_t(1) << 5);
-    if (d.solo_leviathan_dcut) f |= (uint64_t(1) << 6);
-    if (d.cuda_agg_bco) f |= (uint64_t(1) << 7);
-    if (d.bco_multi_wave) f |= (uint64_t(1) << 8);
-    if (d.bulk_pin_hot_rank) f |= (uint64_t(1) << 9);
-    if (d.direct_bulk_swap) f |= (uint64_t(1) << 10);
-    if (d.cuda_window_full_graph) f |= (uint64_t(1) << 11);
-    if (d.cuda_shexp_side_overlap) f |= (uint64_t(1) << 12);
-    if (d.cuda_gdn_mid_chain) f |= (uint64_t(1) << 13);
-    if (d.prefill_q8_fuse) f |= (uint64_t(1) << 14);
-    if (d.prefill_bf16_act) f |= (uint64_t(1) << 15);
-    if (d.nvfp4_scatter_strip) f |= (uint64_t(1) << 16);
-    if (d.nvfp4_x2_sm120) f |= (uint64_t(1) << 17);
-    if (d.q8_ws_tma_bk128) f |= (uint64_t(1) << 18);
-    if (d.muse_kv_cow) f |= (uint64_t(1) << 19);
-    if (d.muse_cascade_attn) f |= (uint64_t(1) << 20);
-    if (d.muse_pack_prefill) f |= (uint64_t(1) << 21);
-    if (d.muse_wide_fast) f |= (uint64_t(1) << 22);
-    if (d.fast_head_norm_rope) f |= (uint64_t(1) << 23);
-    if (d.df2_b16_fast) f |= (uint64_t(1) << 24);
-    if (d.draft_screen) f |= (uint64_t(1) << 25);
-    if (d.df2_gpu_embed) f |= (uint64_t(1) << 26);
-    if (d.muse_nvfp4_d128) f |= (uint64_t(1) << 27);
-    if (d.nvfp4_keep_scratch) f |= (uint64_t(1) << 28);
-    if (d.muse_df2_gpu_ring) f |= (uint64_t(1) << 29);
-    if (d.df2_ctx_cublas) f |= (uint64_t(1) << 30);
-    if (d.muse_dcut_low_slope) f |= (uint64_t(1) << 31);
-    if (d.muse_q8_decode_v2) f |= (uint64_t(1) << 32);
-    if (d.nvfp4_no_streamk) f |= (uint64_t(1) << 33);
-    if (d.wide_fast_n64_gt32) f |= (uint64_t(1) << 34);
-    if (d.cuda_uma_drop) f |= (uint64_t(1) << 35);
-    if (d.dense_solo_full_piece) f |= (uint64_t(1) << 36);
-    if (d.cuda_muse_batch_df2) f |= (uint64_t(1) << 37);
-    if (d.muse_nvfp4_dense) f |= (uint64_t(1) << 38);
-    if (d.cuda_muse_batch_df2_nvfp4_only) f |= (uint64_t(1) << 39);
-    if (d.cuda_bf16_tc_r128) f |= (uint64_t(1) << 40);
-    if (d.shared_hn_scratch) f |= (uint64_t(1) << 41);
-    if (d.cuda_q80_wide_tc) f |= (uint64_t(1) << 42);
-    if (d.cuda_gdn_ro_wide) f |= (uint64_t(1) << 43);
-    if (d.cuda_draft_chain_graph) f |= (uint64_t(1) << 44);
-    if (d.cuda_batch_mtp_wide) f |= (uint64_t(1) << 45);
-    if (d.batch_partial_gdn_ro) f |= (uint64_t(1) << 46);
-    if (d.bulk_pin_cuda_agg_loan) f |= (uint64_t(1) << 47);
-    if (d.cuda_cpasync_ca) f |= (uint64_t(1) << 48);
-    if (d.wide_q6k_cpasync) f |= (uint64_t(1) << 49);
-    if (d.cuda_moe_kquant_nt512) f |= (uint64_t(1) << 50);
-    if (d.cuda_bmtp_r64) f |= (uint64_t(1) << 51);
-    if (d.cuda_bmtp_gdn_ro) f |= (uint64_t(1) << 52);
-    if (d.win_persistent_mirror) f |= (uint64_t(1) << 53);
-    if (d.q8_tma_bk64_narrow) f |= (uint64_t(1) << 54);
-    return f;
+inline constexpr size_t kCudaTierFlagWords = cuda_tier_flag_word_count(kCudaTierFlagCount);
+using CudaTierFlagWords = std::array<uint64_t, kCudaTierFlagWords>;
+
+struct CudaTierBoolFlagDesc {
+    CudaTierFlagBit bit;
+    bool CudaTierDefaults::*member;
+    const char* name;
+};
+
+inline constexpr CudaTierBoolFlagDesc kCudaTierBoolFlags[] = {
+#define STRATA_CUDA_TIER_FLAG_DESC_FIELD(name) {CudaTierFlagBit::name, &CudaTierDefaults::name, #name},
+#define STRATA_CUDA_TIER_FLAG_DESC_RESERVED(name)
+    STRATA_CUDA_TIER_FLAG_SLOTS(STRATA_CUDA_TIER_FLAG_DESC_FIELD, STRATA_CUDA_TIER_FLAG_DESC_RESERVED)
+#undef STRATA_CUDA_TIER_FLAG_DESC_FIELD
+#undef STRATA_CUDA_TIER_FLAG_DESC_RESERVED
+};
+
+inline constexpr size_t kCudaTierBoolFieldCount =
+    sizeof(kCudaTierBoolFlags) / sizeof(kCudaTierBoolFlags[0]);
+
+template <size_t NWords>
+inline constexpr void set_cuda_tier_flag_bit(std::array<uint64_t, NWords>& words, size_t bit_idx) noexcept {
+    words[bit_idx / 64u] |= (uint64_t(1) << (bit_idx % 64u));
 }
 
-inline void unpack_cuda_tier_flags(uint64_t f, CudaTierDefaults& d) noexcept {
-    d.bell_spin_backoff = (f & (uint64_t(1) << 0)) != 0;
-    d.idx_pool_fp16 = (f & (uint64_t(1) << 1)) != 0;
-    d.idx_pool_fp16_tc = (f & (uint64_t(1) << 2)) != 0;
-    d.demote_reclaim = (f & (uint64_t(1) << 3)) != 0;
-    d.vmm_big_pool = (f & (uint64_t(1) << 4)) != 0;
-    d.stage_rest_coalesce = (f & (uint64_t(1) << 5)) != 0;
-    d.nvfp4_swiglu_fuse = (f & (uint64_t(1) << 6)) != 0;
-    d.ple_global_prefetch = (f & (uint64_t(1) << 7)) != 0;
-    d.qsa_pair_nvfp4 = (f & (uint64_t(1) << 8)) != 0;
-    d.stage_lend_decode = (f & (uint64_t(1) << 9)) != 0;
-    d.q8_tma_bk64 = (f & (uint64_t(1) << 10)) != 0;
-    d.nvfp4_fast = (f & (uint64_t(1) << 11)) != 0;
-    d.fast_topp = (f & (uint64_t(1) << 12)) != 0;
-    d.cuda_gr_planes_mma = (f & (uint64_t(1) << 14)) != 0;
-    d.q8p_wide_tc = (f & (uint64_t(1) << 15)) != 0;
-    d.cuda_bf16_wide_gemv = (f & (uint64_t(1) << 16)) != 0;
-    d.cuda_moe_tiled = (f & (uint64_t(1) << 17)) != 0;
-    d.cuda_indirect_graph = (f & (uint64_t(1) << 18)) != 0;
-    d.lazy_kv_compact = (f & (uint64_t(1) << 19)) != 0;
-    d.cuda_canon_wkey = (f & (uint64_t(1) << 20)) != 0;
-    d.wide_fast_n32 = (f & (uint64_t(1) << 21)) != 0;
-    d.gpu_topk = (f & (uint64_t(1) << 22)) != 0;
-    d.bco_warm_resume = (f & (uint64_t(1) << 23)) != 0;
-    d.cuda_draft_graph = (f & (uint64_t(1) << 24)) != 0;
-    d.cuda_step_r64 = (f & (uint64_t(1) << 25)) != 0;
-    d.cuda_gpu_embed = (f & (uint64_t(1) << 26)) != 0;
-    d.cuda_bf16_tc_decode = (f & (uint64_t(1) << 27)) != 0;
-    d.cuda_moe_agg = (f & (uint64_t(1) << 28)) != 0;
-    d.cuda_agg_embed_bcast = (f & (uint64_t(1) << 29)) != 0;
-    d.cuda_agg_async_return = (f & (uint64_t(1) << 30)) != 0;
-    d.cuda_agg_defer_save = (f & (uint64_t(1) << 31)) != 0;
-    d.nvfp4_down_scatter = (f & (uint64_t(1) << 32)) != 0;
-    d.bulk_pin_mirror = (f & (uint64_t(1) << 33)) != 0;
-    d.bell_prearm = (f & (uint64_t(1) << 34)) != 0;
-    d.draft_graph = (f & (uint64_t(1) << 35)) != 0;
-    d.dense_q8_requant = (f & (uint64_t(1) << 36)) != 0;
-    d.cuda_gr_prefill_opt = (f & (uint64_t(1) << 37)) != 0;
-    d.cpu_nvfp4_avx512 = (f & (uint64_t(1) << 38)) != 0;
-    d.host_ram_guard_opt = (f & (uint64_t(1) << 39)) != 0;
-    d.dense_tc_skip_output_note = (f & (uint64_t(1) << 40)) != 0;
-    d.gr_q8_down_inject_pair = (f & (uint64_t(1) << 41)) != 0;
-    d.gr_norm_q8_fused = (f & (uint64_t(1) << 42)) != 0;
-    d.hc_fp8_gr_opt = (f & (uint64_t(1) << 43)) != 0;
-    d.hc_fp8_up_tc = (f & (uint64_t(1) << 44)) != 0;
-    d.cuda_kv_cow = (f & (uint64_t(1) << 45)) != 0;
-    d.cuda_copy_seq_batch = (f & (uint64_t(1) << 46)) != 0;
-    d.mtp_bf16_to_q8 = (f & (uint64_t(1) << 47)) != 0;
-    d.cuda_moe_hybrid_tc = (f & (uint64_t(1) << 48)) != 0;
-    d.coalesce_warm_unread = (f & (uint64_t(1) << 49)) != 0;
-    d.cuda_fuse_sh_gate_wide = (f & (uint64_t(1) << 50)) != 0;
-    d.wide_fast_n64 = (f & (uint64_t(1) << 51)) != 0;
-    d.qsa_pair_q8 = (f & (uint64_t(1) << 52)) != 0;
-    d.cuda_moe_iq3s_tc = (f & (uint64_t(1) << 53)) != 0;
-    d.cuda_qsa_topk_v2 = (f & (uint64_t(1) << 54)) != 0;
-    d.cuda_qsa_shared_pfx = (f & (uint64_t(1) << 55)) != 0;
-    d.cuda_draft_rows_graph = (f & (uint64_t(1) << 56)) != 0;
-    d.bco_cold_prefix_split = (f & (uint64_t(1) << 57)) != 0;
-    d.cpu_iq3_fast_vbmi = (f & (uint64_t(1) << 58)) != 0;
-    d.cuda_agg_async_stage = (f & (uint64_t(1) << 59)) != 0;
-    d.qsa_gather_epoch_reuse = (f & (uint64_t(1) << 60)) != 0;
-    d.cuda_pinned_park = (f & (uint64_t(1) << 61)) != 0;
-    d.win_low_ram_policy = (f & (uint64_t(1) << 62)) != 0;
-    d.align_cache_every = (f & (uint64_t(1) << 63)) != 0;
+template <size_t NWords>
+inline constexpr bool test_cuda_tier_flag_bit(const std::array<uint64_t, NWords>& words, size_t bit_idx) noexcept {
+    return (words[bit_idx / 64u] & (uint64_t(1) << (bit_idx % 64u))) != 0u;
 }
 
-inline void unpack_cuda_tier_flags_hi(uint64_t f, CudaTierDefaults& d) noexcept {
-    d.nvfp4_gpu_group = (f & (uint64_t(1) << 0)) != 0;
-    d.cuda_moe_kquant_tc = (f & (uint64_t(1) << 1)) != 0;
-    d.win_read_cached_normal = (f & (uint64_t(1) << 2)) != 0;
-    d.cuda_agg_async_overlap = (f & (uint64_t(1) << 3)) != 0;
-    d.cuda_vmm_inplace_resize = (f & (uint64_t(1) << 4)) != 0;
-    d.cuda_moe_nvfp4_fused_aux = (f & (uint64_t(1) << 5)) != 0;
-    d.solo_leviathan_dcut = (f & (uint64_t(1) << 6)) != 0;
-    d.cuda_agg_bco = (f & (uint64_t(1) << 7)) != 0;
-    d.bco_multi_wave = (f & (uint64_t(1) << 8)) != 0;
-    d.bulk_pin_hot_rank = (f & (uint64_t(1) << 9)) != 0;
-    d.direct_bulk_swap = (f & (uint64_t(1) << 10)) != 0;
-    d.cuda_window_full_graph = (f & (uint64_t(1) << 11)) != 0;
-    d.cuda_shexp_side_overlap = (f & (uint64_t(1) << 12)) != 0;
-    d.cuda_gdn_mid_chain = (f & (uint64_t(1) << 13)) != 0;
-    d.prefill_q8_fuse = (f & (uint64_t(1) << 14)) != 0;
-    d.prefill_bf16_act = (f & (uint64_t(1) << 15)) != 0;
-    d.nvfp4_scatter_strip = (f & (uint64_t(1) << 16)) != 0;
-    d.nvfp4_x2_sm120 = (f & (uint64_t(1) << 17)) != 0;
-    d.q8_ws_tma_bk128 = (f & (uint64_t(1) << 18)) != 0;
-    d.muse_kv_cow = (f & (uint64_t(1) << 19)) != 0;
-    d.muse_cascade_attn = (f & (uint64_t(1) << 20)) != 0;
-    d.muse_pack_prefill = (f & (uint64_t(1) << 21)) != 0;
-    d.muse_wide_fast = (f & (uint64_t(1) << 22)) != 0;
-    d.fast_head_norm_rope = (f & (uint64_t(1) << 23)) != 0;
-    d.df2_b16_fast = (f & (uint64_t(1) << 24)) != 0;
-    d.draft_screen = (f & (uint64_t(1) << 25)) != 0;
-    d.df2_gpu_embed = (f & (uint64_t(1) << 26)) != 0;
-    d.muse_nvfp4_d128 = (f & (uint64_t(1) << 27)) != 0;
-    d.nvfp4_keep_scratch = (f & (uint64_t(1) << 28)) != 0;
-    d.muse_df2_gpu_ring = (f & (uint64_t(1) << 29)) != 0;
-    d.df2_ctx_cublas = (f & (uint64_t(1) << 30)) != 0;
-    d.muse_dcut_low_slope = (f & (uint64_t(1) << 31)) != 0;
-    d.muse_q8_decode_v2 = (f & (uint64_t(1) << 32)) != 0;
-    d.nvfp4_no_streamk = (f & (uint64_t(1) << 33)) != 0;
-    d.wide_fast_n64_gt32 = (f & (uint64_t(1) << 34)) != 0;
-    d.cuda_uma_drop = (f & (uint64_t(1) << 35)) != 0;
-    d.dense_solo_full_piece = (f & (uint64_t(1) << 36)) != 0;
-    d.cuda_muse_batch_df2 = (f & (uint64_t(1) << 37)) != 0;
-    d.muse_nvfp4_dense = (f & (uint64_t(1) << 38)) != 0;
-    d.cuda_muse_batch_df2_nvfp4_only = (f & (uint64_t(1) << 39)) != 0;
-    d.cuda_bf16_tc_r128 = (f & (uint64_t(1) << 40)) != 0;
-    d.shared_hn_scratch = (f & (uint64_t(1) << 41)) != 0;
-    d.cuda_q80_wide_tc = (f & (uint64_t(1) << 42)) != 0;
-    d.cuda_gdn_ro_wide = (f & (uint64_t(1) << 43)) != 0;
-    d.cuda_draft_chain_graph = (f & (uint64_t(1) << 44)) != 0;
-    d.cuda_batch_mtp_wide = (f & (uint64_t(1) << 45)) != 0;
-    d.batch_partial_gdn_ro = (f & (uint64_t(1) << 46)) != 0;
-    d.bulk_pin_cuda_agg_loan = (f & (uint64_t(1) << 47)) != 0;
-    d.cuda_cpasync_ca = (f & (uint64_t(1) << 48)) != 0;
-    d.wide_q6k_cpasync = (f & (uint64_t(1) << 49)) != 0;
-    d.cuda_moe_kquant_nt512 = (f & (uint64_t(1) << 50)) != 0;
-    d.cuda_bmtp_r64 = (f & (uint64_t(1) << 51)) != 0;
-    d.cuda_bmtp_gdn_ro = (f & (uint64_t(1) << 52)) != 0;
-    d.win_persistent_mirror = (f & (uint64_t(1) << 53)) != 0;
-    d.q8_tma_bk64_narrow = (f & (uint64_t(1) << 54)) != 0;
+inline constexpr CudaTierFlagWords pack_cuda_tier_flag_words(const CudaTierDefaults& d) noexcept {
+    CudaTierFlagWords words{};
+#define STRATA_CUDA_TIER_PACK_FIELD(name)                                          \
+    if (d.name) {                                                                  \
+        set_cuda_tier_flag_bit(words, static_cast<size_t>(CudaTierFlagBit::name)); \
+    }
+#define STRATA_CUDA_TIER_PACK_RESERVED(name)
+    STRATA_CUDA_TIER_FLAG_SLOTS(STRATA_CUDA_TIER_PACK_FIELD, STRATA_CUDA_TIER_PACK_RESERVED)
+#undef STRATA_CUDA_TIER_PACK_FIELD
+#undef STRATA_CUDA_TIER_PACK_RESERVED
+    return words;
 }
+
+inline constexpr void unpack_cuda_tier_flag_words(const CudaTierFlagWords& words, CudaTierDefaults& d) noexcept {
+#define STRATA_CUDA_TIER_UNPACK_FIELD(name) \
+    d.name = test_cuda_tier_flag_bit(words, static_cast<size_t>(CudaTierFlagBit::name));
+#define STRATA_CUDA_TIER_UNPACK_RESERVED(name)
+    STRATA_CUDA_TIER_FLAG_SLOTS(STRATA_CUDA_TIER_UNPACK_FIELD, STRATA_CUDA_TIER_UNPACK_RESERVED)
+#undef STRATA_CUDA_TIER_UNPACK_FIELD
+#undef STRATA_CUDA_TIER_UNPACK_RESERVED
+}
+
+template <size_t WordIdx>
+inline constexpr void unpack_cuda_tier_flag_word(uint64_t f, CudaTierDefaults& d) noexcept {
+    static_assert(WordIdx < kCudaTierFlagWords, "CUDA tier flag word index out of range");
+#define STRATA_CUDA_TIER_UNPACK_WORD_FIELD(name)                                                  \
+    if constexpr (static_cast<size_t>(CudaTierFlagBit::name) / 64u == WordIdx) {                  \
+        d.name = (f & (uint64_t(1) << (static_cast<size_t>(CudaTierFlagBit::name) % 64u))) != 0u; \
+    }
+#define STRATA_CUDA_TIER_UNPACK_WORD_RESERVED(name)
+    STRATA_CUDA_TIER_FLAG_SLOTS(STRATA_CUDA_TIER_UNPACK_WORD_FIELD, STRATA_CUDA_TIER_UNPACK_WORD_RESERVED)
+#undef STRATA_CUDA_TIER_UNPACK_WORD_FIELD
+#undef STRATA_CUDA_TIER_UNPACK_WORD_RESERVED
+    (void) f;
+    (void) d;
+}
+
+#undef STRATA_CUDA_TIER_FLAG_SLOTS
+
+inline constexpr uint64_t pack_cuda_tier_flags(const CudaTierDefaults& d) noexcept {
+    return pack_cuda_tier_flag_words(d)[0];
+}
+
+inline constexpr uint64_t pack_cuda_tier_flags_hi(const CudaTierDefaults& d) noexcept {
+    return pack_cuda_tier_flag_words(d)[1];
+}
+
+inline constexpr void unpack_cuda_tier_flags(uint64_t f, CudaTierDefaults& d) noexcept {
+    unpack_cuda_tier_flag_word<0>(f, d);
+}
+
+inline constexpr void unpack_cuda_tier_flags_hi(uint64_t f, CudaTierDefaults& d) noexcept {
+    unpack_cuda_tier_flag_word<1>(f, d);
+}
+
+inline constexpr CudaTierFlagWords kDefaultCudaTierFlagWords = pack_cuda_tier_flag_words(CudaTierDefaults{});
+
+constexpr bool validate_cuda_tier_flag_table() noexcept {
+    CudaTierDefaults seen{};
+    seen.nvfp4_fast = false;
+    for (size_t i = 0; i < kCudaTierBoolFieldCount; ++i) {
+        const size_t bit_i = static_cast<size_t>(kCudaTierBoolFlags[i].bit);
+        const auto member = kCudaTierBoolFlags[i].member;
+        if (member == nullptr || bit_i >= kCudaTierFlagCount) return false;
+        if (i > 0 && bit_i <= static_cast<size_t>(kCudaTierBoolFlags[i - 1].bit)) return false;
+        if (seen.*member) return false;
+        seen.*member = true;
+    }
+    if (kDefaultCudaTierFlagWords[0] != (uint64_t(1) << static_cast<size_t>(CudaTierFlagBit::nvfp4_fast))) {
+        return false;
+    }
+    for (size_t w = 1; w < kCudaTierFlagWords; ++w) {
+        if (kDefaultCudaTierFlagWords[w] != 0u) return false;
+    }
+    const CudaTierDefaults base{};
+    CudaTierDefaults unpacked{};
+    for (size_t i = 0; i < kCudaTierBoolFieldCount; ++i) {
+        unpacked.*(kCudaTierBoolFlags[i].member) = !(base.*(kCudaTierBoolFlags[i].member));
+    }
+    unpack_cuda_tier_flag_words(kDefaultCudaTierFlagWords, unpacked);
+    for (size_t i = 0; i < kCudaTierBoolFieldCount; ++i) {
+        if (unpacked.*(kCudaTierBoolFlags[i].member) != base.*(kCudaTierBoolFlags[i].member)) return false;
+    }
+    return true;
+}
+
+static_assert(kCudaTierFlagCount >= 119u,
+              "expected at least 119 logical bit slots (baseline 118 live bool fields + 1 retired slot at bit 13)");
+static_assert(kCudaTierFlagCount == kCudaTierBoolFieldCount + 1u,
+              "kCudaTierFlagCount must equal kCudaTierBoolFieldCount + 1 (sole retired legacy slot at bit 13)");
+static_assert(kCudaTierFlagWords >= 3u,
+              "CudaTierFlagWords must reserve at least 3 uint64_t words (192 bits)");
+static_assert(kCudaTierFlagCount <= kCudaTierFlagWords * 64u,
+              "CudaTierFlagWords must cover every CudaTierFlagBit slot");
+static_assert(cuda_tier_flag_word_count(192u) == 3u && cuda_tier_flag_word_count(193u) == 4u,
+              "cuda_tier_flag_word_count must auto-expand past 192 bits");
+static_assert(static_cast<uint32_t>(CudaTierFlagBit::nvfp4_fast) == 11u,
+              "nvfp4_fast anchor bit must remain 11");
+static_assert(static_cast<uint32_t>(CudaTierFlagBit::reserved_legacy_13) == 13u,
+              "retired legacy gap must remain at bit 13");
+static_assert(static_cast<uint32_t>(CudaTierFlagBit::align_cache_every) == 63u,
+              "align_cache_every anchor bit must remain 63");
+static_assert(static_cast<uint32_t>(CudaTierFlagBit::nvfp4_gpu_group) == 64u,
+              "nvfp4_gpu_group anchor bit must remain 64 (flags_hi bit 0)");
+static_assert(static_cast<uint32_t>(CudaTierFlagBit::win_persistent_mirror) == 117u,
+              "win_persistent_mirror anchor bit must remain 117 (flags_hi bit 53)");
+static_assert(static_cast<uint32_t>(CudaTierFlagBit::q8_tma_bk64_narrow) == 118u,
+              "q8_tma_bk64_narrow anchor bit must remain 118 (flags_hi bit 54)");
+static_assert(validate_cuda_tier_flag_table(),
+              "CudaTierDefaults flag table invariants or default packing check failed");
 
 inline uint32_t float_to_u32(float v) noexcept {
     uint32_t bits = 0;
@@ -2138,8 +2385,7 @@ inline double u64_to_double(uint64_t bits) noexcept {
 
 struct ActiveCudaTierStore {
     std::atomic<uint64_t> seq{0};
-    std::atomic<uint64_t> flags{uint64_t(1) << 11};  // nvfp4_fast = true (origin/main baseline)
-    std::atomic<uint64_t> flags_hi{0};               // logical bits 64..127
+    std::array<std::atomic<uint64_t>, kCudaTierFlagWords> flag_words;
     std::atomic<int32_t> win_mirror{-1};
     std::atomic<int32_t> win_read_ahead{-1};
     std::atomic<int32_t> pinned_row_ring_mib{0};
@@ -2166,7 +2412,17 @@ struct ActiveCudaTierStore {
     std::atomic<int32_t> cuda_step_rmax{64};
     std::atomic<int32_t> vram_reserve_cap_mib{0};
     std::atomic<uint64_t> solo_dcut_min_slope_bits{0};
+
+    template <size_t... Is>
+    constexpr ActiveCudaTierStore(std::index_sequence<Is...>) noexcept
+        : flag_words{{ {kDefaultCudaTierFlagWords[Is]}... }} {}
+
+    constexpr ActiveCudaTierStore() noexcept
+        : ActiveCudaTierStore(std::make_index_sequence<kCudaTierFlagWords>{}) {}
 };
+
+static_assert(std::tuple_size<decltype(ActiveCudaTierStore::flag_words)>::value == kCudaTierFlagWords,
+              "ActiveCudaTierStore::flag_words must have kCudaTierFlagWords words");
 
 inline ActiveCudaTierStore& active_cuda_tier_store() noexcept {
     static ActiveCudaTierStore store{};
@@ -2177,6 +2433,7 @@ inline ActiveCudaTierStore& active_cuda_tier_store() noexcept {
 
 /// Publish the active runtime CUDA tier defaults snapshot (thread-safe, tear-free).
 inline void set_active_cuda_tier_defaults(const CudaTierDefaults& d) noexcept {
+    const detail::CudaTierFlagWords flag_words = detail::pack_cuda_tier_flag_words(d);
     detail::ActiveCudaTierStore& st = detail::active_cuda_tier_store();
     uint64_t cur = st.seq.load(std::memory_order_relaxed);
     for (;;) {
@@ -2191,8 +2448,9 @@ inline void set_active_cuda_tier_defaults(const CudaTierDefaults& d) noexcept {
     // Release fence ensures the odd sequence write is ordered before all relaxed payload stores on
     // weakly-ordered architectures (ARM64 / C++17 abstract machine), pairing with the reader's acquire fence.
     std::atomic_thread_fence(std::memory_order_release);
-    st.flags.store(detail::pack_cuda_tier_flags(d), std::memory_order_relaxed);
-    st.flags_hi.store(detail::pack_cuda_tier_flags_hi(d), std::memory_order_relaxed);
+    for (size_t w = 0; w < detail::kCudaTierFlagWords; ++w) {
+        st.flag_words[w].store(flag_words[w], std::memory_order_relaxed);
+    }
     st.win_mirror.store(static_cast<int32_t>(d.win_mirror_default), std::memory_order_relaxed);
     st.win_read_ahead.store(static_cast<int32_t>(d.win_read_ahead_default), std::memory_order_relaxed);
     st.pinned_row_ring_mib.store(static_cast<int32_t>(d.pinned_row_ring_mib), std::memory_order_relaxed);
@@ -2229,8 +2487,10 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
     for (;;) {
         const uint64_t s1 = st.seq.load(std::memory_order_acquire);
         if ((s1 & 1u) != 0u) continue;
-        const uint64_t flags = st.flags.load(std::memory_order_relaxed);
-        const uint64_t flags_hi = st.flags_hi.load(std::memory_order_relaxed);
+        detail::CudaTierFlagWords flag_words{};
+        for (size_t w = 0; w < detail::kCudaTierFlagWords; ++w) {
+            flag_words[w] = st.flag_words[w].load(std::memory_order_relaxed);
+        }
         const int32_t wm = st.win_mirror.load(std::memory_order_relaxed);
         const int32_t wra = st.win_read_ahead.load(std::memory_order_relaxed);
         const int32_t prr = st.pinned_row_ring_mib.load(std::memory_order_relaxed);
@@ -2261,8 +2521,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
         const uint64_t s2 = st.seq.load(std::memory_order_relaxed);
         if (s1 == s2) {
             CudaTierDefaults d{};
-            detail::unpack_cuda_tier_flags(flags, d);
-            detail::unpack_cuda_tier_flags_hi(flags_hi, d);
+            detail::unpack_cuda_tier_flag_words(flag_words, d);
             d.win_mirror_default = static_cast<int>(wm);
             d.win_read_ahead_default = static_cast<int>(wra);
             d.pinned_row_ring_mib = static_cast<int>(prr);
