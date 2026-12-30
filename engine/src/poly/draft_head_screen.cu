@@ -766,6 +766,9 @@ __device__ __forceinline__ unsigned long long px_radix_kth(TopShared<MAX_CAND>& 
                 if (lane >= o) incl += v;
             }
             const int need = f.need, excl = incl - sum;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __syncwarp();
+#endif
             if (excl < need && incl >= need) {
                 int a = excl, j = 0;
                 while (j < 7 && a + b[j] < need) a += b[j++];
@@ -1226,6 +1229,7 @@ __global__ void __launch_bounds__(512) screen_topk_rescore_kernel(
         }
         __syncthreads();
         total = f.cnt;
+        __syncthreads();
 
         // Peaked-distribution guard: ensure we always rescore at least min(max(2*k, 32), kScreenTopCand, valid_cnt)
         // candidates even when top-1 logit sits > kScreenTopWide above #2..#k.
@@ -1765,6 +1769,7 @@ __global__ void __launch_bounds__(512) screen_topk_rescore_wide_kernel(
         }
         __syncthreads();
         total = f.cnt;
+        __syncthreads();
 
         const int min_want = min(max(k * 2, 32), min(kScreenTopCand, valid_cnt));
         if (total < min_want) {
