@@ -923,6 +923,58 @@ void test_tc_prompt_attention() {
     std::printf("PASS: SM80+ TC prompt attention (FP16 max_diff=%.2e, Q8_0 max_diff=%.2e)\n", d_fp16, d_q8);
 }
 
+void test_tc_idx_score4() {
+    cudaStream_t st = nullptr;
+    CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "idx tc stream");
+    constexpr int kRows = 64;
+    constexpr int kPos = 512;
+    constexpr int kPool = kPos + kRows;
+    constexpr int kStride = 768;
+    constexpr int kDim = 128;
+    constexpr int kHeads = 4;
+    const float wscale = 1.0f / std::sqrt((float) (kDim * kHeads));
+
+    auto h_q = make_f32((size_t) kRows * kHeads * kDim, 9301, 1.5f);
+    auto h_w = make_f32((size_t) kRows * kHeads, 9302, 0.8f);
+    auto h_kf = make_f32((size_t) kPool * kDim, 9303, 1.2f);
+
+    float *dq = nullptr, *dw = nullptr, *dkf = nullptr, *dsc_tc = nullptr, *dsc_ref = nullptr;
+    uint16_t* dk16 = nullptr;
+    const size_t sc_elems = (size_t) kRows * kStride;
+    CHECK(cudaMalloc(&dq, h_q.size() * sizeof(float)) == cudaSuccess, "malloc idx dq");
+    CHECK(cudaMalloc(&dw, h_w.size() * sizeof(float)) == cudaSuccess, "malloc idx dw");
+    CHECK(cudaMalloc(&dkf, h_kf.size() * sizeof(float)) == cudaSuccess, "malloc idx dkf");
+    CHECK(cudaMalloc(&dk16, (size_t) kPool * kDim * sizeof(uint16_t)) == cudaSuccess, "malloc idx dk16");
+    CHECK(cudaMalloc(&dsc_tc, sc_elems * sizeof(float)) == cudaSuccess, "malloc idx sc_tc");
+    CHECK(cudaMalloc(&dsc_ref, sc_elems * sizeof(float)) == cudaSuccess, "malloc idx sc_ref");
+    CHECK(cudaMemset(dsc_tc, 0, sc_elems * sizeof(float)) == cudaSuccess, "zero sc_tc");
+    CHECK(cudaMemset(dsc_ref, 0, sc_elems * sizeof(float)) == cudaSuccess, "zero sc_ref");
+    CHECK(cudaMemcpy(dq, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "H2D idx q");
+    CHECK(cudaMemcpy(dw, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "H2D idx w");
+    CHECK(cudaMemcpy(dkf, h_kf.data(), h_kf.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "H2D idx k");
+    store_f16(dkf, dk16, kDim, 0, kPool, st);
+
+    nemochonk::idx_score4(dq, dw, dk16, dsc_tc, kStride, kRows, kPos, wscale, st);
+    nemochonk::idx_score_f16(dq, dw, dk16, dsc_ref, kStride, kDim, kHeads, kPos, kRows, wscale, st);
+    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "sync idx tc");
+
+    std::vector<float> s_tc(sc_elems), s_ref(sc_elems);
+    CHECK(cudaMemcpy(s_tc.data(), dsc_tc, sc_elems * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "D2H sc_tc");
+    CHECK(cudaMemcpy(s_ref.data(), dsc_ref, sc_elems * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "D2H sc_ref");
+    float mx = 0.0f;
+    for (int r = 0; r < kRows; ++r) {
+        for (int p = 0; p <= kPos + r; ++p) {
+            const size_t idx = (size_t) r * kStride + (size_t) p;
+            CHECK(std::isfinite(s_tc[idx]), "idx tc score finite");
+            mx = std::max(mx, std::fabs(s_tc[idx] - s_ref[idx]));
+        }
+    }
+    CHECK(mx < 1e-3f, "SM80+ TC idx_score4 matches scalar idx_score_f16");
+    for (void* p : {(void*) dq, (void*) dw, (void*) dkf, (void*) dk16, (void*) dsc_tc, (void*) dsc_ref}) cudaFree(p);
+    cudaStreamDestroy(st);
+    std::printf("PASS: SM80+ TC idx_score4 parity (max_diff=%.2e)\n", mx);
+}
+
 void test_mtp_stochastic_top16(const fs::path& model_path, const fs::path& draft_path) {
     Options o = base_opts(model_path);
     o.draft_model = draft_path.string();
@@ -994,6 +1046,7 @@ int main() {
     test_idx_select_smem_and_layer_split(model_path);
     test_ro_verify_and_look32_burst(model_path);
     test_tc_prompt_attention();
+    test_tc_idx_score4();
 
     std::printf("poly_nemochonk_test: %d checks passed\n", g_checks);
     return 0;

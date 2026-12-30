@@ -286,13 +286,21 @@ private:
     void* gqa_stage_ = nullptr;
     size_t gqa_stage_lent_bytes_ = 0, gqa_stage_static_bytes_ = 0;
     void* gqa_copy_st_ = nullptr;
-    void* gqa_copy_bounce_ = nullptr;   ///< two pinned slots for staging heap-source streamed experts
-    void* gqa_copy_ev_[2] = {nullptr, nullptr};
+    static constexpr int kGqaBounceSlots = 4;
+    void* gqa_copy_bounce_ = nullptr;   ///< four pinned slots for staging heap-source streamed experts
+    void* gqa_copy_ev_[kGqaBounceSlots] = {nullptr, nullptr, nullptr, nullptr};
+    bool gqa_bounce_armed_[kGqaBounceSlots] = {false, false, false, false};
+    void* gqa_copy_done_ev_ = nullptr;
+    void* gqa_stage_use_ev_ = nullptr;
+    bool gqa_stage_use_armed_ = false;
+    void* h_prompt_in_ev_ = nullptr;
+    bool h_prompt_in_async_ = false;
     size_t gqa_stage_slots_ = 0, gqa_slot_stride_ = 0;
     int stage_layer_ = -1, stage_epoch_ = 0;
     std::vector<int> stage_slot_exp_, stage_slot_epoch_;
     bool stream_on_ = true;
     int stream_min_uses_ = 16;
+    bool stream_min_uses_explicit_ = false;
     std::vector<int> s_counts_, s_off_, s_cursor_, s_slot_, s_cpu_counts_;
     std::vector<int32_t> s_all_exp_, s_all_tok_, s_grouped_tok_;
     std::vector<float> s_all_wf_, s_grouped_w_;
