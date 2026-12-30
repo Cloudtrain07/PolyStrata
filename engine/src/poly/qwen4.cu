@@ -13764,7 +13764,7 @@ __device__ __forceinline__ void seg_load_kv8_hip(const QsaSegSlot& sl, size_t ce
 #pragma unroll
         for (int j = 0; j < 8; ++j) out8[j] = float(b[j]) * sc;
     } else if constexpr (KV_MODE == kQsaSegNvfp4) {
-        load_k8_nvfp4(static_cast<const uint8_t*>(prim), cell, kvh, n_kv, dim, d0, out8);
+        load_k8_nvfp4<false>(static_cast<const uint8_t*>(prim), QsaNv4PfxArg{}, cell, kvh, n_kv, dim, d0, out8);
     } else {
         const int nb_head = dim >> 5;
         const int nb_row = n_kv * nb_head;
@@ -14110,10 +14110,10 @@ q4_seg_attend_split_hip_kernel(const float* __restrict__ q, const QsaSegSlot* __
         }
         for (; c + 3 < n_here; c += 4) {
             const int c0i = scell[c + 0], c1i = scell[c + 1], c2i = scell[c + 2], c3i = scell[c + 3];
-            const float v0 = (c0i >= 0) ? seg_load_kv_elem<KV_MODE>(sl, true, (size_t) c0i, kvh, n_kv, dim, q8_rs, tid) : 0.0f;
-            const float v1 = (c1i >= 0) ? seg_load_kv_elem<KV_MODE>(sl, true, (size_t) c1i, kvh, n_kv, dim, q8_rs, tid) : 0.0f;
-            const float v2 = (c2i >= 0) ? seg_load_kv_elem<KV_MODE>(sl, true, (size_t) c2i, kvh, n_kv, dim, q8_rs, tid) : 0.0f;
-            const float v3 = (c3i >= 0) ? seg_load_kv_elem<KV_MODE>(sl, true, (size_t) c3i, kvh, n_kv, dim, q8_rs, tid) : 0.0f;
+            const float v0 = (c0i >= 0) ? seg_load_kv_elem<KV_MODE, false>(&sl, true, (size_t) c0i, kvh, n_kv, dim, q8_rs, tid) : 0.0f;
+            const float v1 = (c1i >= 0) ? seg_load_kv_elem<KV_MODE, false>(&sl, true, (size_t) c1i, kvh, n_kv, dim, q8_rs, tid) : 0.0f;
+            const float v2 = (c2i >= 0) ? seg_load_kv_elem<KV_MODE, false>(&sl, true, (size_t) c2i, kvh, n_kv, dim, q8_rs, tid) : 0.0f;
+            const float v3 = (c3i >= 0) ? seg_load_kv_elem<KV_MODE, false>(&sl, true, (size_t) c3i, kvh, n_kv, dim, q8_rs, tid) : 0.0f;
             const float vs[4] = {v0, v1, v2, v3};
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
@@ -14138,7 +14138,7 @@ q4_seg_attend_split_hip_kernel(const float* __restrict__ q, const QsaSegSlot* __
         for (; c < n_here; ++c) {
             const int ci = scell[c];
             if (ci < 0) continue;
-            const float v = seg_load_kv_elem<KV_MODE>(sl, true, (size_t) ci, kvh, n_kv, dim, q8_rs, tid);
+            const float v = seg_load_kv_elem<KV_MODE, false>(&sl, true, (size_t) ci, kvh, n_kv, dim, q8_rs, tid);
             if ((G & 3) == 0) {
                 const float4* p4 = reinterpret_cast<const float4*>(&spt[c][0]);
 #pragma unroll
