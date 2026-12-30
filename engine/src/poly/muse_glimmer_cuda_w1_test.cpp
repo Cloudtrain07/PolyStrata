@@ -274,21 +274,54 @@ void test_cuda_w1([[maybe_unused]] const std::string& tmp) {
                               cudaMemcpy(d_r_got, r0_h.data(), cnt * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
                           "init fused norm r");
 
+                    constexpr int kNumTaps = 5;
+                    constexpr int kTapSlot = 4;  // last slot verifies exact end-of-buffer safety
+                    const int64_t tap_stride = (int64_t) kNumTaps * (int64_t) ne;
+                    const size_t tap_cnt = (size_t) rows * (size_t) tap_stride;
+                    float* d_tap_buf = nullptr;
+                    CHECK(cudaMalloc((void**) &d_tap_buf, tap_cnt * sizeof(float)) == cudaSuccess,
+                          "alloc fused norm tap buf");
+                    const std::vector<float> tap_canary(tap_cnt, -555.25f);
+                    CHECK(cudaMemcpy(d_tap_buf, tap_canary.data(), tap_cnt * sizeof(float),
+                                     cudaMemcpyHostToDevice) == cudaSuccess,
+                          "init fused norm tap canary");
+                    float* const d_tap_slot = d_tap_buf + (size_t) kTapSlot * (size_t) ne;
+
                     rms_norm(d_y, d_wp, d_cur, ne, rows, kPostEps, st);
                     kernels::native_add_rms_norm_q8_1(d_r_ref, d_cur, d_wr, d_xn_ref, d_xq_ref, ne, rows, kPreEps, 1024, st);
                     muse_post_add_pre_rms_norm_q8_1(d_y, d_wp, kPostEps, d_r_got, d_wr, kPreEps, d_xn_got, d_xq_got, ne,
-                                                    rows, st);
+                                                    rows, st, d_tap_slot, tap_stride);
                     CHECK(cudaStreamSynchronize(st) == cudaSuccess, "sync fused norm");
 
-                    std::vector<float> hr_ref(cnt), hr_got(cnt), hxn_ref(cnt), hxn_got(cnt);
+                    std::vector<float> hr_ref(cnt), hr_got(cnt), hxn_ref(cnt), hxn_got(cnt), htap_got(tap_cnt);
                     std::vector<uint8_t> hq_ref(qb), hq_got(qb);
                     CHECK(cudaMemcpy(hr_ref.data(), d_r_ref, cnt * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
                               cudaMemcpy(hr_got.data(), d_r_got, cnt * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
                               cudaMemcpy(hxn_ref.data(), d_xn_ref, cnt * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
                               cudaMemcpy(hxn_got.data(), d_xn_got, cnt * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
                               cudaMemcpy(hq_ref.data(), d_xq_ref, qb, cudaMemcpyDeviceToHost) == cudaSuccess &&
-                              cudaMemcpy(hq_got.data(), d_xq_got, qb, cudaMemcpyDeviceToHost) == cudaSuccess,
+                              cudaMemcpy(hq_got.data(), d_xq_got, qb, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                              cudaMemcpy(htap_got.data(), d_tap_buf, tap_cnt * sizeof(float),
+                                         cudaMemcpyDeviceToHost) == cudaSuccess,
                           "read fused norm");
+                    for (int rr = 0; rr < rows; ++rr) {
+                        for (int sl = 0; sl < kNumTaps; ++sl) {
+                            const size_t tb = (size_t) rr * (size_t) tap_stride + (size_t) sl * (size_t) ne;
+                            const size_t rb = (size_t) rr * (size_t) ne;
+                            for (int i = 0; i < ne; ++i) {
+                                if (sl == kTapSlot) {
+                                    uint32_t bt = 0, br = 0;
+                                    std::memcpy(&bt, &htap_got[tb + (size_t) i], 4);
+                                    std::memcpy(&br, &hr_got[rb + (size_t) i], 4);
+                                    CHECK(bt == br, "muse_post_add_pre_rms_norm_q8_1 tap_dst not 0-ULP bit-exact");
+                                } else {
+                                    CHECK(htap_got[tb + (size_t) i] == -555.25f,
+                                          "muse_post_add_pre_rms_norm_q8_1 tap_dst clobbered adjacent slot");
+                                }
+                            }
+                        }
+                    }
+                    cudaFree(d_tap_buf);
                     worst_r = std::max(worst_r, max_abs_diff_f32(hr_got, hr_ref));
                     worst_xn = std::max(worst_xn, max_abs_diff_f32(hxn_got, hxn_ref));
 
@@ -366,20 +399,53 @@ void test_cuda_w1([[maybe_unused]] const std::string& tmp) {
                     const size_t cnt = (size_t) rows * (size_t) ne;
                     std::vector<float> hr_ref(cnt), hr_got(cnt), hxn_ref(cnt), hxn_got(cnt);
 
-                    // 1) muse_post_add_pre_rms_norm_f32 vs rms_norm + axpy + rms_norm
+                    // 1) muse_post_add_pre_rms_norm_f32 (+ strided tap_dst) vs rms_norm + axpy + rms_norm
+                    constexpr int kPfTaps = 5;
+                    constexpr int kPfSlot = 2;
+                    const int64_t pf_tap_stride = (int64_t) kPfTaps * (int64_t) ne;
+                    const size_t pf_tap_cnt = (size_t) rows * (size_t) pf_tap_stride;
+                    float* d_pf_tap = nullptr;
+                    CHECK(cudaMalloc((void**) &d_pf_tap, pf_tap_cnt * sizeof(float)) == cudaSuccess,
+                          "alloc pf tap buf");
+                    const std::vector<float> pf_canary(pf_tap_cnt, -333.5f);
+                    CHECK(cudaMemcpy(d_pf_tap, pf_canary.data(), pf_tap_cnt * sizeof(float),
+                                     cudaMemcpyHostToDevice) == cudaSuccess,
+                          "init pf tap canary");
                     CHECK(cudaMemcpy(d_r_ref, r0_h.data(), cnt * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
                               cudaMemcpy(d_r_got, r0_h.data(), cnt * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
                           "init pf post_add_pre r");
                     rms_norm(d_y, d_wp, d_cur, ne, rows, kPostEps, st);
                     axpy(d_cur, 1.f, d_r_ref, (int) cnt, true, st);
                     rms_norm(d_r_ref, d_wr, d_xn_ref, ne, rows, kPreEps, st);
-                    muse_post_add_pre_rms_norm_f32(d_y, d_wp, kPostEps, d_r_got, d_wr, kPreEps, d_xn_got, ne, rows, st);
+                    muse_post_add_pre_rms_norm_f32(d_y, d_wp, kPostEps, d_r_got, d_wr, kPreEps, d_xn_got, ne, rows, st,
+                                                   d_pf_tap + (size_t) kPfSlot * (size_t) ne, pf_tap_stride);
                     CHECK(cudaStreamSynchronize(st) == cudaSuccess, "sync pf post_add_pre");
+                    std::vector<float> hpf_tap(pf_tap_cnt);
                     CHECK(cudaMemcpy(hr_ref.data(), d_r_ref, cnt * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
                               cudaMemcpy(hr_got.data(), d_r_got, cnt * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
                               cudaMemcpy(hxn_ref.data(), d_xn_ref, cnt * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
-                              cudaMemcpy(hxn_got.data(), d_xn_got, cnt * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                              cudaMemcpy(hxn_got.data(), d_xn_got, cnt * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                              cudaMemcpy(hpf_tap.data(), d_pf_tap, pf_tap_cnt * sizeof(float),
+                                         cudaMemcpyDeviceToHost) == cudaSuccess,
                           "read pf post_add_pre");
+                    for (int rr = 0; rr < rows; ++rr) {
+                        for (int sl = 0; sl < kPfTaps; ++sl) {
+                            const size_t tb = (size_t) rr * (size_t) pf_tap_stride + (size_t) sl * (size_t) ne;
+                            const size_t rb = (size_t) rr * (size_t) ne;
+                            for (int i = 0; i < ne; ++i) {
+                                if (sl == kPfSlot) {
+                                    uint32_t bt = 0, br = 0;
+                                    std::memcpy(&bt, &hpf_tap[tb + (size_t) i], 4);
+                                    std::memcpy(&br, &hr_got[rb + (size_t) i], 4);
+                                    CHECK(bt == br, "muse_post_add_pre_rms_norm_f32 tap_dst not 0-ULP bit-exact");
+                                } else {
+                                    CHECK(hpf_tap[tb + (size_t) i] == -333.5f,
+                                          "muse_post_add_pre_rms_norm_f32 tap_dst clobbered adjacent slot");
+                                }
+                            }
+                        }
+                    }
+                    cudaFree(d_pf_tap);
                     worst_pp_r  = std::max(worst_pp_r,  max_abs_diff_f32(hr_got, hr_ref));
                     worst_pp_xn = std::max(worst_pp_xn, max_abs_diff_f32(hxn_got, hxn_ref));
 

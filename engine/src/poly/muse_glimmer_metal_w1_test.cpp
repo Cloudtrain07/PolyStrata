@@ -837,19 +837,51 @@ void test_metal_w1_w2_w3([[maybe_unused]] const std::string& tmp) {
 
                         const float post_eps = 1e-8f;
                         const float pre_eps = 1e-5f;
+                        constexpr int kNumTaps = 5;
+                        constexpr int kTapSlot = 3;
+                        const int64_t tap_stride = (int64_t) kNumTaps * (int64_t) H_n;
+                        const size_t tap_total = (size_t) rows * (size_t) tap_stride;
+                        float* d_tap_buf = nullptr;
+                        CHECK(cudaMalloc((void**) &d_tap_buf, tap_total * sizeof(float)) == cudaSuccess,
+                              "W3-D1 alloc tap buf");
+                        struct TapFree {
+                            float* p;
+                            ~TapFree() { if (p) cudaFree(p); }
+                        } tf{d_tap_buf};
+                        const std::vector<float> tap_canary(tap_total, -777.25f);
+                        CHECK(cudaMemcpy(d_tap_buf, tap_canary.data(), tap_total * sizeof(float),
+                                         cudaMemcpyHostToDevice) == cudaSuccess,
+                              "W3-D1 init tap canary");
+                        float* const d_tap_slot = d_tap_buf + (size_t) kTapSlot * (size_t) H_n;
                         md::muse_post_add_pre_rms_norm_half(d_y, d_wp, post_eps, d_r, d_wr, pre_eps,
-                                                            d_xn, d_xh, H_n, rows, nst);
+                                                            d_xn, d_xh, H_n, rows, nst, d_tap_slot, tap_stride);
                         CHECK(cudaStreamSynchronize(nst) == cudaSuccess, "W3-D1 sync");
 
-                        std::vector<float> got_r(tot), got_xn(tot);
+                        std::vector<float> got_r(tot), got_xn(tot), got_tap(tap_total);
                         std::vector<uint16_t> got_xh(tot);
                         CHECK(cudaMemcpy(got_r.data(), d_r, tot * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
                                   cudaMemcpy(got_xn.data(), d_xn, tot * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
-                                  cudaMemcpy(got_xh.data(), d_xh, tot * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess,
+                                  cudaMemcpy(got_xh.data(), d_xh, tot * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                                  cudaMemcpy(got_tap.data(), d_tap_buf, tap_total * sizeof(float),
+                                             cudaMemcpyDeviceToHost) == cudaSuccess,
                               "W3-D1 read back");
 
                         for (int rr = 0; rr < rows; ++rr) {
                             const size_t base = (size_t) rr * (size_t) H_n;
+                            for (int sl = 0; sl < kNumTaps; ++sl) {
+                                const size_t tbase = (size_t) rr * (size_t) tap_stride + (size_t) sl * (size_t) H_n;
+                                for (int i = 0; i < H_n; ++i) {
+                                    if (sl == kTapSlot) {
+                                        uint32_t b_tap = 0, b_r = 0;
+                                        std::memcpy(&b_tap, &got_tap[tbase + (size_t) i], 4);
+                                        std::memcpy(&b_r, &got_r[base + (size_t) i], 4);
+                                        CHECK(b_tap == b_r, "W3-D1 fused tap_dst must be 0-ULP bit-exact with r[]");
+                                    } else {
+                                        CHECK(got_tap[tbase + (size_t) i] == -777.25f,
+                                              "W3-D1 fused tap_dst clobbered adjacent tap slot canary");
+                                    }
+                                }
+                            }
                             double ss_post = 0.0;
                             for (int i = 0; i < H_n; ++i) {
                                 const double yv = (double) h_y[base + (size_t) i];

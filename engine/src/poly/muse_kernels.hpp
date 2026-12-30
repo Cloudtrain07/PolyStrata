@@ -216,15 +216,19 @@ bool try_attend_batch_flash128_muse(const float* q, const uint16_t* kcache, cons
                                     int rows, float* out, int dim, int n_head, int kv_heads, float scale, void* stream,
                                     int window, int ring, Kvq8 kq8, Kvq8 vq8, const float* sinks);
 
-/// Single-launch fused post-norm + residual add + pre-norm + Q8_1 quantization (n_embd <= 8192, n_embd % 32 == 0).
+/// Single-launch fused post-norm + residual add (+ optional strided DFlash2 tap store) + pre-norm + Q8_1 quantization
+/// (n_embd <= 8192, n_embd % 32 == 0).
 void muse_post_add_pre_rms_norm_q8_1(const float* y_in, const float* w_post, float post_eps,
                                      float* r, const float* w_pre, float pre_eps,
-                                     float* xn, void* xq_q8_1, int n_embd, int rows, void* stream);
+                                     float* xn, void* xq_q8_1, int n_embd, int rows, void* stream,
+                                     float* tap_dst = nullptr, int64_t tap_stride = 0);
 
-/// Single-launch fused post-norm + residual add + pre-norm into FP32 `xn` (n_embd <= 8192, n_embd % 32 == 0).
+/// Single-launch fused post-norm + residual add (+ optional strided DFlash2 tap store) + pre-norm into FP32 `xn`
+/// (n_embd <= 8192, n_embd % 32 == 0).
 void muse_post_add_pre_rms_norm_f32(const float* y_in, const float* w_post, float post_eps,
                                     float* r, const float* w_pre, float pre_eps,
-                                    float* xn, int n_embd, int rows, void* stream);
+                                    float* xn, int n_embd, int rows, void* stream,
+                                    float* tap_dst = nullptr, int64_t tap_stride = 0);
 
 /// Single-launch CUDA fused residual add (optional) + RMSNorm into FP32 `xn` (zero HBM reload for n_embd <= 8192).
 void add_rms_norm_f32(float* r, const float* add, const float* w, float* xn, int n_embd, int rows, float eps,
@@ -258,9 +262,9 @@ inline bool try_attend_batch_flash128_muse(const float*, const uint16_t*, const 
     return false;
 }
 inline void muse_post_add_pre_rms_norm_q8_1(const float*, const float*, float, float*, const float*, float, float*,
-                                            void*, int, int, void*) {}
+                                            void*, int, int, void*, float* = nullptr, int64_t = 0) {}
 inline void muse_post_add_pre_rms_norm_f32(const float*, const float*, float, float*, const float*, float, float*, int,
-                                           int, void*) {}
+                                           int, void*, float* = nullptr, int64_t = 0) {}
 inline void add_rms_norm_f32(float*, const float*, const float*, float*, int, int, float, void*) {}
 
 #endif

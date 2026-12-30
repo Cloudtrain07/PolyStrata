@@ -6675,14 +6675,16 @@ kernel void poly_add_rms_norm_q8_1(constant NormQ8Args& a [[buffer(0)]],
     }
 }
 
-// Single-launch fused post-sublayer RMSNorm + residual add into r[] + pre-sublayer RMSNorm -> FP32 xn + FP16 xh.
-// Eliminates intermediate cur_ HBM round-trip and second r[] load for n_embd <= 8192 (n_embd % 32 == 0).
+// Single-launch fused post-sublayer RMSNorm + residual add into r[] (+ optional strided DFlash2 tap store)
+// + pre-sublayer RMSNorm -> FP32 xn + FP16 xh.
+// Eliminates intermediate cur_ HBM round-trip, second r[] load, and separate tap_copy_rows launch for n_embd <= 8192 (n_embd % 32 == 0).
 struct MuseFuseNormArgs {
-    device void* p[6];   // y_in, w_post, r, w_pre, xn, xh
+    device void* p[7];   // y_in, w_post, r, w_pre, xn, xh, tap_dst (optional)
+    ulong tap_stride;    // float stride between rows in tap_dst (0 when tap_dst == nullptr)
     int n_embd, rows;
     float post_eps, pre_eps;
 };
-static_assert(sizeof(MuseFuseNormArgs) == 64, "MuseFuseNormArgs size mismatch");
+static_assert(sizeof(MuseFuseNormArgs) == 80, "MuseFuseNormArgs size mismatch");
 
 kernel void poly_muse_post_add_pre_rms_norm_half(constant MuseFuseNormArgs& a [[buffer(0)]],
                                                  uint row [[threadgroup_position_in_grid]],
@@ -6698,6 +6700,7 @@ kernel void poly_muse_post_add_pre_rms_norm_half(constant MuseFuseNormArgs& a [[
     device const float4* w_pre4 = static_cast<device const float4*>(a.p[3]);
     device float4* xn_row = a.p[4] ? (static_cast<device float4*>(a.p[4]) + row_off4) : nullptr;
     device half4* xh_row = a.p[5] ? (static_cast<device half4*>(a.p[5]) + row_off4) : nullptr;
+    device float4* tap_row = a.p[6] ? (static_cast<device float4*>(a.p[6]) + ulong(row) * (a.tap_stride >> 2u)) : nullptr;
 
     threadgroup float partial_post[8];
     threadgroup float partial_pre[8];
@@ -6722,7 +6725,7 @@ kernel void poly_muse_post_add_pre_rms_norm_half(constant MuseFuseNormArgs& a [[
     for (uint s = 0u; s < 8u; ++s) total_post += partial_post[s];
     const float inv_post = rsqrt(total_post / float(a.n_embd) + a.post_eps);
 
-    // Pass 2: fuse post-norm + residual add into r[] and compute pre-norm inverse RMS.
+    // Pass 2: fuse post-norm + residual add into r[] (and optional DFlash2 tap_row) and compute pre-norm inverse RMS.
     float ss_pre = 0.0f;
 #pragma clang loop unroll(full)
     for (int k = 0; k < 8; ++k) {
@@ -6731,6 +6734,7 @@ kernel void poly_muse_post_add_pre_rms_norm_half(constant MuseFuseNormArgs& a [[
             const float4 wp = w_post4 ? w_post4[idx] : float4(1.0f);
             const float4 rv = r_row[idx] + (reg[k] * inv_post) * wp;
             r_row[idx] = rv;
+            if (tap_row) tap_row[idx] = rv;
             reg[k] = rv;
             ss_pre += dot(rv, rv);
         }

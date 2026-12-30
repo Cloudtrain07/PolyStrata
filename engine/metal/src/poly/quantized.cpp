@@ -2818,19 +2818,26 @@ void add_rms_norm_half(float* x, const float* add, const float* w, float* y, voi
 }
 void muse_post_add_pre_rms_norm_half(const float* y_in, const float* w_post, float post_eps,
                                      float* r, const float* w_pre, float pre_eps,
-                                     float* xn, void* xh, int n_embd, int rows, void* s) {
+                                     float* xn, void* xh, int n_embd, int rows, void* s,
+                                     float* tap_dst, int64_t tap_stride) {
     if (rows <= 0 || n_embd <= 0) return;
     if (!y_in || !r || n_embd > 8192 || (n_embd & 31) != 0) {
         throw std::invalid_argument("muse_post_add_pre_rms_norm_half: invalid arguments or n_embd");
     }
+    if (tap_dst != nullptr &&
+        (tap_stride < int64_t(n_embd) || (tap_stride & 3) != 0 ||
+         (reinterpret_cast<uintptr_t>(tap_dst) & 15u) != 0u)) {
+        throw std::invalid_argument("muse_post_add_pre_rms_norm_half: invalid tap_dst alignment or tap_stride");
+    }
     struct MuseFuseNormArgs {
-        const void* p[6]{};
+        const void* p[7]{};
+        uint64_t tap_stride = 0;
         int n_embd = 0;
         int rows = 0;
         float post_eps = 1e-8f;
         float pre_eps = 1e-5f;
     };
-    static_assert(sizeof(MuseFuseNormArgs) == 64);
+    static_assert(sizeof(MuseFuseNormArgs) == 80);
 
     if (xh) dense_i8_clear_prequant_for_x(xh);
     static const auto source = quant_source();
@@ -2841,6 +2848,8 @@ void muse_post_add_pre_rms_norm_half(const float* y_in, const float* w_post, flo
     a.p[3] = w_pre;
     a.p[4] = xn;
     a.p[5] = xh;
+    a.p[6] = tap_dst;
+    a.tap_stride = tap_dst ? uint64_t(tap_stride) : 0ULL;
     a.n_embd = n_embd;
     a.rows = rows;
     a.post_eps = post_eps;
@@ -2849,33 +2858,37 @@ void muse_post_add_pre_rms_norm_half(const float* y_in, const float* w_post, flo
     const size_t x_b = 4ULL * size_t(n_embd) * size_t(rows);
     const size_t w_b = 4ULL * size_t(n_embd);
     const size_t xh_b = 2ULL * size_t(n_embd) * size_t(rows);
+    const size_t tap_b = tap_dst ? (4ULL * (size_t(rows - 1) * size_t(tap_stride) + size_t(n_embd))) : 0ULL;
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         const uint64_t bytes = 3ULL * uint64_t(x_b) +
                                (w_post ? uint64_t(w_b) : 0ULL) +
                                (w_pre ? uint64_t(w_b) : 0ULL) +
                                (xn ? uint64_t(x_b) : 0ULL) +
-                               (xh ? uint64_t(xh_b) : 0ULL);
+                               (xh ? uint64_t(xh_b) : 0ULL) +
+                               (tap_dst ? uint64_t(x_b) : 0ULL);
         const uint64_t flops = 8ULL * uint64_t(n_embd) * uint64_t(rows);
         strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, bytes, flops);
     }
-    const gpu::metal::Access modes[6] = {
+    const gpu::metal::Access modes[7] = {
         gpu::metal::Access::R,
         gpu::metal::Access::R,
         gpu::metal::Access::RW,
         gpu::metal::Access::R,
         gpu::metal::Access::W,
         gpu::metal::Access::W,
+        gpu::metal::Access::W,
     };
-    const size_t sizes[6] = {
+    const size_t sizes[7] = {
         x_b,
         w_post ? w_b : 0ULL,
         x_b,
         w_pre ? w_b : 0ULL,
         xn ? x_b : 0ULL,
         xh ? xh_b : 0ULL,
+        tap_b,
     };
     dispatch("poly_quantized", source, "poly_muse_post_add_pre_rms_norm_half", a, s,
-             {uint32_t(rows), 1, 1}, 256u, {a.p, 6, true, nullptr, modes, sizes});
+             {uint32_t(rows), 1, 1}, 256u, {a.p, tap_dst ? 7u : 6u, true, nullptr, modes, sizes});
 }
 bool dense_gu_swiglu_q8_supported(int ggml_type, int ni, int n_ff, int rows) {
     if (ggml_type != 8 && ggml_type != 12 && ggml_type != 13 && ggml_type != 14) return false;

@@ -333,17 +333,19 @@ struct MuseQ81Block {
 };
 static_assert(sizeof(MuseQ81Block) == 36 && alignof(MuseQ81Block) == 4 && offsetof(MuseQ81Block, qs) == 4);
 
-// Single-launch fused post-norm + residual add + pre-norm (+ optional Q8_1 quantization) for Muse Glimmer:
-//   r[row]  += rms_norm(y_in[row], w_post, post_eps)
-//   xn[row]  = rms_norm(r[row],    w_pre,  pre_eps)
-//   xq[row]  = quantize_q8_1(xn[row])   (only when WRITE_Q8 == true)
-// Eliminates the cur_ HBM round-trip and collapses 3 launches into 1 (n_embd <= 8192, n_embd % 32 == 0).
+// Single-launch fused post-norm + residual add (+ optional strided DFlash2 tap store) + pre-norm (+ optional Q8_1 quantization) for Muse Glimmer:
+//   r[row]   += rms_norm(y_in[row], w_post, post_eps)
+//   tap[row]  = r[row]                  (only when tap_dst_ != nullptr, strided by tap_stride floats)
+//   xn[row]   = rms_norm(r[row],    w_pre,  pre_eps)
+//   xq[row]   = quantize_q8_1(xn[row])  (only when WRITE_Q8 == true)
+// Eliminates cur_ HBM round-trip and collapses up to 4 launches into 1 (n_embd <= 8192, n_embd % 32 == 0).
 template <bool WRITE_Q8>
 __launch_bounds__(1024, 1)
 __global__ void muse_post_add_pre_rms_norm_kernel(
     const float* y_in_, const float* __restrict__ w_post, float post_eps,
     float* r_, const float* __restrict__ w_pre, float pre_eps,
-    float* xn_, MuseQ81Block* xq_, int n_embd) {
+    float* xn_, MuseQ81Block* xq_, int n_embd,
+    float* tap_dst_, int64_t tap_stride) {
     const float* STRATA_PDL_RESTRICT y_in = y_in_;
     float* STRATA_PDL_RESTRICT r = r_;
     float* STRATA_PDL_RESTRICT xn = xn_;
@@ -355,6 +357,8 @@ __global__ void muse_post_add_pre_rms_norm_kernel(
     const int lane = tid & 31;
     const int row = int(blockIdx.x);
     const size_t row_off = (size_t) row * (size_t) n_embd;
+    float* STRATA_PDL_RESTRICT tap_row =
+        tap_dst_ ? (tap_dst_ + (size_t) row * (size_t) tap_stride) : nullptr;
 
     // Prefetch constant norm weights before pdl_wait() so PDL overlaps them with the preceding GEMM.
     float wp[8], wr[8];
@@ -391,7 +395,7 @@ __global__ void muse_post_add_pre_rms_norm_kernel(
     for (int w = 0; w < 32; ++w) sum_post = __fadd_rn(sum_post, s_post[w]);
     const float inv_post = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(sum_post, float(n_embd)), post_eps)));
 
-    // Pass 2: fuse post-norm + residual add into r[] and compute pre-norm inverse RMS.
+    // Pass 2: fuse post-norm + residual add into r[] (and optional DFlash2 tap_row) and compute pre-norm inverse RMS.
     float ss_pre = 0.0f;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
@@ -400,6 +404,7 @@ __global__ void muse_post_add_pre_rms_norm_kernel(
             const float normed = __fmul_rn(__fmul_rn(v[k], inv_post), wp[k]);
             const float rn = __fadd_rn(r[row_off + i], normed);
             r[row_off + i] = rn;
+            if (tap_row != nullptr) tap_row[i] = rn;
             v[k] = rn;
             ss_pre = __fmaf_rn(rn, rn, ss_pre);
         }
@@ -775,14 +780,19 @@ void launch_head_norm_rope_fast(const float* x, int x_stride, const float* w, fl
 #if STRATA_POLY_MUSE_CUDA_KERNELS
 void muse_post_add_pre_rms_norm_q8_1(const float* y_in, const float* w_post, float post_eps,
                                      float* r, const float* w_pre, float pre_eps,
-                                     float* xn, void* xq_q8_1, int n_embd, int rows, void* stream) {
+                                     float* xn, void* xq_q8_1, int n_embd, int rows, void* stream,
+                                     float* tap_dst, int64_t tap_stride) {
     if (rows <= 0) return;
     if (!y_in || !w_post || !r || !w_pre || !xn || !xq_q8_1 || n_embd <= 0 || n_embd > 8192 || (n_embd & 31) != 0) {
         throw std::invalid_argument("muse_post_add_pre_rms_norm_q8_1: invalid arguments or n_embd");
     }
+    if (tap_dst != nullptr && tap_stride < int64_t(n_embd)) {
+        throw std::invalid_argument("muse_post_add_pre_rms_norm_q8_1: tap_stride < n_embd");
+    }
     auto* xq = static_cast<MuseQ81Block*>(xq_q8_1);
     strata::kernels::launch_pdl(muse_post_add_pre_rms_norm_kernel<true>, dim3((unsigned) rows), dim3(1024), 0,
-                                cs(stream), y_in, w_post, post_eps, r, w_pre, pre_eps, xn, xq, n_embd);
+                                cs(stream), y_in, w_post, post_eps, r, w_pre, pre_eps, xn, xq, n_embd,
+                                tap_dst, tap_stride);
     if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
         throw std::runtime_error(std::string("muse_post_add_pre_rms_norm_q8_1: ") + cudaGetErrorString(err));
     }
@@ -790,14 +800,18 @@ void muse_post_add_pre_rms_norm_q8_1(const float* y_in, const float* w_post, flo
 
 void muse_post_add_pre_rms_norm_f32(const float* y_in, const float* w_post, float post_eps,
                                     float* r, const float* w_pre, float pre_eps,
-                                    float* xn, int n_embd, int rows, void* stream) {
+                                    float* xn, int n_embd, int rows, void* stream,
+                                    float* tap_dst, int64_t tap_stride) {
     if (rows <= 0) return;
     if (!y_in || !w_post || !r || !w_pre || !xn || n_embd <= 0 || n_embd > 8192 || (n_embd & 31) != 0) {
         throw std::invalid_argument("muse_post_add_pre_rms_norm_f32: invalid arguments or n_embd");
     }
+    if (tap_dst != nullptr && tap_stride < int64_t(n_embd)) {
+        throw std::invalid_argument("muse_post_add_pre_rms_norm_f32: tap_stride < n_embd");
+    }
     strata::kernels::launch_pdl(muse_post_add_pre_rms_norm_kernel<false>, dim3((unsigned) rows), dim3(1024), 0,
                                 cs(stream), y_in, w_post, post_eps, r, w_pre, pre_eps, xn,
-                                static_cast<MuseQ81Block*>(nullptr), n_embd);
+                                static_cast<MuseQ81Block*>(nullptr), n_embd, tap_dst, tap_stride);
     if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
         throw std::runtime_error(std::string("muse_post_add_pre_rms_norm_f32: ") + cudaGetErrorString(err));
     }
