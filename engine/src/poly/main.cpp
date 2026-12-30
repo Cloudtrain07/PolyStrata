@@ -24,6 +24,7 @@
 #include "engine.hpp"
 #include "host_ram_reclaim_policy.hpp"
 #include "metal_batch_df2_policy.hpp"
+#include "mtp_host_io_policy.hpp"
 #include "runtime.hpp"
 #include "gguf_vocab.hpp"
 #include "grammar.hpp"
@@ -257,10 +258,14 @@ bool bco_multi_wave_enabled() {
     return strata::poly::resolve_bco_multi_wave_env(
         raw,
         strata::poly::metal_detail::metal_tier_defaults_now().bco_multi_wave);
+#elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const char* raw = strata::poly::env::env_nonempty_str("STRATA_POLY_BCO_MULTI_WAVE");
+    return strata::poly::resolve_bco_multi_wave_env(
+        raw, strata::poly::cuda_detail::active_cuda_tier_defaults().bco_multi_wave);
 #else
-    static const bool on = strata::poly::parse_bco_multi_wave_env(
+    return strata::poly::parse_bco_multi_wave_env(
         strata::poly::env::env_str("STRATA_POLY_BCO_MULTI_WAVE"));
-    return on;
 #endif
 }
 
@@ -1596,7 +1601,7 @@ struct Session {
                                         !pictures_any && co_read.empty() && !bco_split_active;
         const bool bco_multi_wave_gen =
             was_bco_mw_armed && bco_multi_wave_enabled() && !bco_split_active &&
-            !bco_cold_prefix_split_enabled() && !engine.basinkv_paged() && !pictures_any &&
+            !engine.basinkv_paged() && !pictures_any &&
             !prefill_only && !ephemeral && !co_read.empty();
         if (was_bco_mw_armed && !bco_multi_wave_gen && !co_read.empty()) {
             // Defensive fail-closed: multi-wave followers may exceed engine.max_read(), so never fall back to
@@ -2077,12 +2082,20 @@ struct Session {
             else return r.produced < max_new;
             return false;
         };
-        // a greedy pick that nothing else reads the logits for: a token at a time the card picks it.  Not with a
-        // draft block that guesses a token at a time: Qwen3.6 with its MTP block wrote 0.4% slower after a short
-        // prompt (RTX 5090, UD-Q3_K_M).  With grammar active, optimistic try_accept_greedy() keeps GPU argmax on
-        // the fast path and falls back to on-demand logits only on grammar violations.
-        const bool card_picks = Sampler::greedy(s) && !follow && !reads_logits &&
-                                (!engine.drafts() || engine.guesses_at_once() || engine.has_bitplane_picks());
+        // a greedy pick that nothing else reads the logits for: a token at a time the card picks it.  Not for
+        // all-cached small-vocab models with a token-at-a-time draft block (Qwen3.6 with its MTP block wrote 0.4%
+        // slower after a short prompt on RTX 5090, UD-Q3_K_M), while non-Metal partial-cache GPUs and large
+        // vocabularies (>= 200k) use GPU argmax to avoid full-vocab FP32 D2H copies.  Metal UMA uses zero-copy
+        // host logits and keeps the baseline gate.  With grammar active, optimistic try_accept_greedy() keeps GPU
+        // argmax on the fast path and falls back to on-demand logits only on violations.
+#if defined(STRATA_GPU_METAL)
+        constexpr bool kCardPicksMetal = true;
+#else
+        constexpr bool kCardPicksMetal = false;
+#endif
+        const bool card_picks = strata::poly::should_use_card_picks_for_greedy(
+            Sampler::greedy(s), follow != nullptr, reads_logits, engine.drafts(), engine.guesses_at_once(),
+            engine.has_bitplane_picks(), engine_all_cached(engine), engine.n_vocab(), kCardPicksMetal);
         const bool use_eval_topk = !reads_logits && !follow && strata::poly::gpu_topk_enabled();
         wide.start();
         int64_t decode_steps = 0;
@@ -2834,8 +2847,8 @@ struct Session {
                 // When Block 1 produced a full confident block (use.t == most == 8, greedy T=0, linear),
                 // extend up to M=15 and verify in ONE zero-replay RO burst_window() (captured CUDA Graph on full-VRAM,
                 // 1-pass bit-plane LM head + cold-expert amortization on 8 GB offload). 100% lossless T=0!
-                if (chain_cascade_on && ask && !use.lookup && active_tree == nullptr && active_tree16 == nullptr &&
-                    !use_leviathan &&
+                if (chain_cascade_on && ask && engine.guesses_at_once() && !use.lookup && active_tree == nullptr &&
+                    active_tree16 == nullptr && !use_leviathan &&
                     s.temperature <= 0.0f && step_card_picks && tb_max_win > most && use.t == most && most >= 8 &&
                     engine.can_burst_window() && engine.max_burst_window() >= 15) {
                     const int64_t ctx_room = engine.max_context() - draft_pos;
@@ -4603,6 +4616,21 @@ int serve(Session& ss) {
         bco_multi_wave_enabled() && engine.max_read() > 0) {
         const int64_t mw_rows = strata::poly::bco_multi_wave_max_total_rows(
             engine.max_read(), strata::poly::bco_multi_wave_effective_waves(engine.max_read()));
+        if (mw_rows > 0) {
+            std::printf(" bco_multi_wave_auto=1 bco_max_rows=%lld", (long long) mw_rows);
+        }
+    }
+#elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    {
+        strata::poly::BcoMultiWaveAutoInfoGate mw_info{};
+        mw_info.batch_slots = slots.size();
+        mw_info.co_reads = engine.co_reads();
+        mw_info.basinkv_paged = engine.basinkv_paged();
+        mw_info.tier_bco_multi_wave = strata::poly::cuda_detail::active_cuda_tier_defaults().bco_multi_wave;
+        mw_info.bco_multi_wave_on = bco_multi_wave_enabled();
+        mw_info.max_read = engine.max_read();
+        const int64_t mw_rows = strata::poly::bco_multi_wave_auto_info_max_rows(mw_info);
         if (mw_rows > 0) {
             std::printf(" bco_multi_wave_auto=1 bco_max_rows=%lld", (long long) mw_rows);
         }
@@ -9442,6 +9470,7 @@ int serve(Session& ss) {
         bool fused_admit_failed = false;
         std::vector<std::vector<float>> fused_co_logits;
         const auto release_unused_bco = [&]() {
+            ss.bco_split_at = 0;
             ss.bco_multi_wave_armed = false;
             ss.bco_piece_extra_toks = 0;
             ss.bco_logits_pool.recycle_all(fused_co_logits);
@@ -9543,6 +9572,7 @@ int serve(Session& ss) {
                 // re-prefilling already-cached prefix tokens from scratch.
                 ss.co_read.clear();
                 ss.co_done = false;
+                ss.bco_split_at = 0;
                 ss.bco_multi_wave_armed = false;
                 ss.bco_piece_extra_toks = 0;
                 co_used.clear();
@@ -9582,7 +9612,7 @@ int serve(Session& ss) {
                             mw_p.env_enabled = bco_multi_wave_enabled();
                             mw_p.bco_fold_active = false;
                             mw_p.is_split_stage = is_split_stage;
-                            mw_p.cold_prefix_split = bco_cold_prefix_split_enabled();
+                            mw_p.cold_prefix_split = (ss.bco_split_at > 0);
                             mw_p.basinkv_paged = engine.basinkv_paged();
                             mw_p.has_pictures = !pictures.at.empty();
                             mw_p.prefill_only = req_prefill_only;
@@ -10211,6 +10241,7 @@ int serve(Session& ss) {
                     on_bco_split ? &on_bco_split : nullptr);
                 co_ok = ss.co_done && std::strcmp(r.finish, "cancel") != 0 && !r.ephemeral_refused;
                 ss.co_read.clear();
+                ss.bco_split_at = 0;
                 ss.bco_multi_wave_armed = false;
                 ss.bco_piece_extra_toks = 0;
                 if (!co_ok) release_unused_bco();

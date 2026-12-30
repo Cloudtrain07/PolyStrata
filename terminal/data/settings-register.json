@@ -48007,7 +48007,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly-engine",
-   "note": "Admit long multi-sequence BCO batches exceeding a single engine.max_read() pass (4 waves on large max_read tiers; scaling up to 16 waves / 131,072 min total rows on smaller max_read tiers) and slice lead + followers across balanced window-aligned waves. Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/true/on/yes to opt in on other tiers.",
+   "note": "Admit long multi-sequence BCO batches exceeding a single engine.max_read() pass (4 waves on large max_read tiers; scaling up to 16 waves / 131,072 min total rows on smaller max_read tiers) and slice lead + followers across balanced window-aligned waves. Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE, and on verified Windows 8 GiB WDDM Blackwell >= 28 GiB RAM (sm120-8g-wddm-32g, advertising bco_multi_wave_auto=1 while coexisting with bco_cold_prefix_split) under STRATA_CUDA_AUTOTUNE; OFF on sm120-8g-wddm-16g, all other Metal/CUDA tiers, and HIP/SYCL. Set =0 or STRATA_METAL_AUTOTUNE=0 / STRATA_CUDA_AUTOTUNE=0 to roll back; =1/true/on/yes to opt in on other tiers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -49503,8 +49503,8 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
-   "code_default": "0",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -49516,9 +49516,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Default OFF (0); set =1/true/on/yes to enable CUDA/HIP token-aggregated MoE prefill (cuda_moe_agg) for multi-sequence BCO co-read passes.",
+   "note": "CUDA/HIP token-aggregated MoE prefill (cuda_moe_agg) for multi-sequence BCO co-read passes. Default ON strictly on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in default OFF on sm120-8g-wddm-16g, all other CUDA tiers, and HIP (disabled on Metal/SYCL). Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back; =1/true/on/yes to opt in on other CUDA/HIP tiers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50040,7 +50040,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly",
-   "note": "CUDA Graph capture for Qwen4::draft_rows_of() batched draft decode. Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "CUDA Graph capture for Qwen4::draft_rows_of() batched draft decode. Default ON on verified sm120-96g-linux, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50425,7 +50425,7 @@
    "last_date": "2026-12-25",
    "status": "rollback",
    "owner": "cuda/poly",
-   "note": "In-place q8_planes INT8 Tensor Core GR down/up kernels and float4+sub-warp Q8_1 gr_norm fast path (0 MiB extra VRAM). Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "In-place q8_planes INT8 Tensor Core GR down/up kernels and float4+sub-warp Q8_1 gr_norm fast path (0 MiB extra VRAM). Default ON on verified sm120-96g-linux, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50453,7 +50453,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "cuda/poly",
-   "note": "CUDA GR prefill fast paths (skip unused Q8_1 quantization and vec4 gr_norm for n_embd==2048). Default ON on verified sm120-8g-wddm-32g, sm120-96g-linux, and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "CUDA GR prefill fast paths (skip unused Q8_1 quantization and vec4 gr_norm for n_embd==2048). Default ON on verified sm120-8g-wddm-32g, sm120-96g-linux, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53555,7 +53555,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "poly",
-   "note": "2-stage exact pigeonhole GPU top-64 logits selection kernel on CUDA. Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "2-stage exact pigeonhole GPU top-64 logits selection kernel on CUDA. Default ON on verified sm120-96g-linux, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -55449,7 +55449,7 @@
    "last_date": "2026-12-10",
    "status": "default",
    "owner": "poly",
-   "note": "[reviewed] the host mirror of the experts outside VRAM that the card reads (CUDA, unified addressing), on where it applies unless =0; on Windows off unless =1 or --lock-experts; auto-set to 0 on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE (engine/src/poly/engine.cpp:5100)",
+   "note": "[reviewed] the host mirror of the experts outside VRAM that the card reads (CUDA, unified addressing), on where it applies unless =0/off/false/no; on Windows off unless =1/on/true/yes/persistent or --lock-experts; auto-set to 0 on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE (engine/src/poly/engine.cpp:5100). Default uses non-blocking event-guarded retiring reclaim (0 extra host RAM). Opt-in =persistent keeps read-only pinned mirrors attached across swaps above the baseline spare watermark and pre-mirrors up to 1,024 lowest-prior resident experts (+ up to 256 extra spares) when host RAM headroom fits (>= 6 GiB free + 256 MiB spare).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -56821,7 +56821,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "poly",
-   "note": "Wide-N q8_planes INT8 Tensor Core decode/verify GEMM (ncols > 16). Default ON on verified sm120-96g-linux and sm89-24g-linux-resident under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "Wide-N q8_planes INT8 Tensor Core decode/verify GEMM (ncols > 16). Default ON on verified sm120-96g-linux, sm89-24g-linux-resident, and sm89-24g-linux-partial under STRATA_CUDA_AUTOTUNE; opt-in on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },

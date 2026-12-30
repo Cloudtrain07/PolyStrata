@@ -344,7 +344,8 @@ if(STRATA_METAL_POLY)
     ${S}/poly/engine_vmm.cpp
     ${S}/poly/engine_moe_prefill.cpp)
   set(STRATA_POLY_METAL_QWEN4_SPLIT_SRCS
-    ${S}/poly/qwen4_state_io.cpp)
+    ${S}/poly/qwen4_state_io.cpp
+    ${S}/poly/qwen4_draft_head.cpp)
   add_executable(strata-poly ${S}/poly/cold_lut_cache.cpp ${S}/poly/main.cpp ${S}/poly/cli_options.cpp ${S}/poly/grammar.cpp ${S}/poly/engine.cpp ${STRATA_POLY_METAL_ENGINE_SPLIT_SRCS} ${S}/poly/basinkv.cpp ${S}/poly/qwen35.cpp ${S}/poly/qwen4.cpp ${STRATA_POLY_METAL_QWEN4_SPLIT_SRCS}
     ${S}/poly/gemma4.cpp ${S}/poly/lfm2moe.cpp ${S}/poly/glm5next.cpp ${S}/poly/nemochonk.cpp src/poly/nemochonk_engine_metal.cpp ${S}/poly/deepseek4.cpp ${S}/poly/flint.cpp
     ${S}/poly/kolibri1.cpp ${S}/poly/inkling2.cpp ${S}/poly/inkling2_pictures.cpp ${S}/poly/cpu_experts.cpp ${S}/poly/spill.cpp ${S}/platform/memory.cpp
@@ -1381,6 +1382,13 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   add_executable(poly_draft_graph_policy_test ${S}/poly/draft_graph_policy_test.cpp)
   add_test(NAME poly_draft_graph_policy_test COMMAND poly_draft_graph_policy_test)
   set_tests_properties(poly_draft_graph_policy_test PROPERTIES LABELS "metal;poly;cpu")
+  add_executable(poly_mtp_host_io_policy_test ${S}/poly/mtp_host_io_policy_test.cpp)
+  target_include_directories(poly_mtp_host_io_policy_test PRIVATE ${S}/poly)
+  add_test(NAME poly_mtp_host_io_policy_test COMMAND poly_mtp_host_io_policy_test)
+  set_tests_properties(poly_mtp_host_io_policy_test PROPERTIES LABELS "metal;poly;cpu")
+  add_executable(poly_mirror_swap_policy_test ${S}/poly/mirror_swap_policy_test.cpp)
+  add_test(NAME poly_mirror_swap_policy_test COMMAND poly_mirror_swap_policy_test)
+  set_tests_properties(poly_mirror_swap_policy_test PROPERTIES LABELS "metal;poly;cpu")
   add_executable(poly_bell_obs_test ${S}/poly/bell_obs_test.cpp)
   add_test(NAME poly_bell_obs_test COMMAND poly_bell_obs_test)
   set_tests_properties(poly_bell_obs_test PROPERTIES LABELS "metal;poly;cpu")

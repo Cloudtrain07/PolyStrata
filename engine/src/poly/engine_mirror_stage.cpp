@@ -1,8 +1,13 @@
 // src/poly/engine_mirror_stage.cpp - Engine expert staging, ring staging, cold LUT build/attach,
 // cold buffer pinning, and pinned host mirror construction.
 #include "engine_internal.hpp"
+#include "engine_async_rank.hpp"
+#include "bulk_pin_mirror.hpp"
+#include "mtp_host_io_policy.hpp"
+#include "strata/poly/cpu_topology.hpp"
 #include "cold_lut_cache.hpp"
 #include "cuda_hw_topo.hpp"
+#include "mirror_swap_policy.hpp"
 #include "poly_env.hpp"
 #include "runtime.hpp"
 #include "stage_lend_decode.hpp"
@@ -20,6 +25,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <mutex>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -853,6 +862,8 @@ bool Engine::attach_cold_lut(int il, int e, CpuExpert& ce) {
 // with no spare left is copied into the mirror too, by lock_loop()'s thread, so it comes to stay in RAM as well.
 // Where there is no mirror, the mapping's pages are locked as before.
 void Engine::build_mirror() {
+    mirror_persistent_keep_ = false;
+    mirror_base_spares_.clear();
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
     return;
 #else
@@ -894,6 +905,12 @@ void Engine::build_mirror() {
             in.d_bytes = L.d_bytes;
             for (int e = 0; e < n_expert_; ++e)
                 if (!L.slot[(size_t) e]) in.cold_experts.push_back(e);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+            if (cuda_detail::active_cuda_tier_defaults().bulk_pin_hot_rank) {
+                sort_bulk_pin_cold_experts_by_hotness(in.cold_experts, il, n_expert_, recent_, prior_, use_);
+            }
+#endif
             layer_to_input[(size_t) il] = (int) inputs.size();
             inputs.push_back(std::move(in));
         }
@@ -1107,20 +1124,20 @@ void Engine::build_mirror() {
         return;
     }
 #endif
-    const char* asked = strata::poly::env::env_nonempty_str("STRATA_POLY_MIRROR");
-    const bool asked_set = (asked != nullptr);
+    const MirrorEnvMode mirror_mode = parse_mirror_env(strata::poly::env::env_nonempty_str("STRATA_POLY_MIRROR"));
+    const bool mirror_explicit_on = mirror_env_explicit_on(mirror_mode);
     const bool mirror_off =
-        (asked_set && asked[0] == '0')
+        (mirror_mode == MirrorEnvMode::kOff)
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-        || (!asked_set && cuda_detail::active_cuda_tier_defaults().win_mirror_default == 0)
+        || (mirror_mode == MirrorEnvMode::kAuto && cuda_detail::active_cuda_tier_defaults().win_mirror_default == 0)
 #endif
         ;
     int unified = 0;   // the card reads host memory at the host's addresses (the gather)
     cudaDeviceGetAttribute(&unified, cudaDevAttrUnifiedAddressing, device_);
     if (mirror_off || !unified || opt_.ram_experts_mib != -1 || pool_ || !mmq_ || !stage_ ||
         all_cached() || split_ || n_trade_ < 1 ||
-        (cold_lut_active() && !(asked && asked[0] == '1') && (cold_lut_mapped_ || !opt_.lock_experts))) {
+        (cold_lut_active() && !mirror_explicit_on && (cold_lut_mapped_ || !opt_.lock_experts))) {
         if (opt_.lock_experts && !all_cached() && !bounded_pinned_ && !cold_lut_active())
             std::fprintf(stderr, "strata-poly: --lock-experts: no pinned copy of the experts outside VRAM in this setup, "
                                  "so their pages in the model file are locked\n");
@@ -1130,7 +1147,7 @@ void Engine::build_mirror() {
     const bool win_direct = should_win_direct_mirror();
     // On Windows, auto-enable cache-less IOCP pinned mirror when host RAM headroom allows (>= expert_bytes + 2 GiB),
     // with STRATA_POLY_WIN_DIRECT=0 rolling back 100% to mapped files.
-    if (!(asked && asked[0] == '1') && !opt_.lock_experts && !win_direct) {
+    if (!mirror_explicit_on && !opt_.lock_experts && !win_direct) {
         std::fprintf(stderr, "strata-poly: the experts outside VRAM stay in the mapped files: no pinned copy of them on "
                              "Windows (STRATA_POLY_MIRROR=1 or STRATA_POLY_WIN_DIRECT=1 makes one)\n");
         return;
@@ -1168,30 +1185,38 @@ void Engine::build_mirror() {
     // 160 to 300 ms with the card idle (513 MB in the longest).  So those experts get a pinned copy now, as the ones
     // outside VRAM do, ranked as shrink_cache() ranks them; they keep it when they leave, with no copy from the card.
     // The RAM it takes is about the VRAM the prompt takes.  STRATA_POLY_MIRROR_LENT=0 leaves it out.
+    struct Low {
+        float recent;
+        int64_t prior;
+        int il, e;
+    };
+    std::vector<Low> low;
+    bool low_built = false;
+    const auto ensure_low = [&] {
+        if (low_built) return;
+        low_built = true;
+        low.reserve(cached_all);
+        for (int il = 0; il < (int) layers_.size(); ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (L.trade < 0) continue;
+            for (int e = 0; e < n_expert_; ++e) {
+                if (!L.slot[(size_t) e]) continue;
+                const size_t i = (size_t) il * (size_t) n_expert_ + (size_t) e;
+                low.push_back({recent_.empty() ? 0.f : recent_[i], (prior_.empty() ? 0 : prior_[i]) + use_[i], il, e});
+            }
+        }
+        std::sort(low.begin(), low.end(), [](const Low& a, const Low& b) {
+            return a.recent != b.recent ? a.recent < b.recent : a.prior < b.prior;
+        });
+    };
+    size_t low_used = 0;
     {
         const bool lent_on = strata::poly::env::env_flag_default("STRATA_POLY_MIRROR_LENT", true, strata::poly::env::BoolParse::NonZeroFirst);
         const size_t lent = lent_on
                                 ? (prompt_lends_ ? prompt_bytes_ + work_bytes_ : 0) + (stage_wide_ > stage_narrow_ ? stage_wide_ - stage_narrow_ : 0)
                                 : 0;
         if (lent > 0) {
-            struct Low {
-                float recent;
-                int64_t prior;
-                int il, e;
-            };
-            std::vector<Low> low;
-            for (int il = 0; il < (int) layers_.size(); ++il) {
-                const Layer& L = layers_[(size_t) il];
-                if (L.trade < 0) continue;
-                for (int e = 0; e < n_expert_; ++e) {
-                    if (!L.slot[(size_t) e]) continue;
-                    const size_t i = (size_t) il * (size_t) n_expert_ + (size_t) e;
-                    low.push_back({recent_.empty() ? 0.f : recent_[i], (prior_.empty() ? 0 : prior_[i]) + use_[i], il, e});
-                }
-            }
-            std::sort(low.begin(), low.end(), [](const Low& a, const Low& b) {
-                return a.recent != b.recent ? a.recent < b.recent : a.prior < b.prior;
-            });
+            ensure_low();
             // the cut takes whole pieces of the arena, a little more than the bytes asked
             const size_t need = lent + lent / 4;
             size_t bytes = 0;
@@ -1200,6 +1225,7 @@ void Engine::build_mirror() {
                 const Layer& L = layers_[(size_t) x.il];
                 want[(size_t) L.trade].push_back({x.il, x.e});
                 ++added[(size_t) L.trade];
+                ++low_used;
                 bytes += L.slot_bytes;
             }
         }
@@ -1221,6 +1247,7 @@ void Engine::build_mirror() {
 #endif
     if (avail && total + kHeadroom > avail) {   // the copies of the experts that leave for the prompt do not fit: without them, as before
         for (size_t c = 0; c < (size_t) n_trade_; ++c) want[c].resize(want[c].size() - added[c]);
+        low_used = 0;
         count_total();
     }
     if (!avail || total + kHeadroom > avail) {
@@ -1229,6 +1256,100 @@ void Engine::build_mirror() {
                      (double) avail / (1 << 30), (double) total / (1 << 30),
                      opt_.lock_experts ? ", and --lock-experts locks their pages in the model file" : "");
         return;
+    }
+    // Opt-in persistent read-only host mirror + low-prior resident pre-mirror (STRATA_POLY_MIRROR=persistent):
+    // Default OFF (0 extra host RAM, 0 extra load time; non-blocking retiring reclaim handles swap retirement).
+    // When explicitly requested via STRATA_POLY_MIRROR=persistent and spare host RAM fits above a conservative
+    // 6 GiB headroom floor, keep promoted experts' read-only mirrors attached (above the baseline spare watermark)
+    // and pre-mirror the lowest-prior resident experts once from the model files so evictions skip swap_st_ D2H.
+    const std::vector<size_t> base_spares = spares;
+    const size_t base_total = total;
+    std::vector<size_t> base_want_sizes((size_t) n_trade_, 0);
+    for (size_t c = 0; c < (size_t) n_trade_; ++c) base_want_sizes[c] = want[c].size();
+    const size_t kPersistHeadroom = std::max(kPersistentMirrorMinHeadroomBytes, (size_t) host_min_free_bytes_);
+    const bool persist_opt_in = mirror_env_wants_persistent(mirror_mode);
+#ifdef _WIN32
+    constexpr bool kPersistIsWindows = true;
+#else
+    constexpr bool kPersistIsWindows = false;
+#endif
+#ifdef STRATA_GPU_SYCL
+    constexpr bool kPersistIsSycl = true;
+#else
+    constexpr bool kPersistIsSycl = false;
+#endif
+    int integrated = 0;
+    if (persist_opt_in && cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        integrated = 0;
+    }
+    const bool persist_is_uma = (integrated != 0);
+    size_t avg_slot_bytes = 0;
+    {
+        size_t cached_slot_bytes_sum = 0;
+        for (size_t c = 0; c < (size_t) n_trade_; ++c) {
+            if (stride[c] > 0 && cached[c] > 0) cached_slot_bytes_sum += cached[c] * stride[c];
+        }
+        if (cached_all > 0 && cached_slot_bytes_sum > 0) {
+            avg_slot_bytes = cached_slot_bytes_sum / cached_all;
+        } else {
+            for (size_t c = 0; c < (size_t) n_trade_; ++c) avg_slot_bytes = std::max(avg_slot_bytes, stride[c]);
+        }
+    }
+    const size_t remaining_cached = cached_all > low_used ? (cached_all - low_used) : 0;
+    PersistentMirrorPlan persist_plan = compute_persistent_mirror_plan(
+        persist_opt_in, kPersistIsWindows, opt_.lock_experts, avail, total, kPersistHeadroom, avg_slot_bytes,
+        remaining_cached, kPersistIsSycl, persist_is_uma);
+    size_t persist_pre_added = 0;
+    size_t persist_extra_spares = 0;
+    if (persist_plan.persistent_keep) {
+        const size_t persist_budget =
+            (avail > total && avail - total > kPersistHeadroom) ? (avail - total - kPersistHeadroom) : 0;
+        size_t persist_bytes = 0;
+        if (persist_plan.pre_mirror_resident_count > 0) {
+            ensure_low();
+            for (size_t idx = low_used;
+                 idx < low.size() && persist_pre_added < persist_plan.pre_mirror_resident_count; ++idx) {
+                const Low& x = low[idx];
+                const Layer& L = layers_[(size_t) x.il];
+                const size_t c = (size_t) L.trade;
+                if (!stride[c] || persist_bytes + stride[c] > persist_budget) break;
+                want[c].push_back({x.il, x.e});
+                persist_bytes += stride[c];
+                ++persist_pre_added;
+            }
+        }
+        if (persist_plan.extra_spare_count > 0 && cached_all > 0) {
+            size_t assigned = 0;
+            std::vector<size_t> class_extra((size_t) n_trade_, 0);
+            for (size_t c = 0; c < (size_t) n_trade_; ++c) {
+                if (!stride[c] || cached[c] == 0) continue;
+                const size_t share = (size_t) ((double) persist_plan.extra_spare_count *
+                                               ((double) cached[c] / (double) cached_all));
+                class_extra[c] = share;
+                assigned += share;
+            }
+            while (assigned < persist_plan.extra_spare_count) {
+                size_t best_c = (size_t) n_trade_;
+                for (size_t c = 0; c < (size_t) n_trade_; ++c) {
+                    if (!stride[c] || cached[c] == 0) continue;
+                    if (best_c == (size_t) n_trade_ || cached[c] > cached[best_c]) best_c = c;
+                }
+                if (best_c == (size_t) n_trade_) break;
+                ++class_extra[best_c];
+                ++assigned;
+            }
+            for (size_t c = 0; c < (size_t) n_trade_; ++c) {
+                size_t give = class_extra[c];
+                while (give > 0 && persist_bytes + stride[c] <= persist_budget) {
+                    ++spares[c];
+                    persist_bytes += stride[c];
+                    ++persist_extra_spares;
+                    --give;
+                }
+            }
+        }
+        total += persist_bytes;
     }
     // the copies are read from the files (read_file()), through the file cache, or past it under a cgroup's limit:
     // through the mapping every page of them would be faulted in, and on Windows a fault reads a few pages at a
@@ -1267,14 +1388,6 @@ void Engine::build_mirror() {
     struct Piece {
         size_t c, first, n;   // class c's slots [first, first + n): its experts, then its spares
     };
-    std::vector<Piece> pieces;
-    for (size_t c = 0; c < want.size(); ++c) {
-        if (!stride[c]) continue;
-        const size_t all = want[c].size() + spares[c], per = std::max<size_t>(1, kPiece / stride[c]);
-        for (size_t i = 0; i < all; i += per) pieces.push_back({c, i, std::min(per, all - i)});
-    }
-    std::vector<MirrorPiece> got(pieces.size());
-    std::atomic<bool> failed{false};
     // Cache-less depth-32 direct I/O batch load:
     //   - Windows: active whenever STRATA_POLY_WIN_DIRECT != 0 (avoids standby cache double-charge + depth-32 NVMe).
     //   - Linux: active under cgroup memory limit (pool_uncached_) or explicit STRATA_POLY_WIN_DIRECT=1.
@@ -1283,148 +1396,173 @@ void Engine::build_mirror() {
 #else
     const bool use_direct_batch = win_direct_enabled() && (pool_uncached_ || win_direct_env_mode() == 1) && !views_.empty();
 #endif
+    std::vector<Piece> pieces;
+    std::vector<MirrorPiece> got;
     DirectReadStats dir_stats{};
     bool used_direct_io = false;
-    if (use_direct_batch) {
-        // Drop mapped cold-expert pages first so unbuffered reads never double-charge working set / standby cache.
-        for (const Layer& L : layers_)
-            if (L.moe_cache && !L.exp_owned_mem)
-                expert_runs(L, n_expert_, [&](int e) { return !L.slot[(size_t) e]; }, drop_pages);
-        // 1) Allocate mirror blocks in parallel across workers.
-        workers_->run((int) pieces.size(), [&](int k) {
-            const Piece& p = pieces[(size_t) k];
-            MirrorPiece m{nullptr, p.n * stride[p.c], same != 0};
-            if (m.registered) m.base = host_alloc(m.bytes);
-            else if (cudaMallocHost((void**) &m.base, m.bytes) != cudaSuccess) m.base = nullptr;
-            if (!m.base) {
-                failed = true;
-                return;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        pieces.clear();
+        for (size_t c = 0; c < want.size(); ++c) {
+            if (!stride[c]) continue;
+            const size_t all = want[c].size() + spares[c], per = std::max<size_t>(1, kPiece / stride[c]);
+            for (size_t i = 0; i < all; i += per) pieces.push_back({c, i, std::min(per, all - i)});
+        }
+        got.assign(pieces.size(), MirrorPiece{});
+        std::atomic<bool> failed{false};
+        dir_stats = DirectReadStats{};
+        used_direct_io = false;
+        if (use_direct_batch) {
+            // Drop mapped cold-expert pages first so unbuffered reads never double-charge working set / standby cache.
+            for (const Layer& L : layers_)
+                if (L.moe_cache && !L.exp_owned_mem)
+                    expert_runs(L, n_expert_, [&](int e) { return !L.slot[(size_t) e]; }, drop_pages);
+            // 1) Allocate mirror blocks in parallel across workers.
+            workers_->run((int) pieces.size(), [&](int k) {
+                const Piece& p = pieces[(size_t) k];
+                MirrorPiece m{nullptr, p.n * stride[p.c], same != 0};
+                if (m.registered) m.base = host_alloc(m.bytes);
+                else if (cudaMallocHost((void**) &m.base, m.bytes) != cudaSuccess) m.base = nullptr;
+                if (!m.base) {
+                    failed = true;
+                    return;
+                }
+                got[(size_t) k] = m;
+            });
+            if (!failed.load()) {
+                // 2) Group all cold-expert spans by shard file and sort by offset for sequential depth-32 NVMe I/O.
+                struct SpanItem {
+                    DirectReadSpan span;
+                    const uint8_t* src;
+                };
+                std::vector<std::vector<SpanItem>> per_file(views_.size());
+                std::vector<std::pair<uint8_t*, std::pair<const uint8_t*, size_t>>> unmapped_copies;
+                for (size_t k = 0; k < pieces.size(); ++k) {
+                    const Piece& p = pieces[k];
+                    for (size_t i = p.first; i < p.first + p.n && i < want[p.c].size(); ++i) {
+                        const Layer& L = layers_[(size_t) want[p.c][i].il];
+                        const size_t e = (size_t) want[p.c][i].e;
+                        uint8_t* to = got[k].base + (i - p.first) * stride[p.c];
+                        const std::pair<uint8_t*, const uint8_t*> parts[3] = {
+                            {to, L.exp_gate + e * L.gu_stride},
+                            {to + L.gu_bytes, L.exp_up + e * L.u_stride},
+                            {to + L.gu2(), L.exp_down + e * L.d_bytes},
+                        };
+                        const size_t lens[3] = {L.gu_bytes, L.u_bytes, L.d_bytes};
+                        for (int q = 0; q < 3; ++q) {
+                            if (lens[q] == 0) continue;
+                            size_t fv = views_.size();
+                            for (size_t fi = 0; fi < views_.size(); ++fi) {
+                                if (parts[q].second >= views_[fi].base &&
+                                    parts[q].second + lens[q] <= views_[fi].base + views_[fi].bytes) {
+                                    fv = fi;
+                                    break;
+                                }
+                            }
+                            if (fv < views_.size()) {
+                                per_file[fv].push_back({{(uint64_t) (parts[q].second - views_[fv].base), (uint64_t) lens[q],
+                                                         parts[q].first},
+                                                        parts[q].second});
+                            } else {
+                                unmapped_copies.push_back({parts[q].first, {parts[q].second, lens[q]}});
+                            }
+                        }
+                    }
+                }
+                for (size_t fi = 0; fi < views_.size(); ++fi) {
+                    auto& items = per_file[fi];
+                    if (items.empty()) continue;
+                    std::sort(items.begin(), items.end(),
+                              [](const SpanItem& a, const SpanItem& b) { return a.span.offset < b.span.offset; });
+                    std::vector<DirectReadSpan> spans;
+                    spans.reserve(items.size());
+                    for (const SpanItem& it : items) spans.push_back(it.span);
+                    DirectIoReader reader;
+                    std::string err;
+                    DirectReadStats st{};
+                    if (reader.open(views_[fi].path, err, /*workers=*/0, /*mapped_elsewhere=*/false,
+                                    DirectAccessHint::kSequential) &&
+                        reader.read_batch(spans.data(), spans.size(), err, &st)) {
+                        dir_stats.total_bytes += st.total_bytes;
+                        dir_stats.direct_bytes += st.direct_bytes;
+                        dir_stats.bounce_bytes += st.bounce_bytes;
+                        dir_stats.fallback_bytes += st.fallback_bytes;
+                        dir_stats.direct_pieces += st.direct_pieces;
+                        dir_stats.bounce_pieces += st.bounce_pieces;
+                        dir_stats.unbuffered = dir_stats.unbuffered || st.unbuffered;
+                        used_direct_io = true;
+                    } else {
+                        for (const SpanItem& it : items) unmapped_copies.push_back({it.span.dst, {it.src, (size_t) it.span.length}});
+                    }
+                }
+                if (!unmapped_copies.empty()) {
+                    workers_->run((int) unmapped_copies.size(), [&](int idx) {
+                        const auto& c = unmapped_copies[(size_t) idx];
+                        if (!read_file(c.first, c.second.first, c.second.second, true))
+                            std::memcpy(c.first, c.second.first, c.second.second);
+                    });
+                }
+                // 3) Pin all mirror pieces in parallel.
+                if (same != 0) {
+                    workers_->run((int) pieces.size(), [&](int k) {
+                        MirrorPiece& m = got[(size_t) k];
+                        if (!m.base) return;
+                        if (cudaHostRegister(m.base, m.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) !=
+                            cudaSuccess) {
+                            cudaGetLastError();
+                            host_free(m.base);
+                            m.base = nullptr;
+                            failed = true;
+                        }
+                    });
+                }
             }
-            got[(size_t) k] = m;
-        });
-        if (!failed.load()) {
-            // 2) Group all cold-expert spans by shard file and sort by offset for sequential depth-32 NVMe I/O.
-            struct SpanItem {
-                DirectReadSpan span;
-                const uint8_t* src;
-            };
-            std::vector<std::vector<SpanItem>> per_file(views_.size());
-            std::vector<std::pair<uint8_t*, std::pair<const uint8_t*, size_t>>> unmapped_copies;
-            for (size_t k = 0; k < pieces.size(); ++k) {
-                const Piece& p = pieces[k];
+        } else {
+            workers_->run((int) pieces.size(), [&](int k) {
+                const Piece& p = pieces[(size_t) k];
+                MirrorPiece m{nullptr, p.n * stride[p.c], same != 0};
+                if (m.registered) m.base = host_alloc(m.bytes);
+                else if (cudaMallocHost((void**) &m.base, m.bytes) != cudaSuccess) m.base = nullptr;
+                if (!m.base) {
+                    failed = true;
+                    return;
+                }
                 for (size_t i = p.first; i < p.first + p.n && i < want[p.c].size(); ++i) {
                     const Layer& L = layers_[(size_t) want[p.c][i].il];
                     const size_t e = (size_t) want[p.c][i].e;
-                    uint8_t* to = got[k].base + (i - p.first) * stride[p.c];
-                    const std::pair<uint8_t*, const uint8_t*> parts[3] = {
-                        {to, L.exp_gate + e * L.gu_stride},
-                        {to + L.gu_bytes, L.exp_up + e * L.u_stride},
-                        {to + L.gu2(), L.exp_down + e * L.d_bytes},
+                    uint8_t* to = m.base + (i - p.first) * stride[p.c];
+                    const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n) {
+                        if (!read_file(dst, src, n, true)) std::memcpy(dst, src, n);
                     };
-                    const size_t lens[3] = {L.gu_bytes, L.u_bytes, L.d_bytes};
-                    for (int q = 0; q < 3; ++q) {
-                        if (lens[q] == 0) continue;
-                        size_t fv = views_.size();
-                        for (size_t fi = 0; fi < views_.size(); ++fi) {
-                            if (parts[q].second >= views_[fi].base &&
-                                parts[q].second + lens[q] <= views_[fi].base + views_[fi].bytes) {
-                                fv = fi;
-                                break;
-                            }
-                        }
-                        if (fv < views_.size()) {
-                            per_file[fv].push_back({{(uint64_t) (parts[q].second - views_[fv].base), (uint64_t) lens[q],
-                                                     parts[q].first},
-                                                    parts[q].second});
-                        } else {
-                            unmapped_copies.push_back({parts[q].first, {parts[q].second, lens[q]}});
-                        }
-                    }
+                    get(to, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                    get(to + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+                    get(to + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
                 }
-            }
-            for (size_t fi = 0; fi < views_.size(); ++fi) {
-                auto& items = per_file[fi];
-                if (items.empty()) continue;
-                std::sort(items.begin(), items.end(),
-                          [](const SpanItem& a, const SpanItem& b) { return a.span.offset < b.span.offset; });
-                std::vector<DirectReadSpan> spans;
-                spans.reserve(items.size());
-                for (const SpanItem& it : items) spans.push_back(it.span);
-                DirectIoReader reader;
-                std::string err;
-                DirectReadStats st{};
-                if (reader.open(views_[fi].path, err, /*workers=*/0, /*mapped_elsewhere=*/false,
-                                DirectAccessHint::kSequential) &&
-                    reader.read_batch(spans.data(), spans.size(), err, &st)) {
-                    dir_stats.total_bytes += st.total_bytes;
-                    dir_stats.direct_bytes += st.direct_bytes;
-                    dir_stats.bounce_bytes += st.bounce_bytes;
-                    dir_stats.fallback_bytes += st.fallback_bytes;
-                    dir_stats.direct_pieces += st.direct_pieces;
-                    dir_stats.bounce_pieces += st.bounce_pieces;
-                    dir_stats.unbuffered = dir_stats.unbuffered || st.unbuffered;
-                    used_direct_io = true;
-                } else {
-                    for (const SpanItem& it : items) unmapped_copies.push_back({it.span.dst, {it.src, (size_t) it.span.length}});
+                // portable: a worker has no card of its own (cudaSetDevice())
+                if (m.registered && cudaHostRegister(m.base, m.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) !=
+                                        cudaSuccess) {
+                    cudaGetLastError();
+                    host_free(m.base);
+                    failed = true;
+                    return;
                 }
-            }
-            if (!unmapped_copies.empty()) {
-                workers_->run((int) unmapped_copies.size(), [&](int idx) {
-                    const auto& c = unmapped_copies[(size_t) idx];
-                    if (!read_file(c.first, c.second.first, c.second.second, true))
-                        std::memcpy(c.first, c.second.first, c.second.second);
-                });
-            }
-            // 3) Pin all mirror pieces in parallel.
-            if (same != 0) {
-                workers_->run((int) pieces.size(), [&](int k) {
-                    MirrorPiece& m = got[(size_t) k];
-                    if (!m.base) return;
-                    if (cudaHostRegister(m.base, m.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) !=
-                        cudaSuccess) {
-                        cudaGetLastError();
-                        host_free(m.base);
-                        m.base = nullptr;
-                        failed = true;
-                    }
-                });
-            }
+                got[(size_t) k] = m;
+            });
         }
-    } else {
-        workers_->run((int) pieces.size(), [&](int k) {
-            const Piece& p = pieces[(size_t) k];
-            MirrorPiece m{nullptr, p.n * stride[p.c], same != 0};
-            if (m.registered) m.base = host_alloc(m.bytes);
-            else if (cudaMallocHost((void**) &m.base, m.bytes) != cudaSuccess) m.base = nullptr;
-            if (!m.base) {
-                failed = true;
-                return;
-            }
-            for (size_t i = p.first; i < p.first + p.n && i < want[p.c].size(); ++i) {
-                const Layer& L = layers_[(size_t) want[p.c][i].il];
-                const size_t e = (size_t) want[p.c][i].e;
-                uint8_t* to = m.base + (i - p.first) * stride[p.c];
-                const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n) {
-                    if (!read_file(dst, src, n, true)) std::memcpy(dst, src, n);
-                };
-                get(to, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-                get(to + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
-                get(to + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
-            }
-            // portable: a worker has no card of its own (cudaSetDevice())
-            if (m.registered && cudaHostRegister(m.base, m.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) !=
-                                    cudaSuccess) {
-                cudaGetLastError();
-                host_free(m.base);
-                failed = true;
-                return;
-            }
-            got[(size_t) k] = m;
-        });
-    }
-    if (failed.load()) {
+        if (!failed.load()) break;
         cudaGetLastError();
         free_pieces(got);
+        if (attempt == 0 && persist_plan.persistent_keep && (persist_pre_added > 0 || persist_extra_spares > 0)) {
+            std::fprintf(stderr,
+                         "strata-poly: persistent mirror pinning failed; retrying base mirror without resident "
+                         "pre-mirror/extra spares\n");
+            for (size_t c = 0; c < (size_t) n_trade_; ++c) want[c].resize(base_want_sizes[c]);
+            spares = base_spares;
+            total = base_total;
+            persist_plan = PersistentMirrorPlan{};
+            persist_pre_added = 0;
+            persist_extra_spares = 0;
+            continue;
+        }
         std::fprintf(stderr, "strata-poly: no pinned copy of the experts outside VRAM: no memory for it%s\n",
                      opt_.lock_experts ? ", so --lock-experts locks their pages in the model file" : "");
         return;
@@ -1447,11 +1585,14 @@ void Engine::build_mirror() {
     // the mapping's pages of every routed expert leave the working set: the mirror has the ones outside VRAM
     for (const Layer& L : layers_)
         if (L.moe_cache && !L.exp_owned_mem) expert_bytes(L, 0, n_expert_, drop_pages);
+    drain_retiring_mirrors();
     mirror_blocks_ = std::move(got);
     mirror_of_ = std::move(table);
     mirror_spare_ = std::move(spare);
+    mirror_base_spares_ = base_spares;
     mirror_stride_ = std::move(stride);
     mirror_registered_ = same != 0;
+    mirror_persistent_keep_ = persist_plan.persistent_keep;
     win_direct_mirror_ = win_direct && used_direct_io;
     if (used_direct_io) {
         std::fprintf(stderr,
@@ -1463,6 +1604,10 @@ void Engine::build_mirror() {
     } else {
         std::fprintf(stderr, "strata-poly: the %zu experts outside VRAM in %.1f GiB of pinned memory in %.1f s\n", n,
                      (double) total / (1 << 30), ms_since(t0) / 1000.0);
+    }
+    if (mirror_persistent_keep_) {
+        std::fprintf(stderr, "strata-poly: persistent mirror: +%zu resident pre-mirrored, +%zu spares\n",
+                     persist_pre_added, persist_extra_spares);
     }
     if (opt_.lock_experts) {
         std::fprintf(stderr, "strata-poly: --lock-experts: copied the %zu experts outside VRAM into %.1f GiB of RAM and "
@@ -1605,6 +1750,752 @@ void Engine::build_mirror() {
     }
     prefetch_k_ = kAheadGuesses;   // moe_router() scores the next layer's router
 #endif
+}
+
+DraftPrefillScale Engine::compute_engine_draft_prefill_scale() const noexcept {
+    if (!draft_ || n_expert_ <= 0 || n_layer_ < 0 || (size_t) n_layer_ >= layers_.size()) return {};
+    if (layers_[(size_t) n_layer_].trade < 0) return {};
+    const size_t ne = (size_t) n_expert_;
+    DraftPrefillInputs in{};
+    in.has_prior = !prior_.empty();
+    for (int il = 0; il < (int) layers_.size(); ++il) {
+        const Layer& L = layers_[(size_t) il];
+        if (L.trade < 0) continue;
+        if (il < n_layer_) {
+            for (int e = 0; e < n_expert_; ++e) {
+                const size_t i = (size_t) il * ne + (size_t) e;
+                if (i < prior_.size()) in.trunk_prior_sum += (double) prior_[i];
+                if (i < use_.size()) in.trunk_use_sum += (double) use_[i];
+                if (i < recent_.size()) in.trunk_recent_sum += (double) recent_[i];
+                if (i < prompt_use_.size()) in.trunk_prompt_use_sum += (double) prompt_use_[i];
+                ++in.trunk_count;
+            }
+        } else if (il == n_layer_) {
+            for (int e = 0; e < n_expert_; ++e) {
+                const size_t i = (size_t) il * ne + (size_t) e;
+                if (i < prior_.size()) in.draft_prior_sum += (double) prior_[i];
+                if (i < use_.size()) in.draft_use_sum += (double) use_[i];
+                if (i < recent_.size()) in.draft_recent_sum += (double) recent_[i];
+                ++in.draft_count;
+            }
+        }
+    }
+    return compute_draft_prefill_scale(in);
+}
+
+bool Engine::defer_gpu_window_picks(int n) const noexcept {
+#if !defined(STRATA_GPU_METAL)
+    // Single-pass architectures (reads_by_layer() == true) visit each layer at most once per
+    // window(), so one slice per layer in d_win_ids_ is exact. Multi-pass looped-core models
+    // (reads_by_layer() == false) revisit layers across passes and would overwrite earlier passes'
+    // slices; keep direct count_picks() for those.
+    const int cap = std::min(win_ids_max_rows_, kWinKeepMaxRows);
+    return windowed_ && !in_halves_ && !block_pass_ && !keep_replaying_ && reads_by_layer() &&
+           d_win_ids_ != nullptr && n > 0 && n <= cap;
+#else
+    (void) n;
+    return false;
+#endif
+}
+
+void Engine::reset_win_deferred_picks() {
+    h_win_picks_.clear();
+#if !defined(STRATA_GPU_METAL)
+    if (win_deferred_gpu_) {
+        win_deferred_gpu_ = false;
+        if (d_win_ids_ && win_ids_bytes_ > 0 && st_) {
+            ck(cudaMemsetAsync(d_win_ids_, 0xFF, win_ids_bytes_, cs(st_)), "window picks");
+        }
+    }
+#else
+    win_deferred_gpu_ = false;
+#endif
+}
+
+void Engine::record_host_moe_pick(int il, int row, size_t e) {
+    if (block_pass_ || keep_replaying_) return;
+    if (windowed_ && !in_halves_) {
+        if (h_win_picks_.capacity() == 0)
+            h_win_picks_.reserve((size_t) std::max(1, n_moe_) * (size_t) kWinKeepMaxRows *
+                                 (size_t) std::max(1, n_used_));
+        h_win_picks_.push_back({il, row, (int32_t) e});
+    } else {
+        ++use_[(size_t) il * n_expert_ + e];
+        if (n_swap_ > 0) recent_[(size_t) il * n_expert_ + e] += 1.f;
+    }
+}
+
+void Engine::record_card_moe_picks(int il, int n, int rr) {
+#if !defined(STRATA_GPU_METAL)
+    if (block_pass_ || keep_replaying_) return;
+    if (defer_gpu_window_picks(n)) {
+        record_window_picks(d_ids_, rr, d_win_ids_ + (size_t) il * win_ids_stride_, st_);
+        if (!recording_) win_deferred_gpu_ = true;
+    } else {
+        count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);
+    }
+#else
+    (void) il;
+    (void) n;
+    (void) rr;
+#endif
+}
+
+bool Engine::flush_win_deferred_picks(int n, const PolyCommitPath* path) {
+    const WinKeepRows kr = build_win_keep_rows(n, win_tree_verify_, path ? path->idx : nullptr);
+    bool did_gpu_flush = false;
+#if !defined(STRATA_GPU_METAL)
+    if (win_deferred_gpu_) {
+        win_deferred_gpu_ = false;
+        if (d_win_ids_ && d_use_ && win_ids_max_rows_ > 0 && n_used_ > 0 && n_expert_ > 0) {
+            count_window_picks_accepted(d_win_ids_, (int) layers_.size(), win_ids_max_rows_, n_used_, n_expert_, kr,
+                                        d_use_, st_);
+            if (!all_cached() || card_far_) bell_counts_ = true;
+            did_gpu_flush = true;
+        }
+    }
+#endif
+    bool did_host_flush = false;
+    if (!h_win_picks_.empty()) {
+        const size_t ne = (size_t) n_expert_;
+        for (const WinHostPick& p : h_win_picks_) {
+            if (!win_keep_contains_row(kr, p.row)) continue;
+            if (p.il < 0 || (size_t) p.il >= layers_.size() || p.e < 0 || p.e >= n_expert_) continue;
+            const size_t idx = (size_t) p.il * ne + (size_t) p.e;
+            if (idx < use_.size()) ++use_[idx];
+            if (n_swap_ > 0 && idx < recent_.size()) recent_[idx] += 1.f;
+        }
+        h_win_picks_.clear();
+        did_host_flush = true;
+    }
+    return did_gpu_flush || did_host_flush;
+}
+
+uint8_t* Engine::mirror_take(int il) {
+    const int c = layers_[(size_t) il].trade;
+    if (mirror_spare_.empty() || c < 0 || (size_t) c >= mirror_spare_.size()) return nullptr;
+#if !defined(STRATA_GPU_METAL)
+    if (mirror_spare_[(size_t) c].empty() && !mirror_retiring_.empty()) {
+        reclaim_retiring_mirrors(c);
+    }
+#endif
+    if (mirror_spare_[(size_t) c].empty()) return nullptr;
+    uint8_t* s = mirror_spare_[(size_t) c].back();
+    mirror_spare_[(size_t) c].pop_back();
+    return s;
+}
+
+size_t Engine::count_retiring_for_trade(int c) const noexcept {
+    if (c < 0) return 0;
+    size_t n = 0;
+    for (const RetiringMirror& r : mirror_retiring_) {
+        if (r.trade == c && r.ptr != nullptr) ++n;
+    }
+    return n;
+}
+
+bool Engine::should_keep_mirror_persistent(int c, size_t pending_returns) const noexcept {
+    if (!mirror_persistent_keep_ || c < 0) return false;
+    const size_t uc = (size_t) c;
+    if (uc >= mirror_spare_.size() || uc >= mirror_base_spares_.size()) return false;
+    const size_t spares_avail = mirror_spare_[uc].size() + count_retiring_for_trade(c) + pending_returns;
+    return should_keep_persistent_mirror_for_trade(mirror_persistent_keep_, spares_avail, mirror_base_spares_[uc]);
+}
+
+void* Engine::acquire_retire_event() {
+#if defined(STRATA_GPU_METAL)
+    return nullptr;
+#else
+    if (!mirror_retire_ev_pool_.empty()) {
+        void* ev = mirror_retire_ev_pool_.back();
+        mirror_retire_ev_pool_.pop_back();
+        return ev;
+    }
+    cudaEvent_t ev = nullptr;
+    ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "the expert cache");
+    return ev;
+#endif
+}
+
+void Engine::release_retire_event(void*& ev) noexcept {
+    if (!ev) return;
+    void* const e = ev;
+    ev = nullptr;
+    try {
+        mirror_retire_ev_pool_.push_back(e);
+    } catch (...) {
+#if !defined(STRATA_GPU_METAL)
+        (void) cudaEventDestroy((cudaEvent_t) e);
+        (void) cudaGetLastError();
+#endif
+    }
+}
+
+void Engine::mirror_give_async(int il, int e) {
+#if defined(STRATA_GPU_METAL)
+    mirror_give(il, e);
+#else
+    // #1066: never query/record st_ events or recycle a pinned mirror buffer while st_ is capturing.
+    if (st_is_capturing()) return;
+    if (mirror_of_.empty()) return;
+    uint8_t*& m = mirror_of_[(size_t) il * (size_t) n_expert_ + (size_t) e];
+    const int c = layers_[(size_t) il].trade;
+    if (!m || c < 0) {
+        m = nullptr;
+        return;
+    }
+    uint8_t* const ptr = m;
+    m = nullptr;
+    RetiringMirror r{};
+    r.trade = c;
+    r.ptr = ptr;
+    const auto record_if_busy = [&](void* stream, void*& ev_out, bool& wait_out) {
+        if (!stream) return;
+        const cudaError_t q = cudaStreamQuery(cs(stream));
+        if (q == cudaSuccess) return;
+        if (q != cudaErrorNotReady) ck(q, "the expert cache");
+        void* ev = acquire_retire_event();
+        const cudaError_t rec = cudaEventRecord((cudaEvent_t) ev, cs(stream));
+        if (rec != cudaSuccess) {
+            release_retire_event(ev);
+            ck(rec, "the expert cache");
+        }
+        ev_out = ev;
+        wait_out = true;
+    };
+    try {
+        record_if_busy(st_, r.ev_st, r.wait_st);
+        record_if_busy(up_, r.ev_up, r.wait_up);
+        record_if_busy(swap_st_, r.ev_swap, r.wait_swap);
+        if (!r.wait_st && !r.wait_up && !r.wait_swap) {
+            if ((size_t) c < mirror_spare_.size()) mirror_spare_[(size_t) c].push_back(ptr);
+            return;
+        }
+        mirror_retiring_.push_back(r);
+    } catch (...) {
+        release_retire_event(r.ev_st);
+        release_retire_event(r.ev_up);
+        release_retire_event(r.ev_swap);
+        m = ptr;
+        throw;
+    }
+#endif
+}
+
+void Engine::reclaim_retiring_mirrors(int block_for_trade) {
+#if defined(STRATA_GPU_METAL)
+    (void) block_for_trade;
+#else
+    if (mirror_retiring_.empty()) return;
+    // #1066: never query or synchronize st_ events while st_ is actively capturing.
+    if (st_is_capturing()) return;
+    // Pass 1 (non-blocking): poll active events and return completed mirrors to mirror_spare_.
+    size_t write = 0;
+    for (size_t i = 0; i < mirror_retiring_.size(); ++i) {
+        RetiringMirror& r = mirror_retiring_[i];
+        const auto poll = [&](void*& ev, bool& wait) {
+            if (!wait) return;
+            const cudaError_t q = cudaEventQuery((cudaEvent_t) ev);
+            if (q == cudaSuccess) {
+                wait = false;
+                release_retire_event(ev);
+            } else if (q != cudaErrorNotReady) {
+                ck(q, "the expert cache");
+            }
+        };
+        poll(r.ev_st, r.wait_st);
+        poll(r.ev_up, r.wait_up);
+        poll(r.ev_swap, r.wait_swap);
+        if (!r.wait_st && !r.wait_up && !r.wait_swap) {
+            uint8_t* const ptr = r.ptr;
+            const int trade = r.trade;
+            r = RetiringMirror{};
+            if (ptr && trade >= 0 && (size_t) trade < mirror_spare_.size()) {
+                mirror_spare_[(size_t) trade].push_back(ptr);
+            }
+        } else {
+            if (write != i) {
+                mirror_retiring_[write] = r;
+                r = RetiringMirror{};
+            }
+            ++write;
+        }
+    }
+    mirror_retiring_.resize(write);
+
+    // Pass 2 (targeted blocking fallback): only if block_for_trade >= 0 and its spare stack is still empty.
+    if (block_for_trade < 0 || (size_t) block_for_trade >= mirror_spare_.size() ||
+        !mirror_spare_[(size_t) block_for_trade].empty()) {
+        return;
+    }
+    for (size_t i = 0; i < mirror_retiring_.size(); ++i) {
+        if (mirror_retiring_[i].trade != block_for_trade) continue;
+        RetiringMirror r = mirror_retiring_[i];
+        mirror_retiring_.erase(mirror_retiring_.begin() + (std::ptrdiff_t) i);
+        const auto sync_ev = [&](void*& ev, bool& wait) {
+            if (!wait) return;
+            const cudaError_t err = cudaEventSynchronize((cudaEvent_t) ev);
+            wait = false;
+            release_retire_event(ev);
+            if (err != cudaSuccess) ck(err, "the expert cache");
+        };
+        try {
+            sync_ev(r.ev_st, r.wait_st);
+            sync_ev(r.ev_up, r.wait_up);
+            sync_ev(r.ev_swap, r.wait_swap);
+        } catch (...) {
+            release_retire_event(r.ev_st);
+            release_retire_event(r.ev_up);
+            release_retire_event(r.ev_swap);
+            throw;
+        }
+        if (r.ptr) mirror_spare_[(size_t) block_for_trade].push_back(r.ptr);
+        return;
+    }
+#endif
+}
+
+void Engine::drain_retiring_mirrors() noexcept {
+#if !defined(STRATA_GPU_METAL)
+    for (RetiringMirror& r : mirror_retiring_) {
+        if (r.wait_st && r.ev_st) (void) cudaEventSynchronize((cudaEvent_t) r.ev_st);
+        if (r.wait_up && r.ev_up) (void) cudaEventSynchronize((cudaEvent_t) r.ev_up);
+        if (r.wait_swap && r.ev_swap) (void) cudaEventSynchronize((cudaEvent_t) r.ev_swap);
+        release_retire_event(r.ev_st);
+        release_retire_event(r.ev_up);
+        release_retire_event(r.ev_swap);
+        if (r.ptr && r.trade >= 0 && (size_t) r.trade < mirror_spare_.size()) {
+            try {
+                mirror_spare_[(size_t) r.trade].push_back(r.ptr);
+            } catch (...) {
+            }
+        }
+    }
+    mirror_retiring_.clear();
+    (void) cudaGetLastError();
+#endif
+}
+
+
+void Engine::start_async_ranker() {
+    if (!async_swap_ || async_rank_ || n_swap_ == 0) return;
+    auto ar = std::make_unique<AsyncRank>();
+    AsyncRank* const p = ar.get();
+    p->worker = std::thread([this, p] {
+        lower_background_thread_priority();
+        uint64_t seen = 0;
+        std::unique_lock<std::mutex> lk(p->mu);
+        for (;;) {
+            p->cv.wait(lk, [&] { return p->quit || p->req_seq != seen; });
+            if (p->quit) return;
+            const uint64_t my_seq = p->req_seq;
+            p->work_slots = p->pending_slots;
+            p->work_written[0] = p->pending_written[0];
+            p->work_written[1] = p->pending_written[1];
+            p->work_n_free = p->pending_n_free;
+            p->work_n_trade = p->pending_n_trade;
+            p->work_direct_bulk = p->pending_direct_bulk;
+            p->work_recent_in.swap(p->pending_recent_in);
+            p->work_resident.swap(p->pending_resident);
+            p->work_coming.swap(p->pending_coming);
+            p->work_trade.swap(p->pending_trade);
+            seen = my_seq;
+            lk.unlock();
+
+            const int slots = p->work_slots;
+            const int written[2] = {p->work_written[0], p->work_written[1]};
+            const int n_free = p->work_n_free;
+            const int n_trade = p->work_n_trade;
+            const bool work_direct_bulk = p->work_direct_bulk;
+
+            const auto rank_slot = [&](int slot) {
+                const float keep = std::exp2(-(float) written[slot] / (float) swap_half());
+                auto& rec = p->work_done_recent[slot];
+                rec.resize(p->work_recent_in.size());
+                for (size_t i = 0; i < rec.size(); ++i) rec[i] = p->work_recent_in[i] * keep;
+                const SwapRankThresholds thr = resolve_swap_rank_thresholds(kSwapMin, keep, work_direct_bulk);
+                auto& out = p->work_result[slot];
+                out.clear();
+                if (n_free <= 0 || n_trade <= 0) return;
+                const size_t ne = (size_t) n_expert_;
+                auto& sc = p->worker_scratch;
+                sc.cand.resize((size_t) n_trade);
+                sc.vict.resize((size_t) n_trade);
+                sc.once.resize((size_t) n_trade);
+                for (int c = 0; c < n_trade; ++c) {
+                    sc.cand[(size_t) c].clear();
+                    sc.vict[(size_t) c].clear();
+                    sc.once[(size_t) c].clear();
+                }
+                const auto more = [](const AsyncRank::PickEntry& a, const AsyncRank::PickEntry& b) {
+                    if (a.recent != b.recent) return a.recent > b.recent;
+                    if (a.prior != b.prior) return a.prior > b.prior;
+                    return a.il != b.il ? a.il < b.il : a.e < b.e;
+                };
+                const auto less = [](const AsyncRank::PickEntry& a, const AsyncRank::PickEntry& b) {
+                    if (a.recent != b.recent) return a.recent < b.recent;
+                    if (a.prior != b.prior) return a.prior < b.prior;
+                    return a.il != b.il ? a.il < b.il : a.e < b.e;
+                };
+                const auto sort_prefix = [](std::vector<AsyncRank::PickEntry>& v, size_t n, auto cmp) {
+                    if (n == 0 || v.empty()) return;
+                    const size_t k = std::min(n, v.size());
+                    const auto mid = v.begin() + (ptrdiff_t) k;
+                    if (mid != v.end()) std::nth_element(v.begin(), mid, v.end(), cmp);
+                    std::sort(v.begin(), mid, cmp);
+                };
+                const int n_layers = (int) p->work_trade.size();
+                const float eff_draft_boost = effective_draft_cache_boost();
+                for (int il = 0; il < n_layers; ++il) {
+                    const int c = p->work_trade[(size_t) il];
+                    if (c < 0 || c >= n_trade) continue;
+                    const float draft_boost = (draft_ && il == n_layer_) ? eff_draft_boost : 1.0f;
+                    auto& vc = sc.vict[(size_t) c];
+                    auto& cc = sc.cand[(size_t) c];
+                    auto& oc = sc.once[(size_t) c];
+                    for (int e = 0; e < n_expert_; ++e) {
+                        const size_t i = (size_t) il * ne + (size_t) e;
+                        const float r = draft_boost > 1.0f ? rec[i] * draft_boost : rec[i];
+                        const int64_t pr = prior_.empty() ? 0 : prior_[i];
+                        if (p->work_resident[i]) {
+                            vc.push_back({il, e, r, pr});
+                        } else if (!p->work_coming[i]) {
+                            if (r >= thr.swap_min) cc.push_back({il, e, r, pr});
+                            else if (r >= thr.once_min) oc.push_back({il, e, r, pr});
+                        }
+                    }
+                }
+                const size_t cap = (size_t) n_free;
+                for (int c = 0; c < n_trade; ++c) {
+                    auto& cc = sc.cand[(size_t) c];
+                    auto& vc = sc.vict[(size_t) c];
+                    auto& oc = sc.once[(size_t) c];
+                    const size_t pairs = std::min({cc.size(), vc.size(), cap});
+                    const size_t vneed = oc.empty() ? pairs : std::min(vc.size(), cap);
+                    sort_prefix(cc, pairs, more);
+                    sort_prefix(vc, vneed, less);
+                }
+                sc.trade_at.assign((size_t) n_trade, 0);
+                sc.vict_at.assign((size_t) n_trade, 0);
+                for (int rem = n_free; rem > 0; --rem) {
+                    int best = -1;
+                    float gain = 0.f;
+                    for (int c = 0; c < n_trade; ++c) {
+                        const size_t ci = sc.trade_at[(size_t) c];
+                        const size_t vi = sc.vict_at[(size_t) c];
+                        if (ci >= sc.cand[(size_t) c].size() || vi >= sc.vict[(size_t) c].size()) continue;
+                        const auto& in = sc.cand[(size_t) c][ci];
+                        const auto& victim = sc.vict[(size_t) c][vi];
+                        if (in.recent < 2.f * victim.recent + thr.swap_min) continue;
+                        const float g = in.recent - victim.recent;
+                        if (best < 0 || g > gain) {
+                            best = c;
+                            gain = g;
+                        }
+                    }
+                    if (best < 0) break;
+                    const auto& in = sc.cand[(size_t) best][sc.trade_at[(size_t) best]++];
+                    const auto& victim = sc.vict[(size_t) best][sc.vict_at[(size_t) best]++];
+                    out.push_back({in.il, in.e, victim.il, victim.e, in.recent - victim.recent});
+                }
+                constexpr size_t kOnceCap = 16;
+                if (out.size() < cap) {
+                    const size_t once_room = std::min(cap - out.size(), kOnceCap);
+                    sc.once_at.assign((size_t) n_trade, 0);
+                    for (int c = 0; c < n_trade; ++c) {
+                        auto& oc = sc.once[(size_t) c];
+                        if (!oc.empty()) sort_prefix(oc, std::min(oc.size(), once_room), more);
+                    }
+                    for (size_t k = 0; k < once_room; ++k) {
+                        int best = -1;
+                        float gain = 0.f;
+                        for (int c = 0; c < n_trade; ++c) {
+                            const size_t oi = sc.once_at[(size_t) c];
+                            const size_t vi = sc.vict_at[(size_t) c];
+                            if (oi >= sc.once[(size_t) c].size() || vi >= sc.vict[(size_t) c].size()) continue;
+                            const auto& in = sc.once[(size_t) c][oi];
+                            const auto& victim = sc.vict[(size_t) c][vi];
+                            if (!(victim.recent < 0.5f) || in.recent < victim.recent + 1.0f) continue;
+                            const float g = in.recent - victim.recent;
+                            if (best < 0 || g > gain) {
+                                best = c;
+                                gain = g;
+                            }
+                        }
+                        if (best < 0) break;
+                        const auto& in = sc.once[(size_t) best][sc.once_at[(size_t) best]++];
+                        const auto& victim = sc.vict[(size_t) best][sc.vict_at[(size_t) best]++];
+                        out.push_back({in.il, in.e, victim.il, victim.e, in.recent - victim.recent});
+                    }
+                }
+            };
+            bool aborted = false;
+            for (int slot = 0; slot < slots && slot < 2; ++slot) {
+                if (p->latest_req_seq.load(std::memory_order_acquire) != my_seq) {
+                    aborted = true;
+                    break;
+                }
+                rank_slot(slot);
+            }
+
+            lk.lock();
+            if (p->quit) return;
+            if (!aborted && p->req_seq == my_seq) {
+                p->done_slots = p->work_slots;
+                p->done_written[0] = p->work_written[0];
+                p->done_written[1] = p->work_written[1];
+                p->done_n_free = p->work_n_free;
+                p->done_n_trade = p->work_n_trade;
+                p->done_direct_bulk = p->work_direct_bulk;
+                p->done_resident.swap(p->work_resident);
+                p->done_coming.swap(p->work_coming);
+                for (int slot = 0; slot < p->work_slots && slot < 2; ++slot) {
+                    p->done_recent[slot].swap(p->work_done_recent[slot]);
+                    p->done_result[slot].swap(p->work_result[slot]);
+                }
+                p->done_seq = my_seq;
+                p->done_cv.notify_all();
+            }
+        }
+    });
+    async_rank_ = std::move(ar);
+}
+
+void Engine::stop_async_ranker() {
+    if (!async_rank_) return;
+    {
+        std::lock_guard<std::mutex> l(async_rank_->mu);
+        async_rank_->quit = true;
+    }
+    async_rank_->cv.notify_all();
+    async_rank_->done_cv.notify_all();
+    if (async_rank_->worker.joinable()) async_rank_->worker.join();
+    if (async_rank_hits_ + async_rank_misses_ > 0) {
+        std::fprintf(stderr, "strata-poly: async swap ranker: %lld hits, %lld misses\n",
+                     (long long) async_rank_hits_, (long long) async_rank_misses_);
+    }
+    async_rank_.reset();
+}
+
+void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector<uint8_t>& resident,
+                             const std::vector<uint8_t>& coming, int n_free, std::vector<SwapPair>& out, float keep) {
+    out.clear();
+    if (n_free <= 0 || n_trade_ <= 0) return;
+    const size_t ne = (size_t) n_expert_;
+    AsyncRank::Scratch local_sc;
+    AsyncRank::Scratch& sc = async_rank_ ? async_rank_->main_scratch : local_sc;
+    sc.cand.resize((size_t) n_trade_);
+    sc.vict.resize((size_t) n_trade_);
+    sc.once.resize((size_t) n_trade_);
+    for (int c = 0; c < n_trade_; ++c) {
+        sc.cand[(size_t) c].clear();
+        sc.vict[(size_t) c].clear();
+        sc.once[(size_t) c].clear();
+    }
+    const auto more = [](const AsyncRank::PickEntry& a, const AsyncRank::PickEntry& b) {
+        if (a.recent != b.recent) return a.recent > b.recent;
+        if (a.prior != b.prior) return a.prior > b.prior;
+        return a.il != b.il ? a.il < b.il : a.e < b.e;
+    };
+    const auto less = [](const AsyncRank::PickEntry& a, const AsyncRank::PickEntry& b) {
+        if (a.recent != b.recent) return a.recent < b.recent;
+        if (a.prior != b.prior) return a.prior < b.prior;
+        return a.il != b.il ? a.il < b.il : a.e < b.e;
+    };
+    const auto sort_prefix = [](std::vector<AsyncRank::PickEntry>& v, size_t n, auto cmp) {
+        if (n == 0 || v.empty()) return;
+        const size_t k = std::min(n, v.size());
+        const auto mid = v.begin() + (ptrdiff_t) k;
+        if (mid != v.end()) std::nth_element(v.begin(), mid, v.end(), cmp);
+        std::sort(v.begin(), mid, cmp);
+    };
+    const float eff_draft_boost = effective_draft_cache_boost();
+    const bool direct_bulk_swap_active = direct_bulk_swap_enabled() && !bulk_pin_empty();
+    const SwapRankThresholds thr = resolve_swap_rank_thresholds(kSwapMin, keep, direct_bulk_swap_active);
+    for (int il = 0; il < (int) layers_.size(); ++il) {
+        const Layer& L = layers_[(size_t) il];
+        if (L.trade < 0 || L.trade >= n_trade_) continue;
+        const float draft_boost = (draft_ && il == n_layer_) ? eff_draft_boost : 1.0f;
+        auto& vc = sc.vict[(size_t) L.trade];
+        auto& cc = sc.cand[(size_t) L.trade];
+        auto& oc = sc.once[(size_t) L.trade];
+        for (int e = 0; e < n_expert_; ++e) {
+            const size_t i = (size_t) il * ne + (size_t) e;
+            const float r = draft_boost > 1.0f ? recent[i] * draft_boost : recent[i];
+            const int64_t pr = prior_.empty() ? 0 : prior_[i];
+            if (resident[i]) {
+                vc.push_back({il, e, r, pr});
+            } else if (!coming[i]) {
+                if (r >= thr.swap_min) cc.push_back({il, e, r, pr});
+                else if (r >= thr.once_min) oc.push_back({il, e, r, pr});
+            }
+        }
+    }
+    const size_t cap = (size_t) n_free;
+    for (int c = 0; c < n_trade_; ++c) {
+        auto& cc = sc.cand[(size_t) c];
+        auto& vc = sc.vict[(size_t) c];
+        auto& oc = sc.once[(size_t) c];
+        const size_t pairs = std::min({cc.size(), vc.size(), cap});
+        const size_t vneed = oc.empty() ? pairs : std::min(vc.size(), cap);
+        sort_prefix(cc, pairs, more);
+        sort_prefix(vc, vneed, less);
+    }
+    sc.trade_at.assign((size_t) n_trade_, 0);
+    sc.vict_at.assign((size_t) n_trade_, 0);
+    for (int rem = n_free; rem > 0; --rem) {
+        int best = -1;
+        float gain = 0.f;
+        for (int c = 0; c < n_trade_; ++c) {
+            const size_t ci = sc.trade_at[(size_t) c];
+            const size_t vi = sc.vict_at[(size_t) c];
+            if (ci >= sc.cand[(size_t) c].size() || vi >= sc.vict[(size_t) c].size()) continue;
+            const auto& in = sc.cand[(size_t) c][ci];
+            const auto& victim = sc.vict[(size_t) c][vi];
+            if (in.recent < 2.f * victim.recent + thr.swap_min) continue;
+            const float g = in.recent - victim.recent;
+            if (best < 0 || g > gain) {
+                best = c;
+                gain = g;
+            }
+        }
+        if (best < 0) break;
+        const auto& in = sc.cand[(size_t) best][sc.trade_at[(size_t) best]++];
+        const auto& victim = sc.vict[(size_t) best][sc.vict_at[(size_t) best]++];
+        out.push_back({in.il, in.e, victim.il, victim.e, in.recent - victim.recent});
+    }
+    constexpr size_t kOnceCap = 16;
+    if (out.size() < cap) {
+        const size_t once_room = std::min(cap - out.size(), kOnceCap);
+        sc.once_at.assign((size_t) n_trade_, 0);
+        for (int c = 0; c < n_trade_; ++c) {
+            auto& oc = sc.once[(size_t) c];
+            if (!oc.empty()) sort_prefix(oc, std::min(oc.size(), once_room), more);
+        }
+        for (size_t k = 0; k < once_room; ++k) {
+            int best = -1;
+            float gain = 0.f;
+            for (int c = 0; c < n_trade_; ++c) {
+                const size_t oi = sc.once_at[(size_t) c];
+                const size_t vi = sc.vict_at[(size_t) c];
+                if (oi >= sc.once[(size_t) c].size() || vi >= sc.vict[(size_t) c].size()) continue;
+                const auto& in = sc.once[(size_t) c][oi];
+                const auto& victim = sc.vict[(size_t) c][vi];
+                if (!(victim.recent < 0.5f) || in.recent < victim.recent + 1.0f) continue;
+                const float g = in.recent - victim.recent;
+                if (best < 0 || g > gain) {
+                    best = c;
+                    gain = g;
+                }
+            }
+            if (best < 0) break;
+            const auto& in = sc.once[(size_t) best][sc.once_at[(size_t) best]++];
+            const auto& victim = sc.vict[(size_t) best][sc.vict_at[(size_t) best]++];
+            out.push_back({in.il, in.e, victim.il, victim.e, in.recent - victim.recent});
+        }
+    }
+}
+
+void Engine::kick_async_rank(int predicted_written, int alt_written) {
+    const AsyncRankWindowPlan plan = plan_async_rank_windows(predicted_written, alt_written);
+    if (!async_swap_ || !async_rank_ || n_swap_ == 0 || freeze_experts_ || all_cached() || n_trade_ <= 0 ||
+        recent_.empty() || !refill_.empty() || plan.count <= 0 || loan_ret_.active())
+        return;
+    const bool direct_bulk_swap_active = direct_bulk_swap_enabled() && !bulk_pin_empty();
+    int nf = n_swap_;
+    if (bulk_pin_empty() && direct_bulk_base_swaps_ > 0) nf = std::min(nf, direct_bulk_base_swaps_);
+    if (card_far_) nf = std::max(0, std::min(nf, kFarTrades));
+    nf = std::min(nf, warm_trades_ > 0 ? warm_trades_ : kSwapTrades);
+    if (nf <= 0) return;
+    const size_t ne = (size_t) n_expert_;
+    const size_t total = layers_.size() * ne;
+    std::unique_lock<std::mutex> lk(async_rank_->mu);
+    if (async_rank_->quit) return;
+    async_rank_->latest_slots = async_rank_->pending_slots = plan.count;
+    async_rank_->latest_written[0] = async_rank_->pending_written[0] = plan.written[0];
+    async_rank_->latest_written[1] = async_rank_->pending_written[1] = plan.written[1];
+    async_rank_->latest_n_free = async_rank_->pending_n_free = nf;
+    async_rank_->latest_n_trade = async_rank_->pending_n_trade = n_trade_;
+    async_rank_->latest_direct_bulk = async_rank_->pending_direct_bulk = direct_bulk_swap_active;
+    async_rank_->pending_recent_in = recent_;
+    async_rank_->pending_resident.assign(total, 0);
+    async_rank_->pending_trade.resize(layers_.size());
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        async_rank_->pending_trade[il] = L.trade;
+        if (L.trade < 0) continue;
+        for (size_t e = 0; e < ne; ++e)
+            if (L.slot[e]) async_rank_->pending_resident[il * ne + e] = 1;
+    }
+    // Predict settle_swaps() before the next follow(): every active swap lands into VRAM and clears coming_.
+    if (swap_) {
+        for (int j = 0; j < n_swap_; ++j) {
+            const Swap& s = swap_[(size_t) j];
+            if (s.at.load() != Swap::kFree && s.il >= 0 && (size_t) s.il < layers_.size() && s.e >= 0 &&
+                s.e < n_expert_)
+                async_rank_->pending_resident[(size_t) s.il * ne + (size_t) s.e] = 1;
+        }
+    }
+    async_rank_->pending_coming.assign(total, 0);
+    const uint64_t next_seq = ++async_rank_->req_seq;
+    async_rank_->latest_req_seq.store(next_seq, std::memory_order_release);
+    lk.unlock();
+    async_rank_->cv.notify_one();
+}
+
+bool Engine::take_async_rank(int written, int n_free, std::vector<SwapPair>& out) {
+    if (!async_rank_) return false;
+    const size_t ne = (size_t) n_expert_;
+    const size_t total = layers_.size() * ne;
+    const bool direct_bulk_swap_active = direct_bulk_swap_enabled() && !bulk_pin_empty();
+    std::unique_lock<std::mutex> lk(async_rank_->mu);
+    if (async_rank_->latest_direct_bulk != direct_bulk_swap_active ||
+        select_async_rank_slot(async_rank_->req_seq, async_rank_->latest_slots,
+                               async_rank_->latest_written, async_rank_->latest_n_free,
+                               async_rank_->latest_n_trade, written, n_free, n_trade_) < 0) {
+        ++async_rank_misses_;
+        return false;
+    }
+    async_rank_->done_cv.wait(lk, [&] { return async_rank_->done_seq == async_rank_->req_seq || async_rank_->quit; });
+    if (async_rank_->quit || async_rank_->done_direct_bulk != direct_bulk_swap_active) {
+        ++async_rank_misses_;
+        return false;
+    }
+    const int slot = select_async_rank_slot(async_rank_->done_seq, async_rank_->done_slots,
+                                            async_rank_->done_written, async_rank_->done_n_free,
+                                            async_rank_->done_n_trade, written, n_free, n_trade_);
+    if (slot < 0) {
+        ++async_rank_misses_;
+        return false;
+    }
+    async_rank_->main_resident.assign(total, 0);
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        if (L.trade < 0) continue;
+        for (size_t e = 0; e < ne; ++e)
+            if (L.slot[e]) async_rank_->main_resident[il * ne + e] = 1;
+    }
+    const auto& slot_recent = async_rank_->done_recent[slot];
+    const bool same = slot_recent.size() == recent_.size() &&
+                      async_rank_->done_resident.size() == total && async_rank_->done_coming.size() == coming_.size() &&
+                      (recent_.empty() ||
+                       std::memcmp(slot_recent.data(), recent_.data(), recent_.size() * sizeof(float)) == 0) &&
+                      (total == 0 ||
+                       std::memcmp(async_rank_->done_resident.data(), async_rank_->main_resident.data(), total) == 0) &&
+                      (coming_.empty() ||
+                       std::memcmp(async_rank_->done_coming.data(), coming_.data(), coming_.size()) == 0);
+    if (!same) {
+        ++async_rank_misses_;
+        return false;
+    }
+    // rank_swaps_fast() is strictly prefix-monotone in n_free (Phase 1 greedy cand pairs, then Phase 2 greedy once
+    // pairs up to min(cap - P1, kOnceCap)), so slicing the precomputed done_n_free >= n_free ranking to n_free yields
+    // the bit-exact output of rank_swaps_fast(..., n_free).
+    const auto& slot_result = async_rank_->done_result[slot];
+    const size_t take = std::min<size_t>(slot_result.size(), (size_t) n_free);
+    out.assign(slot_result.begin(), slot_result.begin() + (ptrdiff_t) take);
+    ++async_rank_hits_;
+    return true;
 }
 
 }  // namespace strata::poly

@@ -30,6 +30,7 @@
 #include "host_res_alloc.hpp"
 #include "kv_cold_layout.hpp"
 #include "metal_balanced_budget.hpp"
+#include "mirror_swap_policy.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/dense_a10_b64.hpp"
 #include "metal_fast_load.hpp"
@@ -42,6 +43,7 @@
 #include "poly_tree.hpp"
 #include "split_step_graph.hpp"
 #include "stage_rest_coalesce.hpp"
+#include "swap_accept_accounting.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 #include "wddm_hysteresis.hpp"
@@ -1786,6 +1788,9 @@ protected:
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.
     virtual void draft_step(int32_t token, int i);
+    /// True when draft_step() guards its host staging buffers (h_r_, h_tok_ids_, h_tok_one_) with ev_hr_
+    /// on non-Metal backends, allowing Engine::draft() to skip the pre-draft sync_st() at i == 0.
+    virtual bool draft_guards_hr() const noexcept { return false; }
     /// After draft_step(): the guess and its probability into *out (mapped host memory) on the stream, true where the
     /// architecture picks them itself (and draft_step() left logits_ alone); false: likeliest() over logits_.
     virtual bool pick_guess(Likeliest* out) { (void) out; return false; }
@@ -2906,7 +2911,14 @@ protected:
     /// back from the card: given back, the copies held every 4,833-token read of Qwen3.6 UD-Q3_K_M on a 4090 2-3%
     /// under the default's.
     bool refills_mirror() const { return opt_.lock_experts; }
-    void mirror_give(int il, int e);          ///< the expert is on the card: its slot is a spare again
+    void mirror_give(int il, int e);          ///< the expert is on the card: its slot is a spare again (sync)
+    void mirror_give_async(int il, int e);    ///< non-blocking event-guarded mirror retirement into mirror_retiring_
+    void reclaim_retiring_mirrors(int block_for_trade = -1);  ///< poll/reclaim retiring mirrors to mirror_spare_
+    void drain_retiring_mirrors() noexcept;   ///< wait on all retiring mirrors before mirror_blocks_ teardown/rebuild
+    size_t count_retiring_for_trade(int c) const noexcept;
+    bool should_keep_mirror_persistent(int c, size_t pending_returns = 0) const noexcept;
+    void* acquire_retire_event();
+    void release_retire_event(void*& ev) noexcept;
     void mirror_keep(int il, int e, const uint8_t* vram);   ///< the expert leaves the card: its slot copied back
     GatherPiece* gather_slot();
     void vram_ahead(int j, int n, size_t part);
@@ -3478,11 +3490,25 @@ protected:
     double node_share_ = 0;
     std::thread mapper_;                  ///< reads the experts' pages once after load, so they are mapped
     std::atomic<bool> mapper_done_{true}; ///< false while mapper_ is running; trim() defers trim_dropped_slot_ latch until true
+    struct RetiringMirror {
+        int trade = -1;
+        uint8_t* ptr = nullptr;
+        void* ev_st = nullptr;
+        void* ev_up = nullptr;
+        void* ev_swap = nullptr;
+        bool wait_st = false;
+        bool wait_up = false;
+        bool wait_swap = false;
+    };
     std::vector<MirrorPiece> mirror_blocks_;        ///< the mirror's pinned memory
     std::vector<uint8_t*> mirror_of_;               ///< per (layer, expert): its slot in the mirror, or null
     std::vector<std::vector<uint8_t*>> mirror_spare_;   ///< per trade class: free slots
     std::vector<size_t> mirror_stride_;             ///< per trade class: a slot's bytes
     bool mirror_registered_ = false;                ///< the pieces are cudaHostRegister()'s, not cudaMallocHost()'s
+    std::vector<RetiringMirror> mirror_retiring_;   ///< retired mirror slots awaiting stream events before reuse
+    std::vector<void*> mirror_retire_ev_pool_;      ///< reusable cudaEvent_t pool (cudaEventDisableTiming)
+    std::vector<size_t> mirror_base_spares_;        ///< per trade class: baseline spare watermark before persistent extras
+    bool mirror_persistent_keep_ = false;           ///< read-only pinned mirrors stay attached across swaps above watermark
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     BulkPinMirror bulk_pin_;                        ///< opt-in immutable contiguous-plane bulk pinned mirror
     std::vector<BulkPinDmaRun> bulk_pin_gu_runs_;   ///< reusable coalesced [gu] DMA runs for stage()
@@ -4096,6 +4122,17 @@ protected:
     const int32_t* step_ids_ = nullptr;
     void** d_slots_ = nullptr;                    ///< every layer's L.slot on the card, n_expert_ a layer (moe_card())
     std::vector<void*> h_slots_;                  ///< what d_slots_ holds
+    void** h_slots_pin_ = nullptr;                ///< pinned host staging for d_slots_ H2D (non-Metal)
+    size_t h_slots_pin_cap_ = 0;                  ///< element capacity of h_slots_pin_
+    void** h_zslots_pin_ = nullptr;               ///< pinned host staging for d_zslots_ H2D (non-Metal)
+    size_t h_zslots_pin_cap_ = 0;                 ///< element capacity of h_zslots_pin_
+    void** h_far_pin_ = nullptr;                  ///< pinned host staging for d_far_ H2D (non-Metal)
+    size_t h_far_pin_cap_ = 0;                    ///< element capacity of h_far_pin_
+    int32_t* h_use_pin_ = nullptr;                ///< pinned host destination for d_use_ D2H (non-Metal)
+    size_t h_use_pin_cap_ = 0;                    ///< element capacity of h_use_pin_
+    void* ev_slots_h2d_ = nullptr;                ///< marks card's last read of pinned slot tables in card_moe()
+    bool ev_slots_h2d_pending_ = false;           ///< true while an async card_moe() H2D from pinned buffers is in flight
+    int32_t* use_d2h_buf(size_t count);
     const void* const* layer_d_slots(int il) const noexcept {
 #if defined(STRATA_GPU_METAL)
         if (il >= 0 && (size_t) il < layers_.size() && layers_[(size_t) il].metal_d_slots)
@@ -4113,6 +4150,21 @@ protected:
     int* d_nfetch_ = nullptr;
     int32_t* d_use_ = nullptr;                    ///< per (layer, expert): picks of calls routed on the card
     std::vector<int32_t> h_use_;
+    int32_t* d_win_ids_ = nullptr;                ///< per (layer, row, slot): deferred speculative window picks
+    int win_ids_max_rows_ = 0;                    ///< max rows per layer in d_win_ids_
+    size_t win_ids_stride_ = 0;                   ///< win_ids_max_rows_ * n_used_ int32s per layer
+    size_t win_ids_bytes_ = 0;                    ///< total byte size of d_win_ids_
+    bool win_deferred_gpu_ = false;               ///< true when current window recorded picks into d_win_ids_
+    bool keep_replaying_ = false;                 ///< true during keep() snapshot replay run() (do not double-count)
+    bool in_halves_ = false;                      ///< true only inside Engine::run()'s active two-halves loop
+    std::vector<WinHostPick> h_win_picks_;        ///< deferred host-routed picks from window() until keep()
+    int last_kept_tokens_ = 0;                    ///< accepted token count from the last keep(), consumed by follow()
+    DraftPrefillScale compute_engine_draft_prefill_scale() const noexcept;
+    bool defer_gpu_window_picks(int n) const noexcept;
+    void reset_win_deferred_picks();
+    void record_host_moe_pick(int il, int row, size_t e);
+    void record_card_moe_picks(int il, int n, int rr);
+    bool flush_win_deferred_picks(int n, const PolyCommitPath* path);
     bool card_routes() const { return all_cached() || card_far_; }
     // The doorbell (bells()): a token routed on the card with experts outside VRAM.  moe_card() rings h_bell_ with the
     // ones the card lacks and multiplies the others, their misses reading zero_slot_ (d_zslots_); the host's threads
@@ -4527,6 +4579,7 @@ protected:
     };
     std::unique_ptr<Swap[]> swap_;   ///< the experts on their way, opt_.expert_swaps at most
     int n_swap_ = 0, n_trade_ = 0;
+    int direct_bulk_base_swaps_ = 0; ///< pre-expansion auto swap budget for unpinned fallback cap
     size_t slot_max_ = 0;            ///< the largest expert of the cache
     void* swap_st_ = nullptr;        ///< the stream of their uploads
     void* side_st_ = nullptr;        ///< non-blocking auxiliary compute stream (Shared Expert / GDN overlap)
@@ -4626,14 +4679,15 @@ protected:
     int async_rank_last_written_ = 0;     ///< last decode step/window/eval written count for async ranker prediction
     void start_async_ranker();
     void stop_async_ranker();
-    void kick_async_rank(int predicted_written);
+    void kick_async_rank(int predicted_written, int alt_written = 0);
     bool take_async_rank(int written, int n_free, std::vector<SwapPair>& out);
     bool draft_has_moe() const noexcept;
     bool needs_fold_use() const noexcept;
     bool queue_fold_use();
     void finish_fold_use(bool queued);
     void rank_swaps_fast(const std::vector<float>& recent, const std::vector<uint8_t>& resident,
-                         const std::vector<uint8_t>& coming, int n_free, std::vector<SwapPair>& out);
+                         const std::vector<uint8_t>& coming, int n_free, std::vector<SwapPair>& out,
+                         float keep = 1.0f);
     bool should_win_direct_mirror() const;
     // The slots come in a size for each size of expert, side by side, each size with its share of the budget and a
     // clock of its own.  Every slot the size of the largest one, Qwen3.6's 6 GiB held 3263 of its experts where

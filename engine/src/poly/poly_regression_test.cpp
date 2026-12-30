@@ -1348,6 +1348,7 @@ struct StageNextTestAccess {
         if (!e.all_cached() || !e.slots_table_dirty_) return false;
         // Now card_moe(1) MUST refresh d_slots_ (non-null pointers) and eval() must match ref_logits bit-exact.
         if (!e.card_moe(1)) return false;
+        e.sync_st("test_async_loan_all_cached_dirty");
         std::vector<void*> dev_slots(ne, nullptr);
         if (cudaMemcpy(dev_slots.data(), e.d_slots_ + (size_t) il * ne, ne * sizeof(void*),
                        cudaMemcpyDeviceToHost) != cudaSuccess)
@@ -1532,6 +1533,132 @@ struct StageNextTestAccess {
         }
         if (ev_st) cudaEventDestroy(ev_st);
         if (ev_swap) cudaEventDestroy(ev_swap);
+        if (d_st) cudaFree(d_st);
+        if (d_swap) cudaFree(d_swap);
+        if (h_mir) cudaFreeHost(h_mir);
+        return ok;
+#endif
+    }
+
+    // Async retiring mirror WAR safety & watermark check:
+    //   1) mirror_give_async() while st_ and swap_st_ are busy records events into mirror_retiring_ without
+    //      prematurely returning h_mir to mirror_spare_.
+    //   2) mirror_take() Pass 2 targeted sync waits for h_mir's events before returning it; clobbering h_mir
+    //      immediately afterward preserves 0x55 in both d_st and d_swap (zero WAR race).
+    //   3) When streams are idle, mirror_give_async() returns directly to mirror_spare_ with 0 retiring entries.
+    //   4) should_keep_mirror_persistent(c) enforces the mirror_base_spares_[c] watermark.
+    static bool test_mirror_give_async_war_reclaim(Engine& e) {
+#if defined(STRATA_GPU_METAL)
+        (void) e;
+        return true;
+#else
+        int il = -1;
+        for (int l = e.lo_; l < e.hi_; ++l) {
+            if (e.layers_[(size_t) l].moe && e.layers_[(size_t) l].trade >= 0 && e.n_expert_ >= 1) { il = l; break; }
+        }
+        if (il < 0 || !e.st_) return false;
+        const int c = e.layers_[(size_t) il].trade;
+        const size_t ne = (size_t) e.n_expert_;
+        const size_t total = e.layers_.size() * ne;
+        constexpr size_t kCopyBytes = size_t(1) << 20;
+
+        uint8_t* h_mir = nullptr;
+        uint8_t* d_st = nullptr;
+        uint8_t* d_swap = nullptr;
+        cudaStream_t temp_swap_st = nullptr;
+
+        e.drain_retiring_mirrors();
+        const auto saved_mirror_of = e.mirror_of_;
+        const auto saved_mirror_spare = e.mirror_spare_;
+        const auto saved_base_spares = e.mirror_base_spares_;
+        const bool saved_persistent_keep = e.mirror_persistent_keep_;
+        void* const saved_swap_st = e.swap_st_;
+
+        bool ok = false;
+        do {
+            if (cudaMallocHost((void**) &h_mir, kCopyBytes) != cudaSuccess) break;
+            if (cudaMalloc((void**) &d_st, kCopyBytes) != cudaSuccess) break;
+            if (cudaMalloc((void**) &d_swap, kCopyBytes) != cudaSuccess) break;
+            if (!e.swap_st_) {
+                if (cudaStreamCreateWithFlags(&temp_swap_st, cudaStreamNonBlocking) != cudaSuccess) break;
+                e.swap_st_ = temp_swap_st;
+            }
+
+            std::memset(h_mir, 0x55, kCopyBytes);
+            e.mirror_of_.assign(total, nullptr);
+            if (e.mirror_spare_.size() <= (size_t) c) e.mirror_spare_.resize((size_t) c + 1);
+            e.mirror_spare_[(size_t) c].clear();
+            e.mirror_of_[(size_t) il * ne + 0] = h_mir;
+
+            // Queue back-to-back async reads of h_mir on BOTH st_ and swap_st_.
+            bool queued = true;
+            for (int r = 0; r < 64; ++r) {
+                if (cudaMemcpyAsync(d_st, h_mir, kCopyBytes, cudaMemcpyHostToDevice, (cudaStream_t) e.st_) != cudaSuccess ||
+                    cudaMemcpyAsync(d_swap, h_mir, kCopyBytes, cudaMemcpyHostToDevice, (cudaStream_t) e.swap_st_) != cudaSuccess) {
+                    queued = false;
+                    break;
+                }
+            }
+            if (!queued) break;
+
+            // Async retire must clear mirror_of_ immediately without stalling; if either stream is busy,
+            // h_mir stays in mirror_retiring_ (not prematurely in mirror_spare_).
+            e.mirror_give_async(il, 0);
+            const bool cleared = (e.mirror_of_[(size_t) il * ne + 0] == nullptr);
+            const bool busy_now =
+                (cudaStreamQuery((cudaStream_t) e.st_) == cudaErrorNotReady) ||
+                (cudaStreamQuery((cudaStream_t) e.swap_st_) == cudaErrorNotReady);
+            const bool guarded_while_busy =
+                !busy_now || (e.mirror_spare_[(size_t) c].empty() && e.count_retiring_for_trade(c) == 1);
+
+            // Non-blocking poll must remain safe, and mirror_take() must synchronize Pass 2 before yielding h_mir.
+            e.reclaim_retiring_mirrors(-1);
+            uint8_t* const taken = e.mirror_take(il);
+            const bool took_same = (taken == h_mir) && (e.count_retiring_for_trade(c) == 0);
+
+            // Immediately clobber h_mir after mirror_take(); both device buffers must still hold 0x55 (no WAR race).
+            std::memset(h_mir, 0xAA, kCopyBytes);
+            std::vector<uint8_t> check_st(kCopyBytes, 0), check_swap(kCopyBytes, 0);
+            const bool rb_ok =
+                cudaMemcpy(check_st.data(), d_st, kCopyBytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                cudaMemcpy(check_swap.data(), d_swap, kCopyBytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+            bool bytes_ok = rb_ok;
+            for (size_t i = 0; bytes_ok && i < kCopyBytes; i += 4096) {
+                if (check_st[i] != 0x55 || check_swap[i] != 0x55) bytes_ok = false;
+            }
+
+            // Idle fast path: once all streams are synced, mirror_give_async() returns directly to mirror_spare_.
+            if (e.up_) (void) cudaStreamSynchronize((cudaStream_t) e.up_);
+            (void) cudaStreamSynchronize((cudaStream_t) e.st_);
+            (void) cudaStreamSynchronize((cudaStream_t) e.swap_st_);
+            e.mirror_of_[(size_t) il * ne + 0] = h_mir;
+            e.mirror_give_async(il, 0);
+            const bool idle_fast_ok = (e.mirror_of_[(size_t) il * ne + 0] == nullptr) &&
+                                      (e.mirror_retiring_.empty()) &&
+                                      (e.mirror_spare_[(size_t) c].size() == 1) &&
+                                      (e.mirror_spare_[(size_t) c].back() == h_mir);
+
+            // Watermark guard: below mirror_base_spares_[c] returns false; at/above returns true.
+            e.mirror_persistent_keep_ = true;
+            if (e.mirror_base_spares_.size() <= (size_t) c) e.mirror_base_spares_.resize((size_t) c + 1, 0);
+            e.mirror_base_spares_[(size_t) c] = 2;
+            const bool wm_below = !e.should_keep_mirror_persistent(c);          // 1 spare < 2
+            const bool wm_at = e.should_keep_mirror_persistent(c, 1);           // 1 spare + 1 pending >= 2
+
+            ok = cleared && guarded_while_busy && took_same && bytes_ok && idle_fast_ok && wm_below && wm_at &&
+                 (cudaGetLastError() == cudaSuccess);
+        } while (false);
+
+        e.drain_retiring_mirrors();
+        e.swap_st_ = saved_swap_st;
+        e.mirror_of_ = saved_mirror_of;
+        e.mirror_spare_ = saved_mirror_spare;
+        e.mirror_base_spares_ = saved_base_spares;
+        e.mirror_persistent_keep_ = saved_persistent_keep;
+        if (temp_swap_st) {
+            cudaStreamSynchronize(temp_swap_st);
+            cudaStreamDestroy(temp_swap_st);
+        }
         if (d_st) cudaFree(d_st);
         if (d_swap) cudaFree(d_swap);
         if (h_mir) cudaFreeHost(h_mir);
@@ -3224,8 +3351,43 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
         ~ScopedIdxF16TcOverride() { q4_qsa_score_f16_tc_override(-1); }
     };
 
-    // CUDA 2-segment KV CoW supports STRATA_POLY_IDX_POOL_FP16=1 for both NVFP4 and Q8_0.
+    bool cow_sm80_ok = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    {
+        int cow_dev = 0, cow_major = 0;
+        cow_sm80_ok =
+            cudaGetDevice(&cow_dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&cow_major, cudaDevAttrComputeCapabilityMajor, cow_dev) == cudaSuccess &&
+            cow_major >= 8;
+    }
+#endif
+
+    // CUDA 2-segment KV CoW supports STRATA_POLY_IDX_POOL_FP16=1 for both NVFP4 (SM80+) and Q8_0.
     for (KvFmt fmt : {KvFmt::kNvfp4, KvFmt::kQ8_0}) {
+        if (fmt == KvFmt::kNvfp4 && !cow_sm80_ok) {
+            bool rejected = false;
+            try {
+                ScopedIdxF16Override f16_guard(1);
+                ScopedEnv cow_on("STRATA_POLY_CUDA_KV_COW", "1");
+                Options o;
+                o.model = model_path.string();
+                o.max_context = 128;
+                o.prompt_batch = 32;
+                o.threads = 2;
+                o.draft = false;
+                o.kv_grow = true;
+                o.batch = 1;
+                o.kv_format = fmt;
+                o.gpu_experts = true;
+                o.freeze_experts = true;
+                o.cpu_share = 0.0f;
+                (void) Engine::open(o);
+            } catch (const std::exception& e) {
+                rejected = std::string(e.what()).find("SM80+") != std::string::npos;
+            }
+            expect(rejected, "CUDA KV CoW rejects NVFP4 cleanly on pre-SM80 CUDA (SM80+ required)");
+            continue;
+        }
         bool f16_cow_ok = false;
         try {
             ScopedIdxF16Override f16_guard(1);
@@ -3323,6 +3485,7 @@ void test_cuda_kv_cow_prefix_sharing(const fs::path& tmp_dir) {
     };
 
     for (const CowCase& tc : cases) {
+        if (tc.fmt == KvFmt::kNvfp4 && !cow_sm80_ok) continue;
         bool ok = false;
         std::string fail_msg;
         try {
@@ -11904,8 +12067,9 @@ int main(int argc, char** argv) {
             m.write(q4_573_path);
         }
 
-        // 26a: test_mirror_give_war_sync & 26b: test_ple_async_war_event
+        // 26a: test_mirror_give_war_sync, test_mirror_give_async_war_reclaim & 26b: test_ple_async_war_event
         bool mirror_573_ok = false;
+        bool mirror_async_ok = false;
         bool ple_573_ok = false;
         try {
             ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
@@ -11921,6 +12085,7 @@ int main(int argc, char** argv) {
             auto eng_a = Engine::open(o);
             auto eng_b = Engine::open(o);
             mirror_573_ok = StageNextTestAccess::test_mirror_give_war_sync(*eng_a);
+            mirror_async_ok = StageNextTestAccess::test_mirror_give_async_war_reclaim(*eng_a);
             if (auto* qa = dynamic_cast<Qwen4*>(eng_a.get())) {
                 if (auto* qb = dynamic_cast<Qwen4*>(eng_b.get())) {
                     ple_573_ok = Qwen4RaceTestAccess::test_ple_async_war_event(*qa, *qb);
@@ -11930,6 +12095,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "  #573 mirror/ple test threw: %s\n", e.what());
         }
         expect(mirror_573_ok, "#573: mirror_give() drains st_ and swap_st_ before releasing pinned mirror (no WAR race)");
+        expect(mirror_async_ok, "mirror_give_async()/reclaim_retiring_mirrors()/watermark preserve WAR safety & non-exhaustion");
         expect(ple_573_ok, "#573: Qwen4 PLE ev_ple_used_ fences ple_stream_ behind st_ across async chunks & graph launches");
 
         // 26c: test_follow_slot_freed_event_card_far_false (partial cache so swap_ is active)
