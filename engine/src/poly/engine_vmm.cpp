@@ -2248,8 +2248,10 @@ int Engine::slab_grow_to(size_t target_bytes) {
     if (freeze_experts_) return 0;
     const bool was_all_cached = all_cached();
     settle_swaps();
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "slab grow");
     sync_st("slab grow");
     if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "slab grow");
+    for (Ahead& g : ahead_) g.il = -1;
 
     struct Cand {
         int il, e;

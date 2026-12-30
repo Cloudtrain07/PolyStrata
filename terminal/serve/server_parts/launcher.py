@@ -685,6 +685,13 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     _srv().quiet_crash_env()                                  # every child inherits it: no gdb on a user's machine (strata_control/childenv.py)
     _srv().limit_own_arenas()                                 # a server started by hand: glibc arenas capped as the managed one is (childenv.arena_env)
     _srv().arm_faulthandler()                                 # #5787: a native death names its Python line in this server's own output
+    win_timer_1ms = False
+    if _srv().sys.platform == "win32":
+        try:
+            import ctypes
+            win_timer_1ms = (ctypes.windll.winmm.timeBeginPeriod(1) == 0)
+        except Exception:                              # noqa: BLE001
+            win_timer_1ms = False
     lease = None
     try:
         from strata_control import runtime as _runtime
@@ -704,6 +711,12 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
             try:
                 _srv().os.close(lease)
             except OSError:
+                pass
+        if win_timer_1ms:
+            try:
+                import ctypes
+                ctypes.windll.winmm.timeEndPeriod(1)
+            except Exception:                          # noqa: BLE001
                 pass
 
 

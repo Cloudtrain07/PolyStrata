@@ -868,6 +868,18 @@ void Engine::build_mirror() {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
     return;
 #else
+#if !defined(STRATA_GPU_SYCL)
+    // NemoChonk's CPU and prompt expert paths read the mapped GGUF directly (its opt-in host cache locks those pages
+    // with mlock) and never consult mirror_of_.  On CUDA a pinned mirror is a second full copy of the cold experts:
+    // 41 GiB of unevictable RAM on a 62 GiB host, which pushed the OS into swap and cut decode to about 1 tok/s.
+    // Skip it unless explicitly asked for with STRATA_POLY_MIRROR=1 (HIP and Metal already skip it).
+    {
+        const MetaValue* ga = gg_->get("general.architecture");
+        if (ga && ga->s == "nemochonk" &&
+            !strata::poly::env::env_flag_default("STRATA_POLY_MIRROR", false, strata::poly::env::BoolParse::OneFirst))
+            return;
+    }
+#endif
     bool auto_win_persist = false;
 #if defined(_WIN32) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && \
     !defined(__HIPCC__)
@@ -892,16 +904,6 @@ void Engine::build_mirror() {
     }
 #endif
 #if !defined(STRATA_GPU_SYCL)
-    // NemoChonk's CPU and prompt expert paths read the mapped GGUF directly (its opt-in host cache locks those pages
-    // with mlock) and never consult mirror_of_.  On CUDA a pinned mirror is a second full copy of the cold experts:
-    // 41 GiB of unevictable RAM on a 62 GiB host, which pushed the OS into swap and cut decode to about 1 tok/s.
-    // Skip it unless explicitly asked for with STRATA_POLY_MIRROR=1 (HIP and Metal already skip it).
-    {
-        const MetaValue* ga = gg_->get("general.architecture");
-        if (ga && ga->s == "nemochonk" &&
-            !strata::poly::env::env_flag_default("STRATA_POLY_MIRROR", false, strata::poly::env::BoolParse::OneFirst))
-            return;
-    }
     const auto build_bulk_pin_mirror = [&]() {
         int unified = 0;
         cudaDeviceGetAttribute(&unified, cudaDevAttrUnifiedAddressing, device_);
