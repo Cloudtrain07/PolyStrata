@@ -1,0 +1,38 @@
+[strata] 2026-12-24 22:33:05 engine started: /tmp/poly-gemma4-wrap.sh --serve --model /home/<user>/Strata-data/models/inkling-2-mini/Inkling-2-Mini-UD-Q4_K_XL.gguf --max-context 131072 --kv q8_0 --vram-pool
+strata-poly: STRATA_POLY_WIDE_MMA=1: wide masked-MMA MMVQ active (8-blk cp.async Q8_0 + ncols>8 Q8_0/Q6_K/Q5_K/Q4_K)
+strata-poly: post-cache VRAM audit: +48 MiB (graphs=48 MiB) -> effective reserve 420 MiB
+strata-poly: VRAM pool: 9356 MiB claimed for the run (the card had 9777 MiB free; margin left outside it 372 MiB, of the card's free VRAM; the most the model can use: 18475 MiB)
+strata-poly: STRATA_POLY_TRIM_STACK: PCIe H2D probe 26.3 GB/s -> expert swaps 67 (base 128)
+strata-poly: the 1639 experts outside VRAM in 7.9 GiB of pinned memory in 2.4 s
+strata-poly: loaded in 9.9 s; 1909 of 3072 routed experts in VRAM (9.1 GiB), 11 CPU threads
+strata-poly: XGrammar constrained decoding ready (vocab=201024, stop_ids=1)
+strata-poly: ready for requests (context 131072); an engine that waits for one uses no CPU
+strata serve: prompt 38 tokens = 0 reused + 38 read in 632 ms (60.1 tok/s), 128 generated in 1451 ms (88.2 tok/s)
+strata serve: prompt 42 tokens = 12 reused + 30 read in 158 ms (189.4 tok/s), 512 generated in 5568 ms (91.9 tok/s)
+strata serve: prompt 3423 tokens = 12 reused + 3411 read in 3881 ms (878.8 tok/s), 512 generated in 5998 ms (85.4 tok/s)
+strata serve: prompt 13775 tokens = 12 reused + 13763 read in 12778 ms (1077.1 tok/s), 512 generated in 6120 ms (83.7 tok/s)
+strata serve: prompt 42 tokens = 0 reused + 42 read in 451 ms (93.1 tok/s), 512 generated in 5840 ms (87.7 tok/s)
+strata-poly: the attention caches gave back 0.12 GiB that this request and the one before do not reach; the expert cache 2010 -> 2038 experts
+strata serve: prompt 3423 tokens = 12 reused + 3411 read in 3869 ms (881.6 tok/s), 512 generated in 5880 ms (87.1 tok/s)
+strata serve: prompt 13775 tokens = 12 reused + 13763 read in 13006 ms (1058.2 tok/s), 512 generated in 6080 ms (84.2 tok/s)
+strata serve: prompt 42 tokens = 0 reused + 42 read in 454 ms (92.4 tok/s), 512 generated in 5891 ms (86.9 tok/s)
+strata-poly: the attention caches gave back 0.12 GiB that this request and the one before do not reach; the expert cache 2007 -> 2037 experts
+strata serve: prompt 3423 tokens = 12 reused + 3411 read in 3850 ms (886.0 tok/s), 512 generated in 5945 ms (86.1 tok/s)
+strata serve: prompt 13775 tokens = 12 reused + 13763 read in 12897 ms (1067.1 tok/s), 512 generated in 6208 ms (82.5 tok/s)
+strata serve: prompt 47 tokens = 0 reused + 47 read in 666 ms (70.6 tok/s), 119 generated in 1405 ms (84.7 tok/s)
+strata-poly: the attention caches gave back 0.19 GiB that this request and the one before do not reach; the expert cache 2005 -> 2050 experts
+strata serve: prompt 56 tokens = 12 reused + 44 read in 545 ms (80.7 tok/s), 85 generated in 987 ms (86.1 tok/s)
+strata serve: prompt 51 tokens = 12 reused + 39 read in 513 ms (76.0 tok/s), 189 generated in 2180 ms (86.7 tok/s)
+strata serve: prompt 36 tokens = 12 reused + 24 read in 155 ms (154.6 tok/s), 58 generated in 659 ms (88.0 tok/s)
+strata serve: prompt 3421 tokens = 12 reused + 3409 read in 3827 ms (890.8 tok/s), 143 generated in 1636 ms (87.4 tok/s)
+strata serve: prompt 3422 tokens = 12 reused + 3410 read in 3872 ms (880.7 tok/s), 73 generated in 846 ms (86.3 tok/s)
+strata serve: prompt 13773 tokens = 12 reused + 13761 read in 12720 ms (1081.8 tok/s), 432 generated in 5309 ms (81.4 tok/s)
+strata serve: prompt 13777 tokens = 0 reused + 13777 read in 13276 ms (1037.7 tok/s), 248 generated in 3063 ms (81.0 tok/s)
+strata serve: prompt 132 tokens = 0 reused + 132 read in 872 ms (151.4 tok/s), 68 generated in 789 ms (86.2 tok/s)
+strata-poly: the attention caches gave back 0.19 GiB that this request and the one before do not reach; the expert cache 1986 -> 2030 experts
+strata serve: prompt 149 tokens = 0 reused + 149 read in 877 ms (170.0 tok/s), 114 generated in 1364 ms (83.6 tok/s)
+strata serve: prompt 176 tokens = 0 reused + 176 read in 938 ms (187.6 tok/s), 105 generated in 1230 ms (85.4 tok/s)
+strata serve: prompt 155 tokens = 0 reused + 155 read in 885 ms (175.2 tok/s), 161 generated in 1964 ms (82.0 tok/s)
+strata-poly: 156 of 86953 prompt tokens were not read again (0.2%); 0 conversations parked in 0 MiB, 0 pushed out; 355 MiB of VRAM free at the end
+strata-poly: the engine ends (exit code 0)
+strata-poly: async swap ranker: 6509 hits, 35 misses

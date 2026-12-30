@@ -1,0 +1,38 @@
+[strata] 2026-12-24 22:31:36 engine started: /tmp/poly-gemma4-wrap.sh --serve --model /home/<user>/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf --draft-model /home/<user>/models/mtp-gemma-4-26B-A4B-it-qat.gguf --max-context 131072 --vram-pool
+strata-poly: STRATA_POLY_WIDE_MMA=1: wide masked-MMA MMVQ active (8-blk cp.async Q8_0 + ncols>8 Q8_0/Q6_K/Q5_K/Q4_K)
+strata-poly: post-cache VRAM audit: +80 MiB (graphs=48 MiB, draft=32 MiB) -> effective reserve 452 MiB
+strata-poly: VRAM pool: 8588 MiB claimed for the run (the card had 9041 MiB free; margin left outside it 372 MiB, of the card's free VRAM; the most the model can use: 15549 MiB)
+strata-poly: STRATA_POLY_TRIM_STACK: PCIe H2D probe 26.3 GB/s -> expert swaps 34 (base 64)
+strata-poly: the 1348 experts outside VRAM in 4.4 GiB of pinned memory in 1.7 s
+strata-poly: loaded in 10.1 s; 2691 of 3840 routed experts in VRAM (8.4 GiB), 11 CPU threads
+strata-poly: XGrammar constrained decoding ready (vocab=262144, stop_ids=2)
+strata-poly: ready for requests (context 131072); an engine that waits for one uses no CPU
+strata serve: prompt 37 tokens = 0 reused + 37 read in 213 ms (174.1 tok/s), 128 generated in 689 ms (185.9 tok/s), drafts accepted 83 of 123
+strata serve: prompt 42 tokens = 0 reused + 42 read in 136 ms (309.4 tok/s), 512 generated in 2482 ms (206.3 tok/s), drafts accepted 342 of 486
+strata serve: prompt 3846 tokens = 0 reused + 3846 read in 1224 ms (3142.6 tok/s), 512 generated in 2755 ms (185.8 tok/s), drafts accepted 336 of 489
+strata serve: prompt 15493 tokens = 0 reused + 15493 read in 4418 ms (3506.5 tok/s), 512 generated in 3252 ms (157.5 tok/s), drafts accepted 336 of 491
+strata serve: prompt 42 tokens = 0 reused + 42 read in 194 ms (216.6 tok/s), 512 generated in 2621 ms (195.3 tok/s), drafts accepted 333 of 498
+strata-poly: the attention caches gave back 0.23 GiB that this request and the one before do not reach; the expert cache 2541 -> 2616 experts
+strata serve: prompt 3846 tokens = 0 reused + 3846 read in 1233 ms (3118.5 tok/s), 512 generated in 2885 ms (177.5 tok/s), drafts accepted 330 of 507
+strata serve: prompt 15493 tokens = 0 reused + 15493 read in 4400 ms (3521.3 tok/s), 512 generated in 3224 ms (158.8 tok/s), drafts accepted 337 of 480
+strata serve: prompt 42 tokens = 0 reused + 42 read in 194 ms (216.8 tok/s), 512 generated in 2647 ms (193.4 tok/s), drafts accepted 329 of 494
+strata-poly: the attention caches gave back 0.23 GiB that this request and the one before do not reach; the expert cache 2541 -> 2616 experts
+strata serve: prompt 3846 tokens = 0 reused + 3846 read in 1239 ms (3104.9 tok/s), 512 generated in 2733 ms (187.3 tok/s), drafts accepted 339 of 479
+strata serve: prompt 15493 tokens = 0 reused + 15493 read in 4410 ms (3513.3 tok/s), 512 generated in 3219 ms (159.0 tok/s), drafts accepted 338 of 481
+strata serve: prompt 47 tokens = 0 reused + 47 read in 199 ms (236.6 tok/s), 210 generated in 882 ms (238.1 tok/s), drafts accepted 150 of 171
+strata-poly: the attention caches gave back 0.31 GiB that this request and the one before do not reach; the expert cache 2541 -> 2641 experts
+strata serve: prompt 55 tokens = 0 reused + 55 read in 197 ms (279.2 tok/s), 190 generated in 773 ms (245.7 tok/s), drafts accepted 138 of 151
+strata serve: prompt 50 tokens = 0 reused + 50 read in 156 ms (320.3 tok/s), 179 generated in 751 ms (238.2 tok/s), drafts accepted 128 of 149
+strata serve: prompt 36 tokens = 0 reused + 36 read in 144 ms (249.8 tok/s), 90 generated in 410 ms (219.6 tok/s), drafts accepted 62 of 80
+strata serve: prompt 3845 tokens = 0 reused + 3845 read in 1247 ms (3083.1 tok/s), 169 generated in 780 ms (216.6 tok/s), drafts accepted 120 of 141
+strata serve: prompt 3845 tokens = 0 reused + 3845 read in 1261 ms (3048.4 tok/s), 109 generated in 506 ms (215.3 tok/s), drafts accepted 77 of 93
+strata serve: prompt 15491 tokens = 0 reused + 15491 read in 4481 ms (3456.7 tok/s), 147 generated in 891 ms (165.0 tok/s), drafts accepted 98 of 135
+strata serve: prompt 15497 tokens = 0 reused + 15497 read in 4517 ms (3431.0 tok/s), 381 generated in 2203 ms (172.9 tok/s), drafts accepted 265 of 334
+strata serve: prompt 84 tokens = 0 reused + 84 read in 220 ms (381.6 tok/s), 59 generated in 296 ms (199.6 tok/s), drafts accepted 39 of 58
+strata-poly: the attention caches gave back 0.31 GiB that this request and the one before do not reach; the expert cache 2541 -> 2641 experts
+strata serve: prompt 92 tokens = 0 reused + 92 read in 204 ms (450.1 tok/s), 231 generated in 1148 ms (201.2 tok/s), drafts accepted 148 of 210
+strata serve: prompt 115 tokens = 0 reused + 115 read in 192 ms (598.2 tok/s), 127 generated in 498 ms (254.9 tok/s), drafts accepted 94 of 98
+strata serve: prompt 100 tokens = 0 reused + 100 read in 180 ms (554.3 tok/s), 89 generated in 368 ms (242.0 tok/s), drafts accepted 64 of 72
+strata-poly: 0 of 97437 prompt tokens were not read again (0.0%); 0 conversations parked in 0 MiB, 0 pushed out; 329 MiB of VRAM free at the end
+strata-poly: the engine ends (exit code 0)
+strata-poly: async swap ranker: 1794 hits, 466 misses
