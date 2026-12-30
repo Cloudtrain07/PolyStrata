@@ -5636,8 +5636,16 @@ float Engine::shape_f(const char* key) const {
 // model's and not a file's: a file that leaves it out can take it from another file of the model (draft_model).
 // One converter gives the block a token table or an output matrix of its own, which this engine does not run.
 void Engine::load_shape() {
+    const int block_count = shape_i("block_count");
     const MetaValue* nextn = meta_in(*gg_, "nextn_predict_layers");
-    n_layer_ = shape_i("block_count") - (nextn ? (int) nextn->u : 0);
+    const int nextn_n = nextn ? (int) nextn->u : 0;
+    if (nextn_n < 0 || nextn_n > block_count)
+        throw std::runtime_error("invalid nextn_predict_layers (" + std::to_string(nextn_n) + ")");
+    // Subtract nextn_predict_layers only when trailing blocks actually hold nextn tensors (#1330).
+    const int cand = block_count - nextn_n;
+    const bool has_nextn =
+        nextn_n > 0 && (gg_->find(blk(cand, "nextn.eh_proj.weight")) || gg_->find(blk(cand, "nextn.enorm.weight")));
+    n_layer_ = has_nextn ? cand : block_count;
     const bool ext_block_drafter = !opt_.draft_model.empty() && !dg_;
     bool native_batch_df2 = false;
     bool split_df2 = false;
@@ -6926,31 +6934,26 @@ bool shared_uma_experts_enabled() {
 }
 }  // namespace
 
+bool Engine::used_direct_expert_upload() const {
+    return std::any_of(direct_uploaded_expert_.begin(), direct_uploaded_expert_.end(), [](uint8_t v) { return v != 0; });
+}
+
 bool Engine::slab_experts_enabled() const {
 #if defined(STRATA_GPU_METAL)
     return false;
 #else
     if (pool_on_ || mxfp8_experts_on_) return false;
     static const int env_mode = [] {
-        if (const char* v = std::getenv("STRATA_SLAB_EXPERTS"); v && v[0]) {
-            return v[0] == '0' ? 0 : 1;
-        }
-        return -1;
+        const char* v = std::getenv("STRATA_SLAB_EXPERTS");
+        return (v && v[0]) ? (v[0] == '0' ? 0 : 1) : -1;
     }();
     if (env_mode >= 0) return env_mode == 1;
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
-    return is_hip_igpu(device_);
+    return true;  // Default to chunked hipMalloc slabs on Windows HIP (#1479); override with STRATA_SLAB_EXPERTS=0.
 #else
     return false;
 #endif
 #endif
-}
-
-bool Engine::used_direct_expert_upload() const {
-    for (uint8_t v : direct_uploaded_expert_) {
-        if (v != 0) return true;
-    }
-    return false;
 }
 
 void Engine::set_direct_uploaded(int il, int e, bool v) {
