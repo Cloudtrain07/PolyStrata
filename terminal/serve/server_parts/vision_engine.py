@@ -5,22 +5,329 @@ from __future__ import annotations
 import base64
 import collections
 import contextlib
+import errno
 import hashlib
+import http.client
+import ipaddress
 import math
+import os
 import queue
 import re
+import socket
+import ssl
+import stat
 import struct
 import sys
 import threading
+import time
 import uuid
 from http.client import HTTPException
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 from serve.server_parts.base import _srv
 from serve.server_parts.vision_shm import VisionShmEntry as _VisionShmEntry
 
 
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
+IMAGE_URL_MAX_REDIRECTS = 5
+IMAGE_URL_CONNECT_TIMEOUT = 15.0
+IMAGE_URL_READ_TIMEOUT = 30.0
+IMAGE_URL_TIMEOUT = 60.0
+IMAGE_URL_CHUNK_BYTES = 65536
+
+_NON_PUBLIC_IMAGE_V4 = (
+    ipaddress.IPv4Network("0.0.0.0/8"),          # unspecified / "this" network
+    ipaddress.IPv4Network("10.0.0.0/8"),         # RFC 1918 private
+    ipaddress.IPv4Network("100.64.0.0/10"),      # RFC 6598 CGNAT / shared address space
+    ipaddress.IPv4Network("127.0.0.0/8"),        # loopback
+    ipaddress.IPv4Network("169.254.0.0/16"),     # link-local / cloud instance metadata (IMDS)
+    ipaddress.IPv4Network("172.16.0.0/12"),      # RFC 1918 private
+    ipaddress.IPv4Network("192.0.0.0/24"),       # IETF protocol assignments
+    ipaddress.IPv4Network("192.0.2.0/24"),       # TEST-NET-1
+    ipaddress.IPv4Network("192.168.0.0/16"),     # RFC 1918 private
+    ipaddress.IPv4Network("198.18.0.0/15"),      # benchmarking
+    ipaddress.IPv4Network("198.51.100.0/24"),    # TEST-NET-2
+    ipaddress.IPv4Network("203.0.113.0/24"),     # TEST-NET-3
+    ipaddress.IPv4Network("224.0.0.0/4"),        # multicast
+    ipaddress.IPv4Network("240.0.0.0/4"),        # reserved / broadcast
+)
+_NON_PUBLIC_IMAGE_V6 = (
+    ipaddress.IPv6Network("::/128"),             # unspecified
+    ipaddress.IPv6Network("::1/128"),            # loopback
+    ipaddress.IPv6Network("64:ff9b::/96"),       # NAT64 well-known prefix
+    ipaddress.IPv6Network("64:ff9b:1::/48"),     # NAT64 local-use prefix
+    ipaddress.IPv6Network("100::/64"),           # discard
+    ipaddress.IPv6Network("2001:db8::/32"),      # documentation
+    ipaddress.IPv6Network("fc00::/7"),           # unique local (ULA)
+    ipaddress.IPv6Network("fe80::/10"),          # link-local
+    ipaddress.IPv6Network("ff00::/8"),           # multicast
+)
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+
+
+def _is_data_url(source: str) -> bool:
+    return isinstance(source, str) and source.lower().startswith("data:")
+
+
+def _is_http_url(source: str) -> bool:
+    return isinstance(source, str) and source.lower().startswith(("http://", "https://"))
+
+
+def _is_tool_media_ref(source: str) -> bool:
+    return isinstance(source, str) and source.startswith("strata-tool-media:")
+
+
+def _is_vision_shm_url(source: str) -> bool:
+    return isinstance(source, str) and source.startswith("vision_shm://")
+
+
+def _is_public_image_ip(addr) -> bool:
+    """True only when `addr` is a globally routable unicast IP (rejects private, loopback, link-local/IMDS,
+    CGNAT, multicast, reserved, unspecified, NAT64, Teredo, scoped IPv6, and non-public IPv4-mapped IPv6)."""
+    if isinstance(addr, str):
+        if "%" in addr:
+            return False
+        try:
+            addr = ipaddress.ip_address(addr)
+        except ValueError:
+            return False
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return _is_public_image_ip(addr.ipv4_mapped)
+        if addr.sixtofour is not None:
+            return _is_public_image_ip(addr.sixtofour)
+        if addr.teredo is not None:
+            return False
+        if any(addr in net for net in _NON_PUBLIC_IMAGE_V6):
+            return False
+    else:
+        if any(addr in net for net in _NON_PUBLIC_IMAGE_V4):
+            return False
+    return (
+        addr.is_global
+        and not addr.is_private
+        and not addr.is_loopback
+        and not addr.is_link_local
+        and not addr.is_multicast
+        and not addr.is_reserved
+        and not addr.is_unspecified
+    )
+
+
+def _resolve_public_image_addrs(hostname: str, port: int) -> list[tuple]:
+    """Resolve `hostname:port` and verify every returned IP is globally routable before any socket connects.
+    IP literals are validated directly without invoking DNS."""
+    if "%" in hostname:
+        raise ValueError("the image URL points to a non-public address, which is not allowed")
+    try:
+        literal = ipaddress.ip_address(hostname)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if not _srv()._is_public_image_ip(literal):
+            raise ValueError("the image URL points to a non-public address, which is not allowed")
+        if isinstance(literal, ipaddress.IPv6Address):
+            return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", (str(literal), port, 0, 0))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (str(literal), port))]
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as e:
+        raise ValueError(f"the image URL could not be read: {e}") from None
+    if not infos:
+        raise ValueError("the image URL host could not be resolved")
+    out: list[tuple] = []
+    seen: set[tuple] = set()
+    for info in infos:
+        family, socktype, proto, canon, sockaddr = info
+        ip = sockaddr[0]
+        if not _srv()._is_public_image_ip(ip):
+            raise ValueError("the image URL points to a non-public address, which is not allowed")
+        key = (family, socktype, proto, sockaddr)
+        if key not in seen:
+            seen.add(key)
+            out.append((family, socktype, proto, canon, sockaddr))
+    return out
+
+
+def _connect_pinned_addrs(addrs: list[tuple], timeout: float) -> socket.socket:
+    """Connect directly to one of the pre-validated resolved socket addresses without a second DNS lookup."""
+    last_err: OSError | None = None
+    for family, socktype, proto, _canon, sockaddr in addrs:
+        sock = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            sock.settimeout(timeout)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as e:
+            last_err = e
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    raise last_err or OSError("could not connect to image URL host")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, port: int, addrs: list[tuple], timeout: float):
+        super().__init__(host, port=port, timeout=timeout)
+        self._pinned_addrs = addrs
+
+    def connect(self):
+        self.sock = _srv()._connect_pinned_addrs(self._pinned_addrs, self.timeout)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, port: int, addrs: list[tuple], timeout: float, context: ssl.SSLContext):
+        super().__init__(host, port=port, timeout=timeout, context=context)
+        self._pinned_addrs = addrs
+
+    def connect(self):
+        raw_sock = _srv()._connect_pinned_addrs(self._pinned_addrs, self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+        except Exception:
+            try:
+                raw_sock.close()
+            except OSError:
+                pass
+            raise
+
+
+def image_dirs_of(*values) -> list[Path]:
+    """Normalize opt-in allowlisted local directories for HTTP API image paths (default empty = disabled)."""
+    out: list[Path] = []
+    seen: set[str] = set()
+    for value in values:
+        if value is None or value == "" or value == []:
+            continue
+        items = [value] if isinstance(value, (str, Path)) else value
+        if not isinstance(items, (list, tuple)) or not all(isinstance(x, (str, Path)) for x in items):
+            raise ValueError("allow_image_dirs: expected a directory path or a list of directory paths")
+        for raw in items:
+            s = str(raw).strip()
+            if not s or "\x00" in s or _srv().network_path(s):
+                raise ValueError(f"allow_image_dirs: {raw!r} is not a valid local directory path")
+            resolved = os.path.realpath(os.path.expanduser(s))
+            key = os.path.normcase(resolved)
+            if key not in seen:
+                seen.add(key)
+                out.append(Path(resolved))
+    return out
+
+
+def _parse_local_image_path(source: str) -> str:
+    """Extract a local filesystem path from `source` without touching the filesystem, rejecting network paths
+    and non-file URI schemes."""
+    if not isinstance(source, str) or not source or "\x00" in source:
+        raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
+    is_file_uri = source.lower().startswith("file://")
+    if not is_file_uri and _URL_SCHEME_RE.match(source):
+        raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
+    path = source[7:] if is_file_uri else source
+    # refused before anything looks at the path: file://host/share/x.png is \\host\share\x.png ("file://C:/x.png",
+    # a drive, is a client's spelling of file:///C:/x.png)
+    host = re.split(r"[/\\]", path, maxsplit=1)[0] if is_file_uri else ""
+    if _srv().network_path(path) or host and not re.fullmatch(r"[A-Za-z]:|localhost", host, re.IGNORECASE):
+        raise ValueError("an image file must be on this computer: network paths (\\\\host\\share, //host/share, "
+                         "file://host/...) are not read")
+    if is_file_uri and host.lower() == "localhost" and path[len(host):len(host) + 1] in ("/", "\\"):
+        path = path[len(host):]
+    if not path or "\x00" in path:
+        raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
+    return path
+
+
+def _validate_local_image_path(source: str, *, allowed_dirs: list[Path]) -> str:
+    """Verify a local image path resolves strictly inside one of `allowed_dirs` without probing whether paths
+    outside `allowed_dirs` exist."""
+    path = _parse_local_image_path(source)
+    real_target = Path(os.path.normcase(os.path.realpath(path)))
+    inside = False
+    for d in allowed_dirs:
+        base = Path(os.path.normcase(os.path.realpath(str(d))))
+        try:
+            if real_target != base and real_target.is_relative_to(base):
+                inside = True
+                break
+        except ValueError:
+            continue
+    if not inside:
+        raise ValueError("local image file path is not inside an allowed image directory")
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        return path
+    except OSError:
+        return path
+    if stat.S_ISLNK(lst.st_mode):
+        raise ValueError("local image symlinks are not allowed")
+    return path
+
+
+def _read_local_image_file(path: str, *, max_bytes: int | None = None) -> bytes:
+    """Safely read a regular local image file without following symlinks at the target, checking size via fstat
+    before reading and capping the read at `max_bytes` (default IMAGE_URL_MAX)."""
+    limit = _srv().IMAGE_URL_MAX if max_bytes is None else max_bytes
+    too_big = (f"the image file is over {limit >> 20} MiB" if limit >= (1 << 20)
+               else f"the image file is over {limit} bytes")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    if not hasattr(os, "O_NOFOLLOW"):
+        try:
+            lst = os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            raise ValueError("an image must be a data: URL, an http(s) URL or a local file path") from None
+        except OSError as e:
+            raise ValueError(f"the image could not be read from {path} ({e})") from None
+        if stat.S_ISLNK(lst.st_mode):
+            raise ValueError("the image could not be read: symlinks are not allowed")
+        if not stat.S_ISREG(lst.st_mode):
+            raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
+    try:
+        fd = os.open(path, flags)
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+        raise ValueError("an image must be a data: URL, an http(s) URL or a local file path") from None
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise ValueError("the image could not be read: symlinks are not allowed") from None
+        raise ValueError(f"the image could not be read from {path} ({e})") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            fd = -1
+            raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
+        if st.st_size > limit:
+            os.close(fd)
+            fd = -1
+            raise ValueError(too_big)
+        buf = bytearray()
+        fp = os.fdopen(fd, "rb")
+        fd = -1
+        with fp:
+            while True:
+                need = (limit + 1) - len(buf)
+                if need <= 0:
+                    raise ValueError(too_big)
+                chunk = fp.read(min(_srv().IMAGE_URL_CHUNK_BYTES, need))
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > limit:
+                    raise ValueError(too_big)
+        return bytes(buf)
+    except ValueError:
+        raise
+    except OSError as e:
+        raise ValueError(f"the image could not be read from {path} ({e})") from None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def card_free_mib(index: int | None, amd: bool = False) -> int | None:
@@ -852,45 +1159,116 @@ class Vision:
 
     @staticmethod
     def load(source: str) -> bytes:
-        if source.startswith("vision_shm://"):
+        if _is_vision_shm_url(source):
             raise ValueError("vision_shm requires an authenticated loopback request")
-        if source.startswith("data:"):
+        if _is_data_url(source):
             try:
                 return base64.b64decode(source.split(",", 1)[1])
             except (IndexError, ValueError) as e:                # no comma, or not base64
                 raise ValueError(f"the image's data: URL could not be read ({e})") from None
-        if source.startswith(("http://", "https://")):
+        if _is_http_url(source):
             return _srv().Vision.download(source)
-        path = source[7:] if source.startswith("file://") else source
-        # refused before anything looks at the path: file://host/share/x.png is \\host\share\x.png ("file://C:/x.png",
-        # a drive, is a client's spelling of file:///C:/x.png)
-        host = re.split(r"[/\\]", path, maxsplit=1)[0] if source.startswith("file://") else ""
-        if _srv().network_path(path) or host and not re.fullmatch(r"[A-Za-z]:|localhost", host, re.IGNORECASE):
-            raise ValueError("an image file must be on this computer: network paths (\\\\host\\share, //host/share, "
-                             "file://host/...) are not read")
-        if path and _srv().os.path.isfile(path):
-            try:
-                return Path(path).read_bytes()
-            except OSError as e:
-                raise ValueError(f"the image could not be read from {path} ({e})") from None
-        raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
+        path = _parse_local_image_path(source)
+        return _read_local_image_file(path)
 
     @staticmethod
     def download(url: str) -> bytes:
-        """An image URL's bytes, at most IMAGE_URL_MAX of them: the whole response was read, so a huge or endless one
-        filled the memory.  One that cannot be read is a ValueError (a 400 that says so), not a dropped connection."""
-        too_big = f"the image URL's file is over {_srv().IMAGE_URL_MAX >> 20} MiB"
-        try:
-            with _srv().urllib.request.urlopen(_srv().urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
-                size = r.headers.get("Content-Length") or ""
-                if size.isdigit() and int(size) > _srv().IMAGE_URL_MAX:
+        """Download an http(s) image URL safely up to IMAGE_URL_MAX bytes:
+        - only http and https schemes are allowed;
+        - every host (initial and each redirect hop, max IMAGE_URL_MAX_REDIRECTS) is resolved and every returned IP
+          must be globally routable (blocking loopback, RFC1918, link-local/IMDS, CGNAT, multicast, IPv4-mapped v6);
+        - sockets connect directly to the pre-validated IP (pinning IP to prevent DNS rebinding) while preserving
+          Host header and TLS SNI/certificate hostname verification;
+        - responses are streamed in bounded chunks with per-operation and total deadlines."""
+        srv = _srv()
+        max_bytes = srv.IMAGE_URL_MAX
+        max_redirects = srv.IMAGE_URL_MAX_REDIRECTS
+        connect_timeout_cap = srv.IMAGE_URL_CONNECT_TIMEOUT
+        read_timeout_cap = srv.IMAGE_URL_READ_TIMEOUT
+        chunk_bytes = srv.IMAGE_URL_CHUNK_BYTES
+        too_big = f"the image URL's file is over {max_bytes >> 20} MiB"
+        current_url = url
+        deadline = time.monotonic() + srv.IMAGE_URL_TIMEOUT
+        for hops in range(max_redirects + 1):
+            if not isinstance(current_url, str) or any(c in current_url for c in ("\r", "\n", "\x00")):
+                raise ValueError("the image URL is invalid")
+            parsed = urlsplit(current_url)
+            scheme = parsed.scheme.lower()
+            if scheme not in ("http", "https"):
+                raise ValueError("only http:// and https:// image URLs are allowed")
+            if parsed.username is not None or parsed.password is not None:
+                raise ValueError("credentials in image URLs are not allowed")
+            hostname = parsed.hostname
+            if not hostname:
+                raise ValueError("the image URL has no host")
+            try:
+                port = parsed.port
+            except ValueError:
+                raise ValueError("the image URL has an invalid port") from None
+            if port is None:
+                port = 443 if scheme == "https" else 80
+            target = parsed.path or "/"
+            if parsed.query:
+                target = f"{target}?{parsed.query}"
+            addrs = srv._resolve_public_image_addrs(hostname, port)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("the image URL timed out")
+            connect_timeout = min(connect_timeout_cap, remaining)
+            conn: http.client.HTTPConnection | None = None
+            try:
+                if scheme == "https":
+                    conn = _PinnedHTTPSConnection(hostname, port, addrs, connect_timeout, ssl.create_default_context())
+                else:
+                    conn = _PinnedHTTPConnection(hostname, port, addrs, connect_timeout)
+                conn.request("GET", target, headers={"User-Agent": "strata", "Accept-Encoding": "identity"})
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError("the image URL timed out")
+                if conn.sock is not None:
+                    conn.sock.settimeout(min(read_timeout_cap, remaining))
+                resp = conn.getresponse()
+                if resp.status in (301, 302, 303, 307, 308):
+                    loc = (resp.getheader("Location") or "").strip()
+                    if not loc:
+                        raise ValueError(f"the image URL could not be read: HTTP Error {resp.status}: missing Location")
+                    if hops >= max_redirects:
+                        raise ValueError(f"the image URL redirected more than {max_redirects} times")
+                    current_url = urljoin(current_url, loc)
+                    continue
+                if resp.status != 200:
+                    raise ValueError(f"the image URL could not be read: HTTP Error {resp.status}: {resp.reason}")
+                raw_len = (resp.getheader("Content-Length") or "").strip()
+                if raw_len.isdigit() and int(raw_len) > max_bytes:
                     raise ValueError(too_big)
-                data = r.read(_srv().IMAGE_URL_MAX + 1)
-        except (OSError, HTTPException) as e:
-            raise ValueError(f"the image URL could not be read: {e}") from None
-        if len(data) > _srv().IMAGE_URL_MAX:
-            raise ValueError(too_big)
-        return data
+                buf = bytearray()
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ValueError("the image URL timed out")
+                    if conn.sock is not None:
+                        conn.sock.settimeout(min(read_timeout_cap, remaining))
+                    need = (max_bytes + 1) - len(buf)
+                    if need <= 0:
+                        raise ValueError(too_big)
+                    chunk = resp.read(min(chunk_bytes, need))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise ValueError(too_big)
+                return bytes(buf)
+            except ValueError:
+                raise
+            except (OSError, HTTPException) as e:
+                raise ValueError(f"the image URL could not be read: {e}") from None
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+        raise ValueError(f"the image URL redirected more than {max_redirects} times")
 
     @staticmethod
     def _jpeg_exif_rotated(data: bytes) -> bool | None:

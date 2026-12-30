@@ -1220,6 +1220,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                          "(also \"trace_events\": true in the config or $STRATA_TRACE_EVENTS=1; default off)")
     ap.add_argument("--offline", action="store_true",
                     help="do not fetch remote image URLs or start MCP/tool subprocesses")
+    ap.add_argument("--allow-image-dir", action="append", default=None, metavar="DIR",
+                    help="opt-in directory whose local image files the HTTP API may read (repeatable; also "
+                         "\"allow_image_dirs\" in the config; default: local image paths disabled over HTTP)")
     ap.add_argument("--gpu", help="the GPU to run on, as nvidia-smi numbers them, or several for a layer split "
                                   "(\"0,2\"; also \"gpu\" in the config)")
     ap.add_argument("--tokenizer", default=str(_srv().ROOT / "pack/full/tokenizer"),
@@ -1810,6 +1813,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.trusted_origins = _srv().origins_of(cfg.get("trusted_origins"), "trusted_origins", wildcard=False)
     try:
         svc.allowed_hosts = _srv().allowed_hosts_of(cfg.get("allowed_hosts"), _srv().os.environ.get("STRATA_ALLOWED_HOSTS", ""))
+    except ValueError as e:
+        raise SystemExit(f"[strata] config {e}")
+    try:
+        svc.image_dirs = _srv().image_dirs_of(cfg.get("allow_image_dirs"), a.allow_image_dir)
     except ValueError as e:
         raise SystemExit(f"[strata] config {e}")
     if svc.allowed_hosts:

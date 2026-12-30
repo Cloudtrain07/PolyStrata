@@ -1183,6 +1183,9 @@ def make_handler(svc: Service):
                 return
             if path == "/api/cvec":                          # the Monitor's global cvec toggle; key checked above
                 # API key: same as any POST - Authorization: Bearer <key> or x-api-key: <key> (OpenAI-style header).
+                # JSON from PolyStrata's own page only, as /settings: else a plain form POST from any site flips cvec.
+                if not self._own_page("the control vector can be toggled"):
+                    return
                 if not _srv().CVEC_STATE["loaded"]:
                     # No control vector loaded: ignore the toggle, report it as a no-op instead of an error.
                     self._json(200, {"loaded": False, "enabled": False, "ignored": True})
@@ -1191,6 +1194,9 @@ def make_handler(svc: Service):
                     req = json.loads(self._body() or b"{}")
                 except ValueError:
                     self._json(400, {"error": {"type": "invalid_request_error", "message": "bad JSON"}})
+                    return
+                if not isinstance(req, dict):
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": "body must be a JSON object"}})
                     return
                 on = req.get("on")
                 if not isinstance(on, bool):
@@ -1782,16 +1788,32 @@ def make_handler(svc: Service):
             return out
 
         def _no_local_images(self, messages):
-            """A web page of another origin must not have a file on this computer read as an image.  Without an
-            api_key, _foreign_page refuses such a page unless cors_origins lets it in - and a page cors_origins lets
-            in (["*"]: every page) could name any file and, CORS allowing, read what the model says about it.  data:
-            and http(s) images are the page's own to send; files come from PolyStrata's own page, a trusted origin or a
-            client that is no browser.  ValueError (a 400)."""
-            if self._foreign_origin() and any(not src.startswith(("data:", "http://", "https://"))
-                                              for src in _srv().images_of(messages)):
-                raise ValueError("a web page of another origin cannot have a file on this computer read as an "
-                                 "image: send it as a data: URL (or add the page's origin to the config's "
-                                 "trusted_origins)")
+            """Local filesystem image paths are disabled over the HTTP API by default (even for non-browser clients
+            that omit Origin) so an HTTP caller cannot read or probe arbitrary files on this computer.  Foreign
+            origins are always refused.  When explicitly opted in via svc.image_dirs (--allow-image-dir /
+            allow_image_dirs), same-origin, trusted-origin, and non-browser clients may reference regular files
+            strictly inside those resolved directories.  data:, http(s)://, strata-tool-media:, and vision_shm://
+            references pass here (http(s) URLs are SSRF-checked in Vision.download; strata-tool-media: is confined
+            to mcp.media_dir; vision_shm:// is gated by _prefetch_vision_shm to authenticated loopback requests).
+            Raises ValueError (HTTP 400)."""
+            srv = _srv()
+            foreign = self._foreign_origin()
+            allowed_dirs = None
+            for src in srv.images_of(messages):
+                if srv._is_data_url(src) or srv._is_http_url(src):
+                    continue
+                if (srv._is_tool_media_ref(src) or srv._is_vision_shm_url(src)) and not foreign:
+                    continue
+                if foreign:
+                    raise ValueError("a web page of another origin cannot have a file on this computer read as an "
+                                     "image: send it as a data: URL (or add the page's origin to the config's "
+                                     "trusted_origins)")
+                if not svc.image_dirs:
+                    raise ValueError("local image file paths are disabled over the HTTP API: send a data: or "
+                                     "http(s) URL (or opt in with --allow-image-dir / allow_image_dirs)")
+                if allowed_dirs is None:
+                    allowed_dirs = srv.image_dirs_of(svc.image_dirs)
+                srv._validate_local_image_path(src, allowed_dirs=allowed_dirs)
 
         def _settings(self):
             # They change what every client gets, so only the app's own page may set them

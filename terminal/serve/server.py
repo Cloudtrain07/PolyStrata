@@ -477,9 +477,25 @@ from serve.server_parts.script_guard import (  # noqa: F401  (moved unchanged, f
     validate_thinking_max_codeblocks,
 )
 from serve.server_parts.vision_engine import (  # noqa: F401  (moved out of serve/server.py, file split)
+    IMAGE_URL_CHUNK_BYTES,
+    IMAGE_URL_CONNECT_TIMEOUT,
     IMAGE_URL_MAX,
+    IMAGE_URL_MAX_REDIRECTS,
+    IMAGE_URL_READ_TIMEOUT,
+    IMAGE_URL_TIMEOUT,
     Vision,
+    _connect_pinned_addrs,
+    _is_data_url,
+    _is_http_url,
+    _is_public_image_ip,
+    _is_tool_media_ref,
+    _is_vision_shm_url,
+    _parse_local_image_path,
+    _read_local_image_file,
+    _resolve_public_image_addrs,
+    _validate_local_image_path,
     card_free_mib,
+    image_dirs_of,
 )
 from serve.frontend import (CALL_END, CALL_START, DSML, FUNC_END, FUNC_START, GEMMA_CALL, IMAGE_PARTS, LFM2_CALL, TEXT_PARTS, THINK_END,  # noqa: E402
                             ChatTemplate, Event, OutputParser,
@@ -12067,6 +12083,7 @@ class Service:
         self._vision_cond = threading.Condition(self.status_lock)
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.offline = False                             # no image URL fetch or MCP subprocess in strict local mode
+        self.image_dirs: list[Path] = []                 # opt-in local image directories allowed over HTTP API (empty = disabled)
         self.telemetry_key = ""                         # optional read-only key, valid only on /v1/telemetry
         # sharing the GPU with other programs (all off by default): unload the engine after this many idle seconds,
         # only start it again when this much VRAM is free, and run this command first (e.g. to unload another
@@ -16554,9 +16571,9 @@ class Service:
                     try:
                         if cancel is not None and cancel.is_set():
                             raise ClientGone()
-                        if self.offline and src.startswith(("http://", "https://")):
+                        if self.offline and _is_http_url(src):
                             raise ValueError("offline mode cannot download an image URL")
-                        if src.startswith(("http://", "https://")):
+                        if _is_http_url(src):
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
                         if self.vision is not None:
                             cached_hit = (
@@ -16964,7 +16981,7 @@ class Service:
         if images and self.hy4:                                       # Hy4-Flash: the engine reads the pictures itself (INFO images=1); never the separate picture reader
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
                 raise ValueError(hy4_kind.NO_IMAGES_REPLY)
-            if self.offline and any(src.startswith(("http://", "https://")) for src in images):
+            if self.offline and any(_is_http_url(src) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
             self.embeddings.hy4 = hy4_kind.write_images(
                 images, lambda s: fetched[s] if s in fetched else Vision.load(s), Vision.normalize, cancel)
@@ -16975,7 +16992,7 @@ class Service:
         held_temps: list[Path] = []
         try:
             if images:
-                if self.offline and any(src.startswith(("http://", "https://")) for src in images):
+                if self.offline and any(_is_http_url(src) for src in images):
                     raise ValueError("offline mode cannot download an image URL; send a data: image instead")
                 if self.vision is None:
                     raise ValueError("this server was started without the vision encoder (run setup again and choose "
@@ -16992,7 +17009,7 @@ class Service:
                     if cancel is not None and cancel.is_set():
                         raise ClientGone()
                     return fetched[src] if src in fetched else Vision.download(src) \
-                        if src.startswith(("http://", "https://")) else src
+                        if _is_http_url(src) else src
                 images = [fetch(src) for src in images]
             if images:                                      # (pad and start are the model's own marks, from image_marks above)
                 vision_t0 = time.perf_counter()
