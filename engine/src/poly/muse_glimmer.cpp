@@ -1626,13 +1626,54 @@ void MuseGlimmer::on_fused_draft_synced() {
 #endif
 }
 
-bool MuseGlimmer::can_defer_post_ffn(int il) const noexcept {
+bool MuseGlimmer::direct_df2_tap_target(int il, int n, float*& dst, int64_t& stride) const noexcept {
+    dst = nullptr;
+    stride = 0;
+    if (!df2_ || n <= 0 || n_embd_ <= 0 || in_co_read_ || block_pass_ ||
+        il < lo_ || il + 1 >= hi_ || il >= (int) df2_tap_slot_.size()) {
+        return false;
+    }
+    const int slot = df2_tap_slot_[(size_t) il];
+    if (slot < 0) return false;
+    const int nt = df2_->n_taps();
+    if (nt <= 0) return false;
+    const int64_t tap_stride = (int64_t) nt * (int64_t) n_embd_;
+    if (!rows_of_ && !in_step_) {
+        if (in_read_ || df2_in_replay_ || n > DFlash2Drafter::kLandingRows || !df2_->landing()) return false;
+        float* const p = df2_->landing() + (size_t) slot * (size_t) n_embd_;
+        if ((reinterpret_cast<uintptr_t>(p) & 15u) != 0u || (tap_stride & 3) != 0) return false;
+        dst = p;
+        stride = tap_stride;
+        return true;
+    }
+#if defined(STRATA_POLY_MUSE_BATCH_DF2_BACKEND)
+#if defined(STRATA_POLY_MUSE_CO_DF2)
+    const bool batch_tap = (ro_step_verify_ || df2_step_capture_);
+#else
+    const bool batch_tap = ro_step_verify_;
+#endif
+    if (batch_tap && supports_batch_df2() && df2_batch_landing_ && n <= df2_batch_landing_cap_) {
+        float* const p = df2_batch_landing_ + (size_t) slot * (size_t) n_embd_;
+        if ((reinterpret_cast<uintptr_t>(p) & 15u) != 0u || (tap_stride & 3) != 0) return false;
+        dst = p;
+        stride = tap_stride;
+        return true;
+    }
+#endif
+    return false;
+}
+
+bool MuseGlimmer::can_defer_post_ffn(int il, int n) const noexcept {
     if (il < lo_ || il + 1 >= hi_) return false;
     if (opt_.dump || in_co_read_ || active_pack_ != nullptr) return false;
 #if defined(STRATA_GPU_METAL)
     if (agg_layer_head_) return false;
 #endif
-    if (df2_ && il < (int) df2_tap_slot_.size() && df2_tap_slot_[(size_t) il] >= 0) return false;
+    if (df2_ && il < (int) df2_tap_slot_.size() && df2_tap_slot_[(size_t) il] >= 0) {
+        float* tap_dst = nullptr;
+        int64_t tap_stride = 0;
+        return direct_df2_tap_target(il, n, tap_dst, tap_stride);
+    }
     return true;
 }
 

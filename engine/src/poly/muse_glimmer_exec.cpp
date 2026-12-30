@@ -1432,7 +1432,12 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
     constexpr bool fuse_post_pre_pf = false;
 #endif
 
-    const bool prev_deferred = (il > lo_ && can_defer_post_ffn(il - 1));
+    const bool prev_deferred = (il > lo_ && can_defer_post_ffn(il - 1, n));
+    float* prev_tap_dst = nullptr;
+    int64_t prev_tap_stride = 0;
+    if (prev_deferred) {
+        (void) direct_df2_tap_target(il - 1, n, prev_tap_dst, prev_tap_stride);
+    }
     {
         SameX same(*this);
         DeferredXnGuard deferred_xn(*this);
@@ -1444,7 +1449,8 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
             set_a10_held_x(nullptr, nullptr, 0, 0);
             metal_detail::muse_post_add_pre_rms_norm_half(
                 fo_, fp(blocks_[(size_t) (il - 1)].post_ffn), post_norm_eps_,
-                r_, fp(L.attn_norm), rms_eps_, xn_, xh_fuse, n_embd_, n, st_);
+                r_, fp(L.attn_norm), rms_eps_, xn_, xh_fuse, n_embd_, n, st_,
+                prev_tap_dst, prev_tap_stride);
             set_a10_held_x(xn_, xh_fuse, n_embd_, n);
             attn_xq = xh_fuse;
             attn_half = true;
@@ -1452,7 +1458,8 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
             drop_held_x();
             metal_detail::muse_post_add_pre_rms_norm_half(
                 fo_, fp(blocks_[(size_t) (il - 1)].post_ffn), post_norm_eps_,
-                r_, fp(L.attn_norm), rms_eps_, xn_, mqx_fuse, n_embd_, n, st_);
+                r_, fp(L.attn_norm), rms_eps_, xn_, mqx_fuse, n_embd_, n, st_,
+                prev_tap_dst, prev_tap_stride);
             if (same_x_ > 0 && quantize_once()) hold_x(xn_, n_embd_, n, -1, mqx_fuse);
             attn_xq = mqx_fuse;
             attn_half = true;
@@ -1477,20 +1484,25 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
         const int attn_q8_cand = fuse_post_pre_pf ? attn_q8_req_grp(B, n) : 0;
         if (fuse_post_pre_nv4_dense && prev_deferred) {
             muse_post_add_pre_rms_norm_f32(fo_, fp(blocks_[(size_t) (il - 1)].post_ffn), post_norm_eps_,
-                                           r_, fp(L.attn_norm), rms_eps_, xn_, n_embd_, n, st_);
+                                           r_, fp(L.attn_norm), rms_eps_, xn_, n_embd_, n, st_,
+                                           prev_tap_dst, prev_tap_stride);
             attn_xq = nullptr;
         } else if (nvfp4_dense_on_ && !prev_deferred) {
             rms_norm(r_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
             attn_xq = nullptr;
         } else if (fuse_post_pre && prev_deferred) {
             muse_post_add_pre_rms_norm_q8_1(fo_, fp(blocks_[(size_t) (il - 1)].post_ffn), post_norm_eps_,
-                                            r_, fp(L.attn_norm), rms_eps_, xn_, xq_, n_embd_, n, st_);
+                                            r_, fp(L.attn_norm), rms_eps_, xn_, xq_, n_embd_, n, st_,
+                                            prev_tap_dst, prev_tap_stride);
             attn_xq = xq_;
         } else if (can_fuse_attn_nv4 && prev_deferred &&
                    nvfp4_prefill::muse_post_add_pre_rms_norm_nvfp4_launch(
                        device_, fo_, fp(blocks_[(size_t) (il - 1)].post_ffn), post_norm_eps_,
                        r_, fp(L.attn_norm), rms_eps_, xn_, n_embd_, n, /*x_cap=*/0.0f,
                        nvfp4_same_x_epoch(), st_)) {
+            if (prev_tap_dst != nullptr) {
+                DFlash2Drafter::tap_copy_rows(r_, n_embd_, prev_tap_dst, prev_tap_stride, n_embd_, n, st_);
+            }
             deferred_xn.arm(fp(L.attn_norm), n, rms_eps_);
             attn_xq = nullptr;
         } else if (can_fuse_attn_nv4 && !prev_deferred &&
@@ -1513,17 +1525,24 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
                        }
                        return true;
                    }()) {
+            if (prev_tap_dst != nullptr) {
+                DFlash2Drafter::tap_copy_rows(r_, n_embd_, prev_tap_dst, prev_tap_stride, n_embd_, n, st_);
+            }
             deferred_xn.arm(fp(L.attn_norm), n, rms_eps_);
             attn_xq = nullptr;
             attn_q8_g = attn_q8_cand;
         } else if (fuse_post_pre_pf && prev_deferred) {
             muse_post_add_pre_rms_norm_f32(fo_, fp(blocks_[(size_t) (il - 1)].post_ffn), post_norm_eps_,
-                                           r_, fp(L.attn_norm), rms_eps_, xn_, n_embd_, n, st_);
+                                           r_, fp(L.attn_norm), rms_eps_, xn_, n_embd_, n, st_,
+                                           prev_tap_dst, prev_tap_stride);
             attn_xq = nullptr;
         } else
 #endif
         {
             attn_xq = norm_proj_in(r_, prev_deferred ? cur_ : nullptr, fp(L.attn_norm), xn_, xq_, attn_half, n);
+            if (prev_tap_dst != nullptr) {
+                DFlash2Drafter::tap_copy_rows(r_, n_embd_, prev_tap_dst, prev_tap_stride, n_embd_, n, st_);
+            }
         }
         dbg("attn_in", il, xn_, n_embd_);
         attn(B, pos_, n, attn_xq, attn_half, attn_q8_g);
@@ -1609,7 +1628,10 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
         project_ffn(B, n, ffn_xq, ffn_half, ffn_q8_g);
     }
 
-    const bool defer_this = can_defer_post_ffn(il);
+    const bool defer_this = can_defer_post_ffn(il, n);
+    float* this_tap_dst = nullptr;
+    int64_t this_tap_stride = 0;
+    const bool defer_tap_this = defer_this && direct_df2_tap_target(il, n, this_tap_dst, this_tap_stride);
 #if defined(STRATA_GPU_METAL)
     const bool skip_post_ffn = (xh_fuse != nullptr || mqx_fuse != nullptr) && defer_this;
 #else
@@ -1623,32 +1645,34 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
         }
     }
 
-    if (df2_ && !rows_of_ && !in_step_ && !in_co_read_ && !block_pass_ && il < (int) df2_tap_slot_.size()) {
-        const int slot = df2_tap_slot_[(size_t) il];
-        if (slot >= 0) record_df2_tap(slot, n);
-    }
+    if (!defer_tap_this) {
+        if (df2_ && !rows_of_ && !in_step_ && !in_co_read_ && !block_pass_ && il < (int) df2_tap_slot_.size()) {
+            const int slot = df2_tap_slot_[(size_t) il];
+            if (slot >= 0) record_df2_tap(slot, n);
+        }
 #if defined(STRATA_POLY_MUSE_BATCH_DF2_BACKEND)
 #if defined(STRATA_POLY_MUSE_CO_DF2)
-    else if (df2_ && (ro_step_verify_ || df2_step_capture_) && supports_batch_df2() && !in_co_read_ && !block_pass_ &&
-             df2_batch_landing_ && n <= df2_batch_landing_cap_ && il < (int) df2_tap_slot_.size()) {
+        else if (df2_ && (ro_step_verify_ || df2_step_capture_) && supports_batch_df2() && !in_co_read_ && !block_pass_ &&
+                 df2_batch_landing_ && n <= df2_batch_landing_cap_ && il < (int) df2_tap_slot_.size()) {
 #else
-    else if (df2_ && ro_step_verify_ && supports_batch_df2() && !in_co_read_ && !block_pass_ &&
-             df2_batch_landing_ && n <= df2_batch_landing_cap_ && il < (int) df2_tap_slot_.size()) {
+        else if (df2_ && ro_step_verify_ && supports_batch_df2() && !in_co_read_ && !block_pass_ &&
+                 df2_batch_landing_ && n <= df2_batch_landing_cap_ && il < (int) df2_tap_slot_.size()) {
 #endif
-        const int slot = df2_tap_slot_[(size_t) il];
-        if (slot >= 0) {
-            const int nt = df2_->n_taps();
-            float* dst = df2_batch_landing_ + (size_t) slot * (size_t) n_embd_;
-            DFlash2Drafter::tap_copy_rows(r_, n_embd_, dst, (int64_t) nt * n_embd_, n_embd_, n, st_);
+            const int slot = df2_tap_slot_[(size_t) il];
+            if (slot >= 0) {
+                const int nt = df2_->n_taps();
+                float* dst = df2_batch_landing_ + (size_t) slot * (size_t) n_embd_;
+                DFlash2Drafter::tap_copy_rows(r_, n_embd_, dst, (int64_t) nt * n_embd_, n_embd_, n, st_);
+            }
         }
-    }
 #if defined(STRATA_POLY_MUSE_CO_DF2)
-    else if (df2_ && in_co_read_ && co_df2_active_ && !block_pass_ && il < (int) df2_tap_slot_.size()) {
-        const int slot = df2_tap_slot_[(size_t) il];
-        if (slot >= 0) record_co_read_df2_tap(bound_, pos_, n, slot, r_);
+        else if (df2_ && in_co_read_ && co_df2_active_ && !block_pass_ && il < (int) df2_tap_slot_.size()) {
+            const int slot = df2_tap_slot_[(size_t) il];
+            if (slot >= 0) record_co_read_df2_tap(bound_, pos_, n, slot, r_);
+        }
+#endif
+#endif
     }
-#endif
-#endif
 }
 
 bool MuseGlimmer::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
