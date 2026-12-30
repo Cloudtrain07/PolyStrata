@@ -3,9 +3,12 @@ these names back, so every caller and test still reaches them as `serve.server.<
 from __future__ import annotations
 
 import contextlib
+import errno
 import ipaddress
 import json
 import re
+import socket as _socket_mod
+import ssl as _ssl_mod
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler
@@ -13,6 +16,98 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from serve.server_parts.base import _srv
+
+_CLIENT_WATCH_INTERVAL_S = 0.2
+_CLIENT_DISCONNECT_ERRNOS = frozenset({
+    errno.ECONNRESET,
+    errno.EPIPE,
+    errno.ECONNABORTED,
+    errno.ENOTCONN,
+    errno.ESHUTDOWN,
+    errno.ETIMEDOUT,
+    getattr(errno, "ENETRESET", 102),
+    # Explicit Winsock error codes for cross-platform safety on Windows.
+    10052,  # WSAENETRESET
+    10053,  # WSAECONNABORTED
+    10054,  # WSAECONNRESET
+    10057,  # WSAENOTCONN
+    10058,  # WSAESHUTDOWN
+    10060,  # WSAETIMEDOUT
+})
+_CLIENT_LOCAL_CLOSE_ERRNOS = frozenset({
+    errno.EBADF,
+    10038,  # WSAENOTSOCK
+})
+_CLIENT_WOULDBLOCK_ERRNOS = frozenset({
+    errno.EAGAIN,
+    getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
+    10035,  # WSAEWOULDBLOCK
+})
+
+
+def _probe_client_disconnected(sock, select_mod=None, socket_mod=None) -> bool | None:
+    """Non-blocking client liveness probe for active HTTP/HTTPS requests.
+
+    Returns:
+      True  - peer closed (EOF), sent TCP RST, errored (SO_ERROR != 0), or hit a disconnect errno.
+      False - peer appears alive (idle, EAGAIN/SSLWantRead, or unread pipelined bytes present).
+      None  - local server closed the socket (EBADF / fileno < 0 / ValueError); caller should exit quietly.
+    """
+    if sock is None:
+        return None
+    if select_mod is None:
+        select_mod = _srv().select
+    if socket_mod is None:
+        socket_mod = _srv().socket
+    try:
+        readable, _, exceptional = select_mod.select([sock], [], [sock], 0)
+    except ValueError:
+        return None
+    except (ConnectionError, TimeoutError):
+        return True
+    except OSError as exc:
+        if exc.errno in _CLIENT_LOCAL_CLOSE_ERRNOS:
+            return None
+        if exc.errno in _CLIENT_DISCONNECT_ERRNOS:
+            return True
+        return None
+
+    if exceptional:
+        try:
+            so_err = sock.getsockopt(socket_mod.SOL_SOCKET, socket_mod.SO_ERROR)
+            if so_err:
+                return True
+        except (AttributeError, OSError, ValueError):
+            pass
+
+    if not readable:
+        return False
+
+    flags = socket_mod.MSG_PEEK | getattr(socket_mod, "MSG_DONTWAIT", 0)
+    try:
+        if isinstance(sock, _ssl_mod.SSLSocket):
+            # stdlib SSLSocket.recv() rejects non-zero flags (MSG_PEEK) with ValueError;
+            # check buffered decrypted bytes first, then peek raw TCP socket without disturbing TLS state.
+            if sock.pending() > 0:
+                return False
+            data = _socket_mod.socket.recv(sock, 1, flags)
+        else:
+            data = sock.recv(1, flags)
+        return data == b""
+    except (_ssl_mod.SSLWantReadError, _ssl_mod.SSLWantWriteError, BlockingIOError):
+        return False
+    except (_ssl_mod.SSLEOFError, ConnectionError, TimeoutError):
+        return True
+    except ValueError:
+        return None
+    except OSError as exc:
+        if exc.errno in _CLIENT_WOULDBLOCK_ERRNOS:
+            return False
+        if exc.errno in _CLIENT_DISCONNECT_ERRNOS:
+            return True
+        if exc.errno in _CLIENT_LOCAL_CLOSE_ERRNOS:
+            return None
+        return None
 
 
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None,
@@ -599,8 +694,8 @@ def make_handler(svc: Service):
             """#430 #431: cancel the request as soon as its client hangs up.  A non-streamed request writes nothing
             until it ends, and a streamed one only a keep-alive per prompt chunk (and the first write after a hang-up
             usually still succeeds), so a dropped request kept the engine busy until its answer or the whole prompt
-            was done.  Every 0.5 s: the socket readable with nothing to read (EOF) means the client closed it.  A
-            request is HTTP/1.0 and fully read here, so no later bytes are expected - data is not a hang-up."""
+            was done.  Every 0.2 s: non-blocking select + MSG_PEEK|MSG_DONTWAIT (+ raw TCP peek for TLS sockets and
+            SO_ERROR/errno classification) detects EOF/RST immediately without falsely tripping on local closes."""
             done = self.watch_done = threading.Event()
             self.cancel_event = cancel
             with svc.status_lock:
@@ -608,15 +703,11 @@ def make_handler(svc: Service):
             sock = self.connection
 
             def watch():
-                while not done.wait(0.5) and not cancel.is_set():
-                    try:
-                        readable, _, _ = _srv().select.select([sock], [], [], 0)
-                        gone = bool(readable) and sock.recv(1, _srv().socket.MSG_PEEK) == b""
-                    except (ConnectionError, TimeoutError):
-                        gone = True
-                    except (OSError, ValueError):            # the socket was closed here: the request has ended
+                while not done.wait(_CLIENT_WATCH_INTERVAL_S) and not cancel.is_set():
+                    state = _probe_client_disconnected(sock, _srv().select, _srv().socket)
+                    if state is None:
                         return
-                    if gone and not done.is_set():
+                    if state and not done.is_set():
                         self._note(outcome="disconnected")
                         svc.note_client_disconnect(cancel)
                         return
