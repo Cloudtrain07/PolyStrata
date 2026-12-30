@@ -1702,7 +1702,7 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
                 nemochonk::hc3_write(r_, fp(B.hc_ffn_mix), fp(B.hc_ffn_write), fo_, n_embd_, 1, st_);
             }
         });
-        hip_xn_f16_rows_ = 0;
+        clear_hip_xn_f16();
         return;
     }
 
@@ -1714,6 +1714,7 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
     else
         nemochonk::hc3_pre_norm(r_, fp(B.hc_attn_read), fp(L.attn_norm), nullptr, nullptr, xn_, nullptr, xq_, n_embd_,
                                 n, rms_eps_, st_);
+    clear_hip_xn_f16();
     mark(0);
     if (B.ffn == Ffn::kMoe) {
         // The router logits (and, for one row, the latent input) depend only on the pre-mixer shortcut, so queue
@@ -1754,7 +1755,7 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
                         lin(Lm.sh_down, h_, fo_, 1, xq_hid_);
                     }
                 });
-                hip_xn_f16_rows_ = 0;
+                clear_hip_xn_f16();
                 decode_shared_done_ = true;
                 decode_wrote_hc3_ = false;
                 moe_ffn(B, il, 1);
@@ -1822,6 +1823,7 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
     }
     nemochonk::hc3_write_ffn_norm(r_, fp(B.hc_attn_mix), fp(B.hc_attn_write), ao_, fp(B.hc_ffn_read), fp(L.ffn_norm),
                                   xn_, xq_, n_embd_, n, rms_eps_, st_);
+    clear_hip_xn_f16();
     mark(2);
     decode_wrote_hc3_ = false;
     if (B.ffn == Ffn::kDense) dense_ffn(B, il, n);

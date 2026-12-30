@@ -48,6 +48,11 @@ struct NemochonkTestAccess {
         return true;
     }
     static bool has_vmm(const Engine& e) { return e.vmm_; }
+    static int hip_xn_f16_rows(const Engine& e) { return e.hip_xn_f16_rows_; }
+    static void seed_hip_xn_f16_rows(Engine& e, int rows) {
+        e.hip_xn_f16_rows_ = rows;
+        e.hip_xn_f16_stride_ = e.n_embd_;
+    }
 };
 }  // namespace strata::poly
 
@@ -297,7 +302,12 @@ void test_forward_splits_and_cache_lifecycle(const fs::path& model_path, const f
         ref_tok_p45 = most_likely(ref_seq45.data(), kVocab);
 
         e->reset();
+        // #1434: hc3_pre_norm and hc3_write_ffn_norm overwrite xn_; verify the HIP F16 xn_ cache is invalidated
+        // on n >= 32 prompts so gfx11 WMMA dense projections never reuse layer 0's stale F16 activations.
+        NemochonkTestAccess::seed_hip_xn_f16_rows(*e, (int) prompt45.size());
         e->eval(prompt45.data(), (int) prompt45.size(), true);
+        CHECK(NemochonkTestAccess::hip_xn_f16_rows(*e) == 0,
+              "#1434: NemoChonk prompt forward invalidates hip_xn_f16_rows_ after hc3_pre_norm / hc3_write_ffn_norm");
         std::memcpy(ref_p45.data(), e->logits(), kVocab * sizeof(float));
         // n=45 (>= kStageRows=32) routes dense lin() through MMQ/cuBLAS rather than decode native_mmvq, so allow
         // modest prefill-vs-decode numerical drift while requiring exact greedy argmax parity; exact GPU-vs-CPU
