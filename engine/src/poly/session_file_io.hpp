@@ -14,7 +14,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -144,6 +143,11 @@ inline SessionError errno_kind(int e) noexcept {
 // without following symlinks/reparse points, then renames over `<path>`.
 class SessionFileWriter {
 public:
+#ifdef _WIN32
+    using NativeString = std::wstring;
+#else
+    using NativeString = std::string;
+#endif
     static constexpr size_t kBufBytes = 64u << 10;
 
     SessionFileWriter() = default;
@@ -151,18 +155,23 @@ public:
     SessionFileWriter& operator=(const SessionFileWriter&) = delete;
     ~SessionFileWriter() noexcept { abort(); }
 
-    bool open(const std::filesystem::path& target_path) {
+    template <class Path>
+    bool open(const Path& target_path) {
         abort();
         kind_ = strata::core::SessionError::none;
         error_.clear();
 
-        const std::filesystem::path leaf = target_path.filename();
+        const auto leaf = target_path.filename();
         if (leaf.empty() || leaf == "." || leaf == "..") {
             return fail(strata::core::SessionError::invalid, "session path names no file");
         }
-        target_path_ = target_path;
-        part_path_ = target_path;
+        target_path_ = target_path.native();
+        part_path_ = target_path_;
+#ifdef _WIN32
+        part_path_ += L".part";
+#else
         part_path_ += ".part";
+#endif
 
 #ifdef _WIN32
         const DWORD dst_attr = ::GetFileAttributesW(target_path_.c_str());
@@ -230,8 +239,8 @@ public:
             return fail(strata::core::SessionError::invalid, "staging file is not a regular file");
         }
 #else
-        const std::filesystem::path dir =
-            target_path_.has_parent_path() ? target_path_.parent_path() : std::filesystem::path(".");
+        const std::string dir =
+            target_path.has_parent_path() ? target_path.parent_path().native() : std::string(".");
         dirfd_ = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (dirfd_ < 0) {
             const int e = errno;
@@ -444,7 +453,7 @@ public:
 #endif
     }
 
-    const std::filesystem::path& part_path() const noexcept { return part_path_; }
+    const NativeString& part_path() const noexcept { return part_path_; }
     strata::core::SessionError error_kind() const noexcept { return kind_; }
     const std::string& error() const noexcept { return error_; }
 
@@ -487,8 +496,8 @@ private:
         return true;
     }
 
-    std::filesystem::path target_path_;
-    std::filesystem::path part_path_;
+    NativeString target_path_;
+    NativeString part_path_;
 #ifdef _WIN32
     HANDLE h_ = INVALID_HANDLE_VALUE;
 #else
@@ -514,7 +523,8 @@ public:
     SessionFileReader& operator=(const SessionFileReader&) = delete;
     ~SessionFileReader() noexcept { close(); }
 
-    bool open(const std::filesystem::path& path, uint64_t& size_out) {
+    template <class Path>
+    bool open(const Path& path, uint64_t& size_out) {
         close();
         kind_ = strata::core::SessionError::none;
         error_.clear();
