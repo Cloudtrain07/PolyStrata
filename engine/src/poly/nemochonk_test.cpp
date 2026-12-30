@@ -11,6 +11,7 @@
 //   6. idx_select() pre-capture SMEM config (rows=0, n_top=2048) and multi-GPU --layer-split (when >= 2 GPUs exist).
 //
 // Exit 0: all checks passed; 77: no GPU device available.
+#include "dflash2_poly.hpp"
 #include "engine.hpp"
 #include "nemochonk.hpp"
 #include "nemochonk_kernels.hpp"
@@ -46,6 +47,12 @@ struct NemochonkTestAccess {
         for (const Layer& L : e.layers_)
             if (L.moe) return false;
         return true;
+    }
+    static bool has_vmm(const Engine& e) { return e.vmm_; }
+    static int hip_xn_f16_rows(const Engine& e) { return e.hip_xn_f16_rows_; }
+    static void seed_hip_xn_f16_rows(Engine& e, int rows) {
+        e.hip_xn_f16_rows_ = rows;
+        e.hip_xn_f16_stride_ = e.n_embd_;
     }
 };
 }  // namespace strata::poly
@@ -296,7 +303,12 @@ void test_forward_splits_and_cache_lifecycle(const fs::path& model_path, const f
         ref_tok_p45 = most_likely(ref_seq45.data(), kVocab);
 
         e->reset();
+        // #1434: hc3_pre_norm and hc3_write_ffn_norm overwrite xn_; verify the HIP F16 xn_ cache is invalidated
+        // on n >= 32 prompts so gfx11 WMMA dense projections never reuse layer 0's stale F16 activations.
+        NemochonkTestAccess::seed_hip_xn_f16_rows(*e, (int) prompt45.size());
         e->eval(prompt45.data(), (int) prompt45.size(), true);
+        CHECK(NemochonkTestAccess::hip_xn_f16_rows(*e) == 0,
+              "#1434: NemoChonk prompt forward invalidates hip_xn_f16_rows_ after hc3_pre_norm / hc3_write_ffn_norm");
         std::memcpy(ref_p45.data(), e->logits(), kVocab * sizeof(float));
         // n=45 (>= kStageRows=32) routes dense lin() through MMQ/cuBLAS rather than decode native_mmvq, so allow
         // modest prefill-vs-decode numerical drift while requiring exact greedy argmax parity; exact GPU-vs-CPU
@@ -505,6 +517,63 @@ void test_kv_q8_and_snapshot_roundtrip(const fs::path& model_path, const fs::pat
     const float d = max_abs_diff(ref_logits.data(), e->logits(), kVocab);
     CHECK(d == 0.0f, "--kv q8_0 save_rows/load_rows + state restore is bit-exact");
     std::printf("PASS: --kv q8_0 forward and snapshot round-trip\n");
+}
+
+void test_restore_after_kv_trim(const fs::path& model_path) {
+    // Regression test for #1295: with growing KV (o.kv_grow = true) and partial expert caching (!all_cached()),
+    // trim_kv() unmaps trailing VMM granules after two short requests; Nemochonk::load_card_rows() must call
+    // cover(first + n) before cudaMemcpy so restoring a previously parked long conversation does not fail with
+    // "load rows: invalid argument".
+    ScopedEnv cap("STRATA_GPU_EXPERTS", "20");
+    for (const KvFmt fmt : {KvFmt::kQ8_0, KvFmt::kFp16}) {
+        Options o = base_opts(model_path);
+        o.max_context = 16384;
+        o.prompt_batch = 512;
+        o.kv_grow = true;
+        o.kv_format = fmt;
+        auto e = Engine::open(o);
+
+        // 8448 rows exceeds one 2 MiB VMM granule even for Q8_0 (256 B/row -> > 2 MiB) and FP16 (512 B/row -> > 4 MiB).
+        constexpr int kLong = 8448;
+        std::vector<int32_t> long_prompt(kLong);
+        for (int i = 0; i < kLong; ++i) long_prompt[(size_t) i] = (i * 11 + 3) % (int) kVocab;
+        for (int off = 0; off < kLong; off += 512) {
+            const int chunk = std::min(512, kLong - off);
+            e->eval(long_prompt.data() + off, chunk, off + chunk == kLong);
+        }
+        const int64_t pos = e->pos();
+        CHECK(pos == kLong, "#1295: long prompt reached 8448 tokens");
+
+        std::vector<uint8_t> rows_buf((size_t) pos * e->row_bytes(), 0);
+        std::vector<uint8_t> state_buf(e->state_bytes(), 0);
+        e->save_rows(0, pos, rows_buf.data());
+        e->save_state(state_buf.data());
+
+        const int32_t tok = most_likely(e->logits(), kVocab);
+        std::vector<float> ref_logits(kVocab);
+        e->eval(&tok, 1, true);
+        std::memcpy(ref_logits.data(), e->logits(), kVocab * sizeof(float));
+
+        // Two short unrelated turns followed by trim_kv() lower both kv_reach_ and previous reach, shrinking VMM pages.
+        const std::vector<int32_t> short_prompt = {1, 2, 3, 4, 5, 6, 7, 8};
+        size_t freed = 0;
+        for (int turn = 0; turn < 2; ++turn) {
+            e->reset();
+            e->eval(short_prompt.data(), (int) short_prompt.size(), true);
+            freed += e->trim_kv((int64_t) short_prompt.size());
+        }
+        if (NemochonkTestAccess::has_vmm(*e))
+            CHECK(freed > 0, "#1295: trim_kv() actually unmapped KV pages before restore");
+
+        // Restore the long conversation; must re-cover VMM pages and produce bit-exact logits.
+        e->reset();
+        e->load_rows(rows_buf.data(), 0, pos, 0, pos);
+        e->load_state(state_buf.data(), pos);
+        e->eval(&tok, 1, true);
+        const float d = max_abs_diff(ref_logits.data(), e->logits(), kVocab);
+        CHECK(d == 0.0f, "#1295: load_rows() after trim_kv() restores bit-exact logits");
+    }
+    std::printf("PASS: #1295 NemoChonk load_rows() after trim_kv() (Q8_0 & FP16 growing KV)\n");
 }
 
 void test_basinkv_batch_gt_1(const fs::path& model_path) {
@@ -854,6 +923,107 @@ void test_tc_prompt_attention() {
     std::printf("PASS: SM80+ TC prompt attention (FP16 max_diff=%.2e, Q8_0 max_diff=%.2e)\n", d_fp16, d_q8);
 }
 
+void test_tc_idx_score4() {
+    cudaStream_t st = nullptr;
+    CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "idx tc stream");
+    constexpr int kRows = 64;
+    constexpr int kPos = 512;
+    constexpr int kPool = kPos + kRows;
+    constexpr int kStride = 768;
+    constexpr int kDim = 128;
+    constexpr int kHeads = 4;
+    const float wscale = 1.0f / std::sqrt((float) (kDim * kHeads));
+
+    auto h_q = make_f32((size_t) kRows * kHeads * kDim, 9301, 1.5f);
+    auto h_w = make_f32((size_t) kRows * kHeads, 9302, 0.8f);
+    auto h_kf = make_f32((size_t) kPool * kDim, 9303, 1.2f);
+
+    float *dq = nullptr, *dw = nullptr, *dkf = nullptr, *dsc_tc = nullptr, *dsc_ref = nullptr;
+    uint16_t* dk16 = nullptr;
+    const size_t sc_elems = (size_t) kRows * kStride;
+    CHECK(cudaMalloc(&dq, h_q.size() * sizeof(float)) == cudaSuccess, "malloc idx dq");
+    CHECK(cudaMalloc(&dw, h_w.size() * sizeof(float)) == cudaSuccess, "malloc idx dw");
+    CHECK(cudaMalloc(&dkf, h_kf.size() * sizeof(float)) == cudaSuccess, "malloc idx dkf");
+    CHECK(cudaMalloc(&dk16, (size_t) kPool * kDim * sizeof(uint16_t)) == cudaSuccess, "malloc idx dk16");
+    CHECK(cudaMalloc(&dsc_tc, sc_elems * sizeof(float)) == cudaSuccess, "malloc idx sc_tc");
+    CHECK(cudaMalloc(&dsc_ref, sc_elems * sizeof(float)) == cudaSuccess, "malloc idx sc_ref");
+    CHECK(cudaMemset(dsc_tc, 0, sc_elems * sizeof(float)) == cudaSuccess, "zero sc_tc");
+    CHECK(cudaMemset(dsc_ref, 0, sc_elems * sizeof(float)) == cudaSuccess, "zero sc_ref");
+    CHECK(cudaMemcpy(dq, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "H2D idx q");
+    CHECK(cudaMemcpy(dw, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "H2D idx w");
+    CHECK(cudaMemcpy(dkf, h_kf.data(), h_kf.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "H2D idx k");
+    store_f16(dkf, dk16, kDim, 0, kPool, st);
+
+    nemochonk::idx_score4(dq, dw, dk16, dsc_tc, kStride, kRows, kPos, wscale, st);
+    nemochonk::idx_score_f16(dq, dw, dk16, dsc_ref, kStride, kDim, kHeads, kPos, kRows, wscale, st);
+    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "sync idx tc");
+
+    std::vector<float> s_tc(sc_elems), s_ref(sc_elems);
+    CHECK(cudaMemcpy(s_tc.data(), dsc_tc, sc_elems * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "D2H sc_tc");
+    CHECK(cudaMemcpy(s_ref.data(), dsc_ref, sc_elems * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "D2H sc_ref");
+    float mx = 0.0f;
+    for (int r = 0; r < kRows; ++r) {
+        for (int p = 0; p <= kPos + r; ++p) {
+            const size_t idx = (size_t) r * kStride + (size_t) p;
+            CHECK(std::isfinite(s_tc[idx]), "idx tc score finite");
+            mx = std::max(mx, std::fabs(s_tc[idx] - s_ref[idx]));
+        }
+    }
+    CHECK(mx < 1e-3f, "SM80+ TC idx_score4 matches scalar idx_score_f16");
+    for (void* p : {(void*) dq, (void*) dw, (void*) dkf, (void*) dk16, (void*) dsc_tc, (void*) dsc_ref}) cudaFree(p);
+    cudaStreamDestroy(st);
+    std::printf("PASS: SM80+ TC idx_score4 parity (max_diff=%.2e)\n", mx);
+}
+
+void test_mtp_stochastic_top16(const fs::path& model_path, const fs::path& draft_path) {
+    Options o = base_opts(model_path);
+    o.draft_model = draft_path.string();
+    auto eng = Engine::open(o);
+    CHECK(eng->default_mtp_draw_temp_scale() == 1.0f, "NemoChonk defaults Leviathan MTP draw temp scale to 1.0");
+    const std::vector<int32_t> prompt = {3, 7, 11, 15, 19, 23, 27, 31};
+    eng->eval(prompt.data(), (int) prompt.size(), true);
+    const int32_t t0 = most_likely(eng->logits(), eng->n_vocab());
+
+    auto& dctx = dflash2_draw_context();
+    dctx.clear();
+    float p_greedy = 0.0f;
+    const int32_t g0 = eng->draft(t0, 0, &p_greedy);
+    CHECK(!dctx.valid, "T=0 draft must leave stochastic draw context invalid");
+    CHECK(g0 >= 0 && g0 < eng->n_vocab(), "greedy draft token in range");
+
+    dctx.clear();
+    dctx.temperature = 0.8f;
+    dctx.seed = 42ull;
+    dctx.counter = 128ull;
+    dctx.pos = eng->pos();
+    dctx.anchor = t0;
+    dctx.n_drafts = 0;
+    dctx.top_k = 16;
+    dctx.valid = false;
+    float p0 = 0.0f, p1 = 0.0f;
+    const int32_t s0 = eng->draft(t0, 0, &p0);
+    const int32_t s1 = eng->draft(s0, 1, &p1);
+    CHECK(dctx.valid, "stochastic MTP draft must mark draw context valid");
+    CHECK(dctx.top_k == 16 && dctx.n_drafts == 2, "stochastic MTP publishes 2 top-16 slots");
+    for (int slot = 0; slot < 2; ++slot) {
+        const int32_t drawn = slot == 0 ? s0 : s1;
+        bool found = false;
+        double sum = 0.0;
+        for (int k = 0; k < 16; ++k) {
+            const int32_t id = dctx.q_ids[slot * 16 + k];
+            const float pr = dctx.q_p[slot * 16 + k];
+            CHECK(id >= 0 && id < eng->n_vocab(), "top-16 id in vocab range");
+            CHECK(std::isfinite(pr) && pr >= 0.0f && pr <= 1.0f, "top-16 prob finite in [0,1]");
+            if (id == drawn) found = true;
+            sum += (double) pr;
+        }
+        CHECK(found, "sampled MTP draft token must lie in published top-16 proposal");
+        CHECK(std::fabs(sum - 1.0) < 1e-3, "published top-16 proposal probabilities sum to 1");
+    }
+    dctx.clear();
+    std::printf("PASS: NemoChonk stochastic top-16 MTP Leviathan draw & T=0 invariance\n");
+}
+
 }  // namespace
 
 int main() {
@@ -870,11 +1040,14 @@ int main() {
 
     test_forward_splits_and_cache_lifecycle(model_path, draft_path);
     test_mtp_window_rollback_and_draft_step(model_path, draft_path);
+    test_mtp_stochastic_top16(model_path, draft_path);
     test_kv_q8_and_snapshot_roundtrip(model_path, draft_path);
+    test_restore_after_kv_trim(model_path);
     test_basinkv_batch_gt_1(model_path);
     test_idx_select_smem_and_layer_split(model_path);
     test_ro_verify_and_look32_burst(model_path);
     test_tc_prompt_attention();
+    test_tc_idx_score4();
 
     std::printf("poly_nemochonk_test: %d checks passed\n", g_checks);
     return 0;

@@ -42,6 +42,7 @@ protected:
     size_t prompt_extra_bytes(bool lends) const override;
     void set_prompt_extra(void* p, size_t bytes) override;
     void on_prompt_mapped() override;
+    void on_before_lend_prompt() override;
     void prepare_lm_head() override;
 #if !defined(STRATA_GPU_METAL)
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
@@ -93,6 +94,11 @@ protected:
     bool pick_guess(Likeliest* out) override { return metal_pick_guess(out); }
 #else
     bool can_record(int n) const override { (void) n; return false; }
+#if !defined(STRATA_GPU_SYCL)
+    float default_mtp_draw_temp_scale() const noexcept override { return 1.0f; }
+    bool pick_guess(Likeliest* out) override;
+    void on_draft_picked(int i) override;
+#endif
 #endif
     void on_before_capture() override;
     void on_end_capture() override;
@@ -282,13 +288,21 @@ private:
     void* gqa_stage_ = nullptr;
     size_t gqa_stage_lent_bytes_ = 0, gqa_stage_static_bytes_ = 0;
     void* gqa_copy_st_ = nullptr;
-    void* gqa_copy_bounce_ = nullptr;   ///< two pinned slots for staging heap-source streamed experts
-    void* gqa_copy_ev_[2] = {nullptr, nullptr};
+    static constexpr int kGqaBounceSlots = 4;
+    void* gqa_copy_bounce_ = nullptr;   ///< four pinned slots for staging heap-source streamed experts
+    void* gqa_copy_ev_[kGqaBounceSlots] = {nullptr, nullptr, nullptr, nullptr};
+    bool gqa_bounce_armed_[kGqaBounceSlots] = {false, false, false, false};
+    void* gqa_copy_done_ev_ = nullptr;
+    void* gqa_stage_use_ev_ = nullptr;
+    bool gqa_stage_use_armed_ = false;
+    void* h_prompt_in_ev_ = nullptr;
+    bool h_prompt_in_async_ = false;
     size_t gqa_stage_slots_ = 0, gqa_slot_stride_ = 0;
     int stage_layer_ = -1, stage_epoch_ = 0;
     std::vector<int> stage_slot_exp_, stage_slot_epoch_;
     bool stream_on_ = true;
     int stream_min_uses_ = 16;
+    bool stream_min_uses_explicit_ = false;
     std::vector<int> s_counts_, s_off_, s_cursor_, s_slot_, s_cpu_counts_;
     std::vector<int32_t> s_all_exp_, s_all_tok_, s_grouped_tok_;
     std::vector<float> s_all_wf_, s_grouped_w_;
@@ -303,6 +317,16 @@ private:
     size_t ro_layer_floats_ = 0;
     int ro_max_rows_ = 0;
     int ro_layers_ = 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    void ensure_mtp_leviathan_scratch();
+    void* mtp_topk_scratch_ = nullptr;
+    int32_t* d_mtp_q_ids_ = nullptr;
+    float* d_mtp_q_p_ = nullptr;
+    int32_t* h_mtp_q_ids_ = nullptr;
+    float* h_mtp_q_p_ = nullptr;
+    int mtp_draw_slot_ = 0;
+    bool mtp_drew_stochastic_ = false;
+#endif
 
     // BasinKV (opt_.basinkv): replaces flat FP16/Q8 K/V/idx caches with hot VRAM slab + compressed host pool.
     std::shared_ptr<BasinKvBlockStore> basin_store_;

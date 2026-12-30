@@ -84,7 +84,13 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   `native_mmvq_slots`; uncached experts run on the CPU with PolyStrata's quant kernels (`cpu_experts`) for each layer's
   tensor type. On AVX-512 CPUs, `cpu_mxfp4_avx512.cpp` adds two-weight-row MXFP4 kernels with prepared Q8_0 activations
   for prompt batching. Dense layers use the engine's normal `lin` path for Q8_0, BF16, F32 and the quant types its
-  kernels cover.
+  kernels cover. The generic CUDA pinned mirror of the experts outside VRAM is off by default for `nemochonk`
+  (`STRATA_POLY_MIRROR=1` restores it; HIP and Metal already skip it): NemoChonk reads its CPU and prompt experts from
+  the mapped GGUF and never uses that mirror, so building it kept a second 40+ GiB copy in unevictable RAM. On an RTX
+  3060 12 GB with 62 GiB RAM and the 53.4 GB `UD-Q4_K_XL` file, that copy caused constant OS swapping: the same
+  greedy 28-token prompt took 29.5 s to read (1.0 tokens/s) and 21 tokens decoded in 12.0 s (1.8 tokens/s). With the
+  mirror skipped it took 0.47 s (60.0 tokens/s) and 0.51 s (41.2 tokens/s), with identical tokens and no swap growth;
+  a 6,018-token prompt read at 916.8 tokens/s.
 - During prompt prefill, the hot grouped GPU path calls `gemm_iq_i8_grouped` with each layer's expert type (MXFP4,
   Q4_K, Q6_K, Q8_0 and the other types its int8/WMMA kernel takes). Uncached experts used enough times are streamed
   through a 512 MiB device staging ring and reused across prompt calls, so the prompt path is not limited to

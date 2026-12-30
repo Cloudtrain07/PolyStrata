@@ -117,6 +117,18 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     return engine
 
 
+def _resolved_conv_disk_dir(cfg: dict) -> str | None:
+    """Resolve the effective `.bcs` conversation disk directory for a per-engine config without spawning."""
+    env = dict(_srv().os.environ)
+    for k, v in (cfg.get("env") or {}).items():
+        env[str(k)] = str(v)
+    raw = cfg.get("conversation_cache_disk_dir")
+    if isinstance(raw, str) and raw.strip():
+        env["STRATA_POLY_CONV_DISK_DIR"] = raw.strip()
+    _, ddir = _srv().engine_spill_budget([str(a) for a in (cfg.get("args") or ())], env, cfg.get("cwd"))
+    return ddir
+
+
 def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: list[str], lazy: bool,
                    *, offline: bool = False):
     """Opt-in data-parallel replicas (serve/replicas.py): one StrataEngine per card group, each with its own cards, log
@@ -132,6 +144,18 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
     arena, arena_note = rp.shared_arena_plan(cfg, n)         # opt-in: one copy of the experts in RAM for all replicas
     if arena_note:
         print(f"[strata] {arena_note}", flush=True)
+    seen_disk_dirs: dict[str, int] = {}
+    for i in range(n):
+        ddir = _resolved_conv_disk_dir(rp.replica_cfg(cfg, i, groups[i]))
+        if ddir:
+            key = _srv()._conv_dir_key(ddir)
+            if key in seen_disk_dirs:
+                rp.remove_arena(arena)
+                raise SystemExit(
+                    f"[strata] config: replicas {seen_disk_dirs[key]} and {i} resolve to the same "
+                    f"conversation disk cache directory ({ddir}); each replica needs its own directory"
+                )
+            seen_disk_dirs[key] = i
 
     def one(i: int):
         rc = rp.replica_cfg(cfg, i, groups[i])
@@ -194,6 +218,13 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
     front hands a long prompt from the first to the second."""
     from serve import split as sp
     sp.check_cfg(cfg, spec)
+    p_dir = _resolved_conv_disk_dir(sp.role_cfg(cfg, spec, "prefill"))
+    d_dir = _resolved_conv_disk_dir(sp.role_cfg(cfg, spec, "decode"))
+    if p_dir and d_dir and _srv()._conv_dir_key(p_dir) == _srv()._conv_dir_key(d_dir):
+        raise SystemExit(
+            f"[strata] config: split_serve prefill and decode resolve to the same conversation disk cache "
+            f"directory ({p_dir}); each engine needs its own directory"
+        )
     arena, arena_note = sp.arena_path(cfg, spec)
     work = sp.session_dir(spec)
     print(f"[strata] split serving: the prompt is read on card {spec['prefill_gpu']}, the answer is made on card "
@@ -1020,17 +1051,30 @@ def start_model(cfg: dict, tok, lazy: bool = False):
 def shutdown(svc: Service, httpd, hub=None) -> None:
     """Ctrl+C / SIGTERM: stop serving, then end the engine and the vision encoder that run now - after a switch not the
     ones the server started with (#37) - and the MCP servers PolyStrata started."""
-    engine, vision = svc.engine, svc.vision
     svc.idle_stop.set()                                 # no idle unload of an engine that is being closed
     precommit_shutdown = svc._turn_precommit.shutdown if hasattr(svc, "_turn_precommit") else None
-    closers = [httpd.shutdown, precommit_shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
-               hub.close if hub is not None else None]
+    for stop in filter(None, (httpd.shutdown, precommit_shutdown)):
+        try:
+            stop()
+        except KeyboardInterrupt:
+            pass
+    engine, vision = svc.engine, svc.vision
+    vision_close = (getattr(vision, "shutdown", None) or getattr(vision, "close", None)) if vision is not None else None
+    closers = [getattr(engine, "close", None), vision_close, hub.close if hub is not None else None]
     for close in filter(None, closers):
         try:
             close()
         except KeyboardInterrupt:                       # a second Ctrl+C: don't wait for the engine to free its memory
-            if getattr(engine, "proc", None):
-                engine.proc.kill()
+            for eng in (getattr(engine, "engines", None)
+                        or ([engine.prefill, engine.decode]
+                            if hasattr(engine, "prefill") and hasattr(engine, "decode")
+                            else [engine])):
+                proc = getattr(eng, "proc", None)
+                if proc is not None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
     try:
         from serve import cache_drop
         cache_drop.drop_after_exit(engine)               # opt-in (STRATA_DROP_CACHE_ON_EXIT=1), default unchanged
@@ -1220,6 +1264,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                          "(also \"trace_events\": true in the config or $STRATA_TRACE_EVENTS=1; default off)")
     ap.add_argument("--offline", action="store_true",
                     help="do not fetch remote image URLs or start MCP/tool subprocesses")
+    ap.add_argument("--allow-image-dir", action="append", default=None, metavar="DIR",
+                    help="opt-in directory whose local image files the HTTP API may read (repeatable; also "
+                         "\"allow_image_dirs\" in the config; default: local image paths disabled over HTTP)")
     ap.add_argument("--gpu", help="the GPU to run on, as nvidia-smi numbers them, or several for a layer split "
                                   "(\"0,2\"; also \"gpu\" in the config)")
     ap.add_argument("--tokenizer", default=str(_srv().ROOT / "pack/full/tokenizer"),
@@ -1812,6 +1859,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.allowed_hosts = _srv().allowed_hosts_of(cfg.get("allowed_hosts"), _srv().os.environ.get("STRATA_ALLOWED_HOSTS", ""))
     except ValueError as e:
         raise SystemExit(f"[strata] config {e}")
+    try:
+        svc.image_dirs = _srv().image_dirs_of(cfg.get("allow_image_dirs"), a.allow_image_dir)
+    except ValueError as e:
+        raise SystemExit(f"[strata] config {e}")
     if svc.allowed_hosts:
         print("[strata] Host check off: any name reaches this server (allowed_hosts \"*\")" if "*" in svc.allowed_hosts
               else f"[strata] also answers to the host names {', '.join(svc.allowed_hosts)} (allowed_hosts)", flush=True)
@@ -2019,21 +2070,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
             # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
             svc.begin_drain()
-        precommit_shutdown = svc._turn_precommit.shutdown if hasattr(svc, "_turn_precommit") else None
-        closers = [httpd.shutdown, precommit_shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
-                   hub.close if hub is not None else None]
         try:
-            for close in filter(None, closers):
-                try:
-                    close()
-                except KeyboardInterrupt:               # a second Ctrl+C: don't wait for the engine to free its memory
-                    if getattr(engine, "proc", None):
-                        engine.proc.kill()
-                        try:
-                            from serve import cache_drop
-                            cache_drop.drop_after_exit(engine)       # opt-in (STRATA_DROP_CACHE_ON_EXIT=1), default unchanged
-                        except Exception as e:  # noqa: BLE001 - never block the exit
-                            print(f"[strata] could not release the model files' cache: {e}", flush=True)
+            shutdown(svc, httpd, hub)
         finally:
             if ready_path is not None:
                 _srv().ready_file.remove_if_owned(ready_path, svc.instance_id)

@@ -297,6 +297,10 @@ listed at the top of `terminal/serve/images.py`: `exe`, `backend`, `diffusion_mo
 `vram_reserve_mib` are read by `terminal/strata_control/presets.py`, which describes the choices behind a setup for the
 Terminal. The server does not use them. What they change in the engine was not checked.
 
+**Writing `vram_reserve_mib` into the file by hand does not change how much VRAM is kept free.** For that, put
+`--vram-reserve-mib N` in `args`. The web page's settings editor has a field called `vram_reserve_mib`; it saves the value
+as that option in `args`, not as a key.
+
 ## Which values `arch` takes
 
 The server reads three: `qwen4exp`, `qwen35moe` and `hy4flash`. Nothing in the code checks the value against a list. Any

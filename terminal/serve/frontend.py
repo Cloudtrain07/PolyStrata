@@ -344,7 +344,8 @@ def effort_kwargs(value) -> dict:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, minimal, low, medium, high, xhigh, max or 0..0.99")
     key = str(value).strip().lower()
     if key not in EFFORT:
-        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
+        allowed = "none, low, medium, high or xhigh" if "xhigh" in EFFORT else "none, low, medium or high"
+        raise ValueError(f"unknown reasoning effort {value!r}: use {allowed}")
     level = EFFORT[key]
     return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
 

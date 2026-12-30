@@ -103,6 +103,7 @@
 #endif
 
 #include "strata/core/vision_shm.hpp"
+#include "session_file_io.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/hw_topo.hpp"
 #include "../../metal/src/poly/quantized.hpp"
@@ -171,6 +172,10 @@ extern "C" void poly_on_stop_signal(int sig) {
 }
 
 void install_poly_stop_signals() {
+#if !defined(_WIN32) && defined(SIGPIPE)
+    // Ignore SIGPIPE so a broken stdout/stderr pipe turns into an EPIPE/ferror instead of killing the engine (#1353).
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
 #if !defined(STRATA_GPU_SYCL)
     std::signal(SIGTERM, poly_on_stop_signal);
     std::signal(SIGINT, poly_on_stop_signal);
@@ -1037,8 +1042,10 @@ struct Session {
         stochastic_mtp = stoch_mtp;
         draw_temp_scale = (std::isfinite(draw_scale) && draw_scale >= 0.f) ? draw_scale : 0.4f;
         draw_temp_explicit = draw_scale_explicit && std::isfinite(draw_scale) && draw_scale >= 0.f;
-        mtp_draw_temp_scale =
-            (std::isfinite(mtp_draw_scale) && mtp_draw_scale >= 0.f) ? mtp_draw_scale : draw_temp_scale;
+        const bool mtp_scale_explicit = std::isfinite(mtp_draw_scale) && mtp_draw_scale >= 0.f;
+        mtp_draw_temp_scale = mtp_scale_explicit
+                                  ? mtp_draw_scale
+                                  : (draw_temp_explicit ? draw_temp_scale : engine.default_mtp_draw_temp_scale());
         lookup_aimd = aimd_lookup;
         batch_mtp_cap = std::max(0, bm_cap);
         float cpu_scale = 1.0f;
@@ -3725,7 +3732,8 @@ std::string path_utf8(const std::filesystem::path& p) {
 bool stat_pin_file(const std::filesystem::path& p, uint64_t& size_out, int64_t& mtime_out) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (!fs::is_regular_file(p, ec) || ec) return false;
+    const fs::file_status st = fs::symlink_status(p, ec);
+    if (ec || fs::is_symlink(st) || !fs::is_regular_file(st)) return false;
     const uintmax_t sz = fs::file_size(p, ec);
     if (ec || sz == 0) return false;
     const auto wt = fs::last_write_time(p, ec);
@@ -3767,18 +3775,17 @@ std::string pin_session_named(Session& ss, const std::string& slot_name, bool re
         ss.kept.unpin_named(slot_name);
         return why;
     };
-    std::error_code ec;
     const fs::path path = session_path(file_name);
-    const uint64_t total = fs::file_size(path, ec);
-    io = true;
-    if (ec) return no("the file cannot be read: " + ec.message());
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) return no("the file cannot be opened");
+    uint64_t total = 0;
+    strata::poly::SessionFileReader reader;
+    if (!reader.open(path, total)) {
+        io = (reader.error_kind() == strata::core::SessionError::io);
+        return no(reader.error());
+    }
     io = false;
     strata::core::SessionHasher hash;
     const auto get = [&](void* p, size_t n) {
-        in.read((char*) p, (std::streamsize) n);
-        if ((size_t) in.gcount() != n) return false;
+        if (!reader.read_exact(p, n)) return false;
         hash.update(p, n);
         return true;
     };
@@ -3788,8 +3795,9 @@ std::string pin_session_named(Session& ss, const std::string& slot_name, bool re
     if (r == Restored::other) return no("the file is not a whole session of this model within --max-context");
     if (r == Restored::memory) return no("no memory for it");
     uint64_t want = 0;
-    if (r == Restored::ok) in.read((char*) &want, 8);
-    if (r != Restored::ok || in.gcount() != 8 || want != hash.digest()) return no("the file is damaged");
+    const bool got_hash = (r == Restored::ok) && reader.read_exact(&want, 8);
+    reader.close();
+    if (!got_hash || want != hash.digest()) return no("the file is damaged");
     uint64_t disk_size = 0;
     int64_t disk_mtime = 0;
     const bool st_ok = stat_pin_file(path, disk_size, disk_mtime) && disk_size == total;
@@ -3836,48 +3844,42 @@ bool save_pin_file(Session& ss, const std::filesystem::path& path,
     }
     const uint64_t binds = session_binds(ss.engine);
     strata::core::SessionHasher hash;
-    fs::path part = path;
-    part += ".part";
-    std::ofstream out(part, std::ios::binary | std::ios::trunc);
-    fs::permissions(part, fs::perms::owner_read | fs::perms::owner_write, ec);
+    strata::poly::SessionFileWriter writer;
     const auto put = [&](const void* p, size_t n) {
-        out.write((const char*) p, (std::streamsize) n);
+        if (!writer.write(p, n)) return false;
         hash.update(p, n);
-        return out.good();
+        return true;
     };
-    bool ok = out.is_open() && put(kSessionMagic, sizeof kSessionMagic) && put(&binds, 8), no_memory = false;
+    bool ok = writer.open(path) && put(kSessionMagic, sizeof kSessionMagic) && put(&binds, 8), no_memory = false;
     try {
-        if (ok && !ss.kept.save(kSessionPiece, put)) ok = false, no_memory = out.good();
+        if (ok && !ss.kept.save(kSessionPiece, put)) ok = false, no_memory = (writer.error_kind() == SessionError::none);
     } catch (const std::exception& e) {
         if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
         if (ss.engine.basinkv_paged() &&
             (dynamic_cast<const strata::poly::KvFull*>(&e) != nullptr ||
              dynamic_cast<const strata::poly::BasinKvPoolExhausted*>(&e) != nullptr ||
              dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e) != nullptr)) {
-            out.close();
-            fs::remove(part, ec);
+            writer.abort();
             throw;
         }
         ok = false;
         why = e.what();
     }
     const uint64_t h = hash.digest();
-    if (ok) out.write((const char*) &h, 8);
-    out.close();
-    ok = ok && !out.fail();
-    if (ok) {
-        fs::rename(part, path, ec);
-        if (ec) ok = false, why = ec.message();
-    }
+    if (ok) ok = writer.write(&h, 8);
+    if (ok) ok = writer.commit();
     if (!ok) {
-        fs::remove(part, ec);
+        writer.abort();
         if (no_memory) {
             kind = SessionError::memory;
             why = "no memory to move the pinned rows";
+        } else if (writer.error_kind() == SessionError::invalid || writer.error_kind() == SessionError::storage) {
+            kind = writer.error_kind();
+            why = writer.error();
         } else {
             const fs::space_info left = fs::space(dir, ec);
             kind = !ec && left.available < total ? SessionError::storage : SessionError::io;
-            if (why.empty()) why = "the file cannot be written";
+            if (why.empty()) why = !writer.error().empty() ? writer.error() : "the file cannot be written";
         }
         return false;
     }
@@ -4142,6 +4144,8 @@ bool inspect_prefix_file(const std::filesystem::path& path, uint64_t want_binds,
     namespace fs = std::filesystem;
     out = PrefixFileHeader{};
     std::error_code ec;
+    const fs::file_status st = fs::symlink_status(path, ec);
+    if (ec || fs::is_symlink(st) || !fs::is_regular_file(st)) return false;
     out.file_size = fs::file_size(path, ec);
     if (ec || out.file_size < kSessionFrame + sizeof(Conversations<Engine>::Saved)) return false;
     std::ifstream in(path, std::ios::binary);
@@ -4222,37 +4226,37 @@ strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t bi
     using strata::poly::Restored;
     std::error_code ec;
     const fs::path path = session_path(file_name);
-    const uint64_t total = fs::file_size(path, ec);
-    if (ec || total < kSessionFrame) {
-        if (!ec && total < kSessionFrame && unlink_on_corrupt) fs::remove(path, ec);
+    uint64_t total = 0;
+    strata::poly::SessionFileReader reader;
+    if (!reader.open(path, total)) {
         std::fprintf(stderr, "strata-poly: %s: skipped disk reload (%s): %s\n", label, file_name.c_str(),
-                     ec ? "cannot stat file" : (unlink_on_corrupt ? "truncated file (unlinked)" : "truncated file"));
+                     reader.error().c_str());
         return DiskPrefixLoad::corrupt;
     }
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) {
-        std::fprintf(stderr, "strata-poly: %s: skipped disk reload (%s): cannot open file\n", label,
-                     file_name.c_str());
+    if (total < kSessionFrame) {
+        reader.close();
+        if (unlink_on_corrupt) fs::remove(path, ec);
+        std::fprintf(stderr, "strata-poly: %s: skipped disk reload (%s): %s\n", label, file_name.c_str(),
+                     unlink_on_corrupt ? "truncated file (unlinked)" : "truncated file");
         return DiskPrefixLoad::corrupt;
     }
     strata::core::SessionHasher hash;
     const auto get = [&](void* p, size_t n) {
-        in.read((char*) p, (std::streamsize) n);
-        if ((size_t) in.gcount() != n) return false;
+        if (!reader.read_exact(p, n)) return false;
         hash.update(p, n);
         return true;
     };
     char magic[sizeof kSessionMagic];
     uint64_t bound = 0;
     if (!get(magic, sizeof magic) || std::memcmp(magic, kSessionMagic, sizeof magic) != 0) {
-        in.close();
+        reader.close();
         if (unlink_on_corrupt) fs::remove(path, ec);
         std::fprintf(stderr, "strata-poly: %s: skipped disk reload (%s): %s\n", label, file_name.c_str(),
                      unlink_on_corrupt ? "bad magic (unlinked)" : "bad magic");
         return DiskPrefixLoad::corrupt;
     }
     if (!get(&bound, 8) || bound != binds) {
-        in.close();
+        reader.close();
         // Foreign model/version binds: never delete another model's file.
         std::fprintf(stderr, "strata-poly: %s: skipped disk reload (%s): model/version mismatch\n", label,
                      file_name.c_str());
@@ -4267,10 +4271,9 @@ strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t bi
     uint64_t want = 0;
     bool intact = false;
     if (r == Restored::ok) {
-        in.read((char*) &want, 8);
-        intact = ((size_t) in.gcount() == 8 && want == hash.digest());
+        intact = reader.read_exact(&want, 8) && want == hash.digest();
     }
-    in.close();
+    reader.close();
     if (!intact) {
         // Never unlink on header/sequence mismatch (`Restored::other`) — another process or command may have replaced
         // the file with a newer valid session; only unlink confirmed truncated/corrupt files when caller owns them.
@@ -4564,41 +4567,36 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
                           "the file takes " + std::to_string(total >> 20) + " MiB and has to leave " +
                               std::to_string(kSessionFreeMib) + " MiB free; the disk has " +
                               std::to_string(room.available >> 20) + " MiB");
-        fs::path part = path;
-        part += ".part";
-        std::ofstream out(part, std::ios::binary | std::ios::trunc);
-        // a conversation is its owner's to read, as the other engine's session files are (mode 0600)
-        fs::permissions(part, fs::perms::owner_read | fs::perms::owner_write, ec);
+        // Create .part directly with owner-only permissions (0600 on POSIX / owner-only DACL on Windows)
+        // and refuse symlinks/reparse points on both .part and target.
+        strata::poly::SessionFileWriter writer;
         const auto put = [&](const void* p, size_t n) {
-            out.write((const char*) p, (std::streamsize) n);
+            if (!writer.write(p, n)) return false;
             hash.update(p, n);
             done += n;
             if (done - said >= kSessionPiece) moved();
-            return out.good();
+            return true;
         };
         std::string why;
-        bool ok = out.is_open() && put(kSessionMagic, sizeof kSessionMagic) && put(&binds, 8), no_memory = false;
+        bool ok = writer.open(path) && put(kSessionMagic, sizeof kSessionMagic) && put(&binds, 8), no_memory = false;
         try {
-            if (ok && !ss.kept.save(kSessionPiece, put)) ok = false, no_memory = out.good();
+            if (ok && !ss.kept.save(kSessionPiece, put)) ok = false, no_memory = (writer.error_kind() == SessionError::none);
         } catch (const std::exception& e) {
             if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
             ok = false;
             why = e.what();
         }
         const uint64_t h = hash.digest();
-        if (ok) out.write((const char*) &h, 8);
-        out.close();
-        ok = ok && !out.fail();
-        if (ok) {
-            fs::rename(part, path, ec);
-            if (ec) ok = false, why = ec.message();
-        }
+        if (ok) ok = writer.write(&h, 8);
+        if (ok) ok = writer.commit();
         if (!ok) {
-            fs::remove(part, ec);
+            writer.abort();
             if (no_memory) return refuse(SessionError::memory, "no memory to move the conversation's rows");
+            if (writer.error_kind() == SessionError::invalid || writer.error_kind() == SessionError::storage)
+                return refuse(writer.error_kind(), writer.error());
             const fs::space_info left = fs::space(dir, ec);
-            return refuse(!ec && left.available < total ? SessionError::storage : SessionError::io,
-                          why.empty() ? "the file cannot be written" : why);
+            if (why.empty()) why = !writer.error().empty() ? writer.error() : "the file cannot be written";
+            return refuse(!ec && left.available < total ? SessionError::storage : SessionError::io, why);
         }
         ss.kept.invalidate_pinned_disk_path(path_utf8(path));
         done = total;
@@ -4611,13 +4609,10 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
     }
 
     ss.maybe_shrink_host_ram(true);
-    total = fs::file_size(path, ec);
-    if (ec) return refuse(SessionError::io, "the file cannot be read: " + ec.message());
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) return refuse(SessionError::io, "the file cannot be opened");
+    strata::poly::SessionFileReader reader;
+    if (!reader.open(path, total)) return refuse(reader.error_kind(), reader.error());
     const auto get = [&](void* p, size_t n) {
-        in.read((char*) p, (std::streamsize) n);
-        if ((size_t) in.gcount() != n) return false;
+        if (!reader.read_exact(p, n)) return false;
         hash.update(p, n);
         done += n;
         if (done - said >= kSessionPiece) moved();
@@ -4630,8 +4625,7 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
     try {
         r = ss.kept.restore(total - frame, engine.max_context(), kSessionPiece, get);
         if (r == Restored::ok) {
-            in.read((char*) &want, 8);
-            if (in.gcount() != 8 || want != hash.digest()) {
+            if (!reader.read_exact(&want, 8) || want != hash.digest()) {
                 ss.kept.drop();
                 engine.reset();
                 r = Restored::cut;
@@ -4651,6 +4645,7 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
         }
         return refuse(SessionError::io, std::string(e.what()) + "; the engine holds no conversation now");
     }
+    reader.close();
     if (r == Restored::other)
         return refuse(SessionError::invalid, "the file is not a whole session of this model within --max-context");
     if (r == Restored::memory) return refuse(SessionError::memory, "no memory for the session's checkpoints");
@@ -4667,12 +4662,15 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
 
 int serve(Session& ss) {
     Engine& engine = ss.engine;
-    // On any exit from serve() — clean QUIT (which runs bounded flush_caches(2500) below),
-    // error `return 1` (where std::uncaught_exceptions() == 0), or exception — skip the
-    // unbounded active-conversation fallback flush in ~Conversations().
+    // On error `return 1` or exception exit from serve(), skip the unbounded active-conversation
+    // fallback flush in ~Conversations().  On clean QUIT, skip it only when bounded flush_caches()
+    // completed without timeout or failure (#1518).
     struct ShutdownFlushGuard {
         Conversations<Engine>& kept;
-        ~ShutdownFlushGuard() { kept.mark_shutdown_flushed(); }
+        bool skip_fallback = true;
+        ~ShutdownFlushGuard() {
+            if (skip_fallback) kept.mark_shutdown_flushed();
+        }
     } shutdown_flush_guard{ss.kept};
     const bool decision_enabled =
         strata::poly::env::env_flag_default("STRATA_DECISION_MODE", false, strata::poly::env::BoolParse::ExactOne);
@@ -5674,7 +5672,7 @@ int serve(Session& ss) {
                     }
                     const bool use_lev_draft = ss.leviathan && !on_card && sl.s.temperature > 0.f;
                     const bool use_dcut = strata::poly::should_use_solo_dcut(
-                        /*guesses_at_once=*/true, engine.is_dmtp_active(), use_lev_draft, Guesses::dcut_enabled(),
+                        engine.guesses_at_once(), engine.is_dmtp_active(), use_lev_draft, Guesses::dcut_enabled(),
                         strata::poly::leviathan_dcut_enabled(engine.default_solo_leviathan_dcut()));
                     const float df2_conf_cut =
                         (engine.guesses_at_once() && !engine.is_dmtp_active()) ? engine.effective_dflash2_conf_cut()
@@ -5682,7 +5680,7 @@ int serve(Session& ss) {
                     const int64_t solo_swaps0 = engine.stats().swapped_experts;
                     ++solo_df2.decode_steps;
                     const bool ask = !solo_sam_copy && tb_allows_spec &&
-                                     solo_df2.guesses.begin(/*blocks=*/true, solo_df2.policy, /*at_once=*/true);
+                                     solo_df2.guesses.begin(/*blocks=*/true, solo_df2.policy, engine.guesses_at_once());
                     const auto count = [&](int in, int n, bool fused = false) {
                         const bool warmup = strata::poly::is_stream_warmup_round(
                             metal_stream_warmup_rounds(), engine_all_cached(engine), solo_df2.decode_steps,
@@ -5718,21 +5716,39 @@ int serve(Session& ss) {
                         !(sl.grammar && sl.grammar->active()));
                     if (ask) {
                         auto& dctx = strata::poly::dflash2_draw_context();
-                        if (use_lev_draft && (ss.draw_temp_scale > 0.f || want_res_tree16)) {
-                            const float eff_scale =
-                                want_res_tree16
-                                    ? (ss.draw_temp_explicit ? (ss.draw_temp_scale > 0.f ? ss.draw_temp_scale : 1.0f)
-                                                             : 1.0f)
-                                    : ss.draw_temp_scale;
-                            dctx.temperature = sl.s.temperature * eff_scale;
-                            res_draw_seed = sl.s.seed != 0 ? (uint64_t) sl.s.seed : sl.rng();
-                            res_draw_counter =
-                                ((uint64_t) draft_pos_lev << 4) + ((uint64_t) solo_df2.decode_steps << 3);
-                            dctx.seed = res_draw_seed;
-                            dctx.counter = res_draw_counter;
-                            dctx.valid = false;
+                        if (engine.guesses_at_once()) {
+                            if (use_lev_draft && (ss.draw_temp_scale > 0.f || want_res_tree16)) {
+                                const float eff_scale =
+                                    want_res_tree16
+                                        ? (ss.draw_temp_explicit ? (ss.draw_temp_scale > 0.f ? ss.draw_temp_scale : 1.0f)
+                                                                 : 1.0f)
+                                        : ss.draw_temp_scale;
+                                dctx.temperature = sl.s.temperature * eff_scale;
+                                res_draw_seed = sl.s.seed != 0 ? (uint64_t) sl.s.seed : sl.rng();
+                                res_draw_counter =
+                                    ((uint64_t) draft_pos_lev << 4) + ((uint64_t) solo_df2.decode_steps << 3);
+                                dctx.seed = res_draw_seed;
+                                dctx.counter = res_draw_counter;
+                                dctx.valid = false;
+                            } else {
+                                dctx.clear();
+                            }
                         } else {
-                            dctx.clear();
+                            if (use_lev_draft && ss.stochastic_mtp && ss.mtp_draw_temp_scale > 0.f) {
+                                dctx.temperature = sl.s.temperature * ss.mtp_draw_temp_scale;
+                                res_draw_seed = sl.s.seed != 0 ? (uint64_t) sl.s.seed : sl.rng();
+                                res_draw_counter =
+                                    ((uint64_t) draft_pos_lev << 4) + ((uint64_t) solo_df2.decode_steps << 3);
+                                dctx.seed = res_draw_seed;
+                                dctx.counter = res_draw_counter;
+                                dctx.pos = draft_pos_lev;
+                                dctx.anchor = sl.next;
+                                dctx.n_drafts = 0;
+                                dctx.top_k = 16;
+                                dctx.valid = false;
+                            } else {
+                                dctx.clear();
+                            }
                         }
                         const int max_d = most - 1;
                         int n_d = 0;
@@ -11635,11 +11651,22 @@ int serve(Session& ss) {
 #endif
         if (!ss.conv_cache_dir.empty() || !ss.shared_prefix_dir.empty() || has_disk_store_at_exit ||
             ss.conv_disk_writer) {
+            bool need_fallback = false;
             try {
-                (void) flush_caches(2500);
+                const FlushSummary fs = flush_caches(2500);
+                if (fs.timed_out && !ss.kept.seq().empty()) {
+                    need_fallback = true;
+                    std::fprintf(stderr,
+                                 "strata-poly: shutdown cache flush timed out after %.0f ms (flushed=%zu skipped=%zu); "
+                                 "allowing active conversation fallback flush\n",
+                                 fs.ms, fs.flushed, fs.skipped);
+                }
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "strata-poly: shutdown cache flush skipped (%s)\n", e.what());
+                need_fallback = !ss.kept.seq().empty();
+                std::fprintf(stderr, "strata-poly: shutdown cache flush failed (%s)%s\n", e.what(),
+                             need_fallback ? "; allowing active conversation fallback flush" : "");
             }
+            if (need_fallback) shutdown_flush_guard.skip_fallback = false;
         }
     }
     std::fprintf(stderr, "strata-poly: %lld of %lld prompt tokens were not read again (%.1f%%); %zu conversations "

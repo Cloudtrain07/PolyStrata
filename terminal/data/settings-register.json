@@ -53475,6 +53475,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_FDEC_SM75",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/fattn.cu",
+     "line": 727,
+     "backend": "cuda-hip",
+     "fn": "env_flag_default"
+    }
+   ],
+   "first_date": "2026-12-30",
+   "last_date": "2026-12-30",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in flash-decode kernel on Turing sm_75 (CUDA, default 0; Ampere sm_80+ remains enabled by default; engine/src/poly/fattn.cu).",
+   "retire_after": "",
+   "retired_in": "",
+   "parse": "flag",
+   "default_state": false,
+   "code_default": false,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "1652f4616a",
+   "since": null,
+   "last_commit": "1652f4616a"
+  },
+  {
    "name": "STRATA_POLY_FDEC_XOR",
    "backends": [
     "cuda-hip"

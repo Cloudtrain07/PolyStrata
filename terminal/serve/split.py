@@ -28,11 +28,19 @@ with pictures goes to the decode engine alone).
 """
 from __future__ import annotations
 
+import atexit
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
+
+from serve import replicas as rp
+
+ARENA_PREFIX = "strata-split-"
+_ARENA_LOCK = threading.Lock()
+_OWNED_ARENAS: set[str] = set()
 
 MIN_TOKENS = 2048                    # the decode engine's own tail below this is read in place
 KNOWN_KEYS = {"prefill_gpu", "decode_gpu", "min_prompt_tokens", "dir", "shared_arena", "prefill_args", "decode_args"}
@@ -45,6 +53,7 @@ FORBIDDEN_ARGS = {                   # engine arguments that cannot be used in a
 }
 HEAL_COOLDOWN_S = 60.0               # a prefill engine that died is started again at most this often
 HEARTBEAT_S = 5.0                    # a long file step sends a keep-alive this often
+WAIT_ABORT_DRAIN_S = 2.0             # how long _wait() waits on GeneratorExit before quarantining the engine
 
 
 class SplitConfigError(ValueError):
@@ -116,8 +125,71 @@ def _suffixed(path, tag: str):
     return f"{root}.{tag}{ext}"
 
 
+def _rewrite_dir_flag(args: list[str], flag: str, tag: str) -> tuple[list[str], bool]:
+    """Append `tag` as a subdirectory to every non-empty `flag` occurrence in `args`."""
+    out = list(args)
+    found = False
+    prefix = flag + "="
+    i = 0
+    while i < len(out):
+        tok = out[i]
+        if tok == flag and i + 1 < len(out):
+            found = True
+            val = str(out[i + 1]).strip()
+            if val:
+                out[i + 1] = os.path.join(val, tag)
+            i += 2
+            continue
+        if isinstance(tok, str) and tok.startswith(prefix):
+            found = True
+            val = tok[len(prefix):].strip()
+            if val:
+                out[i] = prefix + os.path.join(val, tag)
+        i += 1
+    return out, found
+
+
+def _isolate_conv_disk_dir(c: dict, tag: str, *, extra_args: list[str] = ()) -> None:
+    """Give each split role its own `.bcs` conversation disk subdirectory (`<dir>/prefill` or `<dir>/decode`).
+
+    `strata-poly`'s `.bcs` disk store is single-writer with an in-memory index; concurrent writers in one directory
+    corrupt GC/eviction and fail-closed hashes. Each role keeps its configured per-engine disk budget on its own
+    subdirectory (a role's `prefill_args`/`decode_args` can still pass `--conversation-cache-disk-dir ""` to opt out).
+    """
+    raw_cfg = c.get("conversation_cache_disk_dir")
+    has_cfg_dir = isinstance(raw_cfg, str) and bool(raw_cfg.strip())
+    if has_cfg_dir:
+        c["conversation_cache_disk_dir"] = os.path.join(raw_cfg.strip(), tag)
+    raw_legacy = c.get("conversation_cache_dir")
+    if isinstance(raw_legacy, str) and raw_legacy.strip():
+        c["conversation_cache_dir"] = os.path.join(raw_legacy.strip(), tag)
+
+    has_arg_dir = False
+    if "args" in c and isinstance(c["args"], list):
+        args = [str(a) for a in c["args"]]
+        args, has_arg_dir = _rewrite_dir_flag(args, "--conversation-cache-disk-dir", tag)
+        args, _ = _rewrite_dir_flag(args, "--conversation-cache-dir", tag)
+        c["args"] = args
+
+    cfg_env = c.get("env") if isinstance(c.get("env"), dict) else None
+    has_env_dir = bool(cfg_env and "STRATA_POLY_CONV_DISK_DIR" in cfg_env)
+    if has_env_dir:
+        val = str(cfg_env["STRATA_POLY_CONV_DISK_DIR"]).strip()
+        if val:
+            c["env"] = {**cfg_env, "STRATA_POLY_CONV_DISK_DIR": os.path.join(val, tag)}
+    else:
+        proc_dir = (os.environ.get("STRATA_POLY_CONV_DISK_DIR") or "").strip()
+        extra_sets_flag = any(
+            a == "--conversation-cache-disk-dir" or a.startswith("--conversation-cache-disk-dir=")
+            for a in extra_args
+        )
+        if proc_dir and not has_cfg_dir and not has_arg_dir and not extra_sets_flag:
+            c["env"] = {**(cfg_env or {}), "STRATA_POLY_CONV_DISK_DIR": os.path.join(proc_dir, tag)}
+
+
 def role_cfg(cfg: dict, spec: dict, role: str) -> dict:
-    """The config of one engine of the split: its own card, log and learned-profile file; its role's extra arguments."""
+    """The config of one engine of the split: its own card, log, learned-profile file and disk-cache subdirectory;
+    its role's extra arguments."""
     import copy
     c = copy.deepcopy(cfg)
     c.pop("split_serve", None)
@@ -128,6 +200,7 @@ def role_cfg(cfg: dict, spec: dict, role: str) -> dict:
     if cfg.get("expert_profile_save"):
         c["expert_profile_save"] = _suffixed(cfg["expert_profile_save"], role)
     extra = spec[f"{role}_args"]
+    _isolate_conv_disk_dir(c, role, extra_args=extra)
     if extra:
         c["args"] = list(c["args"]) + extra
     return c
@@ -140,16 +213,28 @@ def _arg_value(args: list, flag: str):
     return None
 
 
-def arena_path(cfg: dict, spec: dict) -> tuple[str | None, str]:
-    """(file for --shared-expert-arena or None, a line for the log).  Only Linux can share the arena; the experts
-    file must fit /dev/shm (a tmpfs is half of the RAM by default) unless the config names another file."""
-    args = [str(a) for a in cfg.get("args") or []]
+def _cleanup_owned_arena(path: str | None) -> None:
+    if not path:
+        return
+    with _ARENA_LOCK:
+        owned = path in _OWNED_ARENAS
+        _OWNED_ARENAS.discard(path)
+    if owned:
+        rp.remove_arena(path)
+
+
+def arena_path(cfg: dict, spec: dict, *, shm: str = "/dev/shm", platform: str | None = None,
+               free_bytes: int | None = None, use_memfd: bool | None = None) -> tuple[str | None, str]:
+    """(file for --shared-expert-arena or None, a line for the log).  Reuses replicas.shared_arena_plan() so each
+    split-serve instance gets an isolated per-instance memfd or uid/pid-scoped arena instead of a shared global file."""
+    args = [str(a) for a in cfg.get("args") or []] + list(spec.get("prefill_args") or []) + list(spec.get("decode_args") or [])
     if "--shared-expert-arena" in args:
         return None, "the config already names a shared expert arena"
     sa = spec["shared_arena"]
     if sa is False:
         return None, "shared_arena is off: each engine keeps its own copy of the experts in RAM"
-    if os.name == "nt":
+    plat = sys.platform if platform is None else platform
+    if plat.startswith("win") or (platform is None and os.name == "nt"):
         return None, ("this OS cannot share the expert arena between two engines (Linux only): each engine keeps its own "
                       "copy of the experts in RAM, so the PC needs RAM for two")
     if isinstance(sa, str):
@@ -160,22 +245,29 @@ def arena_path(cfg: dict, spec: dict) -> tuple[str | None, str]:
         return None, ("no experts.bin to size a shared arena from (a pack that reads the GGUF in place): each engine "
                       "keeps its own copy of the experts; name a file in \"shared_arena\" to share one")
     need = os.path.getsize(experts)
-    try:
-        free = shutil.disk_usage("/dev/shm").free
-    except OSError:
-        free = 0
-    if free < need + (1 << 30):
-        return None, (f"/dev/shm has {free / 2**30:.1f} GiB free and the experts are {need / 2**30:.1f} GiB: each engine "
-                      "keeps its own copy of the experts in RAM (two copies). To share one copy name a file in "
-                      "\"shared_arena\" (a file on disk works, it is written once) or make /dev/shm bigger")
-    return "/dev/shm/strata-split-arena.bin", f"one shared expert arena in /dev/shm ({need / 2**30:.1f} GiB)"
+    plan_cfg = {**cfg, "args": args, "replica_shared_arena": True}
+    path, note = rp.shared_arena_plan(
+        plan_cfg, 2, shm=shm, platform=plat, environ={},
+        free_bytes=free_bytes, use_memfd=use_memfd,
+        prefix=ARENA_PREFIX, min_free=max(rp.ARENA_MIN_FREE, need + (1 << 30)),
+        unique=True,
+    )
+    if path:
+        with _ARENA_LOCK:
+            _OWNED_ARENAS.add(path)
+        if not path.startswith("win:"):
+            with rp._ARENA_LOCK:
+                is_memfd = path in rp._MEMFDS
+            if not is_memfd:
+                atexit.register(_cleanup_owned_arena, path)
+    return path, note
 
 
 def session_dir(spec: dict) -> str:
     d = spec.get("dir")
     if d:
         os.makedirs(d, exist_ok=True)
-        return d
+        return tempfile.mkdtemp(prefix="strata-split-", dir=d)
     shm = "/dev/shm"
     try:
         if os.name != "nt" and os.path.isdir(shm) and os.access(shm, os.W_OK) and shutil.disk_usage(shm).free > (6 << 30):
@@ -212,6 +304,9 @@ class SplitEngine:
         d["seq"] = 0
         d["heal_at"] = 0.0
         d["healing"] = False
+        d["_closed"] = False
+        d["_unloaded"] = False
+        d["_lifecycle_gen"] = 0
         d["lock"] = threading.Lock()
         d["stats"] = {"requests": 0, "handed_over": 0, "fallbacks": 0, "short": 0, "bytes": 0, "prefill_ms": 0.0,
                       "save_ms": 0.0, "restore_ms": 0.0, "last": None}
@@ -272,7 +367,7 @@ class SplitEngine:
 
     @property
     def unloaded(self) -> bool:
-        return all(getattr(e, "unloaded", False) for e in (self.prefill, self.decode))
+        return self._unloaded or all(getattr(e, "unloaded", False) for e in (self.prefill, self.decode))
 
     @property
     def starting(self) -> bool:
@@ -308,6 +403,11 @@ class SplitEngine:
 
     # ---- life cycle
     def restart(self, tries: int = 3):
+        with self.lock:
+            if self._closed:
+                raise RuntimeError("SplitEngine is closed")
+            self._unloaded = False
+            self._lifecycle_gen += 1
         errors = {}
         for name, e in (("decode", self.decode), ("prefill", self.prefill)):      # one at a time: the arena fills once
             if e.alive():
@@ -323,11 +423,29 @@ class SplitEngine:
         self.__dict__["held"] = []
 
     def unload(self):
+        with self.lock:
+            self._unloaded = True
+            self._lifecycle_gen += 1
         for e in (self.prefill, self.decode):
             e.unload()
         self.__dict__["held"] = []
 
+    def _cleanup_arena(self) -> None:
+        arena = self.arena_file
+        if not arena:
+            return
+        with _ARENA_LOCK:
+            owned = arena in _OWNED_ARENAS
+            _OWNED_ARENAS.discard(arena)
+        with rp._ARENA_LOCK:
+            is_memfd = arena in rp._MEMFDS
+        if owned or is_memfd or arena.startswith("/dev/shm/strata-split-"):
+            rp.remove_arena(arena)
+
     def close(self):
+        with self.lock:
+            self._closed = True
+            self._lifecycle_gen += 1
         err = None
         for e in (self.prefill, self.decode):
             try:
@@ -335,32 +453,56 @@ class SplitEngine:
             except BaseException as x:           # noqa: BLE001
                 err = err or x
         shutil.rmtree(self.work_dir, ignore_errors=True)
-        if self.arena_file and self.arena_file.startswith("/dev/shm/strata-split-"):
-            try:
-                os.unlink(self.arena_file)       # RAM until it is gone
-            except OSError:
-                pass
+        self._cleanup_arena()
         if err:
             raise err
+
+    @staticmethod
+    def _discard_healed(e, teardown: str) -> None:
+        try:
+            if teardown == "unload" and hasattr(e, "unload"):
+                e.unload()
+            else:
+                e.close()
+        except BaseException:                    # noqa: BLE001
+            pass
 
     def heal(self) -> None:
         """Start a prefill engine that died again, in the background (the decode engine serves meanwhile)."""
         e = self.prefill
         now = time.monotonic()
-        if e.alive() or getattr(e, "unloaded", False) or getattr(e, "starting", False) or self.healing or now < self.heal_at:
-            return
-        self.__dict__["heal_at"] = now + HEAL_COOLDOWN_S
-        self.__dict__["healing"] = True
+        with self.lock:
+            if (self._closed or self._unloaded or e.alive() or getattr(e, "unloaded", False)
+                    or getattr(e, "starting", False) or self.healing or now < self.heal_at):
+                return
+            gen = self._lifecycle_gen
+            self.__dict__["heal_at"] = now + HEAL_COOLDOWN_S
+            self.__dict__["healing"] = True
 
-        def run():
+        def run(gen=gen):
             try:
+                with self.lock:
+                    if self._closed or self._unloaded or self._lifecycle_gen != gen:
+                        return
                 self.say("[strata] split: the prefill engine had stopped; starting it again")
                 e.restart()
+                with self.lock:
+                    stale = self._closed or self._unloaded or self._lifecycle_gen != gen
+                    teardown = "close" if self._closed else ("unload" if self._unloaded else "close")
+                if stale:
+                    self._discard_healed(e, teardown)
+                    return
                 self.say("[strata] split: the prefill engine is running again")
             except BaseException as x:           # noqa: BLE001
+                with self.lock:
+                    stale = self._closed or self._unloaded or self._lifecycle_gen != gen
+                    teardown = "close" if self._closed else ("unload" if self._unloaded else "close")
+                if stale and e.alive():
+                    self._discard_healed(e, teardown)
                 self.say(f"[strata] split: the prefill engine did not start again: {x}")
             finally:
-                self.__dict__["healing"] = False
+                with self.lock:
+                    self.__dict__["healing"] = False
         threading.Thread(target=run, daemon=True).start()
 
     # ---- the request
@@ -372,8 +514,28 @@ class SplitEngine:
         need = (n - 1) - min(common_prefix(self.held, ids), n - 1)
         return need >= max(1, self.min_tokens) and self.prefill.alive(), need
 
-    def _wait(self, fn):
-        """Run a blocking engine call on a thread; yields None as a keep-alive while it runs.  -> its result."""
+    def _quarantine(self, eng) -> None:
+        """An engine whose pipe could not be drained after an aborted handover step: end its process so no
+        in-flight SAVE/RESTORE thread can keep consuming its output queue beside the next request."""
+        if eng is None:
+            return
+        try:
+            eng.ended = True
+        except AttributeError:
+            pass
+        proc = getattr(eng, "proc", None)
+        try:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+        except (OSError, AttributeError, ValueError):
+            pass
+        if eng is self.prefill:
+            self.heal()
+
+    def _wait(self, fn, eng=None):
+        """Run a blocking engine call on a thread; yields None as a keep-alive while it runs.  -> its result.
+        If the generator is closed while the worker thread is still running (client disconnect), drain it within
+        WAIT_ABORT_DRAIN_S or quarantine `eng` before returning so the worker cannot race on `eng.lines`."""
         box = {}
 
         def run():
@@ -383,10 +545,19 @@ class SplitEngine:
                 box["e"] = e
         th = threading.Thread(target=run, daemon=True)
         th.start()
-        while th.is_alive():
-            th.join(HEARTBEAT_S)
+        try:
+            while th.is_alive():
+                th.join(HEARTBEAT_S)
+                if th.is_alive():
+                    yield None
+        finally:
             if th.is_alive():
-                yield None
+                drain_s = float(getattr(self, "wait_abort_drain_s", WAIT_ABORT_DRAIN_S))
+                if drain_s > 0:
+                    th.join(drain_s)
+                if th.is_alive():
+                    self._quarantine(eng)
+                    th.join(1.0)
         if "e" in box:
             raise box["e"]
         return box.get("r")
@@ -403,22 +574,29 @@ class SplitEngine:
         t0 = time.monotonic()
         self.__dict__["cur"] = P
         try:
+            pgen = None
             try:
-                for _ in P.generate(ids, 0, {}, cancel, prefill_only=True):
+                pgen = P.generate(ids, 0, {}, cancel, prefill_only=True)
+                for _ in pgen:
                     yield None
             except (EngineDied, ValueError) as e:
                 self.say(f"[strata] split: the prefill engine failed ({e}); the decode engine reads the prompt itself")
                 self.heal()
                 return
+            finally:
+                if pgen is not None:
+                    pgen.close()
             if cancel.is_set():
                 return
             p_last = dict(P.last or {})
             rec["prefill_ms"] = (time.monotonic() - t0) * 1000.0
             rec["p_last"] = p_last
             try:
-                saved = yield from self._wait(lambda: P.session_file("save", path))
+                saved = yield from self._wait(lambda: P.session_file("save", path), P)
+                if cancel.is_set():
+                    return
                 self.__dict__["cur"] = D
-                restored = yield from self._wait(lambda: D.session_file("restore", path))
+                restored = yield from self._wait(lambda: D.session_file("restore", path), D)
             except SessionRefused as e:
                 self.say(f"[strata] split: the session file was refused ({e}); the decode engine reads the prompt itself")
                 return
@@ -470,6 +648,7 @@ class SplitEngine:
         self.__dict__["cur"] = D
         produced: list[int] = []
         ok = False
+        gen = None
         try:
             gen = D.generate(ids, max_new, sampling, cancel, embeddings=embeddings) if embeddings is not None \
                 else D.generate(ids, max_new, sampling, cancel)
@@ -479,6 +658,8 @@ class SplitEngine:
                 yield t
             ok = True
         finally:
+            if gen is not None:
+                gen.close()
             self.__dict__["held"] = (ids + produced) if ok else []
             if rec.get("ok") and ok:
                 self._account(ids, rec)

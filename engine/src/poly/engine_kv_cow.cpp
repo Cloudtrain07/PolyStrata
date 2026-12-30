@@ -2520,7 +2520,10 @@ void Engine::cover(int64_t end) {
     try {
         cover_rows(end);
     } catch (const KvFull& e) {
-        if (!kv_staged_ || kv_demoted_ || kv_promoting_ || pos_ <= 0) throw;
+        if (!should_reactive_demote_on_kvfull(kv_staged_, kv_demoted_, kv_promoting_, pos_, kv_rows_for(end),
+                                              kv_stage_resident_, load_rows_hi_, demote_reclaim_)) {
+            throw;
+        }
         std::fprintf(stderr, "strata-poly: %s; cutting the attention cache at %lld tokens and reading on through the ring\n",
                      e.what(), (long long) pos_);
         demote_kv(/*force=*/true);
@@ -3109,7 +3112,7 @@ void Engine::demote_kv(bool force) {
     // The poll limiter lets a poll through when the KV step grew or its interval has passed, and a cut makes the step smaller: a cut
     // that follows a poll within the interval (the forced cut of cover() comes straight after the one that found the card full)
     // would give the VRAM back to nobody.  The cut changes the card's free VRAM by gigabytes: poll now.
-    const bool should_refill = freed > 0 || experts_shrunk_in_fallback || has_pending_unlent_cuts;
+    const bool should_refill = freed > 0 || force || experts_shrunk_in_fallback || has_pending_unlent_cuts;
     if (should_refill)
         for (Engine* e = this; e; e = e->next_.get()) e->reset_vram_poll_state();
     if (should_refill) mind_vram();

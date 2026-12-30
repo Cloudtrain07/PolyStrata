@@ -73,9 +73,6 @@ TOP6_FILE_CAPS: dict[str, int] = {
 # and once LOC drops <= target cap the entry should be deleted.
 TOP6_BASELINE_ALLOWLIST: dict[str, int] = {
     "engine/metal/src/poly/qwen4.metal": 13356,
-    # Pre-#1483 baseline (+164 LOC over target cap 26500: #1495 + #1482 + #1490);
-    # shrink-only until Beat 2B monolith split brings qwen4.cpp back <= 26500.
-    "engine/src/poly/qwen4.cpp": 26664,
 }
 NEW_FILE_MAX_LOC = 2500
 
@@ -140,8 +137,8 @@ CENTRAL_TOPO_FILES: frozenset[str] = frozenset(
 # #1482/#1490/#1497: HEAD_Q6K_N16, DENSE_A10_PRO_TAIL, GDN_A10_NAX_F32, GR_A10_SK2_4SG,
 # DF2_PLANAR_Q8_K8, MOE_N16_ADAPTIVE), plus Muse-Glimmer-1.5-30B model family onboarding
 # (+10 core opt-in/rollback switches; 39 sub-knobs folded into central topo + C++ test hooks;
-# 9 dead/ablation switches pruned).
-POLY_ONLY_SWITCHES_CAP = 783
+# 9 dead/ablation switches pruned), plus +1 Turing sm_75 opt-in switch from #1494 (STRATA_POLY_FDEC_SM75).
+POLY_ONLY_SWITCHES_CAP = 784
 
 # ---- Check 6: .cu.o ELF .text Size Thresholds ----
 DEFAULT_CU_TEXT_WARN_MIB = 8.0

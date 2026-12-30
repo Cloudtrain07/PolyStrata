@@ -320,6 +320,16 @@ __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b
                  "{%0,%1,%2,%3};"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    // Turing sm_75: identical lane/accumulator layout to m16n8k16; split k=16 into two k=8 FP16 TC ops.
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, "
+                 "{%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, "
+                 "{%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[2]), "r"(a[3]), "r"(b1));
 #else
     __trap();
 #endif
@@ -705,11 +715,18 @@ bool fdec_fits(int dim, int n_head, int kv_heads, int rows, size_t scratch_float
 #if !defined(STRATA_POLY_OWN)
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     return GGML_CUDA_CC_IS_NVIDIA(cc) && ampere_mma_available(cc) && split_keys(rows, kv_heads, scratch_floats) > 0;
-#else   // Ampere or later, which is what llama.cpp's ampere_mma_available() asks
-    int dev = 0, major = 0;
-    return cudaGetDevice(&dev) == cudaSuccess &&
-           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 8 &&
-           split_keys(rows, kv_heads, scratch_floats) > 0;
+#else   // Ampere or later by default; opt-in on Turing sm_75 via STRATA_POLY_FDEC_SM75=1
+    int dev = 0, major = 0, minor = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        return false;
+    }
+    const int cc = major * 10 + minor;
+    const bool sm75_ok = (cc >= 75 && cc < 80) &&
+                         strata::poly::env::env_flag_default("STRATA_POLY_FDEC_SM75", false,
+                                                             strata::poly::env::BoolParse::NonZeroFirst);
+    return (cc >= 80 || sm75_ok) && split_keys(rows, kv_heads, scratch_floats) > 0;
 #endif
 }
 

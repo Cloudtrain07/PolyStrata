@@ -92,6 +92,40 @@ class Registry(unittest.TestCase):
         g = registry.find(registry.discover(self.root), "gemma")
         self.assertEqual((g["backend"], g["mtp"]), ("gemma4", False))
 
+    def test_context_follows_user_args_and_later_hand_edits(self):
+        cfg = self.root / "strata-qwen36.json"
+        data = json.loads(cfg.read_text())
+        data["args_written"] = data["args"].copy()
+        data["user_args"] = ["--max-context", "65536"]
+        cfg.write_text(json.dumps(data))
+        self.assertEqual(registry.find(registry.discover(self.root), "qwen36")["context"], 65536)
+
+        data["args"][data["args"].index("--max-context") + 1] = "16384"
+        cfg.write_text(json.dumps(data))
+        self.assertEqual(registry.describe(cfg)["context"], 16384)
+
+    def test_context_without_args_written(self):
+        cfg = self.root / "strata-qwen36.json"
+        data = json.loads(cfg.read_text())
+        model = data["args"][:2]
+        for args, user, expected in (
+            (["--max-context", "8192"], ["--max-context", "4096"], 4096),
+            (["--ctx", "8192"], ["--ctx", "16384"], 16384),
+            ([], ["--max-context", "32768"], 32768),
+        ):
+            with self.subTest(args=args, user=user):
+                cfg.write_text(json.dumps({**data, "args": model + args, "user_args": user}))
+                self.assertEqual(registry.describe(cfg)["context"], expected)
+
+    def test_invalid_context_override_does_not_show_the_generated_value(self):
+        cfg = self.root / "strata-gemma.json"
+        data = json.loads(cfg.read_text())
+        for value in ([], ["64K"], ["-1"], ["\u00b2"]):
+            with self.subTest(value=value):
+                data["user_args"] = ["--max-context", *value]
+                cfg.write_text(json.dumps(data))
+                self.assertIsNone(registry.describe(cfg)["context"])
+
     def test_the_name_setup_gave_comes_before_the_files(self):
         cfg = self.root / "strata-gemma.json"
         cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "display_name": "Gemma 4 26B-A4B UD-Q3_K_M"}))

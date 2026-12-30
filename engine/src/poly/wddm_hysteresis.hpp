@@ -286,4 +286,23 @@ inline bool should_proactive_demote_kv(int64_t pos, int64_t target_whole_rows, i
     return shortfall > (expert_cache_bytes / 4);
 }
 
+/// Decides whether `Engine::cover()` should reactively demote a staged whole-KV cache to the ring +
+/// block cache after `cover_rows()` throws `KvFull`.
+///
+/// When `pos > 0`, any `KvFull` on a staged whole-KV cache falls back to demotion as before.
+/// When `pos <= 0` (for example a cold long `Engine::read()` chunk requesting up to `read_rows_`
+/// tokens on a 4 GiB GPU), demoting still saves VRAM whenever `target_whole_rows` strictly exceeds
+/// `demote_resident_rows` AND there are no unmirrored `load_rows()` chunks (`load_rows_hi <= 0` or
+/// `demote_reclaim` enabled so `demote_kv_live_rows()` copies `[0, load_rows_hi)` to host).
+inline constexpr bool should_reactive_demote_on_kvfull(bool kv_staged, bool kv_demoted, bool kv_promoting,
+                                                       int64_t pos, int64_t target_whole_rows,
+                                                       int64_t demote_resident_rows,
+                                                       int64_t load_rows_hi = 0,
+                                                       bool demote_reclaim = false) noexcept {
+    if (!kv_staged || kv_demoted || kv_promoting) return false;
+    if (pos > 0) return true;
+    if (load_rows_hi > 0 && !demote_reclaim) return false;
+    return demote_resident_rows > 0 && target_whole_rows > demote_resident_rows;
+}
+
 }  // namespace strata::poly

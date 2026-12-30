@@ -892,6 +892,16 @@ void Engine::build_mirror() {
     }
 #endif
 #if !defined(STRATA_GPU_SYCL)
+    // NemoChonk's CPU and prompt expert paths read the mapped GGUF directly (its opt-in host cache locks those pages
+    // with mlock) and never consult mirror_of_.  On CUDA a pinned mirror is a second full copy of the cold experts:
+    // 41 GiB of unevictable RAM on a 62 GiB host, which pushed the OS into swap and cut decode to about 1 tok/s.
+    // Skip it unless explicitly asked for with STRATA_POLY_MIRROR=1 (HIP and Metal already skip it).
+    {
+        const MetaValue* ga = gg_->get("general.architecture");
+        if (ga && ga->s == "nemochonk" &&
+            !strata::poly::env::env_flag_default("STRATA_POLY_MIRROR", false, strata::poly::env::BoolParse::OneFirst))
+            return;
+    }
     const auto build_bulk_pin_mirror = [&]() {
         int unified = 0;
         cudaDeviceGetAttribute(&unified, cudaDevAttrUnifiedAddressing, device_);
@@ -2152,6 +2162,7 @@ void Engine::drain_retiring_mirrors() noexcept {
 
 
 void Engine::start_async_ranker() {
+    if (shutting_down_) return;   // teardown: a ranker started here would be destroyed with its worker still running
     if (!async_swap_ || async_rank_ || n_swap_ == 0) return;
     auto ar = std::make_unique<AsyncRank>();
     AsyncRank* const p = ar.get();
@@ -2337,18 +2348,11 @@ void Engine::start_async_ranker() {
 
 void Engine::stop_async_ranker() {
     if (!async_rank_) return;
-    {
-        std::lock_guard<std::mutex> l(async_rank_->mu);
-        async_rank_->quit = true;
-    }
-    async_rank_->cv.notify_all();
-    async_rank_->done_cv.notify_all();
-    if (async_rank_->worker.joinable()) async_rank_->worker.join();
+    async_rank_.reset();   // ~AsyncRank sets quit and joins the worker
     if (async_rank_hits_ + async_rank_misses_ > 0) {
         std::fprintf(stderr, "strata-poly: async swap ranker: %lld hits, %lld misses\n",
                      (long long) async_rank_hits_, (long long) async_rank_misses_);
     }
-    async_rank_.reset();
 }
 
 void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector<uint8_t>& resident,

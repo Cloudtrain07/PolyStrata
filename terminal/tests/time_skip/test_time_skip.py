@@ -12,12 +12,15 @@ whether the gate is honest.
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -168,6 +171,51 @@ class TestTimeoutsAndHardErrors(TimeSkipCase):
         self.assertEqual(r.outcome, "unknown")
         self.assertIn("timed out", r.detail)
         self.assertLess(time.time() - started, 20, "the program the shell started must be stopped too")
+
+    @unittest.skipIf(os.name == "nt", "POSIX process-group timeout cleanup")
+    def test_posix_timeout_kills_background_descendants_holding_pipes(self):
+        pid_file = self.ws / "grandchild.pid"
+        # Background child inherits stdout/stderr pipes; killing only /bin/sh would hang communicate() for 30s.
+        cmd = f'sleep 30 & echo $! > "{pid_file}"; wait'
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            ts._run_shell(cmd, str(self.ws), 0.3, dict(os.environ))
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 5.0, f"_run_shell hung on background descendant holding pipes ({elapsed:.2f}s)")
+        self.assertTrue(pid_file.exists(), "background grandchild never recorded its PID")
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        # Give the kernel a brief moment to finish reaping after SIGKILL, then verify the grandchild is gone.
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.02)
+        self.assertFalse(alive, f"background descendant PID {grandchild_pid} survived timeout")
+
+        # Also verify when the shell itself exits while the background descendant keeps stdout open.
+        pid_file2 = self.ws / "orphan_pipe.pid"
+        cmd2 = f'sleep 30 & echo $! > "{pid_file2}"'
+        started2 = time.monotonic()
+        r = ts.run_check(ts.CheckSpec(id="bg-pipe", command=cmd2, timeout_s=0.3), self.ws)
+        elapsed2 = time.monotonic() - started2
+        self.assertEqual(r.outcome, "unknown")
+        self.assertLess(elapsed2, 5.0, f"run_check hung when shell exited leaving descendant on pipe ({elapsed2:.2f}s)")
+        self.assertTrue(pid_file2.exists())
+        grandchild_pid2 = int(pid_file2.read_text(encoding="utf-8").strip())
+        deadline2 = time.monotonic() + 2.0
+        alive2 = True
+        while time.monotonic() < deadline2:
+            try:
+                os.kill(grandchild_pid2, 0)
+            except ProcessLookupError:
+                alive2 = False
+                break
+            time.sleep(0.02)
+        self.assertFalse(alive2, f"background descendant PID {grandchild_pid2} survived shell exit + timeout")
 
     def test_an_existing_program_that_fails_is_failed_not_unknown(self):
         r = ts.run_check(ts.CheckSpec(id="real", command=_py("import sys; sys.exit(1)")), self.ws)
@@ -415,6 +463,177 @@ class TestBoundedAttempts(TimeSkipCase):
         produced = (Path(run.attempts[1].path) / "doc.txt").read_text(encoding="utf-8")
         self.assertIn("three", produced)
         self.assertIn("four", produced)
+
+
+class TestRestoreAndRollbackPreserveIgnored(TimeSkipCase):
+    """Restore and apply-failure rollback must never delete .git, .strata, __pycache__, or symlinks."""
+
+    def _setup_rich_workspace(self) -> tuple[Path, Path, Path | None, Path | None]:
+        (self.ws / "extra.txt").write_text("alpha\n", encoding="utf-8")
+        (self.ws / "obsolete.txt").write_text("to be removed\n", encoding="utf-8")
+
+        # Initialize a real git repository with commit history inside the workspace.
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test User",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test User",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "init"], cwd=str(self.ws), check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "add", "doc.txt", "extra.txt", "obsolete.txt"],
+                       cwd=str(self.ws), check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "commit", "-m", "initial commit"],
+                       cwd=str(self.ws), check=True, capture_output=True, env=git_env)
+
+        # Ignored tooling directories and symlinks that must survive restore/rollback.
+        strata_dir = self.ws / ".strata"
+        strata_dir.mkdir(exist_ok=True)
+        checks_file = strata_dir / "checks.json"
+        checks_file.write_text(json.dumps({"checks": []}), encoding="utf-8")
+
+        pycache_file = self.ws / "__pycache__" / "mod.pyc"
+        pycache_file.parent.mkdir(exist_ok=True)
+        pycache_file.write_bytes(b"pyc-bytes")
+
+        file_link: Path | None = self.ws / "link.txt"
+        dir_link: Path | None = self.ws / "linked_dir"
+        external_dir = self.tmp / "external_target"
+        external_dir.mkdir()
+        (external_dir / "keep.txt").write_text("outside\n", encoding="utf-8")
+        try:
+            os.symlink("doc.txt", file_link)
+            os.symlink(str(external_dir), dir_link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            file_link = None
+            dir_link = None
+
+        return checks_file, pycache_file, file_link, dir_link
+
+    def _assert_ignored_intact(self, checks_file: Path, pycache_file: Path,
+                               file_link: Path | None, dir_link: Path | None) -> None:
+        self.assertTrue((self.ws / ".git").is_dir(), ".git directory must survive intact")
+        log = subprocess.run(["git", "log", "--oneline"], cwd=str(self.ws),
+                             capture_output=True, text=True, check=True)
+        self.assertIn("initial commit", log.stdout, "git commit history must survive intact")
+        self.assertTrue(checks_file.is_file(), ".strata/checks.json must survive intact")
+        self.assertEqual(json.loads(checks_file.read_text(encoding="utf-8")), {"checks": []})
+        self.assertTrue(pycache_file.is_file(), "__pycache__ must survive intact")
+        self.assertEqual(pycache_file.read_bytes(), b"pyc-bytes")
+        if file_link is not None:
+            self.assertTrue(file_link.is_symlink(), "file symlink must survive intact")
+            self.assertEqual(os.readlink(file_link), "doc.txt")
+        if dir_link is not None:
+            self.assertTrue(dir_link.is_symlink(), "directory symlink must survive intact")
+            self.assertEqual((dir_link / "keep.txt").read_text(encoding="utf-8"), "outside\n")
+
+    def test_restore_original_preserves_git_strata_and_symlinks(self):
+        checks_file, pycache_file, file_link, dir_link = self._setup_rich_workspace()
+
+        def revise(candidate: Path, prompt: str, index: int) -> str:
+            (candidate / "doc.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+            (candidate / "extra.txt").write_text("beta\n", encoding="utf-8")
+            (candidate / "obsolete.txt").unlink()
+            added = candidate / "added" / "new.txt"
+            added.parent.mkdir(parents=True, exist_ok=True)
+            added.write_text("brand new\n", encoding="utf-8")
+            return "revised"
+
+        run, _ = self.start(revise, checks=self.checks(
+            {"id": "has-three", "command": _has("three")},
+        ), max_attempts=1)
+
+        applied = run.apply()
+        self.assertTrue(applied["applied"], applied)
+        self.assertEqual((self.ws / "doc.txt").read_text(encoding="utf-8"), "one\ntwo\nthree\n")
+        self.assertFalse((self.ws / "obsolete.txt").exists())
+        self.assertTrue((self.ws / "added" / "new.txt").exists())
+
+        restored = run.restore_original()
+        self.assertTrue(restored["restored"])
+        self.assertEqual((self.ws / "doc.txt").read_text(encoding="utf-8"), "one\ntwo\n")
+        self.assertEqual((self.ws / "extra.txt").read_text(encoding="utf-8"), "alpha\n")
+        self.assertEqual((self.ws / "obsolete.txt").read_text(encoding="utf-8"), "to be removed\n")
+        self.assertFalse((self.ws / "added" / "new.txt").exists())
+        self._assert_ignored_intact(checks_file, pycache_file, file_link, dir_link)
+
+    def test_apply_failure_rollback_preserves_git_strata_and_symlinks(self):
+        checks_file, pycache_file, file_link, dir_link = self._setup_rich_workspace()
+
+        def revise(candidate: Path, prompt: str, index: int) -> str:
+            (candidate / "doc.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+            (candidate / "extra.txt").write_text("beta\n", encoding="utf-8")
+            (candidate / "obsolete.txt").unlink()
+            added = candidate / "added" / "new.txt"
+            added.parent.mkdir(parents=True, exist_ok=True)
+            added.write_text("brand new\n", encoding="utf-8")
+            return "revised"
+
+        run, _ = self.start(revise, checks=self.checks(
+            {"id": "has-three", "command": _has("three")},
+        ), max_attempts=1)
+
+        real_copy2 = shutil.copy2
+        failed_once = {"done": False}
+
+        def fail_on_extra(src, dst, *args, **kwargs):
+            # Fail mid-apply when copying `extra.txt` from the checkpoint into the workspace,
+            # while allowing staging (`dest -> rollback`) and rollback (`rollback -> dest`) copies.
+            if (not failed_once["done"] and Path(dst) == self.ws / "extra.txt"
+                    and "rollback" not in Path(src).parts):
+                failed_once["done"] = True
+                raise OSError("simulated mid-apply write failure")
+            return real_copy2(src, dst, *args, **kwargs)
+
+        with mock.patch.object(shutil, "copy2", side_effect=fail_on_extra):
+            outcome = run.apply()
+
+        self.assertFalse(outcome["applied"])
+        self.assertTrue(outcome.get("rolled_back"), outcome)
+        self.assertEqual((self.ws / "doc.txt").read_text(encoding="utf-8"), "one\ntwo\n")
+        self.assertEqual((self.ws / "extra.txt").read_text(encoding="utf-8"), "alpha\n")
+        self.assertEqual((self.ws / "obsolete.txt").read_text(encoding="utf-8"), "to be removed\n")
+        self.assertFalse((self.ws / "added" / "new.txt").exists())
+        self._assert_ignored_intact(checks_file, pycache_file, file_link, dir_link)
+
+    def test_apply_does_not_leak_ignored_files_from_candidate(self):
+        def revise(candidate: Path, prompt: str, index: int) -> str:
+            (candidate / "doc.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+            junk = candidate / "__pycache__" / "junk.pyc"
+            junk.parent.mkdir(exist_ok=True)
+            junk.write_bytes(b"junk")
+            return "revised"
+
+        run, _ = self.start(revise, checks=self.checks(
+            {"id": "has-three", "command": _has("three")},
+        ), max_attempts=1)
+        outcome = run.apply(attempt=1)
+        self.assertTrue(outcome["applied"], outcome)
+        self.assertFalse((self.ws / "__pycache__" / "junk.pyc").exists())
+
+    def test_cli_restore_preserves_git_and_symlinks(self):
+        import contextlib
+        import io
+        from strata_cli import cli
+
+        checks_file, pycache_file, file_link, dir_link = self._setup_rich_workspace()
+
+        def revise(candidate: Path, prompt: str, index: int) -> str:
+            (candidate / "doc.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+            return "added three"
+
+        run, _ = self.start(revise, checks=self.checks(
+            {"id": "has-three", "command": _has("three")},
+        ), max_attempts=1)
+        self.assertTrue(run.apply()["applied"])
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.dict(
+                os.environ, {"STRATA_TIMESKIP_DIR": str(self.tmp / "runs")}):
+            code = cli.main(["timeskip", "apply", run.id, "--restore", "--output", "json"])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertEqual((self.ws / "doc.txt").read_text(encoding="utf-8"), "one\ntwo\n")
+        self._assert_ignored_intact(checks_file, pycache_file, file_link, dir_link)
 
 
 if __name__ == "__main__":

@@ -371,10 +371,11 @@ int main() {
         return g_failed ? 1 : 77;
     }
 
-    int major = 0;
+    int major = 0, minor = 0;
     ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), "cc major");
-    if (major < 8) {
-        std::printf("poly_q80_lm_head_tc_test: SM%d < SM80 (host checks PASS, GPU skipped)\n", major * 10);
+    ck(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), "cc minor");
+    if (major * 10 + minor < 75) {
+        std::printf("poly_q80_lm_head_tc_test: SM%d < SM75 (host checks PASS, GPU skipped)\n", major * 10 + minor);
         return g_failed ? 1 : 77;
     }
 

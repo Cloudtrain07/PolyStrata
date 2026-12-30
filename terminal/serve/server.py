@@ -428,6 +428,7 @@ from serve.server_parts.launcher import (  # noqa: F401  (moved out of serve/ser
     _metal_autotune_off,
     _poly_state_arena_budgets,
     _resolve_cfg_exe_safe,
+    _resolved_conv_disk_dir,
     _service_vision_defer_grow_allowed,
     _service_vision_fast_handoff,
     _start_options,
@@ -477,9 +478,25 @@ from serve.server_parts.script_guard import (  # noqa: F401  (moved unchanged, f
     validate_thinking_max_codeblocks,
 )
 from serve.server_parts.vision_engine import (  # noqa: F401  (moved out of serve/server.py, file split)
+    IMAGE_URL_CHUNK_BYTES,
+    IMAGE_URL_CONNECT_TIMEOUT,
     IMAGE_URL_MAX,
+    IMAGE_URL_MAX_REDIRECTS,
+    IMAGE_URL_READ_TIMEOUT,
+    IMAGE_URL_TIMEOUT,
     Vision,
+    _connect_pinned_addrs,
+    _is_data_url,
+    _is_http_url,
+    _is_public_image_ip,
+    _is_tool_media_ref,
+    _is_vision_shm_url,
+    _parse_local_image_path,
+    _read_local_image_file,
+    _resolve_public_image_addrs,
+    _validate_local_image_path,
     card_free_mib,
+    image_dirs_of,
 )
 from serve.frontend import (CALL_END, CALL_START, DSML, FUNC_END, FUNC_START, GEMMA_CALL, IMAGE_PARTS, LFM2_CALL, TEXT_PARTS, THINK_END,  # noqa: E402
                             ChatTemplate, Event, OutputParser,
@@ -992,9 +1009,12 @@ def engine_spill_budget(args: list[str], env: dict | None = None, cwd: str | Non
     resolved against the engine's cwd, which is where the engine resolves it."""
     def opt(flag: str, env_name: str) -> str | None:
         # Match engine CLI override semantics: the last occurrence of `flag` with a value wins.
-        for i in range(len(args) - 2, -1, -1):
-            if args[i] == flag:
+        prefix = flag + "="
+        for i in range(len(args) - 1, -1, -1):
+            if args[i] == flag and i + 1 < len(args):
                 return args[i + 1]
+            if isinstance(args[i], str) and args[i].startswith(prefix):
+                return args[i][len(prefix):]
         e = os.environ if env is None else env        # an explicit env replaces the parent's (as Popen(env=...) does)
         v = e.get(env_name)
         return str(v) if v not in (None, "") else None
@@ -3632,16 +3652,21 @@ class StrataEngine:
 
     @contextlib.contextmanager
     def _exclusive_control(self, busy_exc=ValueError, cancel=None, deadline=None, wake_solo: bool = False):
-        """#4451 (same class): on a batch engine the control lines carry one exchange at a time, and every request takes
-        them (`ctl`) before it sends or reads anything there.  VRAM and SAVE / RESTORE read the same lines for their
-        answer; run beside an admission they took its PP / T / BADM lines, and the admission its answer.  They take the
-        lines like a request does.  One request at a time: nothing to take."""
+        """#4451 / WHI-1952: serialize every command that reads `self.lines` (`generate`, `vram`, `session_file`,
+        `compile_grammar`, `flush_cache`) behind `self.ctl` on both batch and non-batch engines so an in-flight
+        worker thread (such as a split-serve SAVE/RESTORE) can never consume `self.lines` concurrently with a
+        request.  Nested calls on the same thread re-enter via `_ctl_held`."""
         if cancel is not None:
             end_tok = getattr(self, "end_tokenizing", None)
             if end_tok is not None:
                 end_tok(cancel)
         ctl = self.__dict__.get("ctl")
-        if not self.batch or ctl is None or self._ctl_held:
+        cur_tid = threading.get_ident()
+        held_by_self = (
+            (bool(self.batch) and bool(self._ctl_held))
+            or self.__dict__.get("_ctl_owner_tid") == cur_tid
+        )
+        if ctl is None or held_by_self:
             yield
             return
         slot_cv = self.__dict__.get("slot_cv") if wake_solo else None
@@ -3650,6 +3675,8 @@ class StrataEngine:
                 self.ctl_waiters = getattr(self, "ctl_waiters", 0) + 1
                 slot_cv.notify_all()
         acquired = False
+        prev_owner = None
+        set_owner = False
         try:
             if cancel is None and deadline is None:
                 acquired = ctl.acquire(timeout=self.CONTROL_WAIT_S)
@@ -3673,8 +3700,16 @@ class StrataEngine:
                     raise GpuBusy(message, retry_after=5)
                 raise busy_exc(message)
             self._check_control_wait(cancel, deadline)
+            prev_owner = self.__dict__.get("_ctl_owner_tid")
+            self.__dict__["_ctl_owner_tid"] = cur_tid
+            set_owner = True
             yield
         finally:
+            if set_owner:
+                if prev_owner is None:
+                    self.__dict__.pop("_ctl_owner_tid", None)
+                else:
+                    self.__dict__["_ctl_owner_tid"] = prev_owner
             if acquired:
                 ctl.release()
             if slot_cv is not None:
@@ -9646,11 +9681,17 @@ class StrataEngine:
         end_tok = getattr(self, "end_tokenizing", None)
         if end_tok is not None:
             end_tok(cancel)
-        if prefill_only and getattr(self, "batch", 0) and hasattr(self, "_exclusive_control"):
-            with self._exclusive_control():
-                yield from self._generate_solo(ids, max_new, sampling, cancel,
-                                               embeddings=embeddings, prefill_only=prefill_only,
-                                               ephemeral=ephemeral, commit_end=commit_end)
+        if hasattr(self, "_exclusive_control"):
+            try:
+                with self._exclusive_control(
+                    cancel=cancel,
+                    deadline=getattr(cancel, "_strata_queue_deadline", None),
+                ):
+                    yield from self._generate_solo(ids, max_new, sampling, cancel,
+                                                   embeddings=embeddings, prefill_only=prefill_only,
+                                                   ephemeral=ephemeral, commit_end=commit_end)
+            except ClientGone:
+                return
             return
         yield from self._generate_solo(ids, max_new, sampling, cancel,
                                        embeddings=embeddings, prefill_only=prefill_only,
@@ -12060,6 +12101,7 @@ class Service:
         self._vision_cond = threading.Condition(self.status_lock)
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.offline = False                             # no image URL fetch or MCP subprocess in strict local mode
+        self.image_dirs: list[Path] = []                 # opt-in local image directories allowed over HTTP API (empty = disabled)
         self.telemetry_key = ""                         # optional read-only key, valid only on /v1/telemetry
         # sharing the GPU with other programs (all off by default): unload the engine after this many idle seconds,
         # only start it again when this much VRAM is free, and run this command first (e.g. to unload another
@@ -12799,6 +12841,16 @@ class Service:
                 if self.status.get("busy") or self.status.get("queued") or self.live_reqs:
                     raise ModelBusy("a request is still running; switch when it has finished")
             old_engine, old_vision, old_name = self.engine, self.vision, self.model
+            was_loaded_eng = (
+                old_engine is not None
+                and (old_engine.alive() if hasattr(old_engine, "alive")
+                     else not (getattr(old_engine, "unloaded", False) or getattr(old_engine, "_unloaded", False)))
+            )
+            was_loaded_vis = (
+                old_vision is not None
+                and (old_vision.alive() if hasattr(old_vision, "alive")
+                     else not getattr(old_vision, "unloaded", False))
+            )
             debug = self.memory_debug or settings["memory_debug"]
             before = self.free_vram_mib() if debug else None
             print(f"[strata] switching the model: {old_name} -> {target['id']}", flush=True)
@@ -12810,19 +12862,31 @@ class Service:
                 cfg = apply_vision_defaults(with_component_engine(cfg))   # as _main() does before the first start
                 engine, vision, sampling_defaults, effort_end, groups = start_model(cfg, tok)
             except (Exception, SystemExit) as e:
+                to_restore = [
+                    old for old, was in ((old_vision, was_loaded_vis), (old_engine, was_loaded_eng))
+                    if was and old is not None and hasattr(old, "restart")
+                ]
+                if not to_restore:
+                    print(f"[strata] {target['id']} did not start ({e}); leaving model unloaded", flush=True)
+                    raise SwitchFailed(f"{target['id']} did not start ({e}); no model is loaded") from None
                 print(f"[strata] {target['id']} did not start ({e}); starting {old_name} again ...", flush=True)
                 try:
-                    for old in (old_vision, old_engine):
-                        if old is not None and hasattr(old, "restart"):
-                            old.restart()
+                    for old in to_restore:
+                        old.restart()
                 except Exception as again:
                     raise SwitchFailed(f"{target['id']} did not start ({e}), and {old_name} did not start again "
                                        f"({again}): no model is loaded") from None
                 raise SwitchFailed(f"{target['id']} did not start ({e}); {old_name} is loaded again") from None
-            for old in (old_engine, old_vision):          # the processes have ended; this closes their logs
-                if old is not None and hasattr(old, "close"):
+            if old_engine is not None and hasattr(old_engine, "close"):
+                try:
+                    old_engine.close()
+                except (OSError, RuntimeError):
+                    pass
+            if old_vision is not None:
+                vclose = getattr(old_vision, "shutdown", None) or getattr(old_vision, "close", None)
+                if vclose is not None:
                     try:
-                        old.close()
+                        vclose()
                     except (OSError, RuntimeError):
                         pass
             self.engine, self.tok, self.template, self.vision = engine, tok, template, vision
@@ -16547,9 +16611,9 @@ class Service:
                     try:
                         if cancel is not None and cancel.is_set():
                             raise ClientGone()
-                        if self.offline and src.startswith(("http://", "https://")):
+                        if self.offline and _is_http_url(src):
                             raise ValueError("offline mode cannot download an image URL")
-                        if src.startswith(("http://", "https://")):
+                        if _is_http_url(src):
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
                         if self.vision is not None:
                             cached_hit = (
@@ -16957,7 +17021,7 @@ class Service:
         if images and self.hy4:                                       # Hy4-Flash: the engine reads the pictures itself (INFO images=1); never the separate picture reader
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
                 raise ValueError(hy4_kind.NO_IMAGES_REPLY)
-            if self.offline and any(src.startswith(("http://", "https://")) for src in images):
+            if self.offline and any(_is_http_url(src) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
             self.embeddings.hy4 = hy4_kind.write_images(
                 images, lambda s: fetched[s] if s in fetched else Vision.load(s), Vision.normalize, cancel)
@@ -16968,7 +17032,7 @@ class Service:
         held_temps: list[Path] = []
         try:
             if images:
-                if self.offline and any(src.startswith(("http://", "https://")) for src in images):
+                if self.offline and any(_is_http_url(src) for src in images):
                     raise ValueError("offline mode cannot download an image URL; send a data: image instead")
                 if self.vision is None:
                     raise ValueError("this server was started without the vision encoder (run setup again and choose "
@@ -16985,7 +17049,7 @@ class Service:
                     if cancel is not None and cancel.is_set():
                         raise ClientGone()
                     return fetched[src] if src in fetched else Vision.download(src) \
-                        if src.startswith(("http://", "https://")) else src
+                        if _is_http_url(src) else src
                 images = [fetch(src) for src in images]
             if images:                                      # (pad and start are the model's own marks, from image_marks above)
                 vision_t0 = time.perf_counter()

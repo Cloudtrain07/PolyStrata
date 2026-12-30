@@ -1837,9 +1837,9 @@ __global__ void __launch_bounds__(128) idx_score4_wmma12_kernel(
     __syncthreads();
     const float qmax = fmaxf(fmaxf(s_part[0], s_part[1]), fmaxf(s_part[2], s_part[3]));
     int qe = 0;
-    if (qmax > 0.0f) frexpf(qmax, &qe);
-    const float qup = ldexpf(1.0f, 14 - qe);
-    const float qdown = ldexpf(1.0f, qe - 14);
+    if (qmax >= 1e-30f) frexpf(qmax, &qe);
+    const float qup = (qmax >= 1e-30f) ? ldexpf(1.0f, 14 - qe) : 1.0f;
+    const float qdown = (qmax >= 1e-30f) ? ldexpf(1.0f, qe - 14) : 1.0f;
     for (int i = t; i < 16 * 4 * 128; i += 128) {
         const int qr = i >> 9, rem = i & 511, h = rem >> 7, d = rem & 127;
         const float v = qr < nq ? q[((size_t) (q0 + qr) * 4 + (size_t) h) * 128 + (size_t) d] * qup : 0.0f;
@@ -1896,6 +1896,175 @@ __global__ void __launch_bounds__(128) idx_score4_wmma12_kernel(
     (void) q; (void) w; (void) keys; (void) score; (void) score_stride; (void) rows; (void) pos; (void) wscale;
 #endif
 }
+
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+// CUDA SM80+ FP16 hi+lo Tensor Core prompt indexer scorer (mma.sync.aligned.m16n8k16):
+// 1 block handles 8 query rows x (4 warps * 4 iters * 16 keys = 256 keys).
+// Shared memory is 4 * 8 * 136 * 2B * 2 (hi+lo) = 17.0 KiB (< 32 KiB for sm_120).
+constexpr int kIdxTcIter = 4;
+constexpr int kIdxTcQStride = 136;
+
+__device__ __forceinline__ void idx_mma16816_f32(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                 uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void) d; (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+#endif
+}
+
+__global__ void __launch_bounds__(128) idx_score4_cuda_tc_kernel(
+    const float* __restrict__ q, const float* __restrict__ w, const uint16_t* __restrict__ keys,
+    float* __restrict__ score, int score_stride, int rows, long long pos, float wscale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int t = (int) threadIdx.x;
+    const int lane = t & 31, warp = t >> 5;
+    const int gid = lane >> 2, tid4 = lane & 3;
+    const int q0 = (int) blockIdx.y * 8;
+    const int nq = rows - q0 < 8 ? rows - q0 : 8;
+    const long long n_pool = pos + (long long) rows;
+    if (nq <= 0 || n_pool <= 0) return;
+    const long long last_causal = pos + (long long) q0 + (long long) nq - 1;
+    const long long b_first = (long long) blockIdx.x * kIdxTcIter * 64;
+    if (b_first > last_causal) return;
+
+    __shared__ __align__(16) __half sq_hi[4][8][kIdxTcQStride];
+    __shared__ __align__(16) __half sq_lo[4][8][kIdxTcQStride];
+    __shared__ float s_part[4];
+
+    // Power-of-two query scaling preserves ~22-bit effective mantissa across FP16 hi+lo split.
+    float lm = 0.0f;
+    for (int i = t; i < 8 * 4 * 128; i += 128) {
+        const int qr = i >> 9, rem = i & 511, h = rem >> 7, d = rem & 127;
+        if (qr < nq) {
+            const float v = q[((size_t) (q0 + qr) * 4 + (size_t) h) * 128 + (size_t) d];
+            lm = fmaxf(lm, fabsf(v));
+        }
+    }
+    lm = warp_max(lm);
+    if (lane == 0) s_part[warp] = lm;
+    __syncthreads();
+    const float qmax = fmaxf(fmaxf(s_part[0], s_part[1]), fmaxf(s_part[2], s_part[3]));
+    int qe = 0;
+    if (qmax >= 1e-30f) frexpf(qmax, &qe);
+    const float qup = (qmax >= 1e-30f) ? ldexpf(1.0f, 14 - qe) : 1.0f;
+    const float qdown = (qmax >= 1e-30f) ? ldexpf(1.0f, qe - 14) : 1.0f;
+    for (int i = t; i < 8 * 4 * 128; i += 128) {
+        const int qr = i >> 9, rem = i & 511, h = rem >> 7, d = rem & 127;
+        const float v = qr < nq ? q[((size_t) (q0 + qr) * 4 + (size_t) h) * 128 + (size_t) d] * qup : 0.0f;
+        const __half hi = __float2half_rn(v);
+        sq_hi[h][qr][d] = hi;
+        sq_lo[h][qr][d] = __float2half_rn(v - __half2float(hi));
+    }
+    __syncthreads();
+
+    const int qr0 = 2 * tid4;
+    const int qr1 = qr0 + 1;
+    const float ws_down = wscale * qdown;
+    float wq0[4] = {0.f, 0.f, 0.f, 0.f};
+    float wq1[4] = {0.f, 0.f, 0.f, 0.f};
+    if (qr0 < nq) {
+        const size_t wi = (size_t) (q0 + qr0) * 4;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) wq0[h] = w[wi + (size_t) h] * ws_down;
+    }
+    if (qr1 < nq) {
+        const size_t wi = (size_t) (q0 + qr1) * 4;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) wq1[h] = w[wi + (size_t) h] * ws_down;
+    }
+
+    for (int it = 0; it < kIdxTcIter; ++it) {
+        const long long b0 = (((long long) blockIdx.x * kIdxTcIter + it) * 4 + warp) * 16;
+        if (b0 >= n_pool) break;
+        if (b0 > last_causal) continue;
+        const long long kr0 = b0 + gid;
+        const long long kr1 = b0 + gid + 8;
+        const bool kv0 = kr0 < n_pool;
+        const bool kv1 = kr1 < n_pool;
+        const uint32_t* kp0 = kv0 ? reinterpret_cast<const uint32_t*>(keys + (size_t) kr0 * 128) : nullptr;
+        const uint32_t* kp1 = kv1 ? reinterpret_cast<const uint32_t*>(keys + (size_t) kr1 * 128) : nullptr;
+
+        float acc[4][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f},
+                           {0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+#pragma unroll 2
+        for (int kk = 0; kk < 8; ++kk) {
+            const int koff = kk * 16;
+            const int koff32 = kk * 8;
+            const uint32_t a0 = kv0 ? kp0[koff32 + tid4] : 0u;
+            const uint32_t a1 = kv1 ? kp1[koff32 + tid4] : 0u;
+            const uint32_t a2 = kv0 ? kp0[koff32 + 4 + tid4] : 0u;
+            const uint32_t a3 = kv1 ? kp1[koff32 + 4 + tid4] : 0u;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const uint32_t* bhi = reinterpret_cast<const uint32_t*>(&sq_hi[h][gid][koff]);
+                const uint32_t* blo = reinterpret_cast<const uint32_t*>(&sq_lo[h][gid][koff]);
+                idx_mma16816_f32(acc[h], a0, a1, a2, a3, bhi[tid4], bhi[4 + tid4]);
+                idx_mma16816_f32(acc[h], a0, a1, a2, a3, blo[tid4], blo[4 + tid4]);
+            }
+        }
+
+        if (kv0 && qr0 < nq && kr0 <= pos + (long long) (q0 + qr0)) {
+            float s = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) s += fmaxf(acc[h][0], 0.0f) * wq0[h];
+            score[(size_t) (q0 + qr0) * (size_t) score_stride + (size_t) kr0] = s;
+        }
+        if (kv0 && qr1 < nq && kr0 <= pos + (long long) (q0 + qr1)) {
+            float s = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) s += fmaxf(acc[h][1], 0.0f) * wq1[h];
+            score[(size_t) (q0 + qr1) * (size_t) score_stride + (size_t) kr0] = s;
+        }
+        if (kv1 && qr0 < nq && kr1 <= pos + (long long) (q0 + qr0)) {
+            float s = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) s += fmaxf(acc[h][2], 0.0f) * wq0[h];
+            score[(size_t) (q0 + qr0) * (size_t) score_stride + (size_t) kr1] = s;
+        }
+        if (kv1 && qr1 < nq && kr1 <= pos + (long long) (q0 + qr1)) {
+            float s = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) s += fmaxf(acc[h][3], 0.0f) * wq1[h];
+            score[(size_t) (q0 + qr1) * (size_t) score_stride + (size_t) kr1] = s;
+        }
+    }
+#else
+    (void) q; (void) w; (void) keys; (void) score; (void) score_stride; (void) rows; (void) pos; (void) wscale;
+#endif
+}
+
+bool nemo_cuda_sm80_card() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static std::atomic<int> cached[64]{};
+    if (dev >= 0 && dev < 64) {
+        const int v = cached[dev].load(std::memory_order_relaxed);
+        if (v != 0) return v > 0;
+    }
+    int major = 0;
+    bool ok = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) && (major >= 8);
+    if (ok) {
+        cudaFuncAttributes fa{};
+        if (cudaFuncGetAttributes(&fa, idx_score4_cuda_tc_kernel) != cudaSuccess ||
+            fa.ptxVersion < 80 || fa.binaryVersion < 80) {
+            (void) cudaGetLastError();
+            ok = false;
+        }
+    } else {
+        (void) cudaGetLastError();
+    }
+    if (dev >= 0 && dev < 64) cached[dev].store(ok ? 1 : -1, std::memory_order_relaxed);
+    return ok;
+}
+#endif
 
 __global__ void idx_score_f16_kernel(const float* __restrict__ q, const float* __restrict__ w,
                                      const uint16_t* __restrict__ keys, float* __restrict__ score, int score_stride,
@@ -2691,6 +2860,16 @@ void idx_score4(const float* q, const float* w, const uint16_t* keys, float* sco
 #if defined(__HIPCC__)
     if (idx_wmma && rows >= 16 && nemo_wmma12_card()) {
         idx_score4_wmma12(q, w, keys, score, score_stride, rows, pos, wscale, stream);
+        return;
+    }
+#elif !defined(STRATA_USE_HIP)
+    (void) idx_wmma;
+    if (rows >= 8 && n_pool >= 128 && nemo_cuda_sm80_card()) {
+        const dim3 grid((unsigned) ((n_pool + kIdxTcIter * 64 - 1) / (kIdxTcIter * 64)),
+                        (unsigned) ((rows + 7) / 8));
+        idx_score4_cuda_tc_kernel<<<grid, 128, 0, s>>>(q, w, keys, score, score_stride, rows, (long long) pos,
+                                                       wscale);
+        check_launch("idx_score4 cuda tc");
         return;
     }
 #endif

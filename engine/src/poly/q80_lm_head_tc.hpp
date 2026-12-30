@@ -1,4 +1,4 @@
-// src/poly/q80_lm_head_tc.hpp - Opt-in (STRATA_POLY_CUDA_Q80_WIDE_TC=1) CUDA SM80+ raw Q8_0 x Q8_1
+// src/poly/q80_lm_head_tc.hpp - Opt-in (STRATA_POLY_CUDA_Q80_WIDE_TC=1) CUDA SM75+ raw Q8_0 x Q8_1
 // unmasked INT8 Tensor Core GEMM (mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32) for wide decode/verify
 // (ncols >= 16, zero extra VRAM, 1x-read column-major grid for L2 weight reuse across column tiles).
 #pragma once

@@ -1002,6 +1002,14 @@ public:
 #else
     bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
 #endif
+    /// Default temperature multiplier for sequential stochastic MTP drafting under --leviathan
+    /// when neither STRATA_POLY_MTP_DRAW_TEMP nor --draw-temp is explicitly specified.
+    virtual float default_mtp_draw_temp_scale() const noexcept {
+        return next_ ? next_->default_mtp_draw_temp_scale() : 0.4f;
+    }
+    /// Called by Engine::lend_prompt() before unmapping prompt_map_ so architectures with auxiliary
+    /// copy streams can drain any in-flight async DMA into prompt-mapped buffers.
+    virtual void on_before_lend_prompt() {}
     /// True when the active model family supplies its own block drafter (e.g. DFlash2), independent of all_cached().
     bool has_own_blocks() const { return next_ ? next_->has_own_blocks() : own_blocks(); }
     /// True when this engine runs as part of a multi-GPU `--layer-split` pipeline.
@@ -1359,6 +1367,7 @@ public:
     /// block cache once the prompt has ended at kv_stage_above tokens or more, promote_kv() maps it whole again.
     bool kv_staged() const { return kv_staged_; }
     bool kv_demoted() const { return kv_demoted_; }
+    int kv_stage_above() const { return opt_.kv_stage_above; }
     void demote_kv(bool force = false);   // force: whatever the prompt's length (the cache does not fit any more)
     bool promote_kv();   // false: the card cannot map the whole cache, the cut layout stays
     /// Releases KV VRAM/buffers of a reset sequence (pos() == 0, win_ == 0) across all cards, returning bytes freed.
@@ -4836,6 +4845,10 @@ protected:
     int64_t async_rank_hits_ = 0;
     int64_t async_rank_misses_ = 0;
     int async_rank_last_written_ = 0;     ///< last decode step/window/eval written count for async ranker prediction
+    // Set at the top of ~Engine. finish_async_loan_return() ends by restarting the swap machinery (start_swaps(),
+    // start_async_ranker()); a restart during teardown left a joinable worker thread to be destroyed with the Engine,
+    // which terminates the process on every shutdown that still owed a loan return. Both starts check this flag.
+    std::atomic<bool> shutting_down_{false};
     void start_async_ranker();
     void stop_async_ranker();
     void kick_async_rank(int predicted_written, int alt_written = 0);

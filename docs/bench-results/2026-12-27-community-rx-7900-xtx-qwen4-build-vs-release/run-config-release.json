@@ -1,0 +1,28 @@
+{
+  "exe": "~/models/packages/polystrata/v0.2.20-poly.18-hip-rdna3-7519242a8142cce4/engine-poly/strata-poly",
+  "args": [
+    "--model",
+    "~/models/qwen4-35b-a3b-ista/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+    "--max-context",
+    "65536",
+    "--expert-profile",
+    "<run>/std-R-profile.txt",
+    "--conversation-cache-mib",
+    "auto",
+    "--kv-whole"
+  ],
+  "cwd": "<PolyStrata v0.2.20-poly.18>",
+  "tokenizer": "~/models/qwen4-35b-a3b-ista/pack/tokenizer",
+  "env": {},
+  "model_name": "qwen4-35b-a3b-ista-iq3_xxs",
+  "log": "<run>/std-R-engine.log",
+  "lib_dirs": [
+    "~/models/packages/polystrata/v0.2.20-poly.18-hip-rdna3-7519242a8142cce4/engine-poly/rocm/lib"
+  ],
+  "gpu": 0,
+  "gpus_asked": true,
+  "backend": "hip",
+  "host": "127.0.0.1",
+  "port": 8095,
+  "open_browser": false
+}
