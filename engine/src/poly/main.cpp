@@ -1040,8 +1040,10 @@ struct Session {
         stochastic_mtp = stoch_mtp;
         draw_temp_scale = (std::isfinite(draw_scale) && draw_scale >= 0.f) ? draw_scale : 0.4f;
         draw_temp_explicit = draw_scale_explicit && std::isfinite(draw_scale) && draw_scale >= 0.f;
-        mtp_draw_temp_scale =
-            (std::isfinite(mtp_draw_scale) && mtp_draw_scale >= 0.f) ? mtp_draw_scale : draw_temp_scale;
+        const bool mtp_scale_explicit = std::isfinite(mtp_draw_scale) && mtp_draw_scale >= 0.f;
+        mtp_draw_temp_scale = mtp_scale_explicit
+                                  ? mtp_draw_scale
+                                  : (draw_temp_explicit ? draw_temp_scale : engine.default_mtp_draw_temp_scale());
         lookup_aimd = aimd_lookup;
         batch_mtp_cap = std::max(0, bm_cap);
         float cpu_scale = 1.0f;
@@ -5723,21 +5725,39 @@ int serve(Session& ss) {
                         !(sl.grammar && sl.grammar->active()));
                     if (ask) {
                         auto& dctx = strata::poly::dflash2_draw_context();
-                        if (use_lev_draft && (ss.draw_temp_scale > 0.f || want_res_tree16)) {
-                            const float eff_scale =
-                                want_res_tree16
-                                    ? (ss.draw_temp_explicit ? (ss.draw_temp_scale > 0.f ? ss.draw_temp_scale : 1.0f)
-                                                             : 1.0f)
-                                    : ss.draw_temp_scale;
-                            dctx.temperature = sl.s.temperature * eff_scale;
-                            res_draw_seed = sl.s.seed != 0 ? (uint64_t) sl.s.seed : sl.rng();
-                            res_draw_counter =
-                                ((uint64_t) draft_pos_lev << 4) + ((uint64_t) solo_df2.decode_steps << 3);
-                            dctx.seed = res_draw_seed;
-                            dctx.counter = res_draw_counter;
-                            dctx.valid = false;
+                        if (engine.guesses_at_once()) {
+                            if (use_lev_draft && (ss.draw_temp_scale > 0.f || want_res_tree16)) {
+                                const float eff_scale =
+                                    want_res_tree16
+                                        ? (ss.draw_temp_explicit ? (ss.draw_temp_scale > 0.f ? ss.draw_temp_scale : 1.0f)
+                                                                 : 1.0f)
+                                        : ss.draw_temp_scale;
+                                dctx.temperature = sl.s.temperature * eff_scale;
+                                res_draw_seed = sl.s.seed != 0 ? (uint64_t) sl.s.seed : sl.rng();
+                                res_draw_counter =
+                                    ((uint64_t) draft_pos_lev << 4) + ((uint64_t) solo_df2.decode_steps << 3);
+                                dctx.seed = res_draw_seed;
+                                dctx.counter = res_draw_counter;
+                                dctx.valid = false;
+                            } else {
+                                dctx.clear();
+                            }
                         } else {
-                            dctx.clear();
+                            if (use_lev_draft && ss.stochastic_mtp && ss.mtp_draw_temp_scale > 0.f) {
+                                dctx.temperature = sl.s.temperature * ss.mtp_draw_temp_scale;
+                                res_draw_seed = sl.s.seed != 0 ? (uint64_t) sl.s.seed : sl.rng();
+                                res_draw_counter =
+                                    ((uint64_t) draft_pos_lev << 4) + ((uint64_t) solo_df2.decode_steps << 3);
+                                dctx.seed = res_draw_seed;
+                                dctx.counter = res_draw_counter;
+                                dctx.pos = draft_pos_lev;
+                                dctx.anchor = sl.next;
+                                dctx.n_drafts = 0;
+                                dctx.top_k = 16;
+                                dctx.valid = false;
+                            } else {
+                                dctx.clear();
+                            }
                         }
                         const int max_d = most - 1;
                         int n_d = 0;

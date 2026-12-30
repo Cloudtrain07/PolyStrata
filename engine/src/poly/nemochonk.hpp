@@ -94,6 +94,7 @@ protected:
 #else
     bool can_record(int n) const override { (void) n; return false; }
 #if !defined(STRATA_GPU_SYCL)
+    float default_mtp_draw_temp_scale() const noexcept override { return 1.0f; }
     bool pick_guess(Likeliest* out) override;
     void on_draft_picked(int i) override;
 #endif

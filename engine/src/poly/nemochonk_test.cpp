@@ -979,6 +979,7 @@ void test_mtp_stochastic_top16(const fs::path& model_path, const fs::path& draft
     Options o = base_opts(model_path);
     o.draft_model = draft_path.string();
     auto eng = Engine::open(o);
+    CHECK(eng->default_mtp_draw_temp_scale() == 1.0f, "NemoChonk defaults Leviathan MTP draw temp scale to 1.0");
     const std::vector<int32_t> prompt = {3, 7, 11, 15, 19, 23, 27, 31};
     eng->eval(prompt.data(), (int) prompt.size(), true);
     const int32_t t0 = most_likely(eng->logits(), eng->n_vocab());

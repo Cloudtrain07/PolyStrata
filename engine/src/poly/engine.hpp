@@ -1002,6 +1002,11 @@ public:
 #else
     bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
 #endif
+    /// Default temperature multiplier for sequential stochastic MTP drafting under --leviathan
+    /// when neither STRATA_POLY_MTP_DRAW_TEMP nor --draw-temp is explicitly specified.
+    virtual float default_mtp_draw_temp_scale() const noexcept {
+        return next_ ? next_->default_mtp_draw_temp_scale() : 0.4f;
+    }
     /// True when the active model family supplies its own block drafter (e.g. DFlash2), independent of all_cached().
     bool has_own_blocks() const { return next_ ? next_->has_own_blocks() : own_blocks(); }
     /// True when this engine runs as part of a multi-GPU `--layer-split` pipeline.
