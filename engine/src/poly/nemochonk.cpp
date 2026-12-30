@@ -9,7 +9,9 @@
 #include "strata/poly/kernels.hpp"
 #include "vram_physical.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include "dflash2_poly.hpp"
 #include "nemochonk_kernels.hpp"
+#include "qwen4_kernels.hpp"
 #include "qwen4_lm_head_sm120.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -1108,6 +1110,8 @@ Nemochonk::~Nemochonk() {
     if (h_route_w_) hfree(h_route_w_);
     if (h_win_tok_off_) hfree(h_win_tok_off_);
     if (h_win_w_) hfree(h_win_w_);
+    if (h_mtp_q_ids_) hfree(h_mtp_q_ids_);
+    if (h_mtp_q_p_) hfree(h_mtp_q_p_);
     if (gqa_desc_h_) hfree(gqa_desc_h_);
     if (gqa_copy_bounce_) hfree(gqa_copy_bounce_);
     if (gqa_copy_st_) cudaStreamDestroy(cs(gqa_copy_st_));
@@ -3117,6 +3121,7 @@ void Nemochonk::draft_step(int32_t token, int i) {
 #elif defined(STRATA_GPU_SYCL)
     (void) token; (void) i;
 #else
+    mtp_draw_slot_ = i;
     Layer& L = layers_[(size_t) n_layer_];
     Block& B = blocks_[(size_t) n_layer_];
     float* own = hn_ + n_embd_;   // the block's output, which stands in for the model's from the second guess on
@@ -3158,5 +3163,47 @@ void Nemochonk::draft_step(int32_t token, int i) {
     finish_logits(logits_, 1);
 #endif
 }
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+void Nemochonk::ensure_mtp_leviathan_scratch() {
+    if (!d_mtp_q_ids_) {
+        d_mtp_q_ids_ = (int32_t*) dmalloc(16 * sizeof(int32_t), "nemochonk mtp q_ids");
+        d_mtp_q_p_ = (float*) dmalloc(16 * sizeof(float), "nemochonk mtp q_p");
+        h_mtp_q_ids_ = (int32_t*) hmalloc(16 * sizeof(int32_t), "nemochonk mtp host q_ids");
+        h_mtp_q_p_ = (float*) hmalloc(16 * sizeof(float), "nemochonk mtp host q_p");
+    }
+    if (!mtp_topk_scratch_) {
+        mtp_topk_scratch_ = dmalloc(q4_mtp_logits_topk16_scratch_bytes(), "nemochonk mtp topk scratch");
+    }
+}
+
+bool Nemochonk::pick_guess(Likeliest* out) {
+    mtp_drew_stochastic_ = false;
+    const auto& dctx = dflash2_draw_context();
+    if (dctx.temperature <= 0.0f) return false;
+    ensure_mtp_leviathan_scratch();
+    q4_mtp_logits_topk16_sample(logits_, nullptr, (int64_t) draft_rows(), dctx.temperature, dctx.seed,
+                                dctx.counter + (uint64_t) mtp_draw_slot_, mtp_topk_scratch_, out, d_mtp_q_ids_,
+                                d_mtp_q_p_, st_);
+    ck(cudaMemcpyAsync(h_mtp_q_ids_, d_mtp_q_ids_, 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
+       "nemochonk mtp q_ids d2h");
+    ck(cudaMemcpyAsync(h_mtp_q_p_, d_mtp_q_p_, 16 * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+       "nemochonk mtp q_p d2h");
+    mtp_drew_stochastic_ = true;
+    return true;
+}
+
+void Nemochonk::on_draft_picked(int i) {
+    if (!mtp_drew_stochastic_) return;
+    mtp_drew_stochastic_ = false;
+    if (i < 0 || i >= DFlash2Drafter::kMaxDrafts || !h_mtp_q_ids_ || !h_mtp_q_p_) return;
+    auto& dctx = dflash2_draw_context();
+    std::memcpy(dctx.q_ids + (size_t) i * 16u, h_mtp_q_ids_, 16u * sizeof(int32_t));
+    std::memcpy(dctx.q_p + (size_t) i * 16u, h_mtp_q_p_, 16u * sizeof(float));
+    dctx.n_drafts = std::max(dctx.n_drafts, i + 1);
+    dctx.top_k = 16;
+    dctx.valid = true;
+}
+#endif
 
 }  // namespace strata::poly

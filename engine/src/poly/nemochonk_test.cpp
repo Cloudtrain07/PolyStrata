@@ -11,6 +11,7 @@
 //   6. idx_select() pre-capture SMEM config (rows=0, n_top=2048) and multi-GPU --layer-split (when >= 2 GPUs exist).
 //
 // Exit 0: all checks passed; 77: no GPU device available.
+#include "dflash2_poly.hpp"
 #include "engine.hpp"
 #include "nemochonk.hpp"
 #include "nemochonk_kernels.hpp"
@@ -922,6 +923,54 @@ void test_tc_prompt_attention() {
     std::printf("PASS: SM80+ TC prompt attention (FP16 max_diff=%.2e, Q8_0 max_diff=%.2e)\n", d_fp16, d_q8);
 }
 
+void test_mtp_stochastic_top16(const fs::path& model_path, const fs::path& draft_path) {
+    Options o = base_opts(model_path);
+    o.draft_model = draft_path.string();
+    auto eng = Engine::open(o);
+    const std::vector<int32_t> prompt = {3, 7, 11, 15, 19, 23, 27, 31};
+    eng->eval(prompt.data(), (int) prompt.size(), true);
+    const int32_t t0 = most_likely(eng->logits(), eng->n_vocab());
+
+    auto& dctx = dflash2_draw_context();
+    dctx.clear();
+    float p_greedy = 0.0f;
+    const int32_t g0 = eng->draft(t0, 0, &p_greedy);
+    CHECK(!dctx.valid, "T=0 draft must leave stochastic draw context invalid");
+    CHECK(g0 >= 0 && g0 < eng->n_vocab(), "greedy draft token in range");
+
+    dctx.clear();
+    dctx.temperature = 0.8f;
+    dctx.seed = 42ull;
+    dctx.counter = 128ull;
+    dctx.pos = eng->pos();
+    dctx.anchor = t0;
+    dctx.n_drafts = 0;
+    dctx.top_k = 16;
+    dctx.valid = false;
+    float p0 = 0.0f, p1 = 0.0f;
+    const int32_t s0 = eng->draft(t0, 0, &p0);
+    const int32_t s1 = eng->draft(s0, 1, &p1);
+    CHECK(dctx.valid, "stochastic MTP draft must mark draw context valid");
+    CHECK(dctx.top_k == 16 && dctx.n_drafts == 2, "stochastic MTP publishes 2 top-16 slots");
+    for (int slot = 0; slot < 2; ++slot) {
+        const int32_t drawn = slot == 0 ? s0 : s1;
+        bool found = false;
+        double sum = 0.0;
+        for (int k = 0; k < 16; ++k) {
+            const int32_t id = dctx.q_ids[slot * 16 + k];
+            const float pr = dctx.q_p[slot * 16 + k];
+            CHECK(id >= 0 && id < eng->n_vocab(), "top-16 id in vocab range");
+            CHECK(std::isfinite(pr) && pr >= 0.0f && pr <= 1.0f, "top-16 prob finite in [0,1]");
+            if (id == drawn) found = true;
+            sum += (double) pr;
+        }
+        CHECK(found, "sampled MTP draft token must lie in published top-16 proposal");
+        CHECK(std::fabs(sum - 1.0) < 1e-3, "published top-16 proposal probabilities sum to 1");
+    }
+    dctx.clear();
+    std::printf("PASS: NemoChonk stochastic top-16 MTP Leviathan draw & T=0 invariance\n");
+}
+
 }  // namespace
 
 int main() {
@@ -938,6 +987,7 @@ int main() {
 
     test_forward_splits_and_cache_lifecycle(model_path, draft_path);
     test_mtp_window_rollback_and_draft_step(model_path, draft_path);
+    test_mtp_stochastic_top16(model_path, draft_path);
     test_kv_q8_and_snapshot_roundtrip(model_path, draft_path);
     test_restore_after_kv_trim(model_path);
     test_basinkv_batch_gt_1(model_path);

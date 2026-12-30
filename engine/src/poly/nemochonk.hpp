@@ -93,6 +93,10 @@ protected:
     bool pick_guess(Likeliest* out) override { return metal_pick_guess(out); }
 #else
     bool can_record(int n) const override { (void) n; return false; }
+#if !defined(STRATA_GPU_SYCL)
+    bool pick_guess(Likeliest* out) override;
+    void on_draft_picked(int i) override;
+#endif
 #endif
     void on_before_capture() override;
     void on_end_capture() override;
@@ -303,6 +307,16 @@ private:
     size_t ro_layer_floats_ = 0;
     int ro_max_rows_ = 0;
     int ro_layers_ = 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    void ensure_mtp_leviathan_scratch();
+    void* mtp_topk_scratch_ = nullptr;
+    int32_t* d_mtp_q_ids_ = nullptr;
+    float* d_mtp_q_p_ = nullptr;
+    int32_t* h_mtp_q_ids_ = nullptr;
+    float* h_mtp_q_p_ = nullptr;
+    int mtp_draw_slot_ = 0;
+    bool mtp_drew_stochastic_ = false;
+#endif
 
     // BasinKV (opt_.basinkv): replaces flat FP16/Q8 K/V/idx caches with hot VRAM slab + compressed host pool.
     std::shared_ptr<BasinKvBlockStore> basin_store_;
