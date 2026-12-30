@@ -1063,6 +1063,61 @@ class ReviewRegressionTests(unittest.TestCase):
             self.assertFalse(ok_a)
             self.assertTrue(any("path traversal" in e for e in errs_a), errs_a)
 
+    def test_linux_python_runtime_terminfo_parent_symlinks_materialized(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX symlink materialization test")
+        with tempfile.TemporaryDirectory(prefix="ps-terminfo-") as td:
+            base = Path(td)
+            eng = base / "eng"
+            eng.mkdir()
+            (eng / "strata-poly").write_bytes(_make_elf64(62))
+            (eng / "strata-poly").chmod(0o755)
+
+            py_tar = base / "cpython-linux.tar.gz"
+            with tarfile.open(py_tar, "w:gz") as tf:
+                def _add_file(name: str, data: bytes, mode: int = 0o644) -> None:
+                    ti = tarfile.TarInfo(name=name)
+                    ti.size = len(data)
+                    ti.mode = mode
+                    tf.addfile(ti, io.BytesIO(data))
+
+                _add_file("python/bin/python3.12", _make_elf64(62), 0o755)
+                ti_py = tarfile.TarInfo(name="python/bin/python3")
+                ti_py.type = tarfile.SYMTYPE
+                ti_py.linkname = "python3.12"
+                tf.addfile(ti_py)
+                _add_file("python/share/terminfo/a/adm1178", b"terminfo-payload")
+                ti_term = tarfile.TarInfo(name="python/share/terminfo/1/1178")
+                ti_term.type = tarfile.SYMTYPE
+                ti_term.linkname = "../a/adm1178"
+                tf.addfile(ti_term)
+
+            out_dir = base / "out"
+            res = pb.build_polystrata_bundle(
+                "linux-x86_64", eng, out_dir, REPO_ROOT, version="0.2.20",
+                python_dir=py_tar, skip_deps=True,
+            )
+            arc = Path(res["archive"])
+            ok, errs, _ = pb.verify_polystrata_bundle(arc, REPO_ROOT, platform="linux-x86_64", require_python=True)
+            self.assertTrue(ok, errs)
+            with tarfile.open(arc, "r:gz") as tf:
+                m = tf.getmember("polystrata-0.2.20-linux-x86_64/python/share/terminfo/1/1178")
+                self.assertTrue(m.isfile(), "terminfo .. symlink must be materialized as regular file")
+                self.assertEqual(tf.extractfile(m).read(), b"terminfo-payload")
+                for mem in tf.getmembers():
+                    if mem.issym():
+                        self.assertNotIn("..", mem.linkname.split("/"))
+
+            # Escaping .. symlink MUST still be rejected!
+            bad_tar = base / "cpython-escape.tar.gz"
+            with tarfile.open(bad_tar, "w:gz") as tf:
+                ti_esc = tarfile.TarInfo(name="python/share/escape")
+                ti_esc.type = tarfile.SYMTYPE
+                ti_esc.linkname = "../../../../etc/passwd"
+                tf.addfile(ti_esc)
+            with self.assertRaises(ValueError):
+                pb._extract_tar_safely(bad_tar, base / "esc-out", allow_symlinks=True, allow_parent_symlinks=True)
+
 
 if __name__ == "__main__":
     unittest.main()

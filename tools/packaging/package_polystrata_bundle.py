@@ -467,15 +467,23 @@ def _norm_member(name: str) -> str:
     return n.rstrip("/")
 
 
-def _is_safe_tar_symlink(rel_member: str, linkname: str) -> bool:
-    """Match polystrata-install.sh's strict check_tar_links() contract."""
+def _is_safe_tar_symlink(rel_member: str, linkname: str, *, allow_parent_refs: bool = False) -> bool:
+    """Match polystrata-install.sh's strict check_tar_links() contract.
+
+    When `allow_parent_refs=True` (used only while extracting the SHA-256-verified
+    upstream python-build-standalone archive, whose `share/terminfo/*` entries use
+    in-tree `../<dir>/<entry>` aliases), `..` segments are permitted only if the
+    normalized target stays strictly inside the extraction root. Any such symlinks
+    are materialized into regular files before archiving so the published bundle
+    contains zero `..` symlinks and passes `polystrata-install.sh`.
+    """
     if not linkname or _CTRL_CHAR_RE.search(linkname):
         return False
     if linkname.startswith("/") or "\\" in linkname:
         return False
     if " -> " in linkname or " link to " in linkname:
         return False
-    if ".." in [seg for seg in linkname.split("/") if seg]:
+    if not allow_parent_refs and ".." in [seg for seg in linkname.split("/") if seg]:
         return False
     parent = posixpath.dirname(rel_member)
     resolved = posixpath.normpath(posixpath.join(parent, linkname) if parent else linkname)
@@ -562,7 +570,13 @@ def validate_engine_binary_file(path: Path, platform: str) -> str | None:
     return validate_binary_bytes(head, platform, str(path.name))
 
 
-def _extract_tar_safely(archive_path: Path, dest_dir: Path, *, allow_symlinks: bool = True) -> None:
+def _extract_tar_safely(
+    archive_path: Path,
+    dest_dir: Path,
+    *,
+    allow_symlinks: bool = True,
+    allow_parent_symlinks: bool = False,
+) -> None:
     dest_resolved = dest_dir.resolve()
     with tarfile.open(archive_path, "r:*") as tf:
         members = tf.getmembers()
@@ -576,7 +590,7 @@ def _extract_tar_safely(archive_path: Path, dest_dir: Path, *, allow_symlinks: b
             if member.issym():
                 if not allow_symlinks:
                     raise ValueError(f"symlink not allowed in {archive_path}: {member.name}")
-                if not _is_safe_tar_symlink(norm, member.linkname):
+                if not _is_safe_tar_symlink(norm, member.linkname, allow_parent_refs=allow_parent_symlinks):
                     raise ValueError(f"unsafe symlink in {archive_path}: {member.name} -> {member.linkname}")
             elif not (member.isfile() or member.isdir()):
                 raise ValueError(f"disallowed special tar node in {archive_path}: {member.name}")
@@ -588,10 +602,49 @@ def _extract_tar_safely(archive_path: Path, dest_dir: Path, *, allow_symlinks: b
             norm = _norm_member(member.name)
             if not norm or any(is_ignored_name(part) for part in norm.split("/") if part):
                 continue
+            if member.issym() and allow_parent_symlinks:
+                # Python 3.10's backported tarfile.data_filter mis-resolves `..` symlinks
+                # relative to dest_dir instead of dirname(member.name). We already verified
+                # in-tree containment above, so materialize the symlink safely here.
+                dst = dest_resolved / norm
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.exists() or dst.is_symlink():
+                    dst.unlink()
+                os.symlink(member.linkname, dst)
+                continue
             if _TAR_HAS_FILTER:
                 tf.extract(member, path=dest_dir, set_attrs=True, filter="data")
             else:
                 tf.extract(member, path=dest_dir, set_attrs=True)
+
+
+def _materialize_parent_symlinks(root: Path) -> int:
+    """Replace in-tree symlinks containing `..` segments with regular file copies.
+
+    Upstream Linux python-build-standalone ships `share/terminfo/<x>/<name> -> ../<y>/<target>`.
+    Materializing them inside `python/` keeps terminfo working while guaranteeing the final
+    tarball contains zero `..` symlinks for `polystrata-install.sh`'s `check_tar_links()`.
+    """
+    root_resolved = root.resolve()
+    replaced = 0
+    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+        cur = Path(dirpath)
+        for fname in sorted(filenames):
+            fpath = cur / fname
+            if not fpath.is_symlink():
+                continue
+            linkname = os.readlink(fpath)
+            if ".." not in [seg for seg in linkname.replace("\\", "/").split("/") if seg]:
+                continue
+            target = fpath.resolve()
+            if target != root_resolved and root_resolved not in target.parents:
+                raise ValueError(f"parent symlink escapes runtime root: {fpath} -> {linkname}")
+            if not target.is_file():
+                raise ValueError(f"parent symlink does not resolve to regular file: {fpath} -> {linkname}")
+            fpath.unlink()
+            shutil.copy2(target, fpath)
+            replaced += 1
+    return replaced
 
 
 def _extract_zip_safely(archive_path: Path, dest_dir: Path) -> None:
@@ -681,7 +734,9 @@ def stage_python_runtime(
             if low.endswith(".zip"):
                 _extract_zip_safely(src, unpack_tmp)
             elif low.endswith((".tar.gz", ".tgz", ".tar")):
-                _extract_tar_safely(src, unpack_tmp, allow_symlinks=not is_windows)
+                _extract_tar_safely(
+                    src, unpack_tmp, allow_symlinks=not is_windows, allow_parent_symlinks=not is_windows,
+                )
             else:
                 raise ValueError(f"unsupported --python-runtime archive format: {src.name}")
             copy_src = _locate_python_root(unpack_tmp, is_windows)
@@ -695,7 +750,12 @@ def stage_python_runtime(
         cache = python_cache.resolve() if python_cache else Path(tempfile.gettempdir()) / "polystrata-packaging-cache"
         cache.mkdir(parents=True, exist_ok=True)
         py_archive = pt.fetch_python(python_target, cache)
-        _extract_tar_safely(py_archive, stage_root, allow_symlinks=not is_windows)
+        _extract_tar_safely(
+            py_archive, stage_root, allow_symlinks=not is_windows, allow_parent_symlinks=not is_windows,
+        )
+
+    if not is_windows:
+        _materialize_parent_symlinks(dest_py)
 
     py_bin = dest_py / ("python.exe" if is_windows else "bin/python3")
     if not (py_bin.exists() or py_bin.is_symlink()):
