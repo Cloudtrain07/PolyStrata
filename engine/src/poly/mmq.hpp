@@ -86,11 +86,13 @@ public:
              int64_t ld_dst, void* stream, const int32_t* from = nullptr);
 
     /// mul() over n matrices that need not lie `stride` apart: matrix e at w + at[e] bytes (n values on the device,
-    /// multiples of 16), for a matrix of ggml_type with w_cols columns where int8() is true.  Each row's product is
-    /// mul()'s to the bit: it does not depend on which matrices share the launch.  Throws std::runtime_error.
+    /// multiples of 16), for a matrix of ggml_type with w_cols columns where int8() is true.  Set `at_aligned16 = true`
+    /// ONLY when every `at[e]` offset is host-verified 16-byte aligned (default `false`; required on Ada sm_89 for
+    /// 2-CTA/SM v2 dispatch and bit-exact parity with `mul()`).  Each row's product is mul()'s to the bit: it does not
+    /// depend on which matrices share the launch.  Throws std::runtime_error.
     void mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, int n, const void* xq,
                 const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
-                int64_t ld_dst, void* stream, const int32_t* from = nullptr);
+                int64_t ld_dst, void* stream, const int32_t* from = nullptr, bool at_aligned16 = false);
 
     /// Fused NVFP4 product + weighted atomic scatter-add: multiplies like mul() and atomically adds row r scaled by
     /// row_w[r] into row row_tok[r] of dst (ld_dst floats a row). Returns false when unsupported on this backend,
@@ -100,12 +102,13 @@ public:
                      int64_t max_rows, float* dst, int64_t ld_dst, void* stream, const int32_t* from = nullptr) const;
 
     /// Fused NVFP4 product at 64-bit byte offsets `at[0..n-1]` from `w` + weighted atomic scatter-add into row
-    /// row_tok[r] of dst (ld_dst floats a row). Returns false when unsupported on this backend, tensor type, shape,
-    /// or arguments.
+    /// row_tok[r] of dst (ld_dst floats a row).  Set `at_aligned16 = true` ONLY when every `at[e]` offset is
+    /// host-verified 16-byte aligned (default `false`; required on Ada sm_89 for 2-CTA/SM v2 dispatch).  Returns false
+    /// when unsupported on this backend, tensor type, shape, or arguments.
     bool mul_at_scatter(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, int n,
                         const void* xq, const int32_t* bounds, const int32_t* row_tok, const float* row_w,
                         int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, void* stream,
-                        const int32_t* from = nullptr) const;
+                        const int32_t* from = nullptr, bool at_aligned16 = false) const;
 
     /// GPU MoE routing grouper + flattened tile-plan builder for all-cached NVFP4 prefill (Blackwell sm_120).
     /// Returns false when unsupported on this backend or with invalid arguments.
@@ -126,7 +129,7 @@ public:
     }
     bool mul_at_flat(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*, const uint32_t*,
                      const int32_t*, int, const int32_t*, int64_t, float*, int64_t, void*,
-                     const int32_t* = nullptr) const {
+                     const int32_t* = nullptr, bool = false) const {
         return false;
     }
     bool mul_at_flat_128(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
@@ -136,7 +139,7 @@ public:
     }
     bool mul_at_flat_swiglu(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
                             const uint32_t*, const int32_t*, int, int64_t, float*, int64_t, float, float, float,
-                            const float*, const float*, void*, const int32_t* = nullptr) const {
+                            const float*, const float*, void*, const int32_t* = nullptr, bool = false) const {
         return false;
     }
     bool mul_at_flat_swiglu_128(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
@@ -146,7 +149,7 @@ public:
     }
     bool mul_at_scatter_flat(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
                              const uint32_t*, const int32_t*, int, const int32_t*, const float*, int64_t, float*,
-                             int64_t, void*, const int32_t* = nullptr) const {
+                             int64_t, void*, const int32_t* = nullptr, bool = false) const {
         return false;
     }
     bool mul_at_scatter_flat_128(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
@@ -172,11 +175,12 @@ public:
                                      int64_t ld, int64_t rows, void* stream);
 
     /// Single-launch flattened-tile NVFP4 product at 64-bit byte offsets `at[e]` indexed by expert ID `e` in `tiles`.
+    /// Set `at_aligned16 = true` ONLY when every `at[e]` offset is verified 16-byte aligned.
     /// Returns false when unsupported on this backend, tensor type, shape, or arguments.
     bool mul_at_flat(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, const void* xq,
                      const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
                      const int32_t* ids, int64_t total_rows, float* dst, int64_t ld_dst, void* stream,
-                     const int32_t* from = nullptr) const;
+                     const int32_t* from = nullptr, bool at_aligned16 = false) const;
 
     /// Blackwell sm_120a 128x128 planar-activation flattened-tile NVFP4 product at 64-bit byte offsets `at[e]`.
     /// Set `at_aligned16 = true` ONLY when every `at[e]` offset is verified 16-byte aligned.
@@ -191,7 +195,7 @@ public:
                             const void* xq, const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles,
                             int max_tiles, int64_t total_rows, float* dst, int64_t ld_dst, float limit, float g_scale,
                             float u_scale, const float* g_scales, const float* u_scales, void* stream,
-                            const int32_t* from = nullptr) const;
+                            const int32_t* from = nullptr, bool at_aligned16 = false) const;
 
     /// Blackwell sm_120a 128x128 planar-activation paired Gate+Up product with fused FP32 SwiGLU + clamp epilogue.
     /// Set `at_aligned16 = true` ONLY when every `at[e]` offset is verified 16-byte aligned.
@@ -207,7 +211,8 @@ public:
     bool mul_at_scatter_flat(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols,
                              const void* xq, const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles,
                              int max_tiles, const int32_t* row_tok, const float* row_w, int64_t total_rows, float* dst,
-                             int64_t ld_dst, void* stream, const int32_t* from = nullptr) const;
+                             int64_t ld_dst, void* stream, const int32_t* from = nullptr,
+                             bool at_aligned16 = false) const;
 
     /// Blackwell sm_120a 128x128 planar-activation row_tile-major scatter-add NVFP4 Down projection.
     /// Set `at_aligned16 = true` ONLY when every `at[e]` offset is verified 16-byte aligned.

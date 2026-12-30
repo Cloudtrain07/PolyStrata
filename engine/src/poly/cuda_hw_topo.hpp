@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
@@ -427,7 +428,8 @@ struct CudaTierDefaults {
     bool cuda_bmtp_r64 = false;             // 1-step Batch-MTP R64 row cap (STRATA_POLY_CUDA_STEP_R64=bmtp) (flags_hi bit 51)
     bool cuda_bmtp_gdn_ro = false;          // 1-step Batch-MTP read-only GDN/PLE verify (STRATA_POLY_CUDA_GDN_RO_WIDE=bmtp) (flags_hi bit 52)
 
-    // Graduated sm120-8g-wddm-32g persistent host mirror default for full-fit checkpoints (flags_hi bit 53 / logical bit 117)
+    // Graduated Windows 32 GiB persistent host mirror default for full-fit checkpoints
+    // (sm120-8g-wddm-32g & sm89-16g-wddm-32g; flags_hi bit 53 / logical bit 117)
     bool win_persistent_mirror = false;     // Auto-promote persistent direct-I/O mirror when outside <= 10 GiB (flags_hi bit 53)
 
     // Graduated sm121-gb10-128g-uma Qwen4 narrow-M BK=64 TMA hook (flags_hi bit 54 / logical bit 118)
@@ -444,11 +446,12 @@ struct CudaTierDefaults {
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers)
     bool cuda_bell_fast = false;            // Vectorized 16B float4 / ld.global.cv.v4.f32 + 1-fence CUDA doorbell
     bool win_tiered_cold_cache = false;     // Win11 8G/32G >10 GiB DirectIO 10 GiB bulk_pin + skip cold mapper
+    bool coalesce_shared_prefix_bco_auto = false;  // Auto shared-prefix BCO split coalescing on verified sm89-24g-linux-resident
 
     // Phase 4b/4c graduated Bucket A integer/scalar fields
-    int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g, 20480 on sm89-24g-linux-partial)
+    int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g, 32768 on sm89-24g-linux-partial)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
-    int cuda_agg_ring_stage_cap_mib = 0;    // STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB (0=off; 192 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 512 on sm89-24g-linux-partial)
+    int cuda_agg_ring_stage_cap_mib = 0;    // STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB (0=off; 192 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 128 on sm89-24g-linux-partial)
     int ple_win_stride = 0;                 // STRATA_POLY_PLE_WIN_STRIDE (0=off; -1=auto on sm120-8g-wddm-32g when ple_direct)
     int partial_writing_chunk = 0;          // STRATA_POLY_PARTIAL_WRITING_CHUNK (0=off; 4096 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g when batch>=2 && kv_block_cache)
     int cuda_pinned_park_mib = 0;           // STRATA_POLY_CUDA_PINNED_PARK_MIB (0=legacy default; 1024 on sm89-24g-linux-resident >=32 GiB RAM)
@@ -1136,6 +1139,8 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.gr_norm_q8_fused = true;
             d.gr_q8_down_inject_pair = true;
             d.default_solo_prompt_batch = 2048;
+            d.shared_hn_scratch = true;
+            d.coalesce_shared_prefix_bco_auto = true;
         }
         if (ctx.is_muse_glimmer && !ctx.dump) {
             d.muse_nvfp4_d128 = true;
@@ -1194,8 +1199,8 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.cuda_moe_agg = true;
         d.cuda_moe_kquant_tc = true;
         d.cuda_agg_ring_stage = 3;
-        d.cuda_agg_ring_stage_cap_mib = 512;
-        d.cuda_agg_win_outer = 20480;
+        d.cuda_agg_ring_stage_cap_mib = 128;
+        d.cuda_agg_win_outer = 32768;
         d.cuda_agg_embed_bcast = true;
         d.cuda_agg_defer_save = true;
         d.bulk_pin_mirror = true;
@@ -1244,6 +1249,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.host_ram_guard_opt = true;
         d.cuda_vmm_inplace_resize = true;
         d.win_read_cached_normal = true;
+        d.win_persistent_mirror = true;
         d.cuda_moe_agg = true;
         d.cuda_moe_kquant_tc = true;
         d.cuda_agg_ring_stage = 3;
@@ -1264,9 +1270,12 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.nvfp4_down_scatter = true;
             d.nvfp4_swiglu_fuse = true;
         }
+        // win_persistent_mirror=true auto-promotes the persistent Direct I/O host mirror when
+        // outside_bytes <= 10 GiB within the 12 GiB WDDM ceiling on 32 GiB hosts with zero OOM/RAM trim.
         // Kept strictly OFF/legacy on sm89-16g-wddm-32g based on hardware measurements:
-        // win_mirror_default=-1 and bulk_pin_mirror=false (cache-less Direct I/O mirror covers all cold experts
-        // without triggering Windows 32 GiB host-RAM trim; bulk_pin_mirror regressed cold decode and triggered trim),
+        // win_mirror_default=-1, bulk_pin_mirror=false, bulk_pin_hot_rank=false, and direct_bulk_swap=false
+        // (Direct I/O mirror covers all cold experts without triggering Windows 32 GiB host-RAM trim;
+        // bulk_pin_mirror regressed cold decode and triggered trim, and direct_bulk_swap gates on bulk_pin_mirror),
         // cuda_window_full_graph and cuda_shexp_side_overlap (resident-only on sm89-24g-linux),
         // cuda_agg_async_stage/overlap/return, stage_lend_decode, demote_reclaim, wide_fast_n32, idx_pool_fp16/tc,
         // draft_cache_boost, q8_prefill_grp, qsa_pair_q8/nvfp4, q8_tma_bk64, bell_prearm, vram_reserve_cap_mib.
@@ -1436,6 +1445,9 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
         if (!partial_cache_expected) {
             d.dense_tc_skip_output_note = true;
             d.cuda_kv_cow = true;
+            if (!is_muse_glimmer && !dump) {
+                d.shared_hn_scratch = true;
+            }
             if (is_muse_glimmer && !dump) {
                 d.muse_nvfp4_d128 = true;
                 const bool nv4_eff = !kv_nvfp4 || resolve_cuda_muse_nvfp4_d128_enabled(
@@ -2054,6 +2066,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.bco_fuse_first_step != base.bco_fuse_first_step) ++n;
     if (d.cuda_bell_fast != base.cuda_bell_fast) ++n;
     if (d.win_tiered_cold_cache != base.win_tiered_cold_cache) ++n;
+    if (d.coalesce_shared_prefix_bco_auto != base.coalesce_shared_prefix_bco_auto) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2214,7 +2227,8 @@ namespace detail {
     FLAG(pack_head_batch)                           \
     FLAG(bco_fuse_first_step)                       \
     FLAG(cuda_bell_fast)                            \
-    FLAG(win_tiered_cold_cache)
+    FLAG(win_tiered_cold_cache)                     \
+    FLAG(coalesce_shared_prefix_bco_auto)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,
@@ -2641,6 +2655,23 @@ inline void set_cuda_autotune_override_for_test(int mode) noexcept {
 
 /// Test-only runtime override for cuda_win8g_low_ram_enabled(): -1 = env, 0 = off, 1 = on.
 void set_cuda_win8g_low_ram_override_for_test(int mode);
+
+/// Format active CUDA tier auto-coalesce INFO flags (empty when none are active or STRATA_CUDA_AUTOTUNE=0).
+inline std::string format_cuda_info_auto_flags(const CudaTierDefaults& d) {
+    std::string out;
+    if (d.coalesce_warm_unread) out += " coalesce_warm_unread_auto=1";
+    if (d.coalesce_shared_prefix_bco_auto) out += " coalesce_shared_prefix_bco_auto=1";
+    return out;
+}
+
+/// Emit active CUDA tier auto-coalesce INFO flags to stdout.
+inline void print_cuda_info_auto_flags() noexcept {
+    try {
+        const std::string flags = format_cuda_info_auto_flags(active_cuda_tier_defaults());
+        if (!flags.empty()) std::fputs(flags.c_str(), stdout);
+    } catch (...) {
+    }
+}
 
 /// Print one concise startup CUDA topology summary line to stderr.
 void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_tc = false);

@@ -685,7 +685,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
         target_compile_definitions(strata_poly_mmq PUBLIC STRATA_POLY_MOE_NVFP4_SM120=1)
       endif()
 
-      add_library(strata_poly_nvfp4_ada OBJECT src/poly/mmq_nvfp4_ada.cu)
+      add_library(strata_poly_nvfp4_ada OBJECT src/poly/mmq_nvfp4_ada.cu src/poly/mmq_nvfp4_ada_v2.cu)
       target_include_directories(strata_poly_nvfp4_ada PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
       target_compile_definitions(strata_poly_nvfp4_ada PRIVATE STRATA_POLY_NVFP4_ADA=1)
       if(TARGET strata_poly_nvfp4_x2)
@@ -2291,6 +2291,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_cuda_vmm_inplace_resize_test src/poly/cuda_vmm_inplace_resize_test.cpp)
   target_include_directories(poly_cuda_vmm_inplace_resize_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   add_test(NAME poly_cuda_vmm_inplace_resize_test COMMAND poly_cuda_vmm_inplace_resize_test)
+  add_executable(poly_settled_mmq_policy_test src/poly/settled_mmq_policy_test.cpp)
+  target_include_directories(poly_settled_mmq_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_settled_mmq_policy_test COMMAND poly_settled_mmq_policy_test)
 endif()
 
 # Opt-in multi-arch compiler parallelism & Ninja GPU compile job pool (all default 0 / disabled).

@@ -33,6 +33,7 @@
 #include "metal_balanced_budget.hpp"
 #include "metal_uma_reclaim.hpp"
 #include "mirror_swap_policy.hpp"
+#include "mmq.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/dense_a10_b64.hpp"
 #include "metal_fast_load.hpp"
@@ -734,6 +735,14 @@ public:
         return cuda_agg_win_outer_cap_ > 0 ? cuda_agg_win_outer_cap_ : rows_;
 #else
         return rows_;
+#endif
+    }
+    /// Active CUDA partial-cache Window-Outer token budget (0 when disabled, all_cached(), or non-CUDA/HIP).
+    int cuda_agg_win_outer_cap() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        return (cuda_moe_agg_enabled_ && !all_cached()) ? cuda_agg_win_outer_cap_ : 0;
+#else
+        return 0;
 #endif
     }
     /// `turn`, when given, is asked each time the read's tokens are through one more layer (or, where the read
@@ -2549,6 +2558,13 @@ protected:
     void alloc();
     void ensure_gpu_topk_buffers();
     void ensure_nvfp4_grp_buffers();
+#if !defined(STRATA_GPU_METAL)
+    Mmq::Work compute_mmq_work_need() const;
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    void reconcile_settled_cuda_mmq();
+#endif
     void shared_scratch();
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
     float* hn_write_tail(int n);
@@ -3054,6 +3070,13 @@ protected:
         return true;
 #endif
     }
+    size_t bulk_pin_lent_bytes() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        return bulk_pin_.lent_bytes;
+#else
+        return 0;
+#endif
+    }
     bool bulk_pin_has(int il, int e) const noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
         return bulk_pin_.has(il, e);
@@ -3333,6 +3356,8 @@ protected:
     bool prompt_mixed_tiles_ = false;
     bool prompt_init_mapped_ = false;
     bool prompt_lends_ = false, prompt_lent_ = false;
+    bool prompt_layout_trimmed_ = false;
+    bool prompt_trim_disabled_ = false;
     /// The prompt products' work memory (Mmq::give()) where the prompt's buffers are lent: lent with them, and
     /// from the start (alloc()).
     Mapped work_map_;
@@ -3340,7 +3365,21 @@ protected:
     /// What take_prompt()'s cut of the expert cache gave up beyond the work memory's share (whole pieces).
     size_t work_over_ = 0;
     bool work_lent_ = false;
-    size_t layout_prompt_buffers(int cap_rows, bool assign);
+#if !defined(STRATA_GPU_METAL)
+    size_t mmq_work_rr_ = 0;
+    bool mmq_work_wide_steps_ = false;
+    int mmq_work_output_rows_ = 0;
+#endif
+    size_t layout_prompt_buffers(int cap_rows, bool assign, bool force_untrimmed = false);
+    bool nvfp4_ada_moe_layers_ok() const noexcept;
+    bool nvfp4_ada_prompt_trim_eligible() const noexcept;
+    void ensure_untrimmed_prompt_buffers();
+    void reclaim_nvfp4_ada_trimmed_prompt_vram(int cap_rows = 0);
+    void maybe_promote_nvfp4_ada_solo_prompt_batch();
+    virtual uint64_t estimate_solo_kv_vram_bytes(int max_ctx) const;
+    float* acquire_hr_pingpong_slot(int n, void*& out_ev);
+    bool check_run_cuda_1s_pingpong_embed(const int32_t* tokens, int n) const;
+    bool try_run_cuda_1s_pingpong_embed(const int32_t* tokens, int n);
     size_t reclaimable_cache_headroom();
     void take_prompt(int need_rows = 0);
     void lend_prompt();
@@ -4698,6 +4737,7 @@ protected:
     void clear_cuda_agg_dev_ptrs() noexcept;
     bool cuda_agg_take(size_t bytes, size_t most);
     void cuda_agg_give();
+    int plan_cuda_agg_read_win_outer_cap(int prompt_tokens, int n_co, bool direct_quant) const;
     bool ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool single_window, int max_win_packs,
                                  size_t part_floats, int rr_cap, bool win_outer, bool need_xn_buf,
                                  int64_t dx_cap, bool want_save_snap = false);
@@ -4707,7 +4747,12 @@ protected:
                            const std::vector<uint8_t>& pack_on_card, const std::vector<int>& pack_local_at,
                            const std::vector<int>& pack_m_win,
                            const std::function<bool()>& wait_cold_stage, int rr_cap,
-                           const CudaAggRingStageHooks* ring_hooks = nullptr);
+                           const CudaAggRingStageHooks* ring_hooks = nullptr, bool direct_quant = false);
+    bool has_other_active_seq() const noexcept {
+        for (int s = 0; s < (int) seqs_.size(); ++s)
+            if (s != bound_ && seqs_[(size_t) s].pos > 0) return true;
+        return false;
+    }
 #endif
     int ring_next_il_ = -1;                       ///< stage_ring: the next layer whose experts are on their way into a
                                                   ///< half (Options::stage_next), or -1
