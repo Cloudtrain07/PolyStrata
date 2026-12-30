@@ -14,6 +14,7 @@ qualify every GPU, model or feature on its platform.
 | Build an engine package | [ENGINE-COMPONENT.md](ENGINE-COMPONENT.md#building-a-package) |
 | Build the Terminal archive | [The Terminal archive](#the-terminal-archive) |
 | Build self-contained PolyStrata release bundles & manifest | [PolyStrata release bundles and manifest](#polystrata-release-bundles-and-manifest) |
+| Publish a PolyStrata distribution release (Pre-release → macOS sign/notarize → Publish → Homebrew) | [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md) |
 | Sign and publish a release | [UPDATES.md](UPDATES.md#releasing) |
 | Test an update against a local feed | [UPDATES.md](UPDATES.md#testing-locally) |
 

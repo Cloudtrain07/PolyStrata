@@ -1,19 +1,65 @@
 # Installing PolyStrata
 
-Everything about installing, starting, updating and configuring PolyStrata, on Windows and Linux, with an NVIDIA or an
-AMD graphics card. The short version is in the [README](../README.md#install); an AI coding assistant can do all of
-this for you with [AI_SETUP.md](AI_SETUP.md). A Mac: [MAC.md](MAC.md).
+Everything about installing, starting, updating and configuring PolyStrata, on macOS (Apple Silicon), Linux and Windows,
+with an NVIDIA, AMD or Apple Silicon GPU. The short version is in the [README](../README.md#install); an AI coding
+assistant can do all of this for you with [AI_SETUP.md](AI_SETUP.md). Apple Silicon specifics: [MAC.md](MAC.md).
 
-> **On this page:** [What you need](#what-you-need) · [Windows](#windows) · [Linux](#linux) ·
-> [AMD cards](#amd-cards) · [Several cards](#two-or-three-cards) · [Older CPUs](#older-cpus-experimental) ·
-> [The terminal](#the-terminal) · [Updating](#updating) · [Where things are stored](#where-things-are-stored) ·
-> [Setup's questions](#setups-questions) · [Tuning](#tuning-for-your-pc) · [All options](#options-without-questions)
+> **On this page:** [Quick install](#quick-install-one-line-installer-homebrew--docker) · [What you need](#what-you-need) ·
+> [Windows](#windows) · [Linux](#linux) · [AMD cards](#amd-cards) · [Several cards](#two-or-three-cards) ·
+> [Older CPUs](#older-cpus-experimental) · [The terminal](#the-terminal) · [Updating](#updating) ·
+> [Where things are stored](#where-things-are-stored) · [Setup's questions](#setups-questions) ·
+> [Tuning](#tuning-for-your-pc) · [All options](#options-without-questions)
+
+## Quick install (one-line installer, Homebrew & Docker)
+
+The fastest way to install the self-contained `polystrata` CLI and bundled runtime (no sudo or administrator rights;
+every release archive is verified against its published SHA-256 checksum in `polystrata-manifest.txt`):
+
+- **macOS (Apple Silicon, M1–M5) via Homebrew:**
+  ```bash
+  brew install simplexai-labs/tap/polystrata
+  ```
+- **macOS (Apple Silicon) or Linux (`x86_64` / `aarch64`) via one-line shell installer:**
+  ```bash
+  curl -fsSL https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.sh | sh
+  ```
+  Installs into `${XDG_DATA_HOME:-$HOME/.local/share}/polystrata` and symlinks `polystrata` into `$HOME/.local/bin`.
+  Optional overrides: `POLYSTRATA_VERSION` (e.g. `v0.2.20`), `POLYSTRATA_INSTALL_DIR`, `POLYSTRATA_BIN_DIR`,
+  `POLYSTRATA_PLATFORM` (`linux-x86_64`, `linux-aarch64`, `macos-arm64`), and `POLYSTRATA_RELEASE_URL`.
+- **Windows (`x86_64`, PowerShell 5.1+ / 7+) via one-line installer:**
+  ```powershell
+  irm https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.ps1 | iex
+  ```
+  Installs into `%LOCALAPPDATA%\PolyStrata` and appends `%LOCALAPPDATA%\PolyStrata\current\bin` to the user `PATH`.
+  Optional overrides: `$env:POLYSTRATA_VERSION`, `$env:POLYSTRATA_INSTALL_DIR`, `$env:POLYSTRATA_NO_PATH='1'`, and
+  `$env:POLYSTRATA_RELEASE_URL`.
+- **Docker (Linux GPU servers, GHCR):**
+  ```bash
+  docker pull ghcr.io/simplexai-labs/polystrata:latest
+  ```
+  Tags are published as `ghcr.io/simplexai-labs/polystrata:latest` (`cuda13`), `:latest-cuda12`,
+  `:latest-rocm-gfx120x`, `:latest-rocm-gfx110x`, `:latest-rocm-gfx1151`, and pinned `:vX.Y.Z-<flavor>`
+  ([DOCKER.md](DOCKER.md)). The container images wrap the Strata engine and Terminal for Qwen3.8-Flash-Next; for
+  `strata-poly` models (such as Qwen4-35B-A3B and Muse-Glimmer-1.5-30B) or Apple Silicon Macs, use Homebrew, the
+  one-line installer, or the source setup below.
+
+After installing, verify your environment:
+
+```bash
+polystrata --version
+polystrata doctor
+```
+
+If you prefer running from a git clone or source zip (`START-HERE.bat` / `./setup.sh`), follow the [Windows](#windows)
+and [Linux](#linux) sections below.
 
 ## What you need
 
-This is for Qwen3.8-Flash-Next. GLM 5.3 Flash needs Linux, one NVIDIA card and far more RAM:
-[GLM.md](GLM.md#what-you-need). The smaller models of PolyStrata's own engine (Qwen3.6-35B-A3B, Ornith 1.5, Gemma 4
-26B-A4B and the others) need Linux or Windows, one NVIDIA card and less of everything: [BACKENDS.md](BACKENDS.md#install).
+The table below covers Qwen3.8-Flash-Next. For featured `strata-poly` models, see [Qwen4-35B-A3B](models/qwen4.md)
+(NVIDIA CUDA, AMD HIP, and Apple Silicon Metal) and [Muse-Glimmer-1.5-30B](models/muse.md) (NVIDIA CUDA and Apple
+Silicon Metal). GLM 5.3 Flash needs Linux, one NVIDIA card and far more RAM:
+[GLM.md](GLM.md#what-you-need). The other models of PolyStrata's own engine (Qwen3.6-35B-A3B, Ornith 1.5, Gemma 4
+26B-A4B and the rest) need Linux or Windows, one NVIDIA card and less of everything: [BACKENDS.md](BACKENDS.md#install).
 
 | | |
 | --- | --- |
@@ -122,20 +168,48 @@ any PC (to try it). Problems and results on real hardware are welcome as GitHub 
 
 ## The terminal
 
-The same models and the same server, from a terminal in the PolyStrata folder:
+Use the `polystrata` command (from the one-line installer or Homebrew) — or `python terminal/polystrata.py` inside a
+source checkout — to launch coding agents, inspect your setup, update, chat, and benchmark:
 
+```bash
+# Zero-disk Coding Agent launchers (probes local server; never edits global agent config files)
+polystrata claude [--port 8080 | --url URL] [--model MODEL] [--dry-run] [--json] [-- <claude args...>]
+polystrata codex  [--port 8080 | --url URL] [--model MODEL] [--dry-run] [--json] [-- <codex args...>]
+polystrata opencode [--port 8080 | --url URL] [--model MODEL] [--dry-run] [--json] [-- <opencode args...>]
+
+# Diagnostics and safe self-updates
+polystrata doctor [--port 8080 | --url URL] [--require-server] [--json]
+polystrata update [--check] [--version VER] [--force] [--json]
+
+# Version, installed models, interactive chat, and built-in benchmark
+polystrata --version
+polystrata --list-models
+polystrata --model <name>
+polystrata benchmark --model <name> [--prompt-tokens 2000,8000] [--json FILE]
 ```
-python polystrata.py --list-models                 the installed models, and which one is in memory
-python polystrata.py --model <name>                chat with one; /model in the chat changes it
-python polystrata.py benchmark --model <name>      speeds, memory and cache figures, as a table (--json FILE too)
-```
+
+**How the Coding Agent launchers stay zero-disk:** `polystrata claude` (alias `claude-code`), `polystrata codex`, and
+`polystrata opencode` probe the running PolyStrata server (`http://127.0.0.1:8080` by default, or `POLYSTRATA_URL` /
+`STRATA_URL`), compute safe context and output budgets from the reported window, strip conflicting cloud provider
+variables in the child process only, and pass local settings exclusively via child-process environment variables or
+command-line flags (`-c` for Codex, `OPENCODE_CONFIG_CONTENT` for OpenCode). Your global `~/.claude`, Codex, and
+OpenCode files on disk are never touched. Pass `--dry-run` (or `--dry-run --json`) to inspect the redacted plan before
+launching.
 
 With a server already running on the port, `--model` switches it to that model; without one, a server is started and
-stopped again when the chat ends. More: [BACKENDS.md](BACKENDS.md#changing-the-model).
+stopped again when the chat or benchmark ends. More: [BACKENDS.md](BACKENDS.md#changing-the-model).
 
 ## Updating
 
-**`UPDATE.bat`** (Linux: `./setup.sh --update`; on Windows also `START-HERE.bat --update`) updates PolyStrata without
+How you update depends on how you installed PolyStrata:
+
+- **One-line installer (`polystrata-install.sh` / `polystrata-install.ps1`):** run `polystrata update --check` to see
+  if a newer release is available, and `polystrata update` (or `polystrata update --version vX.Y.Z`) to download,
+  SHA-256 verify, and atomically switch to the new version without touching your models or configs.
+- **Homebrew (macOS):** run `brew upgrade polystrata` (`polystrata update` detects Homebrew installs and reminds you to
+  use Homebrew so formula state stays clean).
+- **Source checkout / zip (`START-HERE.bat` / `./setup.sh`):** run **`UPDATE.bat`** (Linux: `./setup.sh --update`; on
+  Windows also `START-HERE.bat --update`) to update PolyStrata without
 starting the model - for when the GPU is busy with something else, or you just want the new version ready. In a
 `git clone` it runs `git pull`, then does what `START-HERE.bat` does before a start: the engine (a new ready-made one
 when the new version needs it; on Linux a compiled engine is compiled again when its source changed), the Python

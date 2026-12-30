@@ -3,9 +3,51 @@
 [English](README.md) · **简体中文** · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md) · [한국어](README.ko.md) · [Magyar](README.hu.md)
 
 <p align="center"><b>在你自己的电脑上运行大型 AI 模型</b><br>
-Qwen3.8-Flash-Next、Hy4-Flash、GLM 5.3 Flash、DeepSeek V4 Flash、LFM2.5、Flint、Qwen3.6、Clover、Ornith 1.5、Gemma 4、Tiel Coder、MiniCPM-V 和 Kolibri 1 · 免费开源</p>
+Qwen4-35B-A3B、Muse-Glimmer-1.5-30B、Qwen3.8-Flash-Next、Hy4-Flash、GLM 5.3 Flash、DeepSeek V4 Flash、Qwen3.6、Gemma 4 等 · 免费开源</p>
 
 <p align="center"><a href="https://github.com/simplexai-labs/linger"><img height="28" alt="Used by Linger" src="docs/media/used-by-linger.svg"></a></p>
+
+### 一键安装
+
+**macOS（Apple 芯片，M1–M5）：**
+
+```bash
+brew install simplexai-labs/tap/polystrata
+# 或一键脚本安装（无需 sudo，强制 SHA-256 校验）：
+curl -fsSL https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.sh | sh
+```
+
+**Linux（`x86_64` / `aarch64`）：**
+
+```bash
+curl -fsSL https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.sh | sh
+```
+
+**Windows（PowerShell 5.1+ / 7+，`x86_64`，无需管理员权限）：**
+
+```powershell
+irm https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.ps1 | iex
+```
+
+**Docker（Linux GPU 服务器，GHCR）：** `ghcr.io/simplexai-labs/polystrata:latest`（默认 `cuda13`，另有 `:latest-cuda12` 及
+`:latest-rocm-gfx120x` / `gfx110x` / `gfx1151`；内置 Strata 引擎供 Qwen3.8-Flash-Next 使用，详见
+[docs/DOCKER.md](docs/DOCKER.md)）。源码安装（`START-HERE.bat` / `./setup.sh`）或让 AI 帮你装见下方[安装](#安装)和
+[docs/INSTALL.md](docs/INSTALL.md)。
+
+### 零落盘一键接入 Coding Agent
+
+本地 PolyStrata 服务启动后，直接用一条命令拉起编程智能体，不改写全局 `~/.claude`、Codex 或 OpenCode 配置文件：
+
+```bash
+polystrata claude                    # 一键启动 Claude Code（子进程隔离环境变量，零落盘）
+polystrata codex                     # 一键启动 OpenAI Codex CLI（走 /v1/responses）
+polystrata opencode                  # 一键启动 OpenCode（通过临时 OPENCODE_CONFIG_CONTENT 注入）
+polystrata doctor                    # 检查 GPU、运行库、Python 依赖与本地服务健康状态
+polystrata update --check            # 检查或安装经 SHA-256 校验的 PolyStrata 更新
+```
+
+可附加 `--dry-run`（或 `--dry-run --json`）预览脱敏后的启动配置、`--port <N>` / `--url <URL>` 指定服务地址，或用
+`-- <参数...>` 把额外参数原样透传给对应智能体。
 
 <p align="center"><img src="docs/media/speed.svg" width="820" alt="写回答时每秒的 token 数：Qwen3.6-35B-A3B 在 8 GB 显存的笔记本上写 106，在 RTX 4090 D 上写 374"></p>
 
@@ -18,13 +60,36 @@ Qwen3.8-Flash-Next、Hy4-Flash、GLM 5.3 Flash、DeepSeek V4 Flash、LFM2.5、Fl
 PolyStrata 能在普通电脑上运行通常要用服务器才能跑的大型 AI 模型。它们能聊天、写代码，还能配合你的应用和编程智能体一起工作。
 所有数据都留在你的电脑上。
 
-它能跑十四个模型，用两个引擎：
+### 主推模型
 
-- **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)**：12 GB 及以上的 NVIDIA 或 AMD 显卡，Windows 或
-  Linux。它还能看图片。引擎是 Strata 项目的，没有改动。
+- **[Qwen4-35B-A3B](docs/models/qwen4.md)**（英文页）：Qwen 推出的 35B-A3B 模型（40 层 + PLE n-gram 表），跑在
+  `strata-poly` 上（`--family qwen4`，支持 Windows/Linux 的 NVIDIA CUDA 与 AMD HIP，以及 macOS Apple 芯片 Metal）：
+  Unsloth Dynamic v3.5 GGUF 规格覆盖 24.5 到 63.4 GB（16 到 48 GB 内存），支持紧凑思考、工具调用、图片识别、内置 MTP、
+  DFlash2 / DBlaze-FT 草稿推理，以及可选长上下文 `--basinkv` / `--kv-block-cache`。
+  - **ISTA-DASLab GSQ-RCO（`--family qwen4-gsq`）：** 2–3 bit 量化（`IQ2_S`、`Q2_K_XL`、`IQ3_XXS`、`IQ3_S`，主体
+    13.4 到 16.6 GB 外加共享 21.8 GB Q8_0 PLE 表），原生运行在 `strata-poly` 的 IQ2_S/IQ3_XXS/IQ3_S 内核上，自带 MTP
+    与图片支持；`GSQ-RCO-IQ3_XXS` 在 16 GB Apple M4 与 24 GB Apple M3 上的多模态端到端实测见
+    [docs/models/qwen4.md](docs/models/qwen4.md#end-to-end-16-gb-and-24-gb-coexistence-gsq-rco-iq3_xxs)。
+  - **UkisAI Swift GSQ-RCO（`--family qwen4-gsq-swift`）：** UkisAI 基于同套 2–3 bit GSQ-RCO 规格的 Swift 微调版，
+    共享同一 Q8_0 PLE 表与原生 `strata-poly` 内核（[docs/models/qwen4.md](docs/models/qwen4.md#swift-gsq-rco-builds---family-qwen4-gsq-swift)）。
+  - **本地 ModelOpt NVFP4（`--family qwen4-nvfp4`）：** 面向 NVIDIA Blackwell（`sm_120+`）的可选本地无损转换路径。
+- **[Muse-Glimmer-1.5-30B](docs/models/muse.zh-CN.md)**：Meta 的 30B 稠密混合滑动窗口/全局注意力多模态 Transformer
+  （`muse-glimmer`），跑在 `strata-poly` 上：完整接入 NVIDIA CUDA（标准 GGUF 与通过
+  `terminal/tools/muse_nvfp4_gguf.py` 无损转换的 NVFP4 稠密权重）、Apple 芯片 Metal（`Apple9` / `Apple10`，含 64 GB+
+  校准默认路径）、`strata-vision`（CUDA / Metal / CPU）、单路与并发批量 DFlash2 草稿推理、KV CoW 共享前缀，以及兼容
+  OpenAI/Anthropic 与 `<atem:function_calls>` 工具调用的 HTTP 服务。当前通过本地 GGUF 或转换后的 NVFP4 权重启动
+  （交互式 `setup.py --family` 下载菜单尚未接入）。
 
-另外十三个用的是为 PolyStrata 写的引擎，需要一张 NVIDIA 显卡，也可以用[两张](docs/MULTI_GPU.md#the-strata-poly-models)：十三个都能在 Linux 上跑，除了 GLM 5.3 Flash 和 DeepSeek V4 Flash，其余也都能在 Windows 上跑。
-目前是实验性的：都在一台 32 GB 显卡的电脑上跑过，其中九个小的另外在一台 8 GB 显卡的笔记本上跑过，Groot 还在一台 8 GB 的 RTX 5060 上跑过。
+### 全部支持的模型
+
+PolyStrata 通过两套引擎运行这些模型：
+
+- **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)**：12 GB 及以上的 NVIDIA 或 AMD 显卡（Windows 或
+  Linux），以及 Apple 芯片 Mac。它还能看图片。引擎是 Strata 项目的，没有改动。
+- **[Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18)**：腾讯的 220B-A12B 模型，跑在 Strata 项目自己的引擎（`strata-hy4`）上，文件 130 到 181 GB，64 GB 内存起配 8 GB 显卡。也能看图。
+
+以下模型与 Qwen4-35B-A3B、Muse-Glimmer-1.5-30B 一样，运行在 PolyStrata 自己的引擎（`strata-poly`）上，支持单张或
+[两张](docs/MULTI_GPU.md#the-strata-poly-models) NVIDIA 显卡（部分也支持 AMD HIP 和 Apple 芯片 Metal，详见[你需要什么](#你需要什么)）：
 
 - **[GLM 5.3 Flash](docs/models/glm.zh-CN.md)**：最大的一个，文件 79 到 114 GB，大部分留在内存里。
 - **[DeepSeek V4 Flash](docs/models/deepseek.zh-CN.md)**：文件 91 GB，大部分也留在内存里。它记对话占的显存很少：128K 上下文只比 32K 多占 0.7 GB。
@@ -41,7 +106,6 @@ PolyStrata 能在普通电脑上运行通常要用服务器才能跑的大型 AI
 - **[Tiel Coder 35B-A3B](docs/models/tiel.zh-CN.md)**：peculiar-ragdoll 为编程智能体量化的 Ornith 1.5，文件 14 到 23 GB。它还能看图片。
 - **[MiniCPM-V 4.7 35B-A3B](docs/models/minicpmv.zh-CN.md)**：OpenBMB 的模型，结构和 Qwen3.6-35B-A3B 相同，权重是自己训练的，专门做看图，文件 16 到 29 GB。
 - **[Kolibri 1](docs/models/kolibri.zh-CN.md)**：Aleph Alpha 的模型，写德语和写英语一样好，文件 29 到 48 GB，显卡小的时候大部分放在内存里。
-- **[Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18)**：腾讯的 220B-A12B 模型，跑在 Strata 项目自己的引擎（`strata-hy4`）上，文件 130 到 181 GB，64 GB 内存起配 8 GB 显卡。也能看图。
 
 服务器运行时可以在已安装的模型之间切换（[做法](docs/BACKENDS.md#changing-the-model)，英文）。
 
@@ -55,6 +119,26 @@ PolyStrata 基于 Niko1221 的 [Strata](https://github.com/Niko1221/Strata)。
 
 - **写回答：** 短对话中回复出现的速度。每秒 60 个 token 已经比你的阅读速度还快。
 - **读提示：** 读入你发送内容的速度（文档、代码或聊天记录）。
+
+### 主推模型：Qwen4-35B-A3B 与 Muse-Glimmer-1.5-30B
+
+以下为封板构建在默认 `0-env` 配置下的同窗实测（除非另行注明，统一采用 `T=0.6` 真实采样与 `--kv q8_0`）。更多 Qwen4
+规格与 NIAH 长上下文验证见 [docs/models/qwen4.md](docs/models/qwen4.md#measured-speeds)（英文）。
+
+| 模型 | 硬件 | 规格 / 格式 | 写回答（tok/s） | 读提示（tok/s） | 上下文 / 备注 | 详细页面 |
+| --- | --- | --- | ---: | ---: | --- | --- |
+| Qwen4-35B-A3B | NVIDIA RTX 5060 Laptop（8 GB，Windows 11，32 GB 内存） | GSQ-RCO-IQ3_S | 100.2（4K）/ 82.0（128K） | 2,467（4K）/ 3,018–3,132（64K–128K） | `T=0.6`（4K `T=0` 为 `124.1`），0-env | [Qwen4](docs/models/qwen4.md) |
+| Qwen4-35B-A3B | NVIDIA RTX 4060 Ti（16 GB，Windows 11，32 GB 内存） | UD-Q4_K_XL | 91.1（4K）/ 97.7（64K）/ 88.9（128K）/ 82.6（228K） | 2,484（4K）/ 3,765（64K）/ 3,721（128K）/ 3,536（228K） | `4×4K` 共享前缀并发合计 `119.8 tok/s`（`38 ms` p95 ITL） | [Qwen4](docs/models/qwen4.md) |
+| Qwen4-35B-A3B | NVIDIA RTX 4090 D（24 GB，Linux） | 原生开源 NVFP4（24 GB 全常驻） | 278.6（64K） | 9,268（64K） | 24 GB 显存全常驻；`UD-Q4_K_XL` 部分缓存较未优化基线 `4K PP +95.5%`、`64K PP +114.1% / TG +52.8%`、`128K PP +128%` | [Qwen4](docs/models/qwen4.md) |
+| Qwen4-35B-A3B | NVIDIA RTX PRO 6000 Blackwell（96 GB，Linux） | RadixArk-NVFP4（`--kv nvfp4`）及 64 路并发 | 4,850.3 合计（`64×4K`）/ 6,958 合计（`64×256K` 75% 共享） | — | `64×256K` 单用户中位 `85.8 tok/s`、`2.9 ms` p95 ITL、总显存 `72.6 GiB`；0% 共享（`16.04M` 独立 token）第 2 轮经 Host-RAM KV spill 命中 `99.98%`（单用户中位 `64.0 tok/s`） | [Qwen4](docs/models/qwen4.md) |
+| Qwen4-35B-A3B | NVIDIA DGX Spark（GB10，128 GB 统一内存，Linux aarch64） | UD-Q4_K_XL | 111.5–135.8（128K / 10K 编程） | 5,009（4K）/ 5,213（64K）/ 5,000（128K） | `C=32` 批量 MTP：`631.7 tok/s`（`+63.7%`） | [Qwen4](docs/models/qwen4.md) |
+| Qwen4-35B-A3B | Apple M4 / M5（16 GB，macOS Metal） | UD-IQ2_XS / GSQ-RCO-IQ3_XXS | — | — | M5 16 GB 0-env：冷启动快 `4.6×`、`4K +36%`、`200K 2.16×`、`IQ4_XS`/`Q2_K` 内核最高 `4.55×`；M4 16 GB 实测见 [qwen4.md](docs/models/qwen4.md) | [Qwen4](docs/models/qwen4.md) |
+| Qwen4-35B-A3B | Apple M5 Ultra（256 GB 统一内存，macOS Metal） | UD-Q4_K_XL | 2,903 合计（`64×4K`，`T=0.6`） | — | `4×128K` TTFT `-90.7%`；单路实测见 [qwen4.md](docs/models/qwen4.md) | [Qwen4](docs/models/qwen4.md) |
+| Muse-Glimmer-1.5-30B | Apple M5 Pro（20 核 GPU，64 GB 统一内存，macOS Metal） | UD-Q4_K_XL（`--kv q8_0`） | 175.1（`solo_600`）/ 39.7（`solo_4k`）/ 176.3 合计（`16×32K`） | — | `0.00 MiB` swap；可选 Apple10 Tree16：`solo_4k` `54.9`（`T=0.6`，`+38.4%`）/ `40.5`（`T=0`），`solo_32k` `43.7` | [Muse-Glimmer](docs/models/muse.zh-CN.md) |
+| Muse-Glimmer-1.5-30B | NVIDIA DGX Spark（GB10，128 GB 统一内存，Linux aarch64） | 0-env `linux-uma` | 62.8 | 3,128.4 | 较 `AUTOTUNE=0` 读提示 `4.15×`、写回答 `+11.0%` | [Muse-Glimmer](docs/models/muse.zh-CN.md) |
+| Muse-Glimmer-1.5-30B | NVIDIA RTX 4090 D / RTX PRO 6000 Blackwell | CUDA / NVFP4 | 已支持（同窗封板数据待补） | — | 见 [docs/models/muse.zh-CN.md](docs/models/muse.zh-CN.md) | [Muse-Glimmer](docs/models/muse.zh-CN.md) |
+
+### 其他 `strata-poly` 模型
 
 下表是每个模型安装程序默认的规格，单位是每秒 token 数。每个规格的完整测速、和 llama.cpp 的对比、怎么测的，都在各模型自己的页面里。
 
@@ -79,8 +163,8 @@ PolyStrata 基于 Niko1221 的 [Strata](https://github.com/Niko1221/Strata)。
 
 Qwen3.8-Flash-Next 和 Hy4-Flash 用的是 [Strata](https://github.com/Niko1221/Strata) 的引擎，由 Strata 项目测得。Qwen3.8-Flash-Next 在 RTX 5070（12 GB）、64 GB 内存的电脑上：IQ2_XS 写 79、读 32K 提示 2,090（[全部规格](docs/models/qwen38.zh-CN.md)）。Hy4-Flash 在 RTX 5090 上：写 90 到 111，读 128K 提示 1,694（[它的发布说明](https://github.com/Niko1221/Strata/releases/tag/v0.2.18)）。
 
-用 PolyStrata 自己引擎的这十一个模型，都是用它自带的跑分测的，你也可以在自己的电脑上跑：
-`python polystrata.py benchmark --model <name> --prompt-tokens 24000`
+上表中用 PolyStrata 自己引擎（`strata-poly`）的模型都是用内置跑分测的，你也可以在自己的电脑上跑：
+`polystrata benchmark --model <name> --prompt-tokens 24000`（源码目录可用 `python terminal/polystrata.py ...`）
 （[它发什么、打印什么](docs/BACKENDS.md#benchmark)，英文）。
 别人在自己的显卡上测的结果，以及怎么在你的电脑上和 llama.cpp 对比：
 [社区测试结果](docs/COMMUNITY_BENCHMARKS.md#the-models-polystrata-adds)（英文）。
@@ -89,7 +173,7 @@ Qwen3.8-Flash-Next 和 Hy4-Flash 用的是 [Strata](https://github.com/Niko1221/
 
 ## 占多少内存
 
-从 0.1.45-poly.7 起，这十三个模型的引擎少占你的内存：已经放进显卡的那部分模型文件，它不再留在内存里。在笔记本上，
+从 0.1.45-poly.7 起，`strata-poly` MoE 引擎少占你的内存：已经放进显卡的那部分模型文件，它不再留在内存里。在笔记本上，
 Qwen3.6-35B-A3B 读完 32,000 个 token 的提示后，0.1.45-poly.6 占 17.9 GiB，现在占 13.1 GiB，写的速度不变。Linux 上从
 17.8 GiB 降到 12.6 GiB。
 
@@ -136,6 +220,8 @@ Qwen3.6-35B-A3B 读完 32,000 个 token 的提示后，0.1.45-poly.6 占 17.9 Gi
 
 | 模型 | 显卡 | 内存（默认规格） | 硬盘 | 系统 |
 | --- | --- | --- | --- | --- |
+| **[Qwen4-35B-A3B](docs/models/qwen4.md)** | NVIDIA RTX 20–50 系列（8 GB 起）、AMD Radeon（HIP）或 Apple 芯片（M1–M5 Metal） | 按规格 16 到 48 GB（`UD-IQ2_XS` / `GSQ-RCO-IQ2_S` 16 GB 起；32 GB+ 推荐 `UD-Q4_K_XL`） | 24.5–63.4 GB（Unsloth）；13.4–16.6 GB + 21.8 GB 共享 PLE 表（GSQ-RCO）；看图 +0.9 GB | Windows、Linux、Mac（Apple 芯片） |
+| **[Muse-Glimmer-1.5-30B](docs/models/muse.zh-CN.md)** | NVIDIA CUDA（4-bit GGUF / NVFP4 推荐 24 GB+ 显存）或 Apple 芯片 Metal（`Apple9`/`Apple10`，32 GB+ 统一内存；64 GB+ 启用校准默认配置） | 30B 稠密权重建议完整常驻显存或统一内存 | 约 17–32 GB（视量化格式而定） | Windows（CUDA）、Linux（CUDA）、Mac（Apple 芯片） |
 | [Qwen3.8-Flash-Next](docs/models/qwen38.zh-CN.md) | NVIDIA RTX 20-50 系列，或 AMD RX 6800 / 6900, RX 7700 XT / 7800 XT / 7900 XT / XTX, RX 9060 XT / 9070 / 9070 XT, Radeon AI PRO R9700，12 GB 起 | 32 GB 起，64 GB 能跑所有规格 | 约 80 GB | Windows、Linux |
 | [GLM 5.3 Flash](docs/models/glm.zh-CN.md) | NVIDIA RTX 20 系列起，只在 32 GB 显卡上跑过 | 配 32 GB 显卡 96 GB | 79-114 GB，要 SSD | Linux |
 | [DeepSeek V4 Flash](docs/models/deepseek.zh-CN.md) | 同上 | 配 32 GB 显卡 72 GB | 91 GB，要 SSD | Linux |
@@ -158,6 +244,36 @@ Qwen3.6、Clover、Ornith 1.5、Gemma 4、Tiel Coder 和 MiniCPM-V 这六个模�
 
 ## 安装
 
+### 一键安装与 Homebrew（推荐）
+
+无需 sudo 或管理员权限，下载过程强制按 `polystrata-manifest.txt` 校验 SHA-256：
+
+- **macOS（Apple 芯片，M1–M5）：**
+  ```bash
+  brew install simplexai-labs/tap/polystrata
+  # 或：
+  curl -fsSL https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.sh | sh
+  ```
+- **Linux（`x86_64` / `aarch64`）：**
+  ```bash
+  curl -fsSL https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.sh | sh
+  ```
+- **Windows（PowerShell 5.1+ / 7+，`x86_64`）：**
+  ```powershell
+  irm https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.ps1 | iex
+  ```
+- **Docker（GHCR，Linux GPU 服务器）：** `ghcr.io/simplexai-labs/polystrata:latest`（`cuda13`，另有 `:latest-cuda12`、
+  `:latest-rocm-gfx120x` / `gfx110x` / `gfx1151`；内置 Strata 引擎供 Qwen3.8-Flash-Next 使用，详见
+  [docs/DOCKER.md](docs/DOCKER.md)）。
+
+装完后即可检查环境并保持更新：
+
+```bash
+polystrata --version
+polystrata doctor
+polystrata update --check        # Homebrew 安装请使用：brew upgrade polystrata
+```
+
 ### 让你的 AI 帮你装
 
 你在用 AI 编程助手吗（Claude Code、Cursor、Codex、GitHub Copilot 等）？把下面这段粘贴给它：
@@ -169,12 +285,12 @@ Set up PolyStrata on this PC for me: https://github.com/simplexai-labs/PolyStrat
 它会检查你的显卡、内存和硬盘，选出合适的模型。然后安装并启动它，再告诉你怎么连接你的应用。AI 工具也可以通过
 PolyStrata 的 [MCP 服务器](docs/MCP_SERVER.md)来安装、启动和停止 PolyStrata。
 
-### 或者自己动手
+### 从源码 / 压缩包安装（`START-HERE.bat` / `./setup.sh`）
 
 [下载 PolyStrata](https://github.com/simplexai-labs/PolyStrata/archive/refs/heads/main.zip) 并解压（或者用 `git clone`）。
 **Windows：** 双击 **`START-HERE.bat`**。**Linux：** 在 PolyStrata 文件夹里运行 **`./setup.sh`**。
 
-**Mac（Apple 芯片，M1 到 M5，macOS 15 或更新版本）：** 先安装一次 Apple 的 Command Line Tools（在终端里运行 `xcode-select --install`；不需要 Xcode 本身）。然后在 PolyStrata 文件夹里打开终端，运行 **`./setup.sh`**。它会在你的 Mac 上编译 Mac 版引擎（大约 7 分钟），问同样的问题，下载模型并启动。下次运行 `./setup.sh` 会马上启动。哪个大小适合你的 Mac、速度如何：[docs/MAC.md](docs/MAC.md)。默认装的是 Qwen3.8-Flash-Next。`./setup.sh --family qwen36` 或 `--family lfm25` 改装 Qwen3.6 或 LFM2.5，跑在 strata-poly 的 Metal 引擎上，算测试版：在 M5 Ultra 上，Qwen3.6 UD-Q2_K_XL 短对话每秒写 134 个 token，读 3,768 个 token 的提示每秒 2,978 个。`--family inkling` 用同样的方式装 Inkling 2 Mini：在 M5 Ultra 上，UD-Q3_K_XL 短对话每秒写 105 个 token，读 32,768 个 token 的提示每秒 2,442 个，之后每秒写 107 个；图片在 CPU 上读。安装程序在 Mac 上也提供 GLM、DeepSeek、Ornith、Gemma 4、Tiel Coder 和 MiniCPM-V，但还没在 Mac 上用真实权重跑过。Kolibri、Flint 和 Clover 需要 NVIDIA 或 AMD 显卡。
+**Mac（Apple 芯片，M1 到 M5，macOS 15 或更新版本）：** 先安装一次 Apple 的 Command Line Tools（在终端里运行 `xcode-select --install`；不需要 Xcode 本身）。然后在 PolyStrata 文件夹里打开终端，运行 **`./setup.sh`**。它会在你的 Mac 上编译 Mac 版引擎（大约 7 分钟），问同样的问题，下载模型并启动。下次运行 `./setup.sh` 会马上启动。哪个大小适合你的 Mac、速度如何：[docs/MAC.md](docs/MAC.md)。装 Qwen4-35B-A3B 可直接运行 `./setup.sh --family qwen4`（或 `qwen4-gsq`、`qwen4-gsq-swift`）。`./setup.sh --family qwen36` 或 `--family lfm25` 改装 Qwen3.6 或 LFM2.5，跑在 strata-poly 的 Metal 引擎上，算测试版：在 M5 Ultra 上，Qwen3.6 UD-Q2_K_XL 短对话每秒写 134 个 token，读 3,768 个 token 的提示每秒 2,978 个。`--family inkling` 用同样的方式装 Inkling 2 Mini：在 M5 Ultra 上，UD-Q3_K_XL 短对话每秒写 105 个 token，读 32,768 个 token 的提示每秒 2,442 个，之后每秒写 107 个；图片在 CPU 上读。安装程序在 Mac 上也提供 GLM、DeepSeek、Ornith、Gemma 4、Tiel Coder 和 MiniCPM-V，但还没在 Mac 上用真实权重跑过。Kolibri、Flint 和 Clover 需要 NVIDIA 或 AMD 显卡。
 
 安装程序会识别你的显卡，并装好对应的引擎。它会问你几个问题：
 
@@ -182,12 +298,14 @@ PolyStrata 的 [MCP 服务器](docs/MCP_SERVER.md)来安装、启动和停止 Po
 - 上下文多大（模型能记住多少文字），
 - 是否要识别图片（GLM 5.3 Flash、DeepSeek V4 Flash、LFM2.5、Flint、Clover 和 Kolibri 1 不支持）。
 
-每次直接按回车就是推荐选项。之后它会下载模型（Qwen3.8-Flash-Next 约 70 GB，GLM 5.3 Flash 79 到 114 GB，DeepSeek V4 Flash 91 GB，Kolibri 1 29 到 48 GB，另外八个 11 到 42 GB）并启动。
+每次直接按回车就是推荐选项。之后它会下载模型并启动。
 如果下载中断了，再运行一次即可：它会从中断的地方继续。模型准备好后，API 地址是 `http://127.0.0.1:8080/v1`。
 想用一个应用和它聊天的话，我们推荐 [Linger](https://github.com/simplexai-labs/linger)；支持 OpenAI 或 Anthropic API 的应用也都能用。
 
-十四个模型都在安装程序的模型列表里。想直接装其中一个，运行 `./setup.sh --family glm`（或 `deepseek`、`lfm25`、`flint`、`qwen36`、`clover`、`ornith`、`gemma4`、`tiel`、`minicpmv`、`kolibri`、`groot`、`inkling`）
-（[它会问什么、写什么](docs/GLM.md#install)）。
+想直接装某个模型家族，运行 `./setup.sh --family qwen4`（或 `qwen4-gsq`、`qwen4-gsq-swift`、`qwen4-nvfp4`、`glm`、
+`deepseek`、`lfm25`、`flint`、`qwen36`、`clover`、`ornith`、`gemma4`、`tiel`、`minicpmv`、`kolibri`、`groot`、
+`inkling`）（[它会问什么、写什么](docs/GLM.md#install)）。运行 Muse-Glimmer-1.5-30B 请见
+[docs/models/muse.zh-CN.md](docs/models/muse.zh-CN.md)。
 
 > **模型启动时，你的电脑可能会变慢或卡住 1-3 分钟**（第一次最久）。
 > PolyStrata 会把 35-55 GB 加载到内存，并为显卡锁定其中一部分。这是正常的。请耐心等待，不要关闭窗口。
@@ -207,6 +325,8 @@ PolyStrata 的 [MCP 服务器](docs/MCP_SERVER.md)来安装、启动和停止 Po
 
 | 模型 | 安装程序默认 | 内存不够时 | 要指名的规格 |
 | --- | --- | --- | --- |
+| **[Qwen4-35B-A3B](docs/models/qwen4.md)** | Unsloth `UD-Q4_K_XL`（32 GB+ 内存）；GSQ-RCO `IQ3_XXS`（`--family qwen4-gsq` / `qwen4-gsq-swift`） | `UD-IQ2_XS`、`UD-Q2_K_XL`、`UD-Q3_K_XL`、`IQ2_S`、`Q2_K_XL` | `UD-IQ4_XS`、`UD-Q6_K_XL`、`UD-Q8_K_XL`、`IQ3_S`、本地 `qwen4-nvfp4` |
+| **[Muse-Glimmer-1.5-30B](docs/models/muse.zh-CN.md)** | 本地 GGUF（`Q4_K_M`、`Q8_0`）或通过 `muse_nvfp4_gguf.py` 转换的 NVFP4 | — | 见 [docs/models/muse.zh-CN.md](docs/models/muse.zh-CN.md) |
 | [Qwen3.8-Flash-Next](docs/models/qwen38.zh-CN.md) | 32 GB 内存：Coder；48-64 GB：IQ2_XS；96 GB 起：IQ3_S |  | Q2_0、IQ3_XXS、Unsloth 的 4 到 8 bit |
 | [GLM 5.3 Flash](docs/models/glm.zh-CN.md) | 3.0BIT | UD-IQ2_XXS，再不够 REAP50-Q3_K_M |  |
 | [DeepSeek V4 Flash](docs/models/deepseek.zh-CN.md) | UD-IQ2_XXS（只有这一个） |  |  |
@@ -227,14 +347,20 @@ PolyStrata 的 [MCP 服务器](docs/MCP_SERVER.md)来安装、启动和停止 Po
 
 ## 使用方法
 
-十四个模型的用法一样，都用同一套 API。
+所有支持的模型用法相同，统一通过同一套本地 API 与 CLI 使用。
 
 <p align="center"><a href="https://github.com/simplexai-labs/linger"><img src="docs/media/linger-desktop.jpg" width="900" alt="Mac 上的 Linger：聊天室里智能体汇报进度，旁边是它们正在操作的 Chrome 窗口"></a><br>
 <sub><a href="https://github.com/simplexai-labs/linger">Linger</a>：多个智能体共用一台电脑，用的是你已经登录好的浏览器。图片来自 Linger 项目。</sub></p>
 
+- **零落盘一键接入 Coding Agent：** 运行 `polystrata claude`、`polystrata codex` 或 `polystrata opencode`
+  （源码目录可用 `python terminal/polystrata.py claude|codex|opencode`）。PolyStrata 会自动探测本地服务上下文与能力、
+  仅在子进程里隔离云端密钥并注入本地配置，完全不改写磁盘上的全局配置文件；支持 `--dry-run`、`--port`、`--url`、
+  `--model` 以及 `-- <智能体参数...>`。
+- **环境诊断与自更新：** `polystrata doctor`（`--json`、`--require-server`）检查显卡、驱动、运行库、Python 依赖和本地服务状态；
+  `polystrata update`（`--check`、`--version`）为脚本安装版提供 SHA-256 校验的安全更新（Homebrew 安装请用 `brew upgrade polystrata`）。
 - **作为你的个人智能体：** 我们推荐 [Linger](https://github.com/simplexai-labs/linger)。Mac（Apple 芯片）、Windows 和 Linux 版都在[它的最新版本](https://github.com/simplexai-labs/linger/releases/latest)里下载。
-- **在终端里：** 在 PolyStrata 文件夹里运行 `python polystrata.py --model <name>`，就能和装好的模型聊天；
-  `--list-models` 列出所有模型（[更多](docs/INSTALL.md#the-terminal)）。
+- **在终端里：** 运行 `polystrata --model <name>`（或 `python terminal/polystrata.py --model <name>`）即可和装好的模型聊天，
+  `--list-models` 列出所有模型，`polystrata benchmark --model <name>` 跑内置测速（[更多](docs/INSTALL.md#the-terminal)）。
 - **在浏览器里：** `http://127.0.0.1:8080` 有实时 **Monitor**（监控模型和你的
   GPU/CPU/内存）、**Requests**（打开 [API 请求监视器](docs/DETAILS.md#api-request-monitor)后，在单独的标签页里打开它），以及 **About**（设置和地址）。
   装了不止一个模型时，可以用页面顶部的列表切换。
@@ -257,6 +383,10 @@ PolyStrata 的 [MCP 服务器](docs/MCP_SERVER.md)来安装、启动和停止 Po
 | **多个请求** | 默认一次只回答一个，其他请求排队等待。设置 `"parallel": 2` 可以同时回答多个（[BATCHING.md](docs/BATCHING.md)）；在 12 GB 显卡上，这会让每个回答变慢。 | 一次只回答一个，其他请求排队等待。 | 一次只回答一个，其他请求排队等待。 | 一次只回答一个，其他请求排队等待。 | 一次只回答一个，其他请求排队等待。 | 一次只回答一个，其他请求排队等待。 | 一次只回答一个，其他请求排队等待。 |
 | **多个对话** | 内存够的话，默认在内存里保留多个对话，所以后续消息和轮流发言的智能体几秒内就开始回答（[详情](docs/DETAILS.md#conversation-cache)）。 | 保留最近的一个对话。安装程序会问要不要在内存里保留多个，这样智能体和子代理轮流请求时不用重读提示（[原理](docs/GLM.md#several-conversations-at-once)）。 | 和 GLM 5.3 Flash 一样。 | 和 GLM 5.3 Flash 一样。 | 和 GLM 5.3 Flash 一样。 | 和 GLM 5.3 Flash 一样。 | 和 GLM 5.3 Flash 一样。 |
 | **长提示** | 对话的第一条消息要完整读入，大约每 30,000 个 token 需要 1 分钟。 | 第一条消息要完整读入，大约每 30,000 个 token 需要 40 秒。 | 第一条消息要完整读入，大约每 30,000 个 token 需要 29 秒。 | 第一条消息要完整读入：30,000 个 token 在工作站上要 1.3 到 1.5 秒，在 8 GB 笔记本上要 8 到 10 秒。 | 第一条消息要完整读入：30,000 个 token 在工作站上约 2.3 秒，在 8 GB 笔记本上要 15 到 22 秒。 | 第一条消息要完整读入：30,000 个 token 用 Q2_K 在工作站上约 6 秒，在 8 GB 笔记本上约 40 秒。 | 第一条消息要完整读入：30,000 个 token，工作站要 4 到 5 秒，8 GB 显卡的笔记本要 14 到 27 秒。 |
+
+关于 **Qwen4-35B-A3B**（图片、紧凑思考、MTP/DFlash2 以及可选长上下文 `--basinkv` / `--kv-block-cache`）和
+**Muse-Glimmer-1.5-30B**（30B 稠密混合 SWA/全局注意力、图片、单路/批量 DFlash2 及 `<atem:function_calls>` 工具调用），
+请分别查看 [docs/models/qwen4.md](docs/models/qwen4.md) 和 [docs/models/muse.zh-CN.md](docs/models/muse.zh-CN.md)。
 
 更多：[文件存在哪里](docs/INSTALL.md#where-things-are-stored)、[API](docs/DETAILS.md#using-it)。
 
@@ -305,6 +435,13 @@ PolyStrata 的 [MCP 服务器](docs/MCP_SERVER.md)来安装、启动和停止 Po
 
 ## 致谢与许可证
 
+Qwen4-35B-A3B 来自 [Qwen 团队](https://huggingface.co/Qwen/Qwen4-35B-A3B)，GGUF 量化由
+[Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)、
+[ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) 与
+[UkisAI](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF) 提供，可选 DFlash2 草稿模型由
+[RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) 与
+[nxtlvltech](https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B) 提供。
+Muse-Glimmer-1.5-30B 来自 Meta。
 Qwen3.8-Flash-Next 来自 [Qwen 团队](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)，由
 [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)、UkisAI（Swift 1.5）
 和 Unsloth 压缩。GLM 5.3 Flash 用的是

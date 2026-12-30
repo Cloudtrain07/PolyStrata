@@ -3,9 +3,52 @@
 **English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md) · [한국어](README.ko.md) · [Magyar](README.hu.md)
 
 <p align="center"><b>Run large AI models on your own PC</b><br>
-Qwen3.8-Flash-Next, Hy4-Flash, GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder, MiniCPM-V and Kolibri 1 · free and open source</p>
+Qwen4-35B-A3B, Muse-Glimmer-1.5-30B, Qwen3.8-Flash-Next, Hy4-Flash, GLM 5.3 Flash, DeepSeek V4 Flash, Qwen3.6, Gemma 4 and more · free and open source</p>
 
 <p align="center"><a href="https://github.com/simplexai-labs/linger"><img height="28" alt="Used by Linger" src="docs/media/used-by-linger.svg"></a></p>
+
+### Quick install
+
+**macOS (Apple Silicon, M1–M5):**
+
+```bash
+brew install simplexai-labs/tap/polystrata
+# or one-line installer (no sudo, SHA-256 verified):
+curl -fsSL https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.sh | sh
+```
+
+**Linux (`x86_64` / `aarch64`):**
+
+```bash
+curl -fsSL https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.sh | sh
+```
+
+**Windows (PowerShell 5.1+ / 7+, `x86_64`, no admin required):**
+
+```powershell
+irm https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.ps1 | iex
+```
+
+**Docker (Linux GPU servers, GHCR):** `ghcr.io/simplexai-labs/polystrata:latest` (`cuda13`, plus `:latest-cuda12` and
+`:latest-rocm-gfx120x` / `gfx110x` / `gfx1151`; covers the Strata engine for Qwen3.8-Flash-Next — see
+[docs/DOCKER.md](docs/DOCKER.md)). For source checkouts, `START-HERE.bat` / `./setup.sh`, or AI-assisted setup, see
+[Install](#install) and [docs/INSTALL.md](docs/INSTALL.md).
+
+### One-command Coding Agents (zero disk config changes)
+
+Once your local PolyStrata server is running, launch your coding agent directly against it without modifying your
+global `~/.claude`, Codex, or OpenCode config files:
+
+```bash
+polystrata claude                    # Launch Claude Code (process-isolated env, zero files written)
+polystrata codex                     # Launch OpenAI Codex CLI via /v1/responses
+polystrata opencode                  # Launch OpenCode via ephemeral OPENCODE_CONFIG_CONTENT
+polystrata doctor                    # Inspect GPU, runtime libraries, Python deps, and server health
+polystrata update --check            # Check or install SHA-256 verified PolyStrata updates
+```
+
+Add `--dry-run` (or `--dry-run --json`) to preview the redacted launch environment, `--port <N>` / `--url <URL>` for a
+custom address, or `-- <args...>` to forward extra flags straight to the agent.
 
 <p align="center"><img src="docs/media/speed.svg" width="820" alt="Tokens per second while writing an answer: Qwen3.6-35B-A3B writes 106 on a laptop with an 8 GB card and 374 on an RTX 4090 D"></p>
 
@@ -18,14 +61,41 @@ Qwen3.8-Flash-Next, Hy4-Flash, GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, 
 PolyStrata runs large AI models on a normal PC, models that usually need a server. They chat, write code and work
 with your apps and coding agents. Nothing leaves your PC.
 
-It runs fourteen models, on two engines:
+### Featured models
+
+- **[Qwen4-35B-A3B](docs/models/qwen4.md)** by Qwen, 35B-A3B (40 layers + PLE n-gram table), on `strata-poly`
+  (`--family qwen4`, Windows/Linux CUDA & HIP, and macOS Apple Silicon Metal): 24.5 to 63.4 GB across Unsloth's Dynamic
+  v3.5 GGUFs (16 to 48 GB RAM), with compact thinking, tool calling, vision, embedded MTP, DFlash2 / DBlaze-FT, and
+  opt-in long-context `--basinkv` / `--kv-block-cache`.
+  - **ISTA-DASLab GSQ-RCO (`--family qwen4-gsq`):** 2–3 bit builds (`IQ2_S`, `Q2_K_XL`, `IQ3_XXS`, `IQ3_S`, 13.4 to
+    16.6 GB plus the shared 21.8 GB Q8_0 PLE table) running natively on `strata-poly`'s IQ2_S/IQ3_XXS/IQ3_S kernels with
+    embedded MTP and vision; `GSQ-RCO-IQ3_XXS` multimodal server runs on 16 GB Apple M4 and 24 GB Apple M3 are recorded
+    in [docs/models/qwen4.md](docs/models/qwen4.md#end-to-end-16-gb-and-24-gb-coexistence-gsq-rco-iq3_xxs).
+  - **UkisAI Swift GSQ-RCO (`--family qwen4-gsq-swift`):** UkisAI's Swift fine-tune in the same 2–3 bit builds
+    (`IQ2_S`, `Q2_K_XL`, `IQ3_XXS`, `IQ3_S`) sharing the same Q8_0 PLE table and native `strata-poly` kernels with
+    embedded MTP ([docs/models/qwen4.md](docs/models/qwen4.md#swift-gsq-rco-builds---family-qwen4-gsq-swift)).
+  - **Local ModelOpt NVFP4 (`--family qwen4-nvfp4`):** opt-in local converter for NVIDIA Blackwell (`sm_120+`).
+- **[Muse-Glimmer-1.5-30B](docs/models/muse.md)** by Meta, 30B dense hybrid Sliding-Window / Global multimodal
+  Transformer (`muse-glimmer`), on `strata-poly`: full CUDA (standard GGUFs and lossless NVFP4 dense weights via
+  `terminal/tools/muse_nvfp4_gguf.py`), Apple Silicon Metal (`Apple9` / `Apple10`, including calibrated 64 GB+
+  defaults), `strata-vision` (CUDA, Metal, and CPU), solo and batch DFlash2 drafting, KV CoW shared prefix, and
+  OpenAI/Anthropic serving with `<atem:function_calls>` tool calling. Currently launched from a local GGUF or converted
+  NVFP4 checkpoint (interactive `setup.py --family` download wiring is not yet added).
+
+### All supported models
+
+PolyStrata runs models on two engines:
 
 - **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)** on an NVIDIA or AMD graphics card with
-  12 GB or more, on Windows or Linux. It also reads pictures. Its engine is the Strata project's, unchanged.
+  12 GB or more, on Windows or Linux, and on Apple Silicon Macs. It also reads pictures. Its engine is the Strata
+  project's, unchanged.
+- **[Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18)** by Tencent, 220B-A12B, on the Strata
+  project's own engine (`strata-hy4`): a file of 130 to 181 GB, from 64 GB of RAM with an 8 GB card. It also reads
+  pictures.
 
-The other thirteen run on an engine written for PolyStrata, with one NVIDIA card or [two](docs/MULTI_GPU.md#the-strata-poly-models): on Linux, and all but GLM 5.3 Flash and
-DeepSeek V4 Flash on Windows too. They are experimental: they have run on one PC with a 32 GB card, nine of the smaller ones on a laptop
-with an 8 GB card as well, and Groot on a PC with an 8 GB RTX 5060.
+The other models below run alongside Qwen4-35B-A3B and Muse-Glimmer-1.5-30B on PolyStrata's own engine (`strata-poly`),
+with one NVIDIA card or [two](docs/MULTI_GPU.md#the-strata-poly-models): on Linux, and all but GLM 5.3 Flash and
+DeepSeek V4 Flash on Windows too (several also run on AMD HIP and Apple Silicon Metal; see [What you need](#what-you-need)).
 
 - **[GLM 5.3 Flash](docs/models/glm.md)**, the largest: a file of 79 to 114 GB, most of which stays in RAM.
 - **[DeepSeek V4 Flash](docs/models/deepseek.md)**, a file of 91 GB, most of which stays in RAM too. Its memory of a
@@ -41,7 +111,7 @@ with an 8 GB card as well, and Groot on a PC with an 8 GB RTX 5060.
   8 GB RTX 5060 and on an RTX 5090 under Linux; images, Q6_K and Q8_0 are still pending.
 - **[Inkling 2 Mini](docs/models/inkling.md)** by Thinking Machines, experimental: a file of 9 to 18 GB. It has run
   on Linux with a 32 GB NVIDIA card and on Windows with an 8 GB laptop card. It reads pictures too, one request at a time.
-- **[Clover-35B-A3B-Preview](docs/models/clover.md)** by DiffuSpace, Qwen3.6-35B-A3B trained further to also write a
+- **[Clover-35B-A3B-Preview](docs/models/clover.md)** by DiffuSpace, Qwen3.6-35B-A3B-based model trained further to also write a
   block of tokens at once: a file of 13 to 21 GB. It reads text only.
 - **[Ornith 1.5](docs/models/ornith.md)**, which has Qwen3.6-35B-A3B's architecture and other weights: a file of 14 to 24 GB. It
   also reads pictures.
@@ -52,12 +122,6 @@ with an 8 GB card as well, and Groot on a PC with an 8 GB RTX 5060.
   own, made to read pictures: a file of 16 to 29 GB.
 - **[Kolibri 1](docs/models/kolibri.md)** by Aleph Alpha, which writes German as well as English: a file of 29 to 48 GB,
   most of which stays in RAM beside a small card.
-- **[Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18)** by Tencent, 220B-A12B, on the Strata project's own engine (`strata-hy4`): a file of 130 to
-  181 GB, from 64 GB of RAM with an 8 GB card. It also reads pictures.
-- **[Qwen4-35B-A3B](docs/models/qwen4.md)** by Qwen, 35B-A3B (40 layers + PLE n-gram table), on `strata-poly` (`--family qwen4`, Windows/Linux CUDA & HIP, and macOS Apple Silicon Metal):
-  24.5 to 63.4 GB across Unsloth's Dynamic GGUFs (16 to 48 GB RAM), with compact thinking, tool calling, vision, embedded MTP and DFlash2 (measured up to 305 tokens/s on RTX PRO 6000 Blackwell `UD-Q4_K_XL`, 314 tokens/s on RTX 4090 D `UD-IQ2_XS`, 72 tokens/s on RTX 5060 Laptop 8 GB, and 158 tokens/s on Apple M5 Ultra Metal; AMD HIP source-portable, hardware run pending).
-  ISTA-DASLab's 2-3 bit GSQ-RCO builds of the same model are `--family qwen4-gsq` (IQ2_S, Q2_K_XL, IQ3_XXS, IQ3_S; their sizes are read from the pinned headers and not yet measured on our hardware).
-  UkisAI's Swift fine-tune of the same model, in the same 2-3 bit builds, is `--family qwen4-gsq-swift` (IQ2_S, Q2_K_XL, IQ3_XXS, IQ3_S; their sizes are read from the pinned headers and not yet measured on our hardware).
 
 The server can change between installed models while it runs ([how](docs/BACKENDS.md#changing-the-model)).
 
@@ -71,6 +135,26 @@ A token is about ¾ of a word.
 
 - **Writes answers:** how fast the reply appears in a short chat. 60 tokens per second is faster than you can read.
 - **Reads your prompt:** how fast it takes in what you send (a document, code or a chat history).
+
+### Featured models: Qwen4-35B-A3B & Muse-Glimmer-1.5-30B
+
+Measured on the release-freeze build with default `0-env` settings (`T=0.6` realistic sampling, `--kv q8_0` unless
+noted). Additional per-tier Qwen4 numbers and NIAH checks are in [docs/models/qwen4.md](docs/models/qwen4.md#measured-speeds).
+
+| Model | Hardware | Size / Format | Writes answers (tok/s) | Reads prompt (tok/s) | Context / Notes | Full page |
+| --- | --- | --- | ---: | ---: | --- | --- |
+| Qwen4-35B-A3B | NVIDIA RTX 5060 Laptop (8 GB, Windows 11, 32 GB RAM) | GSQ-RCO-IQ3_S | 100.2 (4K) / 82.0 (128K) | 2,467 (4K) / 3,018–3,132 (64K–128K) | `T=0.6` (`124.1` at 4K `T=0`), 0-env | [Qwen4](docs/models/qwen4.md) |
+| Qwen4-35B-A3B | NVIDIA RTX 4060 Ti (16 GB, Windows 11, 32 GB RAM) | UD-Q4_K_XL | 91.1 (4K) / 97.7 (64K) / 88.9 (128K) / 82.6 (228K) | 2,484 (4K) / 3,765 (64K) / 3,721 (128K) / 3,536 (228K) | `4×4K` shared prefix: `119.8 tok/s` agg (`38 ms` p95 ITL) | [Qwen4](docs/models/qwen4.md) |
+| Qwen4-35B-A3B | NVIDIA RTX 4090 D (24 GB, Linux) | Native NVFP4 (24 GB resident) | 278.6 (64K) | 9,268 (64K) | 100% resident in 24 GB; `UD-Q4_K_XL` partial-cache `+95.5%`–`+128%` PP / `+52.8%` TG at 64K vs baseline | [Qwen4](docs/models/qwen4.md) |
+| Qwen4-35B-A3B | NVIDIA RTX PRO 6000 Blackwell (96 GB, Linux) | RadixArk-NVFP4 (`--kv nvfp4`) & 64× concurrency | 4,850.3 agg (`64×4K`) / 6,958 agg (`64×256K` 75% shared) | — | `64×256K`: `85.8 tok/s` median/user, `2.9 ms` p95 ITL, `72.6 GiB` VRAM; 0% shared (`16.04M` tok) Turn-2 `99.98%` hot hit (`64.0 tok/s` median/user) via Host-RAM KV spill | [Qwen4](docs/models/qwen4.md) |
+| Qwen4-35B-A3B | NVIDIA DGX Spark (GB10, 128 GB UMA, Linux aarch64) | UD-Q4_K_XL | 111.5–135.8 (128K / 10K coding) | 5,009 (4K) / 5,213 (64K) / 5,000 (128K) | `C=32` batch-MTP: `631.7 tok/s` (`+63.7%`) | [Qwen4](docs/models/qwen4.md) |
+| Qwen4-35B-A3B | Apple M4 / M5 (16 GB, macOS Metal) | UD-IQ2_XS / GSQ-RCO-IQ3_XXS | — | — | M5 16 GB 0-env: cold start `4.6×` faster, `4K +36%`, `200K 2.16×`, `IQ4_XS`/`Q2_K` kernels up to `4.55×`; M4 16 GB runs in [qwen4.md](docs/models/qwen4.md) | [Qwen4](docs/models/qwen4.md) |
+| Qwen4-35B-A3B | Apple M5 Ultra (256 GB UMA, macOS Metal) | UD-Q4_K_XL | 2,903 agg (`64×4K`, `T=0.6`) | — | `4×128K` TTFT `-90.7%`; solo runs in [qwen4.md](docs/models/qwen4.md) | [Qwen4](docs/models/qwen4.md) |
+| Muse-Glimmer-1.5-30B | Apple M5 Pro (20-core GPU, 64 GB UMA, macOS Metal) | UD-Q4_K_XL (`--kv q8_0`) | 175.1 (`solo_600`) / 39.7 (`solo_4k`) / 176.3 agg (`16×32K`) | — | `0.00 MiB` swap; opt-in Apple10 Tree16: `solo_4k` `54.9` (`T=0.6`, `+38.4%`) / `40.5` (`T=0`), `solo_32k` `43.7` | [Muse-Glimmer](docs/models/muse.md) |
+| Muse-Glimmer-1.5-30B | NVIDIA DGX Spark (GB10, 128 GB UMA, Linux aarch64) | 0-env `linux-uma` | 62.8 | 3,128.4 | `4.15×` reads / `+11.0%` writes vs `AUTOTUNE=0` | [Muse-Glimmer](docs/models/muse.md) |
+| Muse-Glimmer-1.5-30B | NVIDIA RTX 4090 D / RTX PRO 6000 Blackwell | CUDA / NVFP4 | Supported (same-window release numbers pending) | — | See [docs/models/muse.md](docs/models/muse.md) | [Muse-Glimmer](docs/models/muse.md) |
+
+### Other models on `strata-poly`
 
 The table gives the size the installer takes for each model, in tokens per second. Every size's numbers, the comparison with llama.cpp and how they were measured are on each model's page.
 
@@ -95,8 +179,8 @@ Laptop: RTX 4070 Laptop (8 GB), Core i7-14700HX, 32 GB RAM. Workstation: RTX 409
 
 Qwen3.8-Flash-Next and Hy4-Flash run on the Strata project's engines and were measured by that project. Qwen3.8-Flash-Next on a PC with an RTX 5070 (12 GB) and 64 GB of RAM: IQ2_XS writes at 79 and reads a 32K prompt at 2,090 ([every size](docs/models/qwen38.md)). Hy4-Flash on an RTX 5090: 90 to 111, and a 128K prompt read at 1,694 ([its release](https://github.com/Niko1221/Strata/releases/tag/v0.2.18)).
 
-The thirteen models of PolyStrata's own engine were measured with its benchmark, which you can run on your PC:
-`python polystrata.py benchmark --model <name> --prompt-tokens 24000`
+The `strata-poly` models in the table above were measured with the built-in benchmark, which you can run on your PC:
+`polystrata benchmark --model <name> --prompt-tokens 24000` (or `python terminal/polystrata.py ...` from source)
 ([what it sends and prints](docs/BACKENDS.md#benchmark)).
 What others measured on their own cards, and how to compare with llama.cpp on yours:
 [community results](docs/COMMUNITY_BENCHMARKS.md#the-models-polystrata-adds).
@@ -105,7 +189,7 @@ as fast, with Qwen3.6 and with Tiel Coder ([the two runs](docs/COMMUNITY_BENCHMA
 
 ## How much RAM it keeps
 
-Since 0.1.45-poly.7 the engine of the thirteen models keeps less of your RAM: it no longer holds the parts of the
+Since 0.1.45-poly.7 the `strata-poly` MoE engine keeps less of your RAM: it no longer holds the parts of the
 model file that are already on the graphics card. On the laptop, Qwen3.6-35B-A3B after a 32,000-token prompt held
 17.9 GiB with 0.1.45-poly.6 and holds 13.1 GiB now, and writes as fast. Under Linux it went from 17.8 to 12.6 GiB.
 
@@ -162,6 +246,8 @@ How it works and how it was measured: [docs/BACKENDS.md](docs/BACKENDS.md#less-o
 
 | Model | Graphics card | RAM (the installer's size) | Disk | System |
 | --- | --- | --- | --- | --- |
+| **[Qwen4-35B-A3B](docs/models/qwen4.md)** | NVIDIA RTX 20 to 50 series (8 GB or more), AMD Radeon (HIP), or Apple Silicon (M1–M5 Metal) | 16 to 48 GB depending on quantization (`UD-IQ2_XS` / `GSQ-RCO-IQ2_S` from 16 GB; `UD-Q4_K_XL` recommended at 32 GB+) | 24.5 to 63.4 GB (Unsloth); 13.4 to 16.6 GB + 21.8 GB shared PLE (GSQ-RCO); +0.9 GB images | Windows, Linux, Mac (Apple Silicon) |
+| **[Muse-Glimmer-1.5-30B](docs/models/muse.md)** | NVIDIA CUDA (24 GB+ VRAM recommended for 4-bit GGUF / NVFP4) or Apple Silicon Metal (`Apple9` / `Apple10`, 32 GB+ unified memory; calibrated defaults at 64 GB+) | 30B dense weights kept in VRAM / unified memory | ~17–32 GB depending on quantization | Windows (CUDA), Linux (CUDA), Mac (Apple Silicon) |
 | [Qwen3.8-Flash-Next](docs/models/qwen38.md) | NVIDIA RTX 20 to 50 series, or AMD RX 6800 / 6900, RX 7700 XT / 7800 XT / 7900 XT / XTX, RX 9060 XT / 9070 / 9070 XT, Radeon AI PRO R9700; 12 GB or more | 32 GB or more; 64 GB runs every size | about 80 GB | Windows, Linux |
 | [GLM 5.3 Flash](docs/models/glm.md) | NVIDIA RTX 20 series or newer; only run on a 32 GB card | 96 GB beside a 32 GB card | 79 to 114 GB, on an SSD | Linux |
 | [DeepSeek V4 Flash](docs/models/deepseek.md) | same as above | 72 GB beside a 32 GB card | 91 GB, on an SSD | Linux |
@@ -184,6 +270,37 @@ What Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder and MiniCPM-V each need an
 
 ## Install
 
+### One-line installer & Homebrew (recommended)
+
+Install the self-contained `polystrata` CLI and bundled runtime with no sudo or administrator rights required
+(downloads are SHA-256 verified against `polystrata-manifest.txt`):
+
+- **macOS (Apple Silicon, M1–M5):**
+  ```bash
+  brew install simplexai-labs/tap/polystrata
+  # or:
+  curl -fsSL https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.sh | sh
+  ```
+- **Linux (`x86_64` / `aarch64`):**
+  ```bash
+  curl -fsSL https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.sh | sh
+  ```
+- **Windows (PowerShell 5.1+ / 7+, `x86_64`):**
+  ```powershell
+  irm https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.ps1 | iex
+  ```
+- **Docker (GHCR, Linux GPU servers):** `ghcr.io/simplexai-labs/polystrata:latest` (`cuda13`; plus `:latest-cuda12` and
+  `:latest-rocm-gfx120x` / `gfx110x` / `gfx1151` — see [docs/DOCKER.md](docs/DOCKER.md) for `docker run` and Compose
+  examples; wraps the Strata engine for Qwen3.8-Flash-Next).
+
+Verify your setup and keep it current with:
+
+```bash
+polystrata --version
+polystrata doctor
+polystrata update --check        # Homebrew installs upgrade via: brew upgrade polystrata
+```
+
 ### Let your AI set it up
 
 Do you use an AI coding assistant (Claude Code, Cursor, Codex, GitHub Copilot, ...)? Paste this into it:
@@ -196,7 +313,7 @@ It checks your graphics card, RAM and disk and picks the model that fits. Then i
 you how to connect your apps. AI tools can also install, start and stop PolyStrata through its
 [MCP server](docs/MCP_SERVER.md).
 
-### Or do it yourself
+### From source / zip (`START-HERE.bat` / `./setup.sh`)
 
 [Download PolyStrata](https://github.com/simplexai-labs/PolyStrata/archive/refs/heads/main.zip) and unzip it (or `git clone` it).
 **Windows:** double-click **`START-HERE.bat`**. **Linux:** run **`./setup.sh`** in the PolyStrata folder.
@@ -205,7 +322,8 @@ you how to connect your apps. AI tools can also install, start and stop PolyStra
 (`xcode-select --install` in Terminal; Xcode itself is not needed). Then open Terminal in the PolyStrata folder and run
 **`./setup.sh`**. It builds the Mac engine on your Mac (about 7 minutes), asks the same questions, downloads the model
 and starts it. Next time, `./setup.sh` starts it right away. Which size fits your Mac and how fast it is:
-[docs/MAC.md](docs/MAC.md). By default it sets up Qwen3.8-Flash-Next. `./setup.sh --family qwen36` or `--family lfm25`
+[docs/MAC.md](docs/MAC.md). Use `./setup.sh --family qwen4` (or `qwen4-gsq`, `qwen4-gsq-swift`) for Qwen4-35B-A3B on
+strata-poly's Metal engine. `./setup.sh --family qwen36` or `--family lfm25`
 sets up Qwen3.6 or LFM2.5 instead, on strata-poly's Metal engine, as a beta: on an M5 Ultra, Qwen3.6 UD-Q2_K_XL wrote
 134 tokens/s in a short chat and read a 3,768-token prompt at 2,978 tokens/s. `--family inkling` sets up Inkling 2
 Mini the same way: on the M5 Ultra, UD-Q3_K_XL wrote 105 tokens/s in a short chat, read a 32,768-token prompt at 2,442
@@ -219,14 +337,15 @@ The installer finds your card and sets up the right engine for it. It asks you a
 - how much context (how much text the model keeps in mind),
 - whether it should read pictures (GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, Clover and Kolibri 1 read none).
 
-Press Enter each time for the recommended answer. Then it downloads the model (about 70 GB for Qwen3.8-Flash-Next,
-79 to 114 GB for GLM 5.3 Flash, 91 GB for DeepSeek V4 Flash, 29 to 48 GB for Kolibri 1, 11 to 42 GB for the other eight) and starts it. If the download stops, run it again:
+Press Enter each time for the recommended answer. Then it downloads the model and starts it. If the download stops, run it again:
 it continues where it left off. When the model is ready, its API is at `http://127.0.0.1:8080/v1`.
 If you want an app to chat with it, we recommend [Linger](https://github.com/simplexai-labs/linger). Any app that
 speaks the OpenAI or Anthropic API works too.
 
-All fourteen are in the installer's list of models. `./setup.sh --family glm`, `deepseek`, `lfm25`, `flint`, `qwen36`, `clover`, `ornith`,
-`gemma4`, `tiel`, `minicpmv`, `kolibri`, `groot` or `inkling` goes straight to one ([what it asks and writes](docs/GLM.md#install)).
+Jump straight to any model family with `--family`: `./setup.sh --family qwen4`, `qwen4-gsq`, `qwen4-gsq-swift`,
+`qwen4-nvfp4`, `glm`, `deepseek`, `lfm25`, `flint`, `qwen36`, `clover`, `ornith`, `gemma4`, `tiel`, `minicpmv`,
+`kolibri`, `groot`, or `inkling` ([what it asks and writes](docs/GLM.md#install)). For Muse-Glimmer-1.5-30B, see
+[docs/models/muse.md](docs/models/muse.md).
 
 > **While the model starts, your PC can be slow or stop responding for 1-3 minutes** (longest the first time).
 > PolyStrata loads 35-55 GB into your RAM and locks part of it for the graphics card. This is normal. Wait, and don't
@@ -245,6 +364,8 @@ The same model comes in several sizes, compressed more or less: smaller sizes ar
 
 | Model | The installer takes | With less RAM | By name |
 | --- | --- | --- | --- |
+| **[Qwen4-35B-A3B](docs/models/qwen4.md)** | Unsloth `UD-Q4_K_XL` (32+ GB RAM); GSQ-RCO `IQ3_XXS` (`--family qwen4-gsq` / `qwen4-gsq-swift`) | `UD-IQ2_XS`, `UD-Q2_K_XL`, `UD-Q3_K_XL`, `IQ2_S`, `Q2_K_XL` | `UD-IQ4_XS`, `UD-Q6_K_XL`, `UD-Q8_K_XL`, `IQ3_S`, local `qwen4-nvfp4` |
+| **[Muse-Glimmer-1.5-30B](docs/models/muse.md)** | Local GGUF (`Q4_K_M`, `Q8_0`) or ModelOpt NVFP4 via `muse_nvfp4_gguf.py` | — | See [docs/models/muse.md](docs/models/muse.md) |
 | [Qwen3.8-Flash-Next](docs/models/qwen38.md) | 32 GB of RAM: Coder; 48 to 64 GB: IQ2_XS; 96 GB or more: IQ3_S |  | Q2_0, IQ3_XXS, Unsloth's 4- to 8-bit files |
 | [GLM 5.3 Flash](docs/models/glm.md) | 3.0BIT | UD-IQ2_XXS, then REAP50-Q3_K_M |  |
 | [DeepSeek V4 Flash](docs/models/deepseek.md) | UD-IQ2_XXS (the only size) |  |  |
@@ -265,15 +386,24 @@ What each size is, its download, the RAM it needs beside other cards and how clo
 
 ## Using it
 
-All fourteen models are used the same way, through the same API.
+All supported models are used the same way, through the same local API and CLI.
 
 <p align="center"><a href="https://github.com/simplexai-labs/linger"><img src="docs/media/linger-desktop.jpg" width="900" alt="Linger on a Mac: a chat room where agents report their work, beside the Chrome windows they work in"></a><br>
 <sub><a href="https://github.com/simplexai-labs/linger">Linger</a>: several agents share one computer and the browser you are already signed in to. A picture from the Linger project.</sub></p>
 
+- **One-command Coding Agents (zero disk config changes):** run `polystrata claude`, `polystrata codex`, or
+  `polystrata opencode` (or from a source checkout, `python terminal/polystrata.py claude|codex|opencode`). PolyStrata
+  probes the running server, computes safe context/output budgets, strips conflicting cloud API keys in the child
+  process only, and launches the agent without touching your global config files. Use `--dry-run`, `--port`, `--url`,
+  `--model`, or `-- <agent args...>` as needed.
+- **Diagnostics & self-update:** `polystrata doctor` (`--json`, `--require-server`) checks your GPU, drivers, runtime
+  libraries, Python environment, and server health; `polystrata update` (`--check`, `--version`) updates script-installed
+  bundles with SHA-256 verification (Homebrew installs use `brew upgrade polystrata`).
 - **As your personal agent:** we recommend [Linger](https://github.com/simplexai-labs/linger). Download it for Mac
   (Apple silicon), Windows or Linux from [its latest release](https://github.com/simplexai-labs/linger/releases/latest).
-- **In a terminal:** `python polystrata.py --model <name>` in the PolyStrata folder chats with an installed model, and
-  `--list-models` lists them ([more](docs/INSTALL.md#the-terminal)).
+- **In a terminal:** `polystrata --model <name>` (or `python terminal/polystrata.py --model <name>`) chats with an
+  installed model, `--list-models` lists them, and `polystrata benchmark --model <name>` runs the built-in benchmark
+  ([more](docs/INSTALL.md#the-terminal)).
 - **In the browser:** `http://127.0.0.1:8080` has a live **Monitor** of the model and your GPU/CPU/RAM,
   **Requests**, which opens the [API request monitor](docs/DETAILS.md#api-request-monitor) in a tab of its own once it is
   turned on, and **About** with the settings and addresses. With more than one model installed, the list at the top
@@ -297,6 +427,10 @@ Where they differ:
 | **Several requests** | One at a time by default, the others wait. `"parallel": 2` answers several at once ([BATCHING.md](docs/BATCHING.md)); on a 12 GB card each answer gets slower. | One at a time, the others wait. | One at a time, the others wait. | One at a time, the others wait. | One at a time, the others wait. | One at a time, the others wait. | One at a time, the others wait. |
 | **Several conversations** | Several are kept in RAM by default, room permitting, so follow-up messages and agents that take turns start in seconds ([details](docs/DETAILS.md#conversation-cache)). | The last one is kept. Setup asks whether to keep several in RAM, so that an agent and its subagents take turns without their prompts being read again ([how](docs/GLM.md#several-conversations-at-once)). | As GLM 5.3 Flash. | As GLM 5.3 Flash. | As GLM 5.3 Flash. | As GLM 5.3 Flash. | As GLM 5.3 Flash. |
 | **Long prompts** | The first message of a chat is read in full, about 1 minute per 30,000 tokens. | The first message is read in full, about 40 seconds per 30,000 tokens. | The first message is read in full, about 29 seconds per 30,000 tokens. | The first message is read in full: 30,000 tokens take 1.3 to 1.5 seconds on the workstation and 8 to 10 seconds on the 8 GB laptop. | The first message is read in full: 30,000 tokens take about 2.3 seconds on the workstation and 15 to 22 seconds on the 8 GB laptop. | The first message is read in full: 30,000 tokens take about 6 seconds on the workstation with Q2_K and about 40 seconds on the 8 GB laptop. | The first message is read in full: 30,000 tokens take 4 to 5 seconds on the workstation and 14 to 27 seconds on the 8 GB laptop. |
+
+For **Qwen4-35B-A3B** (vision, compact thinking, MTP/DFlash2, and opt-in long-context `--basinkv` / `--kv-block-cache`)
+and **Muse-Glimmer-1.5-30B** (dense hybrid SWA/Global, vision, solo/batch DFlash2, and `<atem:function_calls>` tools),
+see [docs/models/qwen4.md](docs/models/qwen4.md) and [docs/models/muse.md](docs/models/muse.md).
 
 More: [where things are stored](docs/INSTALL.md#where-things-are-stored), [the API](docs/DETAILS.md#using-it).
 
@@ -355,6 +489,13 @@ Built something on PolyStrata? Open an [issue](https://github.com/simplexai-labs
 
 ## Credits and license
 
+Qwen4-35B-A3B is by the [Qwen team](https://huggingface.co/Qwen/Qwen4-35B-A3B), with GGUF quantizations from
+[Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF),
+[ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF), and
+[UkisAI](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF), and optional DFlash2 drafters from
+[RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) and
+[nxtlvltech](https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B).
+Muse-Glimmer-1.5-30B is by Meta.
 Qwen3.8-Flash-Next is by the [Qwen team](https://huggingface.co/Qwen/Qwen3.8-Flash-Next). It was compressed by
 [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF), UkisAI (Swift 1.5) and Unsloth.
 GLM 5.3 Flash runs from the files of
