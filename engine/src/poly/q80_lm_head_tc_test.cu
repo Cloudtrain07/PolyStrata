@@ -409,12 +409,14 @@ int main() {
     run_parity_case(2048, 16384, 256, rng, st, true);
     run_parity_case(4096, 2048, 256, rng, st, false);  // d_proj shape at m=64 -> total_s=256
 
-    // P2: 1-pass indexed draft LM head (cols in {9, 17, 63, 64, 65}, odd count=1063, unsorted/duplicate ids, CUDA Graph).
-    run_indexed_parity_case(2048, 2048, 1063, 9, rng, st, false);
-    run_indexed_parity_case(2048, 2048, 1063, 17, rng, st, false);
-    run_indexed_parity_case(2048, 2048, 1063, 63, rng, st, false);
-    run_indexed_parity_case(2048, 4096, 1063, 64, rng, st, true);
-    run_indexed_parity_case(2048, 2048, 1063, 65, rng, st, true);
+    // P2: 1-pass indexed draft LM head requires SM80+ cp.async (cols in {9, 17, 63, 64, 65}, odd count=1063, unsorted/duplicate ids, CUDA Graph).
+    if (major >= 8) {
+        run_indexed_parity_case(2048, 2048, 1063, 9, rng, st, false);
+        run_indexed_parity_case(2048, 2048, 1063, 17, rng, st, false);
+        run_indexed_parity_case(2048, 2048, 1063, 63, rng, st, false);
+        run_indexed_parity_case(2048, 4096, 1063, 64, rng, st, true);
+        run_indexed_parity_case(2048, 2048, 1063, 65, rng, st, true);
+    }
 
     // Unaligned device pointer rejection without launching.
     uint8_t* d_tmp = nullptr;
@@ -423,6 +425,10 @@ int main() {
     ck(cudaMalloc(&d_tmp, 4096), "tmp");
     ck(cudaMalloc(&d_ids_tmp, 64 * sizeof(int32_t)), "tmp ids");
     ck(cudaMalloc(&d_y, 4096 * sizeof(float)), "tmp y");
+    if (major < 8) {
+        // On Turing sm_75, aligned indexed wide TC must cleanly refuse to launch rather than invoking an SM80-only no-op.
+        CHECK(!strata::poly::try_cuda_q80_indexed_wide_tc(d_tmp, d_ids_tmp, d_tmp, d_y, 2048, 64, 64, st));
+    }
     CHECK(!strata::poly::try_cuda_q80_wide_tc(d_tmp + 1, d_tmp, d_y, 128, 64, 16, st));
     CHECK(!strata::poly::try_cuda_q80_wide_tc(d_tmp, d_tmp + 2, d_y, 128, 64, 16, st));
     CHECK(!strata::poly::try_cuda_q80_wide_tc(d_tmp, d_tmp, d_y, 128, 64, 15, st));

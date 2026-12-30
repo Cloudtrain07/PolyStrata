@@ -49,6 +49,7 @@ __device__ __forceinline__ uint32_t load_u32_b2(const int8_t* p, int idx) {
     return static_cast<uint32_t>(s[0]) | (static_cast<uint32_t>(s[1]) << 16);
 }
 
+#if __CUDA_ARCH__ >= 800
 // Aligned 32-bit SMEM reader for Q80Block inside 16B-aligned 272B row slices:
 //   - Even block index (0,2,4,6): blk_base is 4B-aligned, qs at +2 -> 2 aligned LDS.32 + 1-cycle PRMT.
 //   - Odd  block index (1,3,5,7): blk_base is 2 mod 4, qs at +2 (4B-aligned) -> 1 single aligned LDS.32.
@@ -84,6 +85,7 @@ template <int N>
 __device__ __forceinline__ void cp_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 }
+#endif
 
 __device__ __forceinline__ void mma_s8_m16n8k32(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                 uint32_t b0, uint32_t b1) {
@@ -699,6 +701,7 @@ void cuda_q80_wide_tc_override(int mode) noexcept {
 void cuda_q80_wide_tc_warm() noexcept {
     if (cuda_q80_wide_tc_enabled()) {
         (void) device_is_sm80_q80_wide_tc();
+        (void) device_is_sm80_q80_indexed_wide_tc();
         (void) ensure_kb8_smem_ready(nullptr);
     }
 }
