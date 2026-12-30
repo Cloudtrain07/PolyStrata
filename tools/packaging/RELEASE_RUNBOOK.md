@@ -1,0 +1,183 @@
+# PolyStrata Release Runbook (Distribution Bundles, macOS Signing & Homebrew)
+
+This runbook covers the maintainer steps for publishing a PolyStrata distribution release that serves the one-line
+installers (`polystrata-install.sh`, `polystrata-install.ps1`), the self-contained CLI/engine archives, macOS Developer
+ID signing + Apple notarization, and automatic Homebrew tap updates.
+
+For engine-component packaging, signed update feeds, and Windows HIP delta builds, see [README.md](README.md) and
+[UPDATES.md](UPDATES.md).
+
+## 1. Required release asset checklist
+
+Every distribution release tag (`vX.Y.Z`) must attach the complete set of files below before publishing:
+
+| Asset | Role |
+| --- | --- |
+| `polystrata-install.sh` | One-line POSIX installer (Linux `x86_64` / `aarch64` and macOS `arm64`, copied from [polystrata-install.sh](polystrata-install.sh)) |
+| `polystrata-install.ps1` | One-line Windows PowerShell installer (`x86_64`, copied from [polystrata-install.ps1](polystrata-install.ps1)) |
+| `polystrata-macos-arm64.tar.gz` + `.sha256` | Self-contained macOS Apple Silicon (`arm64`) bundle + checksum sidecar |
+| `polystrata-linux-x86_64.tar.gz` + `.sha256` | Self-contained Linux `x86_64` bundle + checksum sidecar |
+| `polystrata-linux-aarch64.tar.gz` + `.sha256` | Self-contained Linux `aarch64` bundle + checksum sidecar |
+| `polystrata-windows-x86_64.zip` + `.sha256` | Self-contained Windows `x86_64` bundle + checksum sidecar |
+| `polystrata-manifest.txt` | Unified installer manifest (`<platform> <version> <filename> <sha256> <bytes>`) |
+| `SHA256SUMS.txt` | Standard SHA-256 checksum file (`<sha256>  <filename>`) covering all archives and installers |
+
+`polystrata-manifest.txt` must contain one non-comment line per platform:
+
+```text
+# platform version filename sha256 bytes
+macos-arm64 0.2.20 polystrata-macos-arm64.tar.gz <64-hex-sha256> <bytes>
+linux-x86_64 0.2.20 polystrata-linux-x86_64.tar.gz <64-hex-sha256> <bytes>
+linux-aarch64 0.2.20 polystrata-linux-aarch64.tar.gz <64-hex-sha256> <bytes>
+windows-x86_64 0.2.20 polystrata-windows-x86_64.zip <64-hex-sha256> <bytes>
+```
+
+Keep `polystrata-manifest.txt`, `SHA256SUMS.txt`, and each `<archive>.sha256` strictly consistent (lowercase 64-hex
+SHA-256 digests and exact byte sizes).
+
+## 2. Clean-checkout packaging hygiene
+
+Always build and pack every release archive from a **clean checkout or dedicated `git worktree`** at the exact release
+commit (`git status --short` must be empty). Never package directly out of a dirty development checkout.
+
+Before uploading any archive, verify:
+
+1. **Zero stray development files:** confirm archives contain no `.pytest_cache/`, `__pycache__/`, `*.pyc`, local
+   scratch `*.so` / `*.dylib` / `*.dll` builds, `.DS_Store`, `._*` AppleDouble entries, local `strata-*.json` run
+   configs, or log files.
+2. **Archive structure & integrity gates:**
+   - **macOS arm64 bundle:**
+     ```bash
+     python3 tools/packaging/mac/package_polystrata_macos.py \
+       --verify polystrata-macos-arm64.tar.gz
+     ```
+     Confirms `bin/polystrata`, `engine/strata-poly`, `engine/strata-vision`, bundled CPython, all `.metal` shaders,
+     verbatim `engine/metal/strata-quant-common.h`, completions, `VERSION`, `BUILD.json`, `LICENSE`, and zero path
+     traversal / escaping symlinks / AppleDouble files.
+   - **Linux x86_64 CUDA 13 engine verification:**
+     ```bash
+     bash tools/packaging/verify_poly_linux_artifact.sh <stage-dir> [archive-path]
+     ```
+     Confirms ELF targets, required CUDA SM architectures, GLIBC/GLIBCXX ceiling, `DT_NEEDED` allowlist, and
+     `BUILD.json` metadata.
+3. **Manifest & checksum parity:** recompute `sha256sum` / `shasum -a 256` and exact byte sizes on the final upload
+   directory and confirm every entry in `polystrata-manifest.txt`, `SHA256SUMS.txt`, and `*.sha256` matches.
+
+## 3. Strict sequential release flow
+
+Follow these four steps **in exact order**. Do **not** publish the GitHub Release before macOS signing and notarization
+finish: publishing early exposes an unsigned macOS archive to `releases/latest` and triggers the Homebrew tap workflow
+against the pre-signing SHA-256.
+
+### Step 1: Create a GitHub Pre-release and upload all assets
+
+1. Tag the frozen release commit (`vX.Y.Z`) and create a GitHub Release with **`--prerelease`** enabled:
+   ```bash
+   gh release create vX.Y.Z \
+     --repo simplexai-labs/PolyStrata \
+     --title "PolyStrata vX.Y.Z" \
+     --prerelease \
+     --notes-file RELEASE_NOTES.md \
+     polystrata-install.sh \
+     polystrata-install.ps1 \
+     polystrata-macos-arm64.tar.gz \
+     polystrata-macos-arm64.tar.gz.sha256 \
+     polystrata-linux-x86_64.tar.gz \
+     polystrata-linux-x86_64.tar.gz.sha256 \
+     polystrata-linux-aarch64.tar.gz \
+     polystrata-linux-aarch64.tar.gz.sha256 \
+     polystrata-windows-x86_64.zip \
+     polystrata-windows-x86_64.zip.sha256 \
+     polystrata-manifest.txt \
+     SHA256SUMS.txt
+   ```
+2. Confirm the release is marked **Pre-release** on GitHub. While it is a pre-release:
+   - `releases/latest/download/...` still serves the previous stable release.
+   - `.github/workflows/homebrew-tap.yml` automatically skips pre-releases and will not touch
+     `simplexai-labs/homebrew-tap`.
+
+### Step 2: Run `Sign macOS PolyStrata archive` with `upload=true`
+
+1. Verify the repository Actions secrets are configured:
+   - `MACOS_DEVELOPER_ID_P12_BASE64`
+   - `MACOS_DEVELOPER_ID_PASSWORD`
+   - `MACOS_NOTARY_KEY_JSON`
+2. Trigger the workflow [sign-macos-polystrata.yml](../../.github/workflows/sign-macos-polystrata.yml) manually:
+   ```bash
+   gh workflow run sign-macos-polystrata.yml \
+     --repo simplexai-labs/PolyStrata \
+     -f release_tag=vX.Y.Z \
+     -f archive_name=polystrata-macos-arm64.tar.gz \
+     -f upload=true
+   ```
+3. Wait for the workflow run to finish completely green and confirm every step in the log:
+   - `Validate macOS packaging and signing dry-run` passed.
+   - `Sign archive with Developer ID` signed every Mach-O with Hardened Runtime via `rcodesign` and passed
+     `package_polystrata_macos.py --verify`.
+   - `Notarize signed binaries` printed **`Apple notarization verdict: Accepted`**.
+   - `Upload signed archive, checksum, and updated manifests to release` completed `--clobber` upload of:
+     - signed `polystrata-macos-arm64.tar.gz`,
+     - updated `polystrata-macos-arm64.tar.gz.sha256`,
+     - synchronized `polystrata-manifest.txt` (updated `macos-arm64` SHA-256 and byte size),
+     - synchronized `SHA256SUMS.txt` (updated `polystrata-macos-arm64.tar.gz` SHA-256).
+4. Spot-check the release assets to confirm the `macos-arm64` digest matches across `polystrata-macos-arm64.tar.gz.sha256`,
+   `polystrata-manifest.txt`, and `SHA256SUMS.txt`.
+
+### Step 3: Promote Pre-release to stable Publish (triggers Homebrew Tap)
+
+Only after Step 2 is green and all platform checks have passed:
+
+1. Promote the pre-release to a stable published release (do **not** keep **Set as a pre-release** checked):
+   ```bash
+   gh release edit vX.Y.Z \
+     --repo simplexai-labs/PolyStrata \
+     --prerelease=false \
+     --latest
+   ```
+2. Watch the `release: [published]` run of [homebrew-tap.yml](../../.github/workflows/homebrew-tap.yml)
+   (`Update Homebrew Tap`). It requires `HOMEBREW_TAP_TOKEN` and automatically:
+   - reads the signed `polystrata-macos-arm64.tar.gz` SHA-256 from the release,
+   - renders `Formula/polystrata.rb` via [update_formula.py](homebrew/update_formula.py) from
+     [Formula/polystrata.rb](homebrew/Formula/polystrata.rb),
+   - validates Ruby syntax (`ruby -c`), and
+   - commits and pushes `Formula/polystrata.rb` to `simplexai-labs/homebrew-tap` (`main`).
+3. If the tap update needs to be re-run manually after fixing a token or tap issue, dispatch it explicitly:
+   ```bash
+   gh workflow run homebrew-tap.yml \
+     --repo simplexai-labs/PolyStrata \
+     -f release_tag=vX.Y.Z \
+     -f dry_run=false
+   ```
+
+### Step 4: Post-publish verification
+
+Verify every public install path before announcing the release:
+
+1. **Release download endpoints return HTTP 200:**
+   ```bash
+   for f in polystrata-install.sh polystrata-install.ps1 polystrata-manifest.txt SHA256SUMS.txt; do
+     code=$(curl -fsSLI -o /dev/null -w '%{http_code}' \
+       "https://github.com/simplexai-labs/PolyStrata/releases/latest/download/$f")
+     echo "$code  $f"
+   done
+   ```
+2. **Homebrew formula matches the signed release:**
+   Check `Formula/polystrata.rb` in `simplexai-labs/homebrew-tap` (`main`): `version` equals `X.Y.Z`, `url` points to
+   `.../releases/download/vX.Y.Z/polystrata-macos-arm64.tar.gz`, and `sha256` equals the post-signing digest from Step 2.
+3. **End-to-end install smoke checks:**
+   - **macOS (Homebrew):** `brew update && brew install simplexai-labs/tap/polystrata && polystrata --version && polystrata doctor`
+   - **macOS / Linux (one-line installer):**
+     `curl -fsSL https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.sh | sh` then
+     `polystrata --version` and `polystrata doctor`
+   - **Windows PowerShell (one-line installer):**
+     `irm https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.ps1 | iex` then
+     `polystrata --version` and `polystrata doctor`
+
+## 4. Failure & rollback notes
+
+- **Signing or notarization fails in Step 2:** leave the release as a **Pre-release**. Fix the archive, re-upload with
+  `gh release upload vX.Y.Z ... --clobber`, and re-run `Sign macOS PolyStrata archive`. Neither `releases/latest` nor
+  Homebrew is affected while the release stays a pre-release.
+- **Wrong asset uploaded after Publish:** re-upload the corrected file with `--clobber`, update
+  `polystrata-manifest.txt` and `SHA256SUMS.txt`, and if `polystrata-macos-arm64.tar.gz` changed, re-run Step 2
+  (`sign-macos-polystrata.yml` with `upload=true`) followed by a manual `homebrew-tap.yml` dispatch (`dry_run=false`).
