@@ -2003,6 +2003,66 @@ class Qwen4ThreeBitKvGuardrailAndBasinKvQsaTests(unittest.TestCase):
                 self.assertNotIn("--kv", cfg["args"])
                 self.assertFalse(any(str(x).startswith("--basinkv") for x in cfg["args"]), cfg["args"])
 
+    def test_launch_catalog_resolves_qwen4_and_poly_nvfp4_families(self):
+        """Regression for #1542: Catalog.tag_of() / model_folder() / sizes() / Runner.model_title must resolve QWEN4_FAMILIES and POLY_NVFP4_FAMILIES."""
+        from strata_cli.launch.catalog import Catalog, _merge_families
+        from strata_cli.launch.runner import Runner
+        from types import SimpleNamespace
+        from tools import strata_mcp
+
+        class _StubStrata:
+            def own_families(self):
+                return {}
+
+            def setup_module(self):
+                return setup
+
+            def tables(self):
+                return (setup.MODELS, setup.FAMILIES, setup.CONTEXTS, {})
+
+            def sizes_of(self, models, family):
+                dummy = object.__new__(strata_mcp.Strata)
+                dummy.setup_module = lambda: setup
+                return strata_mcp.Strata.sizes_of(dummy, models, family)
+
+            def sizes(self, family):
+                dummy = object.__new__(strata_mcp.Strata)
+                dummy.setup_module = lambda: setup
+                dummy.tables = self.tables
+                return strata_mcp.Strata.sizes(dummy, family)
+
+        cat = object.__new__(Catalog)
+        cat.strata = _StubStrata()
+        cat.tables = cat.strata.tables
+
+        merged = _merge_families(cat, setup.FAMILIES)
+        for fam_key in ("qwen4", "qwen4-gsq", "qwen4-gsq-swift"):
+            self.assertIn(fam_key, merged)
+            self.assertEqual(set(cat.strata.sizes(fam_key)), set(setup.QWEN4_FAMILIES[fam_key]["models"]))
+        self.assertEqual(cat.tag_of("qwen4", "UD-Q4_K_XL"), "qwen4-ud-q4_k_xl")
+        self.assertEqual(cat.model_name_of("qwen4", "UD-Q4_K_XL"), "qwen4-35b-a3b-ud-q4_k_xl")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(cat.model_folder(Path(tmp), "qwen4", "UD-Q4_K_XL"), Path(tmp) / "models" / "qwen4-UD-Q4_K_XL")
+        class _StubRunner(Runner):
+            @property
+            def catalog(self):
+                return cat
+
+        runner = object.__new__(_StubRunner)
+        runner.s = SimpleNamespace(family="qwen4")
+        self.assertEqual(runner.model_title(), setup.QWEN4_FAMILIES["qwen4"]["title"])
+        for nvfp4_fam, nvfp4_cfg in setup.POLY_NVFP4_FAMILIES.items():
+            self.assertIn(nvfp4_fam, merged)
+            first_model = next(iter(nvfp4_cfg["models"]))
+            self.assertIn(first_model, cat.strata.sizes(nvfp4_fam))
+            self.assertEqual(cat.tag_of(nvfp4_fam, first_model), (nvfp4_cfg.get("tag", "") + first_model).lower())
+            runner.s = SimpleNamespace(family=nvfp4_fam)
+            self.assertEqual(runner.model_title(), nvfp4_cfg["title"])
+        dummy_mcp = object.__new__(strata_mcp.Strata)
+        dummy_mcp.setup_module = lambda: setup
+        own_names = strata_mcp.Strata.own_size_names(dummy_mcp)
+        self.assertIn("UD-Q4_K_XL", own_names)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -893,10 +893,12 @@ class Strata:
 
     def sizes_of(self, models, family) -> list:
         """The family's sizes as setup lists them: an experimental one last (never the default)."""
-        own = (getattr(self.setup_module(), "OWN_PATH_FAMILIES", None) or {}).get(family) \
-            or (getattr(self.setup_module(), "HY4_FAMILIES", None) or {}).get(family) \
-            or (getattr(self.setup_module(), "QWEN4_FAMILIES", None) or {}).get(family) \
-            or (getattr(self.setup_module(), "POLY_NVFP4_FAMILIES", None) or {}).get(family)
+        s = self.setup_module()
+        own = None
+        for tbl in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "QWEN4_FAMILIES", "POLY_NVFP4_FAMILIES"):
+            own = (getattr(s, tbl, None) or {}).get(family)
+            if own:
+                break
         if own:
             return list(own["models"])
         return sorted((m for m in models if family in models[m].get("families", ("qwen", "swift"))),
@@ -905,12 +907,16 @@ class Strata:
     def sizes(self, family) -> dict:
         """A family's sizes, each with what the tables say of it: its own ("models"), else the ones that name it."""
         models, families, _ctx, _src = self.tables()
-        own = families[family].get("models")
-        if own is None:   # an own-path family (Hy4-Flash's .strata builds): its sizes are setup's table's, not MODELS
-            s = self.setup_module()
-            fam = (getattr(s, "OWN_PATH_FAMILIES", None) or {}).get(family) or (getattr(s, "HY4_FAMILIES", None) or {}).get(family)
-            if fam and any(m not in models for m in fam["models"]):
-                return dict(fam["models"])
+        s = self.setup_module()
+        fam = families.get(family)
+        own = fam.get("models") if isinstance(fam, dict) else None
+        if own is None:   # an own-path family (Hy4-Flash / Qwen4 / Poly NVFP4): its sizes are setup's table's, not MODELS
+            for tbl in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "QWEN4_FAMILIES", "POLY_NVFP4_FAMILIES"):
+                tfam = (getattr(s, tbl, None) or {}).get(family)
+                if tfam and isinstance(tfam.get("models"), dict):
+                    if any(m not in models for m in tfam["models"]) or fam is None:
+                        return dict(tfam["models"])
+                    break
         return own if own is not None else {m: models[m] for m in self.sizes_of(models, family)}
 
     # ---- paths

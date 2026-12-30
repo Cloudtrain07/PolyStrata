@@ -1100,8 +1100,13 @@ class Runner:
     def model_title(self) -> str | None:
         """The chosen model's title ("Q4 Lite Shape"), which the lines about its engine name instead of the geometry's name; None when the table has none."""
         try:
-            table = getattr(self.catalog.strata.setup_module(), "FAMILIES", None) or {}
-            title = (table.get(self.s.family) or (getattr(self.catalog.strata.setup_module(), "HY4_FAMILIES", None) or {}).get(self.s.family) or {}).get("title")
+            s = self.catalog.strata.setup_module()
+            fam = None
+            for tbl in ("FAMILIES", "OWN_PATH_FAMILIES", "HY4_FAMILIES", "QWEN4_FAMILIES", "POLY_NVFP4_FAMILIES"):
+                fam = (getattr(s, tbl, None) or {}).get(self.s.family)
+                if fam:
+                    break
+            title = (fam or {}).get("title")
             return title if isinstance(title, str) and title else None
         except Exception:                                    # noqa: BLE001
             return None
