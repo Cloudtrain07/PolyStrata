@@ -10,6 +10,7 @@
 #include "poly_env.hpp"
 #include "qwen4_metal_flat_prefill.hpp"
 #include "runtime.hpp"
+#include "shared_hn_scratch.hpp"
 #include "strata/poly/vmm_rollback.hpp"
 #include "vram_physical.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
@@ -3811,6 +3812,74 @@ size_t Engine::release_card_kv() {
 #else
     return 0;
 #endif
+}
+
+void Engine::zero_draft_gap(int64_t from, int64_t to) {
+    from = std::max<int64_t>(0, from);
+    to = std::min<int64_t>(to, opt_.max_context);
+    if (!draft_ || to <= from) return;
+    cover(to);
+    if (on_zero_draft_gap_custom(from, to)) return;
+    for (const Buf& b : bufs_) {
+        if (!b.draft || !b.p) continue;
+        if (b.per > 0) {
+            int64_t pfx_slots = 0;
+            int64_t eff_from = from;
+#if defined(STRATA_POLY_HAS_KV_COW)
+            if (kv_cow_pfx_ && b.kv_cow && kv_cow_pfx_len_ > 0) {
+                pfx_slots = kv_cow_pfx_len_ / b.per;
+                eff_from = std::max<int64_t>(from, kv_cow_pfx_len_);
+                if (to <= eff_from) continue;
+            }
+#endif
+            const int64_t first_log_slot = std::max<int64_t>(pfx_slots, eff_from / b.per);
+            const int64_t end_log_slot = (to + b.per - 1) / b.per;
+            if (end_log_slot <= first_log_slot) continue;
+            const size_t first_slot = (size_t) (first_log_slot - pfx_slots);
+            size_t end_slot = (size_t) (end_log_slot - pfx_slots);
+#if defined(STRATA_GPU_METAL)
+            const size_t max_slots = b.bytes ? (b.capacity / b.bytes) : 0;
+            end_slot = std::min<size_t>(end_slot, max_slots);
+#elif defined(STRATA_POLY_HAS_KV_COW)
+            if (b.kv_idx < kv_.size()) {
+                const size_t max_slots = b.bytes ? (kv_[b.kv_idx].mapped / b.bytes) : 0;
+                end_slot = std::min<size_t>(end_slot, max_slots);
+            }
+#endif
+            if (end_slot <= first_slot) continue;
+            const size_t off = first_slot * b.bytes;
+            const size_t len = (end_slot - first_slot) * b.bytes;
+            zero_vram((uint8_t*) b.p + off, len);
+        } else if (b.bytes) {
+            zero_vram(b.p, b.bytes);
+        }
+    }
+    on_zero_draft_gap(from, to);
+}
+
+void Engine::heal_draft_gap() {
+    if (!draft_ || draft_pos_ >= pos_) return;
+    zero_draft_gap(draft_pos_, pos_);
+    if (hn_) zero_vram(hn_, (size_t) draft_h_floats() * sizeof(float));
+    draft_pos_ = pos_;
+    ahead_pos_ = -1;
+}
+
+float* Engine::hn_write_tail(int n) {
+    const int hn_cap = per_seq_hn_rows_ > 0 ? per_seq_hn_rows_ : rows_;
+    return poly::resolve_hn_write_tail(hn_, hn_read_buf_, (size_t) draft_h_floats(), rows_, hn_cap, bound_,
+                                       hn_tail_shared_seq_, n);
+}
+
+float* Engine::consume_hn_read_base(int first, int n) {
+    const int hn_cap = per_seq_hn_rows_ > 0 ? per_seq_hn_rows_ : rows_;
+    const poly::HnReadBase r =
+        poly::resolve_consume_hn_read_base(hn_, hn_read_buf_, hn_cap, bound_, hn_tail_shared_seq_, draft_pos_ >= pos_,
+                                           block_layer_, first, n);
+    if (r.copy_row0_to_shared) {
+        copy2(hn_, hn_read_buf_, draft_h_floats(), nullptr, nullptr, 0, st_);
+    }
+    return r.base;
 }
 
 }  // namespace strata::poly

@@ -5196,4 +5196,56 @@ void Qwen4::release_cow_prefix(uint64_t id) {
     prune_qsa_cow_orphans();
 }
 
+void Qwen4::restore_whole_from_host(int64_t pos) {
+    if (pos <= 0 || !hk_format()) return;
+    cover(pos);
+    if (opt_.kv_format == KvFmt::kQ4_0) {   // the Q4_0 rows back, and the Q8_0 rows the attention reads made from them
+        const int kv_stride = n_kv_ * head_dim_;
+        const size_t q4_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
+        for (const CacheSlot& B : slots_) {
+            if (!B.k_q4 || !B.h_k_q4) continue;
+            ck(cudaMemcpy(B.k_q4, B.h_k_q4, (size_t) pos * q4_row, cudaMemcpyHostToDevice), "restore k_q4");
+            ck(cudaMemcpy(B.v_q4, B.h_v_q4, (size_t) pos * q4_row, cudaMemcpyHostToDevice), "restore v_q4");
+            dequant_q4_to_q8(B.k_q4, B.k_codes, B.k_scales, kv_stride, (int) pos, st_);
+            dequant_q4_to_q8(B.v_q4, B.v_codes, B.v_scales, kv_stride, (int) pos, st_);
+        }
+        ck(cudaStreamSynchronize(cs(st_)), "restore q4");
+        return;
+    }
+    if (k8v4_kv()) {
+        const int kv_stride = n_kv_ * head_dim_;
+        const int nb = kv_stride / 32;
+        const size_t crow = (size_t) kv_stride;
+        const size_t srow = (size_t) nb * sizeof(uint16_t);
+        const size_t q4_row = (size_t) nb * sizeof(block_q4_0);
+        if (!q4_stage_v_ || q4_stage_srows_ <= 0)
+            throw std::logic_error("restore_whole_from_host(k8v4): missing q4_stage_v_ buffer");
+        for (const CacheSlot& B : slots_) {
+            if (!B.k_codes || !B.h_k_codes || !B.h_k_scales || !B.h_v_q4) continue;
+            ck(cudaMemcpyAsync(B.k_codes, B.h_k_codes, (size_t) pos * crow, cudaMemcpyHostToDevice, cs(st_)),
+               "restore k_codes");
+            ck(cudaMemcpyAsync(B.k_scales, B.h_k_scales, (size_t) pos * srow, cudaMemcpyHostToDevice, cs(st_)),
+               "restore k_scales");
+            for (int64_t r = 0; r < pos; ) {
+                const int chunk = (int) std::min<int64_t>(pos - r, q4_stage_srows_);
+                ck(cudaMemcpyAsync(q4_stage_v_, (const uint8_t*) B.h_v_q4 + (size_t) r * q4_row,
+                                   (size_t) chunk * q4_row, cudaMemcpyHostToDevice, cs(st_)), "restore v_q4");
+                dequant_q4_to_q8(q4_stage_v_, B.v_codes + (size_t) r * kv_stride, B.v_scales + (size_t) r * nb,
+                                 kv_stride, chunk, st_);
+                r += chunk;
+            }
+        }
+        ck(cudaStreamSynchronize(cs(st_)), "restore k8v4");
+        return;
+    }
+    for (const CacheSlot& B : slots_) {
+        Q4HkLayer L;
+        hk_planes(B, L);
+        if (!L.plane[0].dev || !L.plane[0].host) continue;
+        for (int p = 0; p < L.n_planes; ++p)
+            ck(cudaMemcpy(L.plane[p].dev, L.plane[p].host, (size_t) pos * L.plane[p].row_bytes, cudaMemcpyHostToDevice),
+               "restore_whole_from_host");
+    }
+}
+
 }  // namespace strata::poly

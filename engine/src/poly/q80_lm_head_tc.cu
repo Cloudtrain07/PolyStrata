@@ -614,14 +614,13 @@ bool device_is_sm80_q80_wide_tc() noexcept {
         return false;
     }
 
-    const void* const fns[5] = {
+    const void* const fns[4] = {
         reinterpret_cast<const void*>(q80_wide_tc_kernel<4, 1, 2, 4>),
         reinterpret_cast<const void*>(q80_wide_tc_kernel<4, 2, 2, 4>),
         reinterpret_cast<const void*>(q80_wide_tc_kernel<4, 2, 3, 4>),
         reinterpret_cast<const void*>(q80_wide_tc_kernel<4, 2, 4, 4>),
-        reinterpret_cast<const void*>(q80_indexed_wide_tc_kernel<4, 2, 4>),
     };
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 4; ++i) {
         cudaFuncAttributes fa{};
         const cudaError_t err = cudaFuncGetAttributes(&fa, fns[i]);
         if (err == cudaErrorStreamCaptureUnsupported) {
@@ -635,6 +634,43 @@ bool device_is_sm80_q80_wide_tc() noexcept {
         }
     }
     if (dev < 64) sm_cache[dev].store(2, std::memory_order_release);
+    return true;
+}
+
+bool device_is_sm80_q80_indexed_wide_tc() noexcept {
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static std::atomic<int> sm80_cache[64];
+    if (dev < 64) {
+        const int cached = sm80_cache[dev].load(std::memory_order_acquire);
+        if (cached != 0) return cached == 2;
+    }
+
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (major < 8) {
+        if (dev < 64) sm80_cache[dev].store(1, std::memory_order_release);
+        return false;
+    }
+
+    cudaFuncAttributes fa{};
+    const cudaError_t err = cudaFuncGetAttributes(&fa, q80_indexed_wide_tc_kernel<4, 2, 4>);
+    if (err == cudaErrorStreamCaptureUnsupported) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (err != cudaSuccess || fa.ptxVersion < 80 || fa.binaryVersion < 80) {
+        (void) cudaGetLastError();
+        if (dev < 64) sm80_cache[dev].store(1, std::memory_order_release);
+        return false;
+    }
+    if (dev < 64) sm80_cache[dev].store(2, std::memory_order_release);
     return true;
 }
 
@@ -704,6 +740,7 @@ bool try_cuda_q80_wide_tc(const void* w, const void* x_q8_1, float* y,
 bool try_cuda_q80_indexed_wide_tc(const void* w, const int32_t* ids, const void* x_q8_1,
                                   float* y, int n_in, int count, int cols, void* stream) {
     if (!cuda_q80_wide_tc_enabled()) return false;
+    if (!device_is_sm80_q80_indexed_wide_tc()) return false;
     if (!cuda_q80_indexed_wide_tc_fit(w, ids, x_q8_1, y, n_in, count, cols)) return false;
 
     const auto* wb = static_cast<const Q80Block*>(w);
