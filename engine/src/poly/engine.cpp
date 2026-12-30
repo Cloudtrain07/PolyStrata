@@ -5636,16 +5636,13 @@ float Engine::shape_f(const char* key) const {
 // model's and not a file's: a file that leaves it out can take it from another file of the model (draft_model).
 // One converter gives the block a token table or an output matrix of its own, which this engine does not run.
 void Engine::load_shape() {
-    const int block_count = shape_i("block_count");
-    const MetaValue* nextn = meta_in(*gg_, "nextn_predict_layers");
-    const int nextn_n = nextn ? (int) nextn->u : 0;
-    if (nextn_n < 0 || nextn_n > block_count)
-        throw std::runtime_error("invalid nextn_predict_layers (" + std::to_string(nextn_n) + ")");
-    // Subtract nextn_predict_layers only when trailing blocks actually hold nextn tensors (#1330).
-    const int cand = block_count - nextn_n;
-    const bool has_nextn =
-        nextn_n > 0 && (gg_->find(blk(cand, "nextn.eh_proj.weight")) || gg_->find(blk(cand, "nextn.enorm.weight")));
-    n_layer_ = has_nextn ? cand : block_count;
+    const MetaValue* arch_v = gg_->get("general.architecture");
+    const std::string arch_s = arch_v ? arch_v->s : std::string{};
+    const MetaValue* blocks = meta_in(*gg_, "block_count");
+    if (!blocks) throw std::runtime_error("the GGUF has no " + arch_s + ".block_count");
+    const uint64_t block_count = blocks->u;
+    const int nextn_n = engine_detail::effective_nextn_layers(*gg_, arch_s, block_count);
+    n_layer_ = (int) (block_count - (uint64_t) nextn_n);
     const bool ext_block_drafter = !opt_.draft_model.empty() && !dg_;
     bool native_batch_df2 = false;
     bool split_df2 = false;
@@ -5677,7 +5674,7 @@ void Engine::load_shape() {
                                    native_batch_df2 || batch_df2_configured(), split_df2)) {
         const std::string probe = blk(n_layer_, "nextn.eh_proj.weight");
         if (dg_ && dg_->find(probe)) block_ = dg_.get();
-        else if (nextn && nextn->u == 1 && gg_->find(probe)) block_ = gg_.get();
+        else if (nextn_n == 1 && gg_->find(probe)) block_ = gg_.get();
         else if (dg_)
             throw std::runtime_error(opt_.draft_model + " has no block that guesses ahead for this model: no tensor " +
                                      probe);
@@ -6253,10 +6250,10 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     bool file_has_nextn = false;
     if (cards > 1) {
         const MetaValue* blocks = file.get(name + ".block_count");
-        const MetaValue* nextn = file.get(name + ".nextn_predict_layers");
         if (!blocks) throw std::runtime_error("the GGUF has no " + name + ".block_count");
-        file_has_nextn = nextn != nullptr && nextn->u > 0;
-        const int n_layer_total = (int) blocks->u - (nextn ? (int) nextn->u : 0);
+        const int nextn_n = engine_detail::effective_nextn_layers(file, name, blocks->u);
+        file_has_nextn = nextn_n > 0;
+        const int n_layer_total = (int) (blocks->u - (uint64_t) nextn_n);
         // Inkling 2's loop runs on one card: a later pass of it runs the core's layers again (Inkling2::next_layer())
         int keep_lo = 0, keep_hi = 0, loop_runs = 1;
         bool df2_pinned = false;
@@ -11175,6 +11172,7 @@ void Engine::lend_prompt() {
     if (prompt_lent_ || !prompt_lends_ || freeze_experts_ || (!exp_ && !slab_experts_enabled()) || all_cached()) return;
     finish_async_loan_return(true);
     sync_st("a prompt's buffers");
+    on_before_lend_prompt();
     const size_t unmapped_prompt = prompt_map_.mapped;
     vmm_unmap(prompt_map_, 0);
     prompt_lent_ = true;

@@ -1837,9 +1837,9 @@ __global__ void __launch_bounds__(128) idx_score4_wmma12_kernel(
     __syncthreads();
     const float qmax = fmaxf(fmaxf(s_part[0], s_part[1]), fmaxf(s_part[2], s_part[3]));
     int qe = 0;
-    if (qmax > 0.0f) frexpf(qmax, &qe);
-    const float qup = ldexpf(1.0f, 14 - qe);
-    const float qdown = ldexpf(1.0f, qe - 14);
+    if (qmax >= 1e-30f) frexpf(qmax, &qe);
+    const float qup = (qmax >= 1e-30f) ? ldexpf(1.0f, 14 - qe) : 1.0f;
+    const float qdown = (qmax >= 1e-30f) ? ldexpf(1.0f, qe - 14) : 1.0f;
     for (int i = t; i < 16 * 4 * 128; i += 128) {
         const int qr = i >> 9, rem = i & 511, h = rem >> 7, d = rem & 127;
         const float v = qr < nq ? q[((size_t) (q0 + qr) * 4 + (size_t) h) * 128 + (size_t) d] * qup : 0.0f;
@@ -1950,9 +1950,9 @@ __global__ void __launch_bounds__(128) idx_score4_cuda_tc_kernel(
     __syncthreads();
     const float qmax = fmaxf(fmaxf(s_part[0], s_part[1]), fmaxf(s_part[2], s_part[3]));
     int qe = 0;
-    if (qmax > 0.0f) frexpf(qmax, &qe);
-    const float qup = ldexpf(1.0f, 14 - qe);
-    const float qdown = ldexpf(1.0f, qe - 14);
+    if (qmax >= 1e-30f) frexpf(qmax, &qe);
+    const float qup = (qmax >= 1e-30f) ? ldexpf(1.0f, 14 - qe) : 1.0f;
+    const float qdown = (qmax >= 1e-30f) ? ldexpf(1.0f, qe - 14) : 1.0f;
     for (int i = t; i < 8 * 4 * 128; i += 128) {
         const int qr = i >> 9, rem = i & 511, h = rem >> 7, d = rem & 127;
         const float v = qr < nq ? q[((size_t) (q0 + qr) * 4 + (size_t) h) * 128 + (size_t) d] * qup : 0.0f;
@@ -2044,12 +2044,24 @@ bool nemo_cuda_sm80_card() {
         (void) cudaGetLastError();
         return false;
     }
-    static int cached[16] = {};
-    if (dev >= 0 && dev < 16 && cached[dev] != 0) return cached[dev] > 0;
+    static std::atomic<int> cached[64]{};
+    if (dev >= 0 && dev < 64) {
+        const int v = cached[dev].load(std::memory_order_relaxed);
+        if (v != 0) return v > 0;
+    }
     int major = 0;
-    const bool ok =
-        (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) && (major >= 8);
-    if (dev >= 0 && dev < 16) cached[dev] = ok ? 1 : -1;
+    bool ok = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) && (major >= 8);
+    if (ok) {
+        cudaFuncAttributes fa{};
+        if (cudaFuncGetAttributes(&fa, idx_score4_cuda_tc_kernel) != cudaSuccess ||
+            fa.ptxVersion < 80 || fa.binaryVersion < 80) {
+            (void) cudaGetLastError();
+            ok = false;
+        }
+    } else {
+        (void) cudaGetLastError();
+    }
+    if (dev >= 0 && dev < 64) cached[dev].store(ok ? 1 : -1, std::memory_order_relaxed);
     return ok;
 }
 #endif

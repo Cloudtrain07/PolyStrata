@@ -5681,7 +5681,7 @@ int serve(Session& ss) {
                     }
                     const bool use_lev_draft = ss.leviathan && !on_card && sl.s.temperature > 0.f;
                     const bool use_dcut = strata::poly::should_use_solo_dcut(
-                        /*guesses_at_once=*/true, engine.is_dmtp_active(), use_lev_draft, Guesses::dcut_enabled(),
+                        engine.guesses_at_once(), engine.is_dmtp_active(), use_lev_draft, Guesses::dcut_enabled(),
                         strata::poly::leviathan_dcut_enabled(engine.default_solo_leviathan_dcut()));
                     const float df2_conf_cut =
                         (engine.guesses_at_once() && !engine.is_dmtp_active()) ? engine.effective_dflash2_conf_cut()
@@ -5689,7 +5689,7 @@ int serve(Session& ss) {
                     const int64_t solo_swaps0 = engine.stats().swapped_experts;
                     ++solo_df2.decode_steps;
                     const bool ask = !solo_sam_copy && tb_allows_spec &&
-                                     solo_df2.guesses.begin(/*blocks=*/true, solo_df2.policy, /*at_once=*/true);
+                                     solo_df2.guesses.begin(/*blocks=*/true, solo_df2.policy, engine.guesses_at_once());
                     const auto count = [&](int in, int n, bool fused = false) {
                         const bool warmup = strata::poly::is_stream_warmup_round(
                             metal_stream_warmup_rounds(), engine_all_cached(engine), solo_df2.decode_steps,

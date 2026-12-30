@@ -42,6 +42,7 @@ protected:
     size_t prompt_extra_bytes(bool lends) const override;
     void set_prompt_extra(void* p, size_t bytes) override;
     void on_prompt_mapped() override;
+    void on_before_lend_prompt() override;
     void prepare_lm_head() override;
 #if !defined(STRATA_GPU_METAL)
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;

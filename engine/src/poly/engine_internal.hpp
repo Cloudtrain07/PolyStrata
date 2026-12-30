@@ -212,6 +212,19 @@ inline constexpr size_t vmm_unit(size_t grain) noexcept { return up_to(size_t(2)
 size_t vmm_piece(size_t reserved, size_t first, size_t bytes, size_t piece, size_t unit);
 #endif
 
+// Effective embedded nextn_predict_layers: subtract only when trailing blocks hold nextn tensors (#1330).
+template <class GgufT>
+inline int effective_nextn_layers(const GgufT& g, const std::string& arch, uint64_t block_count) {
+    const auto* nextn = g.get(arch + ".nextn_predict_layers");
+    if (!nextn || nextn->u == 0) return 0;
+    if (nextn->u > block_count)
+        throw std::runtime_error("invalid nextn_predict_layers (" + std::to_string(nextn->u) + ")");
+    const uint64_t cand = block_count - nextn->u;
+    const std::string pfx = "blk." + std::to_string(cand) + ".";
+    const bool has_nextn = g.find(pfx + "nextn.eh_proj.weight") || g.find(pfx + "nextn.enorm.weight");
+    return has_nextn ? (int) nextn->u : 0;
+}
+
 }  // namespace engine_detail
 
 }  // namespace strata::poly

@@ -1007,6 +1007,9 @@ public:
     virtual float default_mtp_draw_temp_scale() const noexcept {
         return next_ ? next_->default_mtp_draw_temp_scale() : 0.4f;
     }
+    /// Called by Engine::lend_prompt() before unmapping prompt_map_ so architectures with auxiliary
+    /// copy streams can drain any in-flight async DMA into prompt-mapped buffers.
+    virtual void on_before_lend_prompt() {}
     /// True when the active model family supplies its own block drafter (e.g. DFlash2), independent of all_cached().
     bool has_own_blocks() const { return next_ ? next_->has_own_blocks() : own_blocks(); }
     /// True when this engine runs as part of a multi-GPU `--layer-split` pipeline.

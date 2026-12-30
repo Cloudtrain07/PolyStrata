@@ -1207,6 +1207,18 @@ void Nemochonk::on_prompt_mapped() {
     gqa_stage_use_armed_ = false;
 }
 
+void Nemochonk::on_before_lend_prompt() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (gqa_copy_st_) {
+        (void) cudaStreamSynchronize(cs(gqa_copy_st_));
+        (void) cudaGetLastError();
+    }
+    h_prompt_in_async_ = false;
+    gqa_stage_use_armed_ = false;
+    for (int b = 0; b < kGqaBounceSlots; ++b) gqa_bounce_armed_[b] = false;
+#endif
+}
+
 #if !defined(STRATA_GPU_METAL)
 bool Nemochonk::ro_verify_supported() const {
 #if defined(STRATA_GPU_SYCL)
@@ -1601,6 +1613,7 @@ void Nemochonk::load_extra(const uint8_t* src, int64_t pos) {
 }
 
 void Nemochonk::on_reset() {
+    on_before_lend_prompt();
     if (BasinKvPool* pool = basinkv_cur()) pool->reset_all(st_);
 }
 
@@ -2723,21 +2736,24 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 if (stage_slot_exp_[sl] >= 0) cache_slot[(size_t) stage_slot_exp_[sl]] = (int) sl;
                 else ++empty_slots;
             }
-            // During multi-call layer-major reads, an expert copied into an empty stage slot is reused across
-            // the remaining calls of the layer: lower the cold admission threshold for empty slots while keeping
-            // stream_min_uses_ for evicting already-resident stage entries.
-            const int empty_min_uses =
-                (!stream_min_uses_explicit_ && in_read_ && empty_slots > 0) ? std::min(stream_min_uses_, 4)
-                                                                            : stream_min_uses_;
+            // During long multi-call layer-major reads (n >= 512), an expert copied into an empty stage slot is
+            // reused across the remaining calls of the layer: allow empty-slot admission above 4 uses without
+            // slowing short prompts (< 512 tokens) or ever letting a low-use miss outrank a cached hit.
+            const bool allow_empty_admit = !stream_min_uses_explicit_ && in_read_ && empty_slots > 0 && n >= 512;
+            const int empty_min_uses = allow_empty_admit ? std::min(stream_min_uses_, 4) : stream_min_uses_;
             sc.reserve(256);
+            std::vector<StreamCand> empty_cands;
+            if (allow_empty_admit && empty_min_uses < stream_min_uses_) empty_cands.reserve(256);
             for (int e = 0; e < n_expert_; ++e) {
                 const int u = s_cpu_counts_[(size_t) e];
                 if (u <= 0) continue;
                 const int sl = cache_slot[(size_t) e];
                 if (sl >= 0) {
                     sc.push_back({u, u, e, sl});
-                } else if (u > empty_min_uses) {
-                    sc.push_back({u - empty_min_uses, u, e, -1});
+                } else if (u > stream_min_uses_) {
+                    sc.push_back({u - stream_min_uses_, u, e, -1});
+                } else if (allow_empty_admit && u > empty_min_uses) {
+                    empty_cands.push_back({u, u, e, -1});
                 }
             }
             std::sort(sc.begin(), sc.end(), [](const StreamCand& a, const StreamCand& b) {
@@ -2766,14 +2782,25 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             for (const StreamCand& c : sc) {
                 if (c.slot >= 0) continue;
                 if (fi >= free_slots.size()) break;
-                const int sl = free_slots[fi];
-                // Only admit low-use misses (empty_min_uses < u <= stream_min_uses_) into genuinely empty slots.
-                if (c.uses <= stream_min_uses_ && stage_slot_epoch_[(size_t) sl] >= 0) continue;
-                ++fi;
+                const int sl = free_slots[fi++];
                 s_slot_[(size_t) c.e] = sl;
                 stage_slot_exp_[(size_t) sl] = c.e;
                 stage_slot_epoch_[(size_t) sl] = stage_epoch_;
                 copy_list.emplace_back(sl, c.e);
+            }
+            if (!empty_cands.empty() && fi < free_slots.size() && stage_slot_epoch_[(size_t) free_slots[fi]] < 0) {
+                std::sort(empty_cands.begin(), empty_cands.end(), [](const StreamCand& a, const StreamCand& b) {
+                    if (a.uses != b.uses) return a.uses > b.uses;
+                    return a.e < b.e;
+                });
+                for (const StreamCand& c : empty_cands) {
+                    if (fi >= free_slots.size() || stage_slot_epoch_[(size_t) free_slots[fi]] >= 0) break;
+                    const int sl = free_slots[fi++];
+                    s_slot_[(size_t) c.e] = sl;
+                    stage_slot_exp_[(size_t) sl] = c.e;
+                    stage_slot_epoch_[(size_t) sl] = stage_epoch_;
+                    copy_list.emplace_back(sl, c.e);
+                }
             }
             // Sweep host mmap / page-cache memory in ascending file order for sequential prefetch bandwidth.
             std::sort(copy_list.begin(), copy_list.end(),
@@ -2825,6 +2852,15 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         const bool par_copy_no_cpu =
             !cpu_any && copy_list.size() >= (size_t) kGqaBounceSlots && gqa_copy_bounce_ && gqa_copy_ev_[0] &&
             workers_ != nullptr && workers_->threads() >= 2;
+        // Declared BEFORE copy_thr/copy_guard so exception unwinding joins copy_thr first, then drains
+        // any in-flight async DMA on gqa_copy_st_ before prompt_map_ can ever be unmapped.
+        struct GqaCopyUnwindGuard {
+            Nemochonk* self;
+            bool committed = false;
+            ~GqaCopyUnwindGuard() {
+                if (!committed) self->on_before_lend_prompt();
+            }
+        } copy_unwind_guard{this, false};
         std::thread copy_thr;
         // Declared after copy_thr and every local captured by reference so unwinding joins
         // copy_thr before any referenced stack variable is destroyed.
@@ -3114,6 +3150,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         if (copy_err != cudaSuccess) ck(copy_err, "streamed expert copy");
         if (!copy_list.empty() && n_stream_chunks > 0 && gqa_copy_done_ev_)
             ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) gqa_copy_done_ev_, 0), "streamed expert wait");
+        copy_unwind_guard.committed = true;
         for (int ci = n_res_chunks; ci < n_total_chunks; ++ci) launch_chunk(ci);
         if (n_stream_chunks > 0 && gqa_stage_use_ev_) {
             ck(cudaEventRecord((cudaEvent_t) gqa_stage_use_ev_, cs(st_)), "stage use ev");
