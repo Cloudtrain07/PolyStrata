@@ -1,0 +1,220 @@
+{
+  "schema_version": "polystrata-bench-evidence/v2",
+  "classification": "COUNT_MATCHED_IDENTITY_UNVERIFIED",
+  "reproducibility_classification": "NON_REPLAYABLE_HISTORICAL_INPUTS_PRIVATE",
+  "comparison_scope": "full_software_stack_not_kernel_only",
+  "standard_v1_equivalent": false,
+  "timing_boundary_standard": "aligned_segment_sums_with_request_done_audit_columns",
+  "measurement_dates": {
+    "windows_w3d_utc": "2026-12-24",
+    "windows_w3d_local_utc_plus_7": "2026-12-25",
+    "windows_p2a_utc": "2026-12-25",
+    "windows_p2a_local_utc_plus_7": "2026-12-25",
+    "linux_cachyos_utc": "2026-12-29",
+    "linux_cachyos_local_utc_plus_7": "2026-12-29",
+    "same_day_comparison": false
+  },
+  "engine": {
+    "tag": "v0.2.20-poly.17",
+    "commit": "bac6c1c3e26990e20ba6a17304d3ef5e5d4be63e",
+    "abi_rev": 56,
+    "build_options": {
+      "CMAKE_BUILD_TYPE": "Release",
+      "CMAKE_CUDA_ARCHITECTURES": "75",
+      "STRATA_POLY_MMQ": "OFF",
+      "STRATA_PORTABLE": "OFF"
+    },
+    "windows_binary_sha256": "fa453ef319815463494bd942d3cca36ff1ab55270b3b8e9781451b56e57e4d1a",
+    "linux_binary_sha256": "026c31de222c71fb524060a20867f76607fe56147c332366ee4b646349d05a68",
+    "availability": "retained_privately_build_from_public_commit"
+  },
+  "model": {
+    "name": "Swift-Qwen4-35B-A3B UD-IQ4_XS",
+    "shards": [
+      {
+        "filename": "Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf",
+        "bytes": 20516282336,
+        "sha256": "5789d454f5edafd01ad383212d223d30ed7c6859c1525f98f8c251adb45bb2b3"
+      },
+      {
+        "filename": "Swift-Qwen4-35B-A3B-IQ4_XS-00002-of-00002.gguf",
+        "bytes": 11520258240,
+        "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      }
+    ],
+    "availability": "external_model_weights_not_in_pr"
+  },
+  "retained_private_inputs": {
+    "availability": "private_not_cleared_for_redistribution",
+    "reason": "Fixtures derive from private research documents/code/logs (W3-D contains archived engine log text and Windows paths); seed expert profile is private retained state. Sanitizing changes SHA-256 identity.",
+    "seed_expert_profile": {
+      "bytes": 149552,
+      "sha256": "03a6057febe08baa8c538ea986e9435051a62fb440c01f0f18ff5326626db4bf"
+    },
+    "request_fixtures": {
+      "P2A_S": {
+        "prompt_tokens": 2048,
+        "max_tokens": 384,
+        "request_sha256": "8bb64d6da3412eee995ef78a99743335248a0a29b39315ee40b034c53b83915b"
+      },
+      "P2A_C": {
+        "prompt_tokens": 2048,
+        "max_tokens": 384,
+        "request_sha256": "a4d518819f59fdb0226e88a943670228bf085719454deb23846b84c1c0790c4f"
+      },
+      "P2A_R": {
+        "prompt_tokens": 2048,
+        "max_tokens": 384,
+        "request_sha256": "197c02ac1007d312bf6538ad5a64fc8f59bd3ded2071ab96f6f88ad4c9ebaf1b"
+      },
+      "W3-D": {
+        "prompt_tokens": 40960,
+        "max_tokens": 256,
+        "request_sha256": "e4b827f823463992f9c8c4e83bf5805f9b2e1730bdc480efde2ddb481cc5b1a5"
+      }
+    }
+  },
+  "observed_invariants": {
+    "resident_experts": [
+      1258,
+      977
+    ],
+    "effective_vram_reserves_mib": [
+      304,
+      336
+    ],
+    "htod_bytes_per_request": 13679198208,
+    "htod_count_per_request": 466,
+    "cached_tokens_per_request": 0,
+    "windows_historical_vram_physical_exception": true,
+    "observed_utf8_content_parity_sha256": {
+      "P2A_S": "06546f40658a6a057b8b29f7aa0b9a33a85bd086eb5201ef6a92edd6f9507fcc",
+      "W3-D": "2fa4dca67e4ac8d478fc9982cfb7f8fb8262c3eb2224172b9cea4d3f94b4f4d2"
+    }
+  },
+  "dataset_accounting": {
+    "primary_included_runs": [
+      {
+        "run_id": "mmq-p2a-owner-r2",
+        "platform": "windows_11",
+        "workloads": [
+          "P2A_S",
+          "P2A_C",
+          "P2A_R"
+        ],
+        "rows": 12,
+        "availability": "raw_traces_retained_privately"
+      },
+      {
+        "run_id": "mmq-p1c2-owner",
+        "platform": "windows_11",
+        "workloads": [
+          "W3-D"
+        ],
+        "rows": 4,
+        "availability": "raw_traces_retained_privately"
+      },
+      {
+        "run_id": "osb01b_c1_primary_r2",
+        "platform": "linux_cachyos",
+        "workloads": [
+          "P2A_S",
+          "W3-D"
+        ],
+        "rows": 8,
+        "availability": "raw_traces_retained_privately"
+      },
+      {
+        "run_id": "osb01b_c1_support_r1",
+        "platform": "linux_cachyos",
+        "workloads": [
+          "P2A_C",
+          "P2A_R"
+        ],
+        "rows": 8,
+        "availability": "raw_traces_retained_privately"
+      }
+    ],
+    "windows_pairs_per_workload": 2,
+    "linux_pairs_per_workload": 2,
+    "total_included_requests": 32,
+    "interrupted_attempt": {
+      "run_id": "osb01b_c1_primary_r1",
+      "started_utc": "2026-12-29T15:31:18Z",
+      "residency_policy": "allow-relaxed-deployment",
+      "ssh_reset_observed_utc": "2026-12-29T15:33:40Z",
+      "sighup_status": "inferred_not_directly_logged",
+      "completed_rows_excluded": 3,
+      "cancelled_rows_excluded": 1,
+      "published_separately_in": "interrupted_observations.csv",
+      "prospective_whole_attempt_exclusion_rule": false
+    }
+  },
+  "public_files": {
+    "README.md": {
+      "sha256": "5fab99fe06033d3c75a8960d64194bcd6efd107ca3b6f5a2f5f50405556f7e5e",
+      "bytes": 21151,
+      "availability": "public_in_pr_folder"
+    },
+    "REPRODUCE.md": {
+      "sha256": "607cb723143ded00e6f3247b5a45ab0d839d7623ac0ec2e1113afbf347b43fc2",
+      "bytes": 11455,
+      "availability": "public_in_pr_folder"
+    },
+    "results.csv": {
+      "sha256": "87965d32ccba56211ca1703b63d29f25d15ada80857bb7d943739c50a0cd8622",
+      "bytes": 8584,
+      "availability": "public_in_pr_folder"
+    },
+    "interrupted_observations.csv": {
+      "sha256": "50fb52ee9550b9e7f55652e5edfdbfe4c9ea6a97ef66e5333a3690b4650b159e",
+      "bytes": 1750,
+      "availability": "public_in_pr_folder"
+    },
+    "config.template.json": {
+      "sha256": "dcff077262357c09ff98b673a05421c266c05f15f519e2c9f560d7f1889c1ca4",
+      "bytes": 2176,
+      "availability": "public_in_pr_folder"
+    },
+    "sanitized-logs.md": {
+      "sha256": "7fdbd125f71af7c02bcc25152ccbb7fb76ce55249ad5ab1b14441c5f23907f8f",
+      "bytes": 7456,
+      "availability": "public_in_pr_folder"
+    },
+    "verify_recompute.py": {
+      "sha256": "d6f3aa216d91cd6a3af3e5a493afb3c11f30e77c1fa9413634095e9498fcd752",
+      "bytes": 7247,
+      "availability": "public_in_pr_folder"
+    }
+  },
+  "historical_report_scope": {
+    "submission_type": "historical_community_benchmark_report",
+    "reproducibility_classification": "NON_REPLAYABLE_HISTORICAL_INPUTS_PRIVATE",
+    "exact_external_replay_possible": false,
+    "maintainer_acceptance": "discretionary_not_preapproved"
+  },
+  "public_verifier_scope": {
+    "script": "verify_recompute.py",
+    "inputs_read": [
+      "results.csv",
+      "interrupted_observations.csv"
+    ],
+    "checks_performed": [
+      "32 primary rows in results.csv",
+      "cached_tokens == 0 and htod_bytes == 13679198208 on all 32 primary rows",
+      "expected content_sha256 strings on P2A_S and W3-D primary rows",
+      "10 decode/draft/CPU/hit columns blank on W3-D and non-blank on P2A_*",
+      "implied_verify_steps == completion_tokens - drafts_accepted and abs(mtp_acceptance_rate - drafts_accepted/drafts_offered) < 1e-5",
+      "2 Windows + 2 Linux rows in each of 8 workload x phase groups",
+      "4 rows in interrupted_observations.csv",
+      "prints selected group medians, relative % deltas, interrupted sensitivity deltas, and echoed cancellation note"
+    ],
+    "not_verified_by_public_script": [
+      "min-max ranges, percentage-point (pp) deltas, and ms/step deltas",
+      "recomputation of throughput rates from raw tokens and durations",
+      "README.md table/prose consistency or evidence-manifest.json digests",
+      "3+1 interrupted row split, SSH reset journal entry, or cancellation event authenticity",
+      "private raw trace JSONs, SSE streams, or historical workload replay"
+    ]
+  }
+}
