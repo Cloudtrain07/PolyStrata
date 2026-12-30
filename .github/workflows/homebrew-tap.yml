@@ -129,12 +129,18 @@ jobs:
           fi
 
           # Never publish prerelease tags to the stable Homebrew tap main branch.
-          if [ "$EVENT_NAME" = "release" ] && { [ "$IS_PRERELEASE" = "true" ] || [ "${tag#*-}" != "$tag" ]; }; then
+          # Stable PolyStrata tags follow vX.Y.Z or vX.Y.Z-poly.N; any other hyphenated
+          # suffix (such as -rc, -alpha, -beta, -probe) is treated as a prerelease tag.
+          is_prerelease_tag=false
+          if [ "${tag#*-}" != "$tag" ] && ! printf '%s\n' "$tag" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+-poly\.[0-9]+$'; then
+            is_prerelease_tag=true
+          fi
+          if [ "$EVENT_NAME" = "release" ] && { [ "$IS_PRERELEASE" = "true" ] || [ "$is_prerelease_tag" = "true" ]; }; then
             echo "::notice::Prerelease $tag detected; skipping stable Homebrew tap push."
             echo "ready=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$tap_branch" = "main" ] && [ "${tag#*-}" != "$tag" ]; then
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$tap_branch" = "main" ] && [ "$is_prerelease_tag" = "true" ]; then
             echo "::notice::Prerelease $tag cannot be pushed to stable branch main; skipping Homebrew tap push."
             echo "ready=false" >> "$GITHUB_OUTPUT"
             exit 0
