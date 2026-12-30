@@ -27842,6 +27842,124 @@ int main() {
     pinned_turn0_prescreenshot_protection_and_state_arena_test();
     multimodal_radix_active_fork_cases();
     align_radix_checkpoints_and_retention_cases();
+    // Cold session/cache restore under --kv-block-stage-above must pre-demote staged KV before loading
+    // rows >= kv_stage_above (when pos_ is still 0 after reset()), while leaving shorter restores whole.
+    {
+        struct StagedFake : Fake {
+            bool staged = true;
+            bool demoted = false;
+            int stage_above = 64;
+            int64_t whole_vram_cap = 96;
+            int demote_calls = 0;
+            int force_demote_calls = 0;
+            bool loaded_above_stage_whole = false;
+
+            bool kv_staged() const { return staged; }
+            bool kv_demoted() const { return demoted; }
+            int kv_stage_above() const { return stage_above; }
+            void demote_kv(bool force = false) {
+                if (!staged || demoted) return;
+                if (!force && at < stage_above) return;
+                ++demote_calls;
+                if (force) ++force_demote_calls;
+                demoted = true;
+            }
+            void reset() {
+                Fake::reset();
+                demoted = false;
+            }
+            void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+                if (!demoted && first + n >= stage_above) loaded_above_stage_whole = true;
+                if (!demoted && first + n > whole_vram_cap)
+                    throw std::runtime_error("KvFull: whole-VRAM attention cache exceeded during cold restore");
+                Fake::load_rows(src, from, count, first, n);
+            }
+        };
+
+        const auto make_ids = [](int64_t n, int32_t base) {
+            std::vector<int32_t> out((size_t) n);
+            for (int64_t i = 0; i < n; ++i) out[(size_t) i] = base + (int32_t) i;
+            return out;
+        };
+
+        // 1) Long session restore (160 >= stage_above=64, > whole_vram_cap=96) pre-demotes before row 0.
+        std::string saved_long, saved_short;
+        const std::vector<int32_t> long_ids = make_ids(160, 1000);
+        const std::vector<int32_t> short_ids = make_ids(32, 2000);
+        {
+            CacheOptions o;
+            o.park_mib = 16;
+            o.checkpoints = 4;
+            ChatT<Fake> src(o);
+            auto a = long_ids;
+            src.ask(a, 0);
+            const bool ok = src.kept.save(256, [&](const void* p, size_t n) {
+                saved_long.append((const char*) p, n);
+                return true;
+            });
+            check(ok && !saved_long.empty(), "staged kv restore test: save long session");
+        }
+        {
+            CacheOptions o;
+            o.park_mib = 16;
+            o.checkpoints = 4;
+            ChatT<Fake> src(o);
+            auto a = short_ids;
+            src.ask(a, 0);
+            const bool ok = src.kept.save(256, [&](const void* p, size_t n) {
+                saved_short.append((const char*) p, n);
+                return true;
+            });
+            check(ok && !saved_short.empty(), "staged kv restore test: save short session");
+        }
+        {
+            CacheOptions o;
+            o.park_mib = 16;
+            o.checkpoints = 4;
+            ChatT<StagedFake> dst(o);
+            size_t off = 0;
+            const auto r_long = dst.kept.restore(saved_long.size(), 4096, 256, [&](void* p, size_t n) {
+                if (off + n > saved_long.size()) return false;
+                std::memcpy(p, saved_long.data() + off, n);
+                off += n;
+                return true;
+            });
+            check(r_long == strata::poly::Restored::ok && dst.e.demoted && dst.e.demote_calls == 1 &&
+                      dst.e.force_demote_calls == 1 && !dst.e.loaded_above_stage_whole && dst.e.holds(long_ids),
+                  "staged kv restore: long cold restore (>= kv_stage_above) pre-demotes before first load_rows()");
+
+            // 2) Short session restore (32 < stage_above=64) stays whole-VRAM and does not demote.
+            off = 0;
+            const auto r_short = dst.kept.restore(saved_short.size(), 4096, 256, [&](void* p, size_t n) {
+                if (off + n > saved_short.size()) return false;
+                std::memcpy(p, saved_short.data() + off, n);
+                off += n;
+                return true;
+            });
+            check(r_short == strata::poly::Restored::ok && !dst.e.demoted && dst.e.demote_calls == 1 &&
+                      dst.e.holds(short_ids),
+                  "staged kv restore: short cold restore (< kv_stage_above) stays in whole-VRAM mode");
+
+            // 3) Pinned prompt restore from empty/fresh state (have == 0, at >= stage_above) pre-demotes too.
+            off = 0;
+            const auto r_pin = dst.kept.pin(saved_long.size(), 4096, 256, [&](void* p, size_t n) {
+                if (off + n > saved_long.size()) return false;
+                std::memcpy(p, saved_long.data() + off, n);
+                off += n;
+                return true;
+            });
+            check(r_pin == strata::poly::Restored::ok, "staged kv restore: pin long session");
+            dst.e.reset();
+            dst.kept.drop();
+            dst.e.loaded_above_stage_whole = false;
+            auto req = long_ids;
+            req.push_back(9999);
+            const int64_t reused = dst.kept.resume(req);
+            check(reused == (int64_t) long_ids.size() && dst.e.demoted && dst.e.demote_calls == 2 &&
+                      !dst.e.loaded_above_stage_whole && dst.e.holds(long_ids),
+                  "staged kv restore: pinned prompt restore (>= kv_stage_above, have == 0) pre-demotes before load_rows()");
+        }
+    }
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }

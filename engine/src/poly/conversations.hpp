@@ -309,6 +309,18 @@ struct HasDiskKvDirectMountApi<T, std::void_t<
     decltype(std::declval<T&>().mount_kv_cold_blocks(std::vector<MountedKvBlock>{})),
     decltype(std::declval<T&>().unmount_kv_cold_blocks())
 >> : std::true_type {};
+
+/// Engines supporting --kv-block-stage-above pre-demotion before cold session/cache restore.
+template<class T, class = void>
+struct HasKvStageApi : std::false_type {};
+
+template<class T>
+struct HasKvStageApi<T, std::void_t<
+    decltype(std::declval<const T&>().kv_staged()),
+    decltype(std::declval<const T&>().kv_demoted()),
+    decltype(std::declval<const T&>().kv_stage_above()),
+    decltype(std::declval<T&>().demote_kv(true))
+>> : std::true_type {};
 }  // namespace detail
 
 enum class Restored {
@@ -2118,6 +2130,7 @@ public:
             leave();
         }
         e_.reset();
+        maybe_demote_for_restore(n);
         {
             LoadRowsBatchGuard load_batch(e_, /*commit_on_exit=*/false);
             for (int64_t first = 0; first < n; first += per) {
@@ -5505,6 +5518,7 @@ private:
             engine_mutated = true;
             clear_slot_keep_gpu(cur_);
             e_.reset();
+            maybe_demote_for_restore(need);
             struct SlotRollback {
                 Conversations* self;
                 size_t idx;
@@ -6108,6 +6122,7 @@ private:
             e_.reset();
             have = 0;
         }
+        if (have == 0 && !p_cow) maybe_demote_for_restore(at);
         bool inherit_rows = true;
         bool has_slices = false;
         for (const Rows& r : p.rows) {
@@ -7000,6 +7015,7 @@ private:
             }
             clear_slot_keep_gpu(cur_);
             e_.reset();
+            maybe_demote_for_restore(need);
             try {
                 {
                     LoadRowsBatchGuard load_batch(e_, /*commit_on_exit=*/false);
@@ -8707,6 +8723,7 @@ private:
         }
         {
             ScopedValueGuard switch_guard(cur_parked_for_switch_, true);
+            if (have == 0 && !in_cow) maybe_demote_for_restore(need);
             bool has_slices = false;
             for (const Rows& r : in.rows) {
                 const int64_t a = std::max(r.first, have), b = std::min(r.first + r.keep, need);
@@ -10712,6 +10729,7 @@ private:
         const Clock::time_point t_restore = Clock::now();
         clear_slot_keep_gpu(cur_);
         e_.reset();
+        maybe_demote_for_restore(dm.tokens);
 
         DiskLoadOptions load_opts;
         if constexpr (detail::HasDiskKvDirectMountApi<E>::value) {
@@ -10960,6 +10978,14 @@ private:
         LoadRowsBatchGuard(const LoadRowsBatchGuard&) = delete;
         LoadRowsBatchGuard& operator=(const LoadRowsBatchGuard&) = delete;
     };
+
+    void maybe_demote_for_restore(int64_t tokens) {
+        if constexpr (detail::HasKvStageApi<E>::value) {
+            if (e_.kv_staged() && !e_.kv_demoted() && e_.kv_stage_above() > 0 && tokens >= e_.kv_stage_above()) {
+                e_.demote_kv(/*force=*/true);
+            }
+        }
+    }
 
     void load_row_slice(const Rows& r, int64_t a, int64_t n) {
         if (n <= 0) return;
