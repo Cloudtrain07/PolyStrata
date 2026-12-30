@@ -946,6 +946,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                            ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                            ${_strata_poly_driver}
                                            Threads::Threads)
+  # #1509: libstrata_core.a (pinned.cu.o) references strata::kernels::cpu::expert_layout();
+  # on Linux HIP/ld.lld link order requires strata_kernels_cpu after strata_core.
+  if(TARGET strata_core AND TARGET strata_kernels_cpu)
+    target_link_libraries(strata_core PUBLIC strata_kernels_cpu)
+  endif()
   if(WIN32)
     target_link_libraries(strata-poly PRIVATE advapi32)
   endif()
