@@ -1,4 +1,4 @@
-// src/poly/q80_lm_head_tc.cu - Opt-in CUDA SM80+ raw Q8_0 x Q8_1 unmasked INT8 Tensor Core GEMM
+// src/poly/q80_lm_head_tc.cu - Opt-in CUDA SM75+ raw Q8_0 x Q8_1 unmasked INT8 Tensor Core GEMM (m16n8k32 on SM80+, 4x m8n8k16 on SM75)
 // (zero extra VRAM, 1x-read column-major grid for L2 weight sharing across column tiles, static SMEM <= 18 KiB).
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && \
     !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
@@ -34,7 +34,7 @@ static_assert(sizeof(Q81Block) == 36 && offsetof(Q81Block, qs) == 4, "Q81Block m
 
 std::atomic<int> g_override{-1};
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 __device__ __forceinline__ uint32_t load_u32_b2(const int8_t* p, int idx) {
     const uint16_t* s = reinterpret_cast<const uint16_t*>(p) + 2 * idx;
     return static_cast<uint32_t>(s[0]) | (static_cast<uint32_t>(s[1]) << 16);
@@ -42,11 +42,23 @@ __device__ __forceinline__ uint32_t load_u32_b2(const int8_t* p, int idx) {
 
 __device__ __forceinline__ void mma_s8_m16n8k32(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                 uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+#else
+    // Turing sm_75: 4x native m8n8k16.row.col.s32.s8.s8.s32 -> bit-exact s32 parity with m16n8k32.
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%4};\n"
+                 : "=r"(d[0]), "=r"(d[1]) : "r"(a0), "r"(b0), "r"(0));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1]) : "r"(a2), "r"(b1));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%4};\n"
+                 : "=r"(d[2]), "=r"(d[3]) : "r"(a1), "r"(b0), "r"(0));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 : "+r"(d[2]), "+r"(d[3]) : "r"(a3), "r"(b1));
+#endif
 }
 #endif
 
@@ -59,7 +71,7 @@ template <int WM, int WN, int NT, int KB>
 __global__ void __launch_bounds__(32 * WM * WN, 2)
 q80_wide_tc_kernel(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
                    float* __restrict__ y, int n_in, int n_out, int ncols) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int BM = 16 * WM;
     constexpr int BN = 8 * WN * NT;
     constexpr int kThreads = 32 * WM * WN;
@@ -189,12 +201,13 @@ bool device_is_sm80_q80_wide_tc() noexcept {
         if (cached != 0) return cached == 2;
     }
 
-    int major = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
     }
-    if (major < 8) {
+    if (major * 10 + minor < 75) {
         if (dev < 64) sm_cache[dev].store(1, std::memory_order_release);
         return false;
     }
@@ -212,7 +225,7 @@ bool device_is_sm80_q80_wide_tc() noexcept {
             (void) cudaGetLastError();
             return false;  // do not poison cache during active stream capture
         }
-        if (err != cudaSuccess || fa.ptxVersion < 80 || fa.binaryVersion < 80) {
+        if (err != cudaSuccess || fa.ptxVersion < 75 || fa.binaryVersion < 75) {
             (void) cudaGetLastError();
             if (dev < 64) sm_cache[dev].store(1, std::memory_order_release);
             return false;
