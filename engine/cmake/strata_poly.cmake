@@ -206,6 +206,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_cuda_cpasync_ca_test src/poly/cuda_cpasync_ca_test.cpp)
   target_include_directories(poly_cuda_cpasync_ca_test PRIVATE src/poly)
   add_test(NAME poly_cuda_cpasync_ca_test COMMAND poly_cuda_cpasync_ca_test)
+  add_executable(poly_cuda_qsa_prefill_plan_test src/poly/cuda_qsa_prefill_plan_test.cpp)
+  target_include_directories(poly_cuda_qsa_prefill_plan_test PRIVATE src/poly)
+  add_test(NAME poly_cuda_qsa_prefill_plan_test COMMAND poly_cuda_qsa_prefill_plan_test)
   add_executable(poly_kv_restore_clear_test src/poly/kv_restore_clear_test.cpp)
   add_test(NAME poly_kv_restore_clear_test COMMAND poly_kv_restore_clear_test)
   add_executable(kv_compact_refresh_test src/poly/kv_compact_refresh_test.cpp)
@@ -449,6 +452,20 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(poly_hk_chunked_mirror_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   add_test(NAME poly_hk_chunked_mirror_test COMMAND poly_hk_chunked_mirror_test)
   find_package(Threads REQUIRED)
+  add_executable(poly_hk_slab_pool_test src/poly/hk_slab_pool_test.cpp)
+  target_include_directories(poly_hk_slab_pool_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_link_libraries(poly_hk_slab_pool_test PRIVATE Threads::Threads)
+  add_test(NAME poly_hk_slab_pool_test COMMAND poly_hk_slab_pool_test)
+  add_executable(poly_cuda_hk_flat_prefill_test src/poly/cuda_hk_flat_prefill_test.cpp src/poly/cuda_hw_topo.cpp)
+  target_include_directories(poly_cuda_hk_flat_prefill_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_link_libraries(poly_cuda_hk_flat_prefill_test PRIVATE Threads::Threads)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND DEFINED _strata_gpu_runtime_target)
+    target_include_directories(poly_cuda_hk_flat_prefill_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(poly_cuda_hk_flat_prefill_test PRIVATE ${_strata_gpu_runtime_target})
+  else()
+    target_compile_definitions(poly_cuda_hk_flat_prefill_test PRIVATE STRATA_CUDA_HW_TOPO_NO_CUDA=1)
+  endif()
+  add_test(NAME poly_cuda_hk_flat_prefill_test COMMAND poly_cuda_hk_flat_prefill_test)
   add_executable(poly_grammar_test src/poly/grammar_test.cpp src/poly/grammar.cpp)
   target_include_directories(poly_grammar_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   target_link_libraries(poly_grammar_test PRIVATE strata_poly_xgrammar Threads::Threads)
@@ -776,13 +793,14 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     # qwen4_qsa_tc.cu is gated to SM80+ (with 12x -> 12xa so Blackwell sm_120a uses native
     # cvt.rn.f16x2.e2m1x2 PTX while sm_80/sm_89 use the branchless __byte_perm path).
     if(_strata_poly_sm80_12xa_archs)
-      add_library(strata_poly_qsa_tc_obj OBJECT src/poly/qwen4_qsa_tc.cu)
+      add_library(strata_poly_qsa_tc_obj OBJECT src/poly/qwen4_qsa_tc.cu src/poly/qwen4_qsa_pair_f16pv.cu)
       set_target_properties(strata_poly_qsa_tc_obj PROPERTIES CUDA_ARCHITECTURES "${_strata_poly_sm80_12xa_archs}")
       target_include_directories(strata_poly_qsa_tc_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                 ${_strata_gpu_include_directories})
     else()
       _strata_poly_write_stub_cpp(_qsa_tc_stub qwen4_qsa_tc STRATA_POLY_NO_SM80_CUDA 1 qwen4_qsa_tc.cu)
-      add_library(strata_poly_qsa_tc_obj OBJECT "${_qsa_tc_stub}")
+      _strata_poly_write_stub_cpp(_qsa_pair_f16pv_stub qwen4_qsa_pair_f16pv STRATA_POLY_NO_SM80_CUDA 1 qwen4_qsa_pair_f16pv.cu)
+      add_library(strata_poly_qsa_tc_obj OBJECT "${_qsa_tc_stub}" "${_qsa_pair_f16pv_stub}")
       target_include_directories(strata_poly_qsa_tc_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                 ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
     endif()
@@ -1123,8 +1141,10 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       src/poly/qwen4_state_io.cpp
       src/poly/qwen4_draft_head.cpp
       src/poly/qwen4_cuda_solo_decode.cpp
+      src/poly/qwen4_cuda_qsa_prefill.cpp
       src/poly/qwen4_cuda_bmtp_ro.cpp
       src/poly/qwen4_batch_tree16.cpp
+      src/poly/cuda_hk_flat_prefill.cpp
       src/poly/tree_leviathan.cpp
       src/poly/solo_tree16_leviathan.cpp
       src/poly/ple_dequant_simd.cpp)
@@ -1528,6 +1548,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                              ${_strata_gpu_runtime_target})
       add_test(NAME poly_qsa_pair_nvfp4_test COMMAND poly_qsa_pair_nvfp4_test)
       set_tests_properties(poly_qsa_pair_nvfp4_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      add_executable(poly_qsa_pair_f16pv_test src/poly/qsa_pair_f16pv_test.cu)
+      target_include_directories(poly_qsa_pair_f16pv_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                  ${_strata_gpu_include_directories})
+      target_link_libraries(poly_qsa_pair_f16pv_test PRIVATE strata_poly_kernels strata_poly_qwen4_opt
+                                                             ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
+                                                             ${_strata_gpu_runtime_target})
+      add_test(NAME poly_qsa_pair_f16pv_test COMMAND poly_qsa_pair_f16pv_test)
+      set_tests_properties(poly_qsa_pair_f16pv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
       add_executable(poly_qsa_pair_q8_test src/poly/qsa_pair_q8_test.cu)
       target_include_directories(poly_qsa_pair_q8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
@@ -2164,6 +2193,22 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                          ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME poly_batch_hostkv_test COMMAND poly_batch_hostkv_test)
     set_tests_properties(poly_batch_hostkv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+      # Target-silicon CUDA L1 parity: ephemeral shared flat-KV NVFP4 prefill (BYIELD + refill + non-zero prefix +
+      # HkSlabPool async chunk-table ops) + FP16 idx_pool TC vs tiled scorer parity
+      add_executable(poly_cuda_hk_flat_parity_test src/poly/cuda_hk_flat_parity_test.cu
+                                                   src/poly/cuda_hk_flat_prefill.cpp)
+      target_include_directories(poly_cuda_hk_flat_parity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                       ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                       ${_strata_gpu_include_directories})
+      target_link_libraries(poly_cuda_hk_flat_parity_test PRIVATE strata_poly_kernels strata_poly_mmq
+                                                                  ${_strata_poly_upstream_lib} strata_quant
+                                                                  ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
+                                                                  Threads::Threads)
+      add_test(NAME poly_cuda_hk_flat_parity_test COMMAND poly_cuda_hk_flat_parity_test)
+      set_tests_properties(poly_cuda_hk_flat_parity_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    endif()
 
     # Opt-in CUDA/HIP Window-Outer 1x embed upload + 0-ULP GPU stream broadcast (STRATA_POLY_CUDA_AGG_EMBED_BCAST=1)
     add_executable(poly_cuda_agg_embed_bcast_test src/poly/cuda_agg_embed_bcast_test.cu)
