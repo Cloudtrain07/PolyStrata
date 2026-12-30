@@ -172,6 +172,10 @@ extern "C" void poly_on_stop_signal(int sig) {
 }
 
 void install_poly_stop_signals() {
+#if !defined(_WIN32) && defined(SIGPIPE)
+    // Ignore SIGPIPE so a broken stdout/stderr pipe turns into an EPIPE/ferror instead of killing the engine (#1353).
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
 #if !defined(STRATA_GPU_SYCL)
     std::signal(SIGTERM, poly_on_stop_signal);
     std::signal(SIGINT, poly_on_stop_signal);
@@ -4653,12 +4657,15 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
 
 int serve(Session& ss) {
     Engine& engine = ss.engine;
-    // On any exit from serve() — clean QUIT (which runs bounded flush_caches(2500) below),
-    // error `return 1` (where std::uncaught_exceptions() == 0), or exception — skip the
-    // unbounded active-conversation fallback flush in ~Conversations().
+    // On error `return 1` or exception exit from serve(), skip the unbounded active-conversation
+    // fallback flush in ~Conversations().  On clean QUIT, skip it only when bounded flush_caches()
+    // completed without timeout or failure (#1518).
     struct ShutdownFlushGuard {
         Conversations<Engine>& kept;
-        ~ShutdownFlushGuard() { kept.mark_shutdown_flushed(); }
+        bool skip_fallback = true;
+        ~ShutdownFlushGuard() {
+            if (skip_fallback) kept.mark_shutdown_flushed();
+        }
     } shutdown_flush_guard{ss.kept};
     const bool decision_enabled =
         strata::poly::env::env_flag_default("STRATA_DECISION_MODE", false, strata::poly::env::BoolParse::ExactOne);
@@ -11627,11 +11634,22 @@ int serve(Session& ss) {
 #endif
         if (!ss.conv_cache_dir.empty() || !ss.shared_prefix_dir.empty() || has_disk_store_at_exit ||
             ss.conv_disk_writer) {
+            bool need_fallback = false;
             try {
-                (void) flush_caches(2500);
+                const FlushSummary fs = flush_caches(2500);
+                if (fs.timed_out && !ss.kept.seq().empty()) {
+                    need_fallback = true;
+                    std::fprintf(stderr,
+                                 "strata-poly: shutdown cache flush timed out after %.0f ms (flushed=%zu skipped=%zu); "
+                                 "allowing active conversation fallback flush\n",
+                                 fs.ms, fs.flushed, fs.skipped);
+                }
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "strata-poly: shutdown cache flush skipped (%s)\n", e.what());
+                need_fallback = !ss.kept.seq().empty();
+                std::fprintf(stderr, "strata-poly: shutdown cache flush failed (%s)%s\n", e.what(),
+                             need_fallback ? "; allowing active conversation fallback flush" : "");
             }
+            if (need_fallback) shutdown_flush_guard.skip_fallback = false;
         }
     }
     std::fprintf(stderr, "strata-poly: %lld of %lld prompt tokens were not read again (%.1f%%); %zu conversations "
