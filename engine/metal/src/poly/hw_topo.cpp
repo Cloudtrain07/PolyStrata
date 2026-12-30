@@ -554,7 +554,7 @@ void apply_metal3_broad_overlay(MetalTierDefaults& d, const MetalHwTopo& topo) n
 
 // ---- Layer 2 exact verified SKU overlays (microarchitecture / RAM-size sensitive only) ----
 
-void apply_exact_apple9_m4_16g(MetalTierDefaults& d) noexcept {
+void apply_exact_apple9_m4_16g(MetalTierDefaults& d, bool is_muse_glimmer) noexcept {
     // metal_fast_load.hpp enforces PerSlabMsync on <= 24 GiB; Gate 0 verified -3.95 s 4K / -2.9 s 64K,
     // 128/128 exact, swap_delta <= 0.5 MiB on 16 GiB M4.
     d.fast_load_auto = true;
@@ -567,6 +567,7 @@ void apply_exact_apple9_m4_16g(MetalTierDefaults& d) noexcept {
     d.hk_flat_prefill = true;
     d.bco_multi_wave = true;
     d.metal_agg_bco = true;
+    d.bco_cold_prefix_split = !is_muse_glimmer;
     d.aimd_uma = true;
     d.disk_kv_direct_mount = true;
     apply_metal3_compute_opt(d);
@@ -676,6 +677,8 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.coalesce_wait_ms_auto = 60;
     d.shared_prefix_preindex = true;
     d.df2_planar_q8_k8 = true;
+    d.ul_prefill_drain_decode = true;
+    d.uma_active_kv_reclaim = true;
 }
 
 }  // namespace
@@ -731,7 +734,7 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bo
         apply_common_zero_vram(d);
         if (is_apple9_stream_base_tier(topo)) {
             apply_stream_zero_vram_base(d, /*is_non_a10_stream=*/true, topo.host_ram_bytes);
-            if (is_apple9_m4_tier(topo)) apply_exact_apple9_m4_16g(d);
+            if (is_apple9_m4_tier(topo)) apply_exact_apple9_m4_16g(d, is_muse_glimmer);
             else if (is_apple9_m3_24g_tier(topo)) apply_exact_apple9_m3_24g(d);
         }
     }
@@ -857,6 +860,18 @@ bool metal_batch_df2_enabled() noexcept {
 
 int metal_batch_prefill_chunk_burst() noexcept {
     return metal_force_m3_enabled() ? 0 : metal_tier_defaults_now().batch_prefill_chunk_burst;
+}
+
+bool metal_ul_prefill_drain_decode_enabled() noexcept {
+    return !metal_force_m3_enabled() && metal_tier_defaults_now().ul_prefill_drain_decode;
+}
+
+bool metal_uma_active_kv_reclaim_enabled() noexcept {
+    return !metal_force_m3_enabled() && metal_tier_defaults_now().uma_active_kv_reclaim;
+}
+
+bool metal_uma_active_kv_reclaim_enabled_for_ram(uint64_t ram_bytes) noexcept {
+    return metal_uma_active_kv_reclaim_enabled() && is_apple10_ultra_96g_tier(hw_topo(), ram_bytes);
 }
 
 std::string format_metal_info_auto_flags() {

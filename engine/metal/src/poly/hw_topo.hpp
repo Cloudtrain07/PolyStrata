@@ -226,10 +226,14 @@ inline bool is_apple10_pro_64g_tier(const MetalHwTopo& topo) noexcept {
 }
 
 /// Verified Apple10 Ultra >= 96 GiB overlay (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB host RAM).
-inline bool is_apple10_ultra_96g_tier(const MetalHwTopo& topo) noexcept {
+inline bool is_apple10_ultra_96g_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
     return is_apple10_gen17(topo) &&
            topo.gpu_cores >= 48 &&
-           topo.host_ram_bytes >= (uint64_t(96) << 30);
+           ram_bytes >= (uint64_t(96) << 30);
+}
+
+inline bool is_apple10_ultra_96g_tier(const MetalHwTopo& topo) noexcept {
+    return is_apple10_ultra_96g_tier(topo, topo.host_ram_bytes);
 }
 
 /// Union of hardware-verified Apple10 >= 64 GiB overlays (Pro 16..24c >= 64 GiB and Ultra >= 48c >= 96 GiB).
@@ -404,7 +408,7 @@ struct MetalTierDefaults {
     bool hk_flat_prefill = false;         // STRATA_METAL_HK_FLAT_PREFILL (apple9-m4-16g, apple10-m5-16g)
     bool bco_multi_wave = false;          // STRATA_POLY_BCO_MULTI_WAVE (apple9-m4-16g, apple10-m5-16g)
     bool metal_agg_bco = false;           // STRATA_POLY_METAL_AGG_BCO (apple9-m4-16g, apple10-m5-16g)
-    bool bco_cold_prefix_split = false;   // STRATA_POLY_BCO_COLD_PREFIX_SPLIT (apple10-m5-16g, non-Muse)
+    bool bco_cold_prefix_split = false;   // STRATA_POLY_BCO_COLD_PREFIX_SPLIT (apple9-m4-16g, apple10-m5-16g, non-Muse default-ON; opt-in on other tiers)
     bool aimd_uma = false;                // STRATA_METAL_AIMD_UMA (apple9-m4-16g, apple10-m5-16g)
     bool disk_kv_direct_mount = false;    // STRATA_METAL_DISK_KV_DIRECT_MOUNT (apple9-m4-16g, apple10-m5-16g)
     int moe_agg_window = 0;               // STRATA_METAL_MOE_AGG_WINDOW tier default (0 = baseline 8192 / Apple10 high-RAM; apple9-m3-24g = 12288)
@@ -485,6 +489,8 @@ struct MetalTierDefaults {
     int coalesce_wait_ms_auto = 0;        // STRATA_COALESCE_WAIT_MS auto default (via INFO coalesce_wait_ms_auto=<ms>)
     bool shared_prefix_preindex = false;  // STRATA_SHARED_PREFIX_PREINDEX (via INFO shared_prefix_preindex_auto=1)
     bool df2_planar_q8_k8 = false;        // STRATA_METAL_DF2_PLANAR_Q8_K8
+    bool ul_prefill_drain_decode = false; // Bounded drain-decode-first interleave for ultra-long prefill (apple10-ultra-96g+ only)
+    bool uma_active_kv_reclaim = false;   // High-RAM UMA active finished-slot KV shrink & anti-swap guard (apple10-ultra-96g+ only)
 
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     bool m3_bf16_f16 = false;             // STRATA_METAL_M3_BF16_F16 (pure MSL 3.1 simdgroup_half8x8 F16_BF16 GEMM)
@@ -617,6 +623,15 @@ bool metal_batch_df2_enabled() noexcept;
 
 /// Metal tier default writing chunk under C>=3 / co_wait prefill bursts (0 = unchanged).
 int metal_batch_prefill_chunk_burst() noexcept;
+
+/// Bounded drain-decode-first interleave policy for ultra-long prefill (strictly apple10-ultra-96g+ and !FORCE_M3).
+bool metal_ul_prefill_drain_decode_enabled() noexcept;
+
+/// Active high-RAM Metal UMA KV reclaim guard (strictly apple10-ultra-96g+ under autotune and !FORCE_M3).
+bool metal_uma_active_kv_reclaim_enabled() noexcept;
+
+/// Same as metal_uma_active_kv_reclaim_enabled(), also validating `ram_bytes` against the >= 96 GiB tier floor.
+bool metal_uma_active_kv_reclaim_enabled_for_ram(uint64_t ram_bytes) noexcept;
 
 /// Resolved Metal CLI defaults for Leviathan and DFlash2 batch draw temperature scale.
 struct MetalCliSpecDefaults {
