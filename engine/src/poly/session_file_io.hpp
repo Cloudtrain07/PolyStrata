@@ -16,6 +16,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -43,6 +44,36 @@ namespace session_io_detail {
 using strata::core::SessionError;
 
 inline constexpr size_t kIoChunkCap = size_t(1) << 30;  // <= INT_MAX for macOS/Windows I/O calls
+
+#ifdef _WIN32
+using NativePath = std::wstring;
+
+inline bool split_native_path(const NativePath& path, NativePath& dir_out, NativePath& leaf_out) {
+    const size_t cut = path.find_last_of(L"/\\:");
+    if (cut == NativePath::npos) {
+        dir_out = L".";
+        leaf_out = path;
+    } else {
+        dir_out = (cut == 0) ? path.substr(0, 1) : path.substr(0, cut);
+        leaf_out = path.substr(cut + 1);
+    }
+    return !leaf_out.empty() && leaf_out != L"." && leaf_out != L"..";
+}
+#else
+using NativePath = std::string;
+
+inline bool split_native_path(const NativePath& path, NativePath& dir_out, NativePath& leaf_out) {
+    const size_t cut = path.find_last_of('/');
+    if (cut == NativePath::npos) {
+        dir_out = ".";
+        leaf_out = path;
+    } else {
+        dir_out = (cut == 0) ? std::string("/") : path.substr(0, cut);
+        leaf_out = path.substr(cut + 1);
+    }
+    return !leaf_out.empty() && leaf_out != "." && leaf_out != "..";
+}
+#endif
 
 #ifdef _WIN32
 struct LocalFreeDeleter {
@@ -143,11 +174,6 @@ inline SessionError errno_kind(int e) noexcept {
 // without following symlinks/reparse points, then renames over `<path>`.
 class SessionFileWriter {
 public:
-#ifdef _WIN32
-    using NativeString = std::wstring;
-#else
-    using NativeString = std::string;
-#endif
     static constexpr size_t kBufBytes = 64u << 10;
 
     SessionFileWriter() = default;
@@ -155,18 +181,25 @@ public:
     SessionFileWriter& operator=(const SessionFileWriter&) = delete;
     ~SessionFileWriter() noexcept { abort(); }
 
-    template <class Path>
-    bool open(const Path& target_path) {
+    using NativePath = session_io_detail::NativePath;
+
+    template<class PathLike, typename = decltype(std::declval<const PathLike&>().native())>
+    bool open(const PathLike& target_path) {
+        return open(target_path.native());
+    }
+
+    bool open(const NativePath& target_path) {
         abort();
         kind_ = strata::core::SessionError::none;
         error_.clear();
 
-        const auto leaf = target_path.filename();
-        if (leaf.empty() || leaf == "." || leaf == "..") {
+        NativePath dir;
+        NativePath leaf;
+        if (!session_io_detail::split_native_path(target_path, dir, leaf)) {
             return fail(strata::core::SessionError::invalid, "session path names no file");
         }
-        target_path_ = target_path.native();
-        part_path_ = target_path_;
+        target_path_ = target_path;
+        part_path_ = target_path;
 #ifdef _WIN32
         part_path_ += L".part";
 #else
@@ -239,15 +272,13 @@ public:
             return fail(strata::core::SessionError::invalid, "staging file is not a regular file");
         }
 #else
-        const std::string dir =
-            target_path.has_parent_path() ? target_path.parent_path().native() : std::string(".");
         dirfd_ = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (dirfd_ < 0) {
             const int e = errno;
             return fail(session_io_detail::errno_kind(e),
                         std::string("the folder of the file: ") + std::strerror(e));
         }
-        leaf_ = leaf.native();
+        leaf_ = std::move(leaf);
         part_leaf_ = leaf_ + ".part";
 
         struct stat dst_st {};
@@ -453,7 +484,7 @@ public:
 #endif
     }
 
-    const NativeString& part_path() const noexcept { return part_path_; }
+    const NativePath& part_path() const noexcept { return part_path_; }
     strata::core::SessionError error_kind() const noexcept { return kind_; }
     const std::string& error() const noexcept { return error_; }
 
@@ -496,8 +527,8 @@ private:
         return true;
     }
 
-    NativeString target_path_;
-    NativeString part_path_;
+    NativePath target_path_;
+    NativePath part_path_;
 #ifdef _WIN32
     HANDLE h_ = INVALID_HANDLE_VALUE;
 #else
@@ -523,8 +554,14 @@ public:
     SessionFileReader& operator=(const SessionFileReader&) = delete;
     ~SessionFileReader() noexcept { close(); }
 
-    template <class Path>
-    bool open(const Path& path, uint64_t& size_out) {
+    using NativePath = session_io_detail::NativePath;
+
+    template<class PathLike, typename = decltype(std::declval<const PathLike&>().native())>
+    bool open(const PathLike& path, uint64_t& size_out) {
+        return open(path.native(), size_out);
+    }
+
+    bool open(const NativePath& path, uint64_t& size_out) {
         close();
         kind_ = strata::core::SessionError::none;
         error_.clear();

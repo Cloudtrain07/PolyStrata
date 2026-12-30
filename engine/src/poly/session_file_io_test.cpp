@@ -143,6 +143,17 @@ void test_roundtrip_and_lifecycle(const fs::path& root) {
         check(w.error_kind() == SessionError::invalid, "SAVE directory target reports SessionError::invalid");
     }
     {
+        SessionFileWriter w;
+        check(!w.open(fs::path("")), "SAVE rejects empty path");
+        check(w.error_kind() == SessionError::invalid, "SAVE empty path reports SessionError::invalid");
+        check(!w.open(root / "."), "SAVE rejects dot leaf");
+        check(w.error_kind() == SessionError::invalid, "SAVE dot leaf reports SessionError::invalid");
+        check(!w.open(root / ".."), "SAVE rejects dot-dot leaf");
+        check(w.error_kind() == SessionError::invalid, "SAVE dot-dot leaf reports SessionError::invalid");
+        check(!w.open(fs::path(root.string() + "/")), "SAVE rejects trailing slash path");
+        check(w.error_kind() == SessionError::invalid, "SAVE trailing slash reports SessionError::invalid");
+    }
+    {
         SessionFileReader r;
         uint64_t sz = 0;
         check(!r.open(subdir, sz), "RESTORE rejects directory");
