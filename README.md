@@ -7,7 +7,14 @@ Qwen4-35B-A3B, Muse-Glimmer-1.5-30B, Qwen3.8-Flash-Next, Hy4-Flash, GLM 5.3 Flas
 
 <p align="center"><a href="https://github.com/simplexai-labs/linger"><img height="28" alt="Used by Linger" src="docs/media/used-by-linger.svg"></a></p>
 
-### Quick install
+### Download & Quick Install
+
+| App | What it is | Download |
+| --- | --- | --- |
+| **PolyStrata** | Local MoE & dense model engine, API server, and CLI | [Latest Releases (macOS / Linux / Windows)](https://github.com/simplexai-labs/PolyStrata/releases/latest) |
+| **Linger** | Recommended desktop chat app powered by PolyStrata | [Download Linger (macOS / Windows / Linux)](https://github.com/simplexai-labs/linger/releases/latest) |
+
+#### One-line CLI install
 
 **macOS (Apple Silicon, M1–M5):**
 
@@ -17,7 +24,7 @@ brew install simplexai-labs/tap/polystrata
 curl -fsSL https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.sh | sh
 ```
 
-**Linux (`x86_64` / `aarch64`):**
+**Linux (`x86_64`):**
 
 ```bash
 curl -fsSL https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.sh | sh

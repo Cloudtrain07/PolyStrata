@@ -7,7 +7,14 @@ Qwen4-35B-A3B、Muse-Glimmer-1.5-30B、Qwen3.8-Flash-Next、Hy4-Flash、GLM 5.3 
 
 <p align="center"><a href="https://github.com/simplexai-labs/linger"><img height="28" alt="Used by Linger" src="docs/media/used-by-linger.svg"></a></p>
 
-### 一键安装
+### 下载与一键安装
+
+| 应用 | 用途 | 下载入口 |
+| --- | --- | --- |
+| **PolyStrata** | 本地大模型推理引擎、API 服务与命令行工具 | [下载 PolyStrata 最新版（macOS / Linux / Windows）](https://github.com/simplexai-labs/PolyStrata/releases/latest) |
+| **Linger** | 官方推荐桌面聊天客户端（内置对接 PolyStrata） | [下载 Linger 桌面端（macOS / Windows / Linux）](https://github.com/simplexai-labs/linger/releases/latest) |
+
+#### 命令行一键安装
 
 **macOS（Apple 芯片，M1–M5）：**
 
@@ -17,7 +24,7 @@ brew install simplexai-labs/tap/polystrata
 curl -fsSL https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.sh | sh
 ```
 
-**Linux（`x86_64` / `aarch64`）：**
+**Linux（`x86_64`）：**
 
 ```bash
 curl -fsSL https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.sh | sh
