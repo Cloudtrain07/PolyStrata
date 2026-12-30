@@ -12848,6 +12848,16 @@ class Service:
                 if self.status.get("busy") or self.status.get("queued") or self.live_reqs:
                     raise ModelBusy("a request is still running; switch when it has finished")
             old_engine, old_vision, old_name = self.engine, self.vision, self.model
+            was_loaded_eng = (
+                old_engine is not None
+                and (old_engine.alive() if hasattr(old_engine, "alive")
+                     else not (getattr(old_engine, "unloaded", False) or getattr(old_engine, "_unloaded", False)))
+            )
+            was_loaded_vis = (
+                old_vision is not None
+                and (old_vision.alive() if hasattr(old_vision, "alive")
+                     else not getattr(old_vision, "unloaded", False))
+            )
             debug = self.memory_debug or settings["memory_debug"]
             before = self.free_vram_mib() if debug else None
             print(f"[strata] switching the model: {old_name} -> {target['id']}", flush=True)
@@ -12859,11 +12869,17 @@ class Service:
                 cfg = apply_vision_defaults(with_component_engine(cfg))   # as _main() does before the first start
                 engine, vision, sampling_defaults, effort_end, groups = start_model(cfg, tok)
             except (Exception, SystemExit) as e:
+                to_restore = [
+                    old for old, was in ((old_vision, was_loaded_vis), (old_engine, was_loaded_eng))
+                    if was and old is not None and hasattr(old, "restart")
+                ]
+                if not to_restore:
+                    print(f"[strata] {target['id']} did not start ({e}); leaving model unloaded", flush=True)
+                    raise SwitchFailed(f"{target['id']} did not start ({e}); no model is loaded") from None
                 print(f"[strata] {target['id']} did not start ({e}); starting {old_name} again ...", flush=True)
                 try:
-                    for old in (old_vision, old_engine):
-                        if old is not None and hasattr(old, "restart"):
-                            old.restart()
+                    for old in to_restore:
+                        old.restart()
                 except Exception as again:
                     raise SwitchFailed(f"{target['id']} did not start ({e}), and {old_name} did not start again "
                                        f"({again}): no model is loaded") from None

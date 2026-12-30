@@ -121,7 +121,13 @@ def verify(ready: dict, source_bytes: bytes, *, expected_host: str,
     if not isinstance(reported_attestation, str) or not hmac.compare_digest(
             reported_attestation, expected_attestation):
         raise ReadinessError("probe_launch_attestation_mismatch")
-    if not isinstance(model, dict) or model.get("id") != ready.get("model_id"):
+    if not isinstance(model, dict):
+        raise ReadinessError("probe_model_mismatch")
+    live_model_id = model.get("id")
+    if bool(cfg.get("switch_on_request")):
+        if not isinstance(live_model_id, str) or not live_model_id:
+            raise ReadinessError("probe_model_mismatch")
+    elif live_model_id != ready.get("model_id"):
         raise ReadinessError("probe_model_mismatch")
     if ready.get("model_state") not in ("ready", "unloaded"):
         raise ReadinessError("probe_model_state_invalid")
@@ -131,7 +137,7 @@ def verify(ready: dict, source_bytes: bytes, *, expected_host: str,
     if not loaded and not force_load:
         return {"api_identity_verified": True, "launch_attested": True, "generation_ready": False,
                 "readiness_state": "unloaded", "model_state": "unloaded", "api_url": api_url}
-    probe = {"model": ready.get("model_id"), "messages": [{"role": "user", "content": "hi"}],
+    probe = {"model": live_model_id, "messages": [{"role": "user", "content": "hi"}],
              "max_tokens": 1, "temperature": 0, "stream": False}
     while True:
         try:
