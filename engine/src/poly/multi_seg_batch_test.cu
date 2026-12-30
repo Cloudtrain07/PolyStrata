@@ -492,16 +492,22 @@ void run_kv_and_attn_case(cudaStream_t st, int kv_mode, int n_slots, const std::
         }
     }
 
-    // Check attention parity (<= 1e-5 max abs diff against stock per-slot reference).
+    // Check attention parity against stock per-slot reference.
+    // On HIP Wave32, multi-row FP16 segmented QSA uses FP16 WMMA (Q/P narrowed to _Float16 -> ~1.4e-4 rounding, #1389).
     auto out_ref = d_out_ref.download((size_t) n_rows * n_head * hd);
     const auto out_seg = d_out_seg.download((size_t) n_rows * n_head * hd);
     const float diff_raw = max_abs_diff(out_ref, out_seg);
     host_apply_sigmoid_gate(out_ref, h_qg, n_rows, n_head, hd);
     const auto out_seg_g = d_out_seg_gated.download((size_t) n_rows * n_head * hd);
     const float diff_gated = max_abs_diff(out_ref, out_seg_g);
-    if (diff_raw > 1e-5f || diff_gated > 1e-5f) {
-        std::fprintf(stderr, "FAIL: kv=%s n_slots=%d n_rows=%d sparse=%d diff_raw=%.3e diff_gated=%.3e\n",
-                     kv_mode_name(kv_mode), n_slots, n_rows, (int) sparse_case, diff_raw, diff_gated);
+#if defined(STRATA_USE_HIP)
+    const float tol = (kv_mode == kQsaSegFp16 && n_rows >= 2) ? 5e-4f : 1e-5f;
+#else
+    const float tol = 1e-5f;
+#endif
+    if (diff_raw > tol || diff_gated > tol) {
+        std::fprintf(stderr, "FAIL: kv=%s n_slots=%d n_rows=%d sparse=%d diff_raw=%.3e diff_gated=%.3e (tol=%.1e)\n",
+                     kv_mode_name(kv_mode), n_slots, n_rows, (int) sparse_case, diff_raw, diff_gated, tol);
         std::exit(1);
     }
 
