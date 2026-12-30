@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the PolyStrata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 252 folders and 3 loose files, 5164 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 253 folders and 3 loose files, 5167 files in all.
 
 
 ## 2026-09
@@ -277,7 +277,8 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-19-community-rtx-4050-laptop-gpu-qwen4-35b-a3b-ud-iq2-xs-standard-v1](2026-12-19-community-rtx-4050-laptop-gpu-qwen4-35b-a3b-ud-iq2-xs-standard-v1/) | Qwen4-35B-A3B UD-IQ2_XS — RTX 4050 Laptop | 9 |
 | [2026-12-19-community-rtx-4050-laptop-gpu-qwen4-35b-a3b-ud-iq2-xs-thinking-off-diagnostic](2026-12-19-community-rtx-4050-laptop-gpu-qwen4-35b-a3b-ud-iq2-xs-thinking-off-diagnostic/) | Qwen4-35B-A3B UD-IQ2_XS — Thinking-Off Diagnostic | 9 |
 | [2026-12-19-rtx2060-windows](2026-12-19-rtx2060-windows/) | [Benchmark] Single vs. dual RTX 2060 on Windows with Swift Qwen4 35B A3B | 10 |
-| [2026-12-27-community-rx-7900-xtx-qwen4-build-vs-release](2026-12-27-community-rx-7900-xtx-qwen4-build-vs-release/) | Community benchmark on AMD Radeon RX 7900 XTX: source build against release package (Qwen4) | 31 |
+| [2026-12-26-rtx3060-poly18-qwen4](2026-12-26-rtx3060-poly18-qwen4/) | Community benchmark on NVIDIA RTX 3060 12 GB | 4 |
+| [2026-12-27-community-rx-7900-xtx-qwen4-build-vs-release](2026-12-27-community-rx-7900-xtx-qwen4-build-vs-release/) | Community benchmark on AMD Radeon RX 7900 XTX: source build against release package (Qwen4) | 30 |
 
 ## Loose files
 
