@@ -2088,6 +2088,7 @@ void Engine::drain_retiring_mirrors() noexcept {
 
 
 void Engine::start_async_ranker() {
+    if (shutting_down_) return;   // teardown: a ranker started here would be destroyed with its worker still running
     if (!async_swap_ || async_rank_ || n_swap_ == 0) return;
     auto ar = std::make_unique<AsyncRank>();
     AsyncRank* const p = ar.get();
@@ -2273,18 +2274,11 @@ void Engine::start_async_ranker() {
 
 void Engine::stop_async_ranker() {
     if (!async_rank_) return;
-    {
-        std::lock_guard<std::mutex> l(async_rank_->mu);
-        async_rank_->quit = true;
-    }
-    async_rank_->cv.notify_all();
-    async_rank_->done_cv.notify_all();
-    if (async_rank_->worker.joinable()) async_rank_->worker.join();
+    async_rank_.reset();   // ~AsyncRank sets quit and joins the worker
     if (async_rank_hits_ + async_rank_misses_ > 0) {
         std::fprintf(stderr, "strata-poly: async swap ranker: %lld hits, %lld misses\n",
                      (long long) async_rank_hits_, (long long) async_rank_misses_);
     }
-    async_rank_.reset();
 }
 
 void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector<uint8_t>& resident,

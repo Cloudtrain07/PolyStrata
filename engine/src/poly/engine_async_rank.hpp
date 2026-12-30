@@ -83,6 +83,19 @@ struct Engine::AsyncRank {
     Scratch main_scratch;
     std::vector<uint8_t> main_resident;
     std::vector<SwapPair> main_pairs;
+
+    // Stops the worker on every destruction path: quit under the lock, wake it, join.  A ranker destroyed while its
+    // worker still runs (a restart slipping past Engine teardown) joins cleanly here instead of destroying a joinable
+    // std::thread, which terminates the process.
+    ~AsyncRank() {
+        {
+            std::lock_guard<std::mutex> l(mu);
+            quit = true;
+        }
+        cv.notify_all();
+        done_cv.notify_all();
+        if (worker.joinable()) worker.join();
+    }
 };
 
 }  // namespace strata::poly

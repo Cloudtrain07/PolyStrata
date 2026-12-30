@@ -1747,6 +1747,7 @@ Engine::Engine() {
 }
 
 Engine::~Engine() {
+    shutting_down_ = true;   // no swap worker may be (re)started while the Engine comes down
     step_way_forget(this);
     if (graph_stats_ && (pass_hits_ > 0 || pass_captures_ > 0)) {
         std::fprintf(stderr,
@@ -9255,6 +9256,7 @@ void Engine::stage_pins() {
 
 // The thread and the stream that bring experts into the cache while an answer is written (follow()).
 void Engine::start_swaps() {
+    if (shutting_down_) return;   // teardown: finish_async_loan_return() ends here; a new follower would outlive the Engine
     if (swap_ || cached_ == 0 || all_cached() || opt_.expert_swaps <= 0) return;
     OnCard here(device_, split_);
     swap_ = std::make_unique<Swap[]>((size_t) opt_.expert_swaps);

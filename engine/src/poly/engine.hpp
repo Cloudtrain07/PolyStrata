@@ -4823,6 +4823,10 @@ protected:
     int64_t async_rank_hits_ = 0;
     int64_t async_rank_misses_ = 0;
     int async_rank_last_written_ = 0;     ///< last decode step/window/eval written count for async ranker prediction
+    // Set at the top of ~Engine. finish_async_loan_return() ends by restarting the swap machinery (start_swaps(),
+    // start_async_ranker()); a restart during teardown left a joinable worker thread to be destroyed with the Engine,
+    // which terminates the process on every shutdown that still owed a loan return. Both starts check this flag.
+    std::atomic<bool> shutting_down_{false};
     void start_async_ranker();
     void stop_async_ranker();
     void kick_async_rank(int predicted_written, int alt_written = 0);
