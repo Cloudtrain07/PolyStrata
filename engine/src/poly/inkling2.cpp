@@ -1602,18 +1602,20 @@ void Inkling2::guess_block(int32_t token) {
         if (!g) {
             cudaGraph_t graph = nullptr;
             hip_xn_f16_rows_ = 0;
-            quiesce_swaps_for_capture();
-            ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
-            try {
-                ds_block(nb);
-            } catch (...) {
+            {
+                const auto swap_cap_lk = quiesce_swaps_for_capture();
+                ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
+                try {
+                    ds_block(nb);
+                } catch (...) {
+                    hip_xn_f16_rows_ = 0;
+                    if (cudaStreamEndCapture(cs(st_), &graph) == cudaSuccess && graph) cudaGraphDestroy(graph);
+                    cudaGetLastError();
+                    throw;
+                }
                 hip_xn_f16_rows_ = 0;
-                if (cudaStreamEndCapture(cs(st_), &graph) == cudaSuccess && graph) cudaGraphDestroy(graph);
-                cudaGetLastError();
-                throw;
+                ck(cudaStreamEndCapture(cs(st_), &graph), "cudaStreamEndCapture");
             }
-            hip_xn_f16_rows_ = 0;
-            ck(cudaStreamEndCapture(cs(st_), &graph), "cudaStreamEndCapture");
             void* exec = instantiate(graph);
             cudaGraphDestroy(graph);
             if (exec) graphs_.push_back(exec);
@@ -1645,18 +1647,20 @@ bool Inkling2::fuse_draft_after_window(const int32_t* w, int t) {
         if (!g) {
             cudaGraph_t graph = nullptr;
             hip_xn_f16_rows_ = 0;
-            quiesce_swaps_for_capture();
-            ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
-            try {
-                ds_block(nb, true);
-            } catch (...) {
+            {
+                const auto swap_cap_lk = quiesce_swaps_for_capture();
+                ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
+                try {
+                    ds_block(nb, true);
+                } catch (...) {
+                    hip_xn_f16_rows_ = 0;
+                    if (cudaStreamEndCapture(cs(st_), &graph) == cudaSuccess && graph) cudaGraphDestroy(graph);
+                    cudaGetLastError();
+                    throw;
+                }
                 hip_xn_f16_rows_ = 0;
-                if (cudaStreamEndCapture(cs(st_), &graph) == cudaSuccess && graph) cudaGraphDestroy(graph);
-                cudaGetLastError();
-                throw;
+                ck(cudaStreamEndCapture(cs(st_), &graph), "cudaStreamEndCapture");
             }
-            hip_xn_f16_rows_ = 0;
-            ck(cudaStreamEndCapture(cs(st_), &graph), "cudaStreamEndCapture");
             void* exec = instantiate(graph);
             cudaGraphDestroy(graph);
             if (exec) graphs_.push_back(exec);

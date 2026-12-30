@@ -3356,7 +3356,7 @@ protected:
     void held_is_budget();
     void settle_swaps(bool drain_loan = true);
     bool st_is_capturing() const;
-    void quiesce_swaps_for_capture();
+    [[nodiscard]] std::unique_lock<std::mutex> quiesce_swaps_for_capture();
     void drop_non_indirect_recordings_impl(bool state_baking_only);
     virtual void clear_arch_graphs() {}
     /// Clears only architecture-private graphs that may bake per-sequence `Seq::state` / `hn_` pointers.
@@ -4949,6 +4949,7 @@ protected:
     std::chrono::steady_clock::time_point swap_avail_at_{};
     bool swap_avail_valid_ = false;
     std::mutex swap_m_;
+    std::mutex swap_st_m_;           ///< serializes swap_st_ CUDA API calls (strictly disjoint from swap_m_)
     std::condition_variable swap_cv_;
     bool swap_quit_ = false;
     bool swap_busy_ = false;
