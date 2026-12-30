@@ -832,7 +832,7 @@ class Strata:
         """The size names of the families that have an engine path of their own (Qwen3.6, Hy4-Flash): the install tool accepts them as `model`."""
         s = self.setup_module()
         names = []
-        for table in ("OWN_PATH_FAMILIES", "HY4_FAMILIES"):
+        for table in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "QWEN4_FAMILIES", "POLY_NVFP4_FAMILIES"):
             for fam in (getattr(s, table, None) or {}).values():
                 names.extend(n for n in fam.get("models", {}) if n not in names)
         return names
@@ -893,7 +893,10 @@ class Strata:
 
     def sizes_of(self, models, family) -> list:
         """The family's sizes as setup lists them: an experimental one last (never the default)."""
-        own = (getattr(self.setup_module(), "OWN_PATH_FAMILIES", None) or {}).get(family) or (getattr(self.setup_module(), "HY4_FAMILIES", None) or {}).get(family)
+        own = (getattr(self.setup_module(), "OWN_PATH_FAMILIES", None) or {}).get(family) \
+            or (getattr(self.setup_module(), "HY4_FAMILIES", None) or {}).get(family) \
+            or (getattr(self.setup_module(), "QWEN4_FAMILIES", None) or {}).get(family) \
+            or (getattr(self.setup_module(), "POLY_NVFP4_FAMILIES", None) or {}).get(family)
         if own:
             return list(own["models"])
         return sorted((m for m in models if family in models[m].get("families", ("qwen", "swift"))),
