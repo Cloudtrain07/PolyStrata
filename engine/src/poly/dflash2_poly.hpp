@@ -30,6 +30,8 @@
 
 namespace strata::poly {
 
+struct Df2BatchSelectorView;
+
 class DFlash2Drafter {
 public:
     static constexpr int kMaxRows = 8;      ///< max block size (anchor + up to 7 mask rows)
@@ -491,6 +493,14 @@ public:
     size_t batch_work_vram_bytes() const { return 0; }
 #endif
 
+#if defined(STRATA_GPU_METAL)
+    /// Read-only UMA host view of the last completed `draft_batch()` selector inputs
+    /// (`hsel`, `topval`, `toptok`, `pred_cb`, `succ_cb`). Returns `false` if unavailable.
+    bool last_batch_selector_view(Df2BatchSelectorView& out) const;
+#else
+    bool last_batch_selector_view(Df2BatchSelectorView&) const { return false; }
+#endif
+
 #if !defined(STRATA_GPU_SYCL)
     /// Self-speculative 2nd-block extension (Wave 2A): immediately after a Block 1 draft at `pos_blk1` produced
     /// `anchor_blk2 = drafts1[B-2]`, runs a captured Block 2 at `pos_blk2 = pos_blk1 + (B - 1)` attending over
@@ -551,6 +561,33 @@ public:
                          int = 0, int = 0, int = 0, int = 0) {}
     bool tree16_mode() const { return false; }
     const PolyTreeSpec16* last_tree16() const { return nullptr; }
+#endif
+
+    /// Zero-copy UMA host view of the single-slot DFlash2 selector inputs populated by the latest
+    /// completed `draft()` / `draft_slot()` call (Metal UMA only; empty on other backends).
+    struct SoloDf2SelectorView {
+        const float* hsel = nullptr;      ///< [ndraft][rank] fp32 selector hidden states
+        const float* topval = nullptr;    ///< [ndraft][16] fp32 unary top-16 logits
+        const int32_t* toptok = nullptr;  ///< [ndraft][16] int32 unary top-16 token IDs
+        const void* pred_cb = nullptr;    ///< [vocab_size][rank] BF16 uint16_t or Q4_0 bytes
+        const void* succ_cb = nullptr;    ///< [vocab_size][rank] BF16 uint16_t or Q4_0 bytes
+        int64_t vocab_size = 0;
+        int rank = 0;
+        int ndraft = 0;
+        float out_mult = 1.0f;
+        float softcap = 0.0f;
+        bool cb_q4 = false;
+
+        bool valid() const noexcept {
+            return hsel != nullptr && topval != nullptr && toptok != nullptr &&
+                   pred_cb != nullptr && succ_cb != nullptr &&
+                   vocab_size > 0 && rank > 0 && (rank & 31) == 0 && ndraft >= 1;
+        }
+    };
+#if defined(STRATA_GPU_METAL)
+    SoloDf2SelectorView solo_selector_view() const noexcept;
+#else
+    SoloDf2SelectorView solo_selector_view() const noexcept { return {}; }
 #endif
 
     /// Toggle CUDA/HIP graph execution (enabled by default; useful for diagnostics / profiling).

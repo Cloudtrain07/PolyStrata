@@ -19,6 +19,7 @@
 #endif
 #include "batch_df2_policy.hpp"
 #include "bco_fold_last.hpp"
+#include "bco_in_pass_mark.hpp"
 #include "poly_env.hpp"
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
@@ -91,6 +92,8 @@ struct Likeliest;
 struct ColdLutMapping;
 struct ColdLutLayer;
 struct PoolClassPlan;
+struct Df2BatchSelectorView;
+struct SoloResidualTree16Result;
 enum class LinuxNumaReason : int;
 
 /// Opt-in cold-start phase latency profiler (`STRATA_STARTUP_PROF=1|true|on`; 0 overhead when OFF).
@@ -1081,11 +1084,18 @@ public:
     virtual const PolyTreeSpec* block_tree() const { return nullptr; }
     /// True when the engine supports B<=16 Metal Apple10 solo speculative tree verify (STRATA_METAL_TREE_VERIFY=1).
     virtual bool tree16_verify_supported() const { return false; }
+    /// True when STRATA_METAL_TREE_VERIFY=2|residual enables lossless T>0 Solo Residual Tree16-Leviathan.
+    virtual bool tree16_residual_enabled() const { return false; }
     /// Target verify bucket size (0 when OFF/Apple9, else 8/12/16) for sizing h_block_/wlogits_rows_.
     virtual int tree16_window_cap() const { return 0; }
     bool can_tree16_verify(int t) const { return tree16_verify_active(t); }
     /// Non-null when the last guess_block() produced a B<=16 tree topology eligible for Metal Apple10 solo tree verify.
     virtual const PolyTreeSpec16* block_tree16() const { return nullptr; }
+    /// Build a filtration-safe without-replacement residual Tree16 directly from DFlash2's Metal UMA selector buffers.
+    virtual bool build_solo_residual_tree16(int32_t, int, float, uint64_t, uint64_t,
+                                            SoloResidualTree16Result&) const {
+        return false;
+    }
     /// Request-level gate updated before draft() so T>0 / XGrammar / Leviathan / OOM-fallback requests stay linear.
     void set_tree16_request_allowed(bool allow) { tree16_request_allowed_ = allow; }
     int block_drafts() const { return next_ ? next_->block_drafts() : block_n_; }
@@ -1465,7 +1475,7 @@ public:
     /// contiguous tokens starting at its current position, with sum(counts) <= step_windows_max_rows().
     /// Recurrent state (GDN/PLE) is never mutated during verify; call keep_step(kept, paths) to commit accepted rows.
     void step_windows(const int* seqs, const int32_t* tokens, const int* counts, int n,
-                      const PolyTreeSpec* trees = nullptr);
+                      const PolyTreeSpec* trees = nullptr, const PolyTreeSpec16* trees16 = nullptr);
     /// Whether the most recent step_windows() call recorded a new graph (for cost models excluding capture spikes).
     bool last_step_recorded() const noexcept { return last_step_recorded_; }
     /// Graph-recording CPU time (ms) spent inside the most recent step_windows() call (0.0 on cache hit).
@@ -1487,9 +1497,16 @@ public:
         return false;
     }
     /// True when opt-in multi-sequence mini-tree verify is enabled and supported (batch DFlash2).
+    virtual int batch_mini_tree_mode() const { return 0; }
     virtual bool supports_batch_mini_tree() const { return false; }
+    virtual bool supports_batch_tree16() const { return false; }
     virtual int batch_mini_tree_m() const { return 0; }
+    virtual int batch_tree16_m() const { return 0; }
     virtual int batch_mini_tree_width() const { return 0; }
+    virtual bool last_batch_df2_selector_view(Df2BatchSelectorView& out) const {
+        (void) out;
+        return false;
+    }
     virtual bool draft_batch_mini_trees(const int* seqs, const int32_t* anchors, int n,
                                         int32_t* drafts_out, float* probs_out, int stride, int* counts_out,
                                         PolyTreeSpec* trees_out, int max_drafts_cap = 0) {
@@ -2507,7 +2524,13 @@ protected:
     /// Lazily allocates multi-sequence RO verify scratch on first step_windows() (0 bytes when unused).
     virtual void ensure_ro_step_verify() {}
     virtual void ensure_ro_step_mini_tree() {}
+    virtual void ensure_ro_step_batch_tree16() {}
     virtual void prepare_batch_mini_trees(const int* seqs, const PolyTreeSpec* trees, int n) {
+        (void) seqs;
+        (void) trees;
+        (void) n;
+    }
+    virtual void prepare_batch_tree16(const int* seqs, const PolyTreeSpec16* trees, int n) {
         (void) seqs;
         (void) trees;
         (void) n;
@@ -3897,9 +3920,12 @@ protected:
     bool win_ro_verify_ = false; ///< pending window() used ro_verify_ and awaits commit_ro_verify() in keep()
     bool ro_step_verify_ = false;       ///< the call under way is a multi-sequence RO verify step_windows()
     bool ro_step_verify_tree_ = false;  ///< step_windows() is running with non-linear mini-trees
+    bool ro_step_verify_tree16_ = false; ///< step_windows() is running with non-linear PolyTreeSpec16 trees
     bool step_win_ro_verify_ = false;   ///< pending step_windows() used ro_step_verify_ and awaits keep_step()
     bool step_win_ro_verify_tree_ = false; ///< pending step_windows() used mini-trees and awaits keep_step(kept, paths)
+    bool step_win_ro_verify_tree16_ = false; ///< pending step_windows() used PolyTreeSpec16 trees and awaits keep_step(kept, paths)
     std::vector<PolyTreeSpec> step_trees_; ///< pending mini-trees for keep_step() commit validation
+    std::vector<PolyTreeSpec16> step_trees16_; ///< pending PolyTreeSpec16 trees for keep_step() commit validation
     bool last_step_recorded_ = false;   ///< most recent step_windows() recorded a new graph
     double last_step_record_ms_ = 0.0;  ///< graph-recording CPU ms spent inside most recent step_windows()
     double last_record_call_ms_ = 0.0;  ///< CPU ms spent inside the latest record() / record_step() instantiation
@@ -3999,6 +4025,7 @@ protected:
     bool in_co_read_ = false;         ///< true while Engine::read() runs multi-sequence co-reads (n_co > 0)
     int in_pass_mark_row_ = 0;        ///< > 0 while eval() captures an in-pass recurrent-state checkpoint at this row
     uint8_t* in_pass_mark_dst_ = nullptr; ///< staging/destination buffer for in-pass save_layer() + save_last()
+    uint8_t* bco_in_pass_mark_dst_ = nullptr; ///< non-owning staging/destination buffer valid only inside layer_pack()
     const Pack* active_pack_ = nullptr; ///< active Pack while Engine::layer_pack() runs (for co-read output taps)
 #if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     std::vector<std::pair<const uint8_t*, size_t>> uma_uploaded_;  ///< mmap'd tensor ranges already copied to UMA VRAM

@@ -48,6 +48,7 @@ struct CliConfig {
     bool want_stochastic_mtp = true;
     int req_mtp_window = -1;
     float draw_temp_scale = 0.4f;
+    bool draw_temp_explicit = false;
     float mtp_draw_temp_scale = -1.f;
     bool want_lookup_aimd = false;
     int batch_mtp_cap = 0;
@@ -73,5 +74,7 @@ int parse_cli_options(int argc, char** argv, CliConfig& out);
 bool load_control_vectors(const Options& o, std::string& err);
 void log_loaded_summary(const Engine& engine, const Options& o, double load_ms);
 void finalize_post_load_config(const Engine& engine, CliConfig& cfg);
+int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long long max_new, bool stagger,
+                int batch_mtp_cap = 0);
 
 }  // namespace strata::poly::cli

@@ -191,6 +191,15 @@ from serve.server_parts.end_tokens import (  # noqa: F401  (moved unchanged, fil
     end_token_ids,
 )
 from serve.server_parts.prefix_tok_cache import (  # noqa: F401
+    _SharedPrefixTokEntry,
+    _decode_prefix_near,
+    _find_generic_cut_index,
+    _find_tok_split_candidates,
+    _is_safe_tok_split_boundary,
+    _lcp_chars,
+    _plain_spans_agree_until,
+    _safe_tok_decode,
+    _tok_has_special_near,
     effective_shared_prefix_slots,
     resolve_engine_bin_path,
     resolve_prefix_tok_cache_limits,
@@ -762,222 +771,12 @@ def _shared_prefix_lockfree_hit_enabled() -> bool:
     return raw.strip().lower() not in ("0", "false", "off", "no")
 
 
-def _lcp_chars(a: str, b: str) -> int:
-    """Longest common character prefix length via doubling 4 KiB slices + bisect.
-
-    Mirrors `strata_tokenizer.common_prefix_len` to avoid importing `regex` at top-level in `server.py`.
-    """
-    n = min(len(a), len(b))
-    lo, step = 0, 4096
-    while lo < n:
-        hi = min(n, lo + step)
-        if a[lo:hi] != b[lo:hi]:
-            break
-        lo, step = hi, min(step * 2, 1 << 20)
-    else:
-        return n
-    while hi - lo > 1:
-        mid = (lo + hi) // 2
-        if a[lo:mid] == b[lo:mid]:
-            lo = mid
-        else:
-            hi = mid
-    return lo
-
-
-def _plain_spans_agree_until(a, b, limit: int) -> int:
-    """First position below `limit` where two sorted disjoint `plain` span tuples differ, or `limit`.
-
-    Mirrors `strata_tokenizer.plain_agree_until` to avoid importing `regex` at top-level in `server.py`.
-    """
-    if not a and not b:
-        return limit
-    ca = [(x, min(y, limit)) for x, y in a if x < limit and y > x]
-    cb = [(x, min(y, limit)) for x, y in b if x < limit and y > x]
-    for (xa, ya), (xb, yb) in zip(ca, cb):
-        if (xa, ya) != (xb, yb):
-            return min(xa, xb) if xa != xb else min(ya, yb)
-    if len(ca) != len(cb):
-        longer = ca if len(ca) > len(cb) else cb
-        return longer[min(len(ca), len(cb))][0]
-    return limit
-
-
-def _is_safe_tok_split_boundary(prompt: str, pos: int, is_raw: bool) -> bool:
-    """True when `pos` is a provable pre-tokenizer barrier so no regex piece or BPE merge crosses it."""
-    if pos <= 0 or pos >= len(prompt):
+def _shared_prefix_preindex_enabled() -> bool:
+    """STRATA_SHARED_PREFIX_PREINDEX opt-in toggle (default off; 1/true/on/yes enables)."""
+    raw = os.environ.get("STRATA_SHARED_PREFIX_PREINDEX")
+    if raw is None:
         return False
-    prev = prompt[pos - 1]
-    nxt = prompt[pos]
-    # 1) Universal newline barrier (for raw SentencePiece / Gemma 4, GEMMA4_PATTERN = r"[^\n]+|\n+" splits
-    #    strictly on `\n` after replacing spaces with `▁`, so indented lines starting with space/tab are exact).
-    if prev == "\n":
-        if is_raw:
-            return nxt not in ("\r", "\n") and not unicodedata.category(nxt).startswith("M")
-        return (nxt not in ("\r", "\n", " ", "\t", "/")
-                and not nxt.isspace()
-                and not unicodedata.category(nxt).startswith("M"))
-    if is_raw:
-        return False
-    # 2) Non-raw word-to-space-word barrier: "<alnum> <alpha>".
-    if prev.isascii() and prev.isalnum() and nxt == " " and pos + 1 < len(prompt):
-        n2 = prompt[pos + 1]
-        if n2.isascii() and n2.isalpha():
-            return True
-    # 3) Non-raw digit-to-punctuation barrier (e.g. minified JSON): "<digit>[,}];:]".
-    if prev.isascii() and prev.isdigit() and nxt in (",", "}", "]", ";", ":"):
-        return True
-    # 4) Non-raw letter-to-digit barrier: "<letter><digit>".
-    if prev.isalpha() and not unicodedata.category(prev).startswith("M") and nxt.isascii() and nxt.isdigit():
-        return True
-    # 5) Non-raw letter-to-CJK-punctuation barrier (no apostrophe contractions).
-    if prev.isalpha() and not unicodedata.category(prev).startswith("M") and nxt in ("，", "。", "！", "？", "；", "：", "、"):
-        return True
-    return False
-
-
-def _find_tok_split_candidates(prompt: str, lo: int, hi: int, is_raw: bool, limit: int = 16) -> list[int]:
-    """Candidate split positions in `(lo, hi]`, preferring `\\n\\n`, then `\\n`, then non-raw piece barriers."""
-    if hi <= lo:
-        return []
-    out: list[int] = []
-    seen: set[int] = set()
-    p = hi
-    while len(out) < limit and p > lo:
-        idx = prompt.rfind("\n\n", lo, p)
-        if idx < 0:
-            break
-        cand = idx + 2
-        if cand <= hi and cand not in seen and _is_safe_tok_split_boundary(prompt, cand, is_raw):
-            out.append(cand)
-            seen.add(cand)
-        p = idx
-    p = hi
-    while len(out) < limit and p > lo:
-        idx = prompt.rfind("\n", lo, p)
-        if idx < 0:
-            break
-        cand = idx + 1
-        if cand <= hi and cand not in seen and _is_safe_tok_split_boundary(prompt, cand, is_raw):
-            out.append(cand)
-            seen.add(cand)
-        p = idx
-    if is_raw or len(out) >= limit:
-        return out
-    for pos in range(hi, lo, -1):
-        if pos not in seen and _is_safe_tok_split_boundary(prompt, pos, is_raw):
-            out.append(pos)
-            seen.add(pos)
-            if len(out) >= limit:
-                break
-    return out
-
-
-def _safe_tok_decode(tok, ids: list[int]) -> str | None:
-    """Decode `ids` rejecting split UTF-8 byte sequences (never returning a silent replacement char)."""
-    try:
-        return tok.decode(ids, errors="strict")
-    except TypeError:
-        try:
-            s = tok.decode(ids)
-        except Exception:
-            return None
-        return None if "\ufffd" in s else s
-    except Exception:
-        return None
-
-
-def _tok_has_special_near(tok, prompt: str, lo: int, hi: int) -> bool:
-    """True if any special token overlaps `prompt[lo:hi]`."""
-    lo = max(0, lo)
-    hi = min(len(prompt), hi)
-    if lo >= hi:
-        return False
-    has_sp = getattr(tok, "has_special_in_range", None)
-    if has_sp is not None:
-        return has_sp(prompt, lo, hi)
-    sp_re = getattr(tok, "_special_re", None)
-    if sp_re is not None:
-        return sp_re.search(prompt, lo, hi) is not None
-    specials = getattr(tok, "special_tokens", None)
-    if isinstance(specials, dict) and specials:
-        sub = prompt[lo:hi]
-        return any(s in sub for s in specials)
-    specials_seq = getattr(tok, "SPECIALS", None) or getattr(tok, "control_tokens", None)
-    if specials_seq:
-        sub = prompt[lo:hi]
-        return any(s in sub for s in specials_seq)
-    sub = prompt[lo:hi]
-    return ("<|" in sub) or ("|>" in sub) or ("<think>" in sub) or ("</think>" in sub)
-
-
-def _decode_prefix_near(tok, ids: list[int], idx: int, lo_k: int, hi_k: int) -> tuple[int, str] | None:
-    for delta in (0, -1, -2, -3, 1, 2, 3):
-        k = idx + delta
-        if lo_k <= k <= hi_k:
-            d = _safe_tok_decode(tok, ids[:k])
-            if d is not None:
-                return k, d
-    return None
-
-
-def _find_generic_cut_index(tok, cached_str: str, cached_ids: list[int], prompt: str,
-                            target_chars: int, max_k: int) -> tuple[int, str] | None:
-    """Safeguarded interpolated search for exact token index `k` with `decode(cached_ids[:k]) == prompt[:target_chars]`."""
-    if max_k < 1 or target_chars <= 0:
-        return None
-    lo_k, hi_k = 1, max_k
-    lo_len, hi_len = 0, len(cached_str)
-    mid = max(lo_k, min(hi_k, int(len(cached_ids) * target_chars / max(1, len(cached_str)))))
-    visited: set[int] = set()
-    for _ in range(20):
-        if lo_k > hi_k:
-            break
-        if mid in visited:
-            mid = (lo_k + hi_k) // 2
-            if mid in visited:
-                break
-        res = _decode_prefix_near(tok, cached_ids, mid, lo_k, hi_k)
-        if res is None:
-            break
-        k, d = res
-        visited.add(mid)
-        visited.add(k)
-        dlen = len(d)
-        if dlen == target_chars:
-            return (k, d) if prompt.startswith(d) else None
-        if dlen < target_chars:
-            lo_k = k + 1
-            lo_len = dlen
-        else:
-            hi_k = k - 1
-            hi_len = dlen
-        if lo_k > hi_k:
-            break
-        if hi_len > lo_len and lo_len < target_chars < hi_len:
-            est = lo_k + int((hi_k - lo_k) * (target_chars - lo_len) / (hi_len - lo_len))
-        else:
-            est = (lo_k + hi_k) // 2
-        mid = max(lo_k, min(hi_k, est))
-    return None
-
-
-class _SharedPrefixTokEntry:
-    __slots__ = ("scope", "head_hash", "text", "plain", "ids", "text_bytes",
-                 "cum_bytes", "utf8_bytes", "is_ascii", "offset_checked", "index_lock")
-
-    def __init__(self, scope: tuple, head_hash: int, text: str, plain: tuple, ids: list[int], text_bytes: int):
-        self.scope = scope
-        self.head_hash = head_hash
-        self.text = text
-        self.plain = plain
-        self.ids = ids
-        self.text_bytes = text_bytes
-        self.cum_bytes: array.array | None = None
-        self.utf8_bytes: bytes | None = None
-        self.is_ascii: bool = False
-        self.offset_checked: bool = False
-        self.index_lock = threading.Lock()
+    return raw.strip().lower() in ("1", "true", "on", "yes")
 
 
 def _ensure_entry_byte_index(
@@ -4426,7 +4225,13 @@ class StrataEngine:
 
     @staticmethod
     def _encode_bin_tokens(prompt) -> bytes:
-        arr = array.array("i", (int(t) for t in prompt))
+        if isinstance(prompt, (list, tuple, array.array)):
+            try:
+                arr = array.array("i", prompt)
+            except TypeError:
+                arr = array.array("i", (int(t) for t in prompt))
+        else:
+            arr = array.array("i", (int(t) for t in prompt))
         if sys.byteorder != "little":
             arr.byteswap()
         return arr.tobytes()
@@ -5329,6 +5134,15 @@ class StrataEngine:
         """Opt-in STRATA_COALESCE_WAVE_STABILIZE toggle (default off; 1/true/on/yes enables longer
         in-flight tokenization wait and BCOK priority TTL for high-concurrency bursts)."""
         raw = os.environ.get("STRATA_COALESCE_WAVE_STABILIZE")
+        if raw is None or raw.strip() == "":
+            return False
+        return raw.strip().lower() in ("1", "true", "on", "yes")
+
+    @staticmethod
+    def _coalesce_wait_wake_enabled() -> bool:
+        """Opt-in STRATA_COALESCE_WAIT_WAKE toggle (default off; 1/true/on/yes replaces blocking
+        time.sleep in _coalesce() burst probe and gather windows with interruptible slot_cv.wait())."""
+        raw = os.environ.get("STRATA_COALESCE_WAIT_WAKE")
         if raw is None or raw.strip() == "":
             return False
         return raw.strip().lower() in ("1", "true", "on", "yes")
@@ -6306,6 +6120,16 @@ class StrataEngine:
         lead_priority = self._request_priority(cancel)
         if lead_priority == PRIORITY_BACKGROUND and self._foreground_waiting():
             return 0
+        lead_bytes = getattr(cancel, "_strata_prompt_bytes", None)
+        lead_mv = (
+            memoryview(lead_bytes).cast("i")
+            if (
+                sys.byteorder == "little"
+                and isinstance(lead_bytes, bytes)
+                and len(lead_bytes) == 4 * len(lead_prompt)
+            )
+            else None
+        )
         warm_unread = self._coalesce_warm_unread_enabled()
         radix_prefix = bool((self.info or {}).get("radix_prefix")) if warm_unread else False
         lead_radix = radix_prefix and not bool(getattr(cancel, "_strata_has_hold", False))
@@ -6593,12 +6417,19 @@ class StrataEngine:
         total = len(lead_prompt)
         lead_lcp_cache: dict[int, tuple[object, int]] = {}
 
-        def _lead_lcp(prompt) -> int:
+        def _lead_lcp(prompt, rq=None) -> int:
             key = id(prompt)
             cached = lead_lcp_cache.get(key)
             if cached is not None and cached[0] is prompt:
                 return cached[1]
-            val = self._lcp_len(lead_prompt, prompt)
+            if lead_mv is not None and rq is not None:
+                fb = getattr(rq, "_strata_prompt_bytes", None)
+                if isinstance(fb, bytes) and len(fb) == 4 * len(prompt):
+                    val = self._lcp_len(lead_mv, memoryview(fb).cast("i"))
+                else:
+                    val = self._lcp_len(lead_prompt, prompt)
+            else:
+                val = self._lcp_len(lead_prompt, prompt)
             lead_lcp_cache[key] = (prompt, val)
             return val
 
@@ -6613,14 +6444,21 @@ class StrataEngine:
                 return self.__dict__.get("_bg_arrivals") or ()
             return self.arrivals
 
+        def _fg_waiting_locked() -> bool:
+            fn = getattr(self, "_foreground_waiting_locked", None)
+            return fn() if fn is not None else StrataEngine._foreground_waiting_locked(self)
+
+        def _seen_locked(now_t: float) -> int:
+            compat = _compat_waiter_count_locked()
+            if compat == 0 and _has_incompat_waiter_locked():
+                return 1
+            arr = _prio_arrivals_locked()
+            return max(sum(1 for t in arr if now_t - t <= COALESCE_BURST_MS / 1000.0), 1 + compat)
+
         def seen() -> int:
             now = time.monotonic()
             with self.slot_cv:
-                compat = _compat_waiter_count_locked()
-                if compat == 0 and _has_incompat_waiter_locked():
-                    return 1
-                arr = _prio_arrivals_locked()
-                return max(sum(1 for t in arr if now - t <= COALESCE_BURST_MS / 1000.0), 1 + compat)
+                return _seen_locked(now)
 
         def has_shared_waiter() -> bool:
             if not shared_sp or len(lead_prompt) < COALESCE_SHARED_PREFIX_MIN_LCP:
@@ -6648,9 +6486,9 @@ class StrataEngine:
                             continue
                     elif getattr(rq, "_strata_co", False):
                         continue
-                    snap.append(prompt)
-            for prompt in snap:
-                if _lead_lcp(prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP:
+                    snap.append((prompt, rq))
+            for prompt, rq in snap:
+                if _lead_lcp(prompt, rq=rq) >= COALESCE_SHARED_PREFIX_MIN_LCP:
                     return True
             return False
 
@@ -6666,29 +6504,69 @@ class StrataEngine:
             skip_incompat_probe = (compat_now == 0) and (
                 _has_incompat_waiter_locked() or (incompat_bg_recent and fg_recent <= 1)
             )
+        wait_wake = StrataEngine._coalesce_wait_wake_enabled()
+        s1_carry_s = 0.0
         if not skip_wait and recent < co_min_reqs and co_wait_ms > 0 and not skip_incompat_probe:
-            time.sleep(0.010)                        # (the first request of a burst holds the lines before its neighbours have arrived)
-            recent = seen()
+            if wait_wake:
+                probe_deadline = time.monotonic() + 0.010
+                with self.slot_cv:
+                    while not cancel.is_set():
+                        if lead_priority == PRIORITY_BACKGROUND and _fg_waiting_locked():
+                            return 0
+                        now_p = time.monotonic()
+                        recent = _seen_locked(now_p)
+                        if recent >= co_min_reqs:
+                            s1_carry_s = max(0.0, probe_deadline - now_p)
+                            break
+                        rem_p = probe_deadline - now_p
+                        if rem_p <= 0.0:
+                            break
+                        self.slot_cv.wait(timeout=rem_p)
+                if cancel.is_set():
+                    return 0
+            else:
+                time.sleep(0.010)                        # (the first request of a burst holds the lines before its neighbours have arrived)
+                recent = seen()
         shared_only = False
         if recent < co_min_reqs:
             if not has_shared_waiter():
                 return 0                             # one or two requests on this engine: a plain read, at most 10 ms lost
             shared_only = True
         elif not skip_wait and co_wait_ms > 0:
-            with self.slot_cv:
-                need_wait = _compat_waiter_count_locked() < want_followers
-            if need_wait:
-                time.sleep(co_wait_ms / 1000.0)          # the requests of a burst reach the server a few ms apart
+            if wait_wake:
+                co_deadline = time.monotonic() + (co_wait_ms / 1000.0) + s1_carry_s
+                with self.slot_cv:
+                    while not cancel.is_set():
+                        if lead_priority == PRIORITY_BACKGROUND and _fg_waiting_locked():
+                            return 0
+                        if shared_sp and len(self.wait_lens) < want_followers:
+                            pass
+                        else:
+                            new_elig, retry_elig = eligible_waiters_locked()
+                            eff_want = want_followers if shared_sp else min(want_followers, avail_room_locked() + retry_elig)
+                            if new_elig + retry_elig >= eff_want:
+                                break
+                        rem_co = co_deadline - time.monotonic()
+                        if rem_co <= 0.0:
+                            break
+                        self.slot_cv.wait(timeout=min(rem_co, 0.010))
+                if cancel.is_set():
+                    return 0
+            else:
+                with self.slot_cv:
+                    need_wait = _compat_waiter_count_locked() < want_followers
+                if need_wait:
+                    time.sleep(co_wait_ms / 1000.0)          # the requests of a burst reach the server a few ms apart
         shared_min_lcp: int | None = None
         shared_followers_suffix = 0
         non_shared_followers = 0
         any_non_fork_picked = False
 
-        def _check_leader_fork_safe(prompt, *, rq_has_hold: bool, lcp_val: int) -> tuple[bool, int]:
+        def _check_leader_fork_safe(prompt, *, rq_has_hold: bool, lcp_val: int, rq=None) -> tuple[bool, int]:
             """Verify C++ `can_fork` / exact-duplicate eligibility against `lead_prompt`."""
             if rq_has_hold or len(lead_prompt) < COALESCE_SHARED_PREFIX_MIN_LCP:
                 return False, 0
-            lead_lcp_f = lcp_val if shared_sp else _lead_lcp(prompt)
+            lead_lcp_f = lcp_val if shared_sp else _lead_lcp(prompt, rq=rq)
             lead_resume_est = max(0, len(lead_prompt) - lead_eff)
             if len(prompt) == len(lead_prompt) and lead_lcp_f == len(prompt):
                 # Exact duplicate matches C++ `c.ids == ids` (0 suffix read).
@@ -6810,7 +6688,7 @@ class StrataEngine:
                 if retry_slot is None and new_picked >= decode_room:
                     continue
                 lcp = (
-                    _lead_lcp(prompt)
+                    _lead_lcp(prompt, rq=rq)
                     if (shared_sp and len(lead_prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP
                         and len(prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP)
                     else 0
@@ -6893,7 +6771,7 @@ class StrataEngine:
                     if needs_fork_over_max or needs_fork_radix_branch:
                         f_fork_checked = True
                         leader_fork_safe, fork_suffix = _check_leader_fork_safe(
-                            prompt, rq_has_hold=rq_has_hold, lcp_val=lcp,
+                            prompt, rq_has_hold=rq_has_hold, lcp_val=lcp, rq=rq,
                         )
                         f_leader_fork_safe = leader_fork_safe
                         if leader_fork_safe:
@@ -6918,7 +6796,7 @@ class StrataEngine:
                         elif lead_nonshared_radix_branch:
                             if not any_non_fork_picked and not f_fork_checked:
                                 f_leader_fork_safe, _ = _check_leader_fork_safe(
-                                    prompt, rq_has_hold=rq_has_hold, lcp_val=lcp,
+                                    prompt, rq_has_hold=rq_has_hold, lcp_val=lcp, rq=rq,
                                 )
                             eff_lead = (
                                 lead_linear_eff
@@ -7895,8 +7773,10 @@ class StrataEngine:
         yielded_legs = []    # prompt reads that gave way before producing output
         bin_ok = self._can_bin_tok()
         prompt_bytes = self._encode_bin_tokens(prompt) if bin_ok else None
-        if prompt_bytes is not None:
+        try:
             cancel._strata_prompt_bytes = prompt_bytes
+        except AttributeError:
+            pass
         # cvec batch gate: requests with a different cvec value decode in separate batches. Wait for a matching
         # (or empty) batch before taking the control lines, so we never hold ctl or a slot while parked.
         my_cvec = 0 if " cvec=0" in keys0 else 1
@@ -8324,7 +8204,12 @@ class StrataEngine:
                                     prompt_bytes = prompt_bytes + self._encode_bin_tokens(prompt[have:])
                             else:
                                 prompt_bytes = self._encode_bin_tokens(prompt)
+                        else:
+                            prompt_bytes = None
+                        try:
                             cancel._strata_prompt_bytes = prompt_bytes
+                        except AttributeError:
+                            pass
                 while True:
                     if slot is None:
                         # a free slot (they free themselves at BDONE, which needs no control lines): the one that holds
@@ -9288,9 +9173,11 @@ class StrataEngine:
                                 reused0 = (self.last or {}).get("reused")
                             prompt, left = list(ids) + out, int(max_new) - len(out)
                             gen0 = len(out)                      # guard (a): reset gen0 before next quantum leg
-                            if bin_ok:
-                                prompt_bytes = self._encode_bin_tokens(prompt)
+                            prompt_bytes = self._encode_bin_tokens(prompt) if bin_ok else None
+                            try:
                                 cancel._strata_prompt_bytes = prompt_bytes
+                            except AttributeError:
+                                pass
                             live["state"] = "paused"
                             phase = "paused"
                             resuming_slot = True
@@ -9329,9 +9216,11 @@ class StrataEngine:
                             # Keep `embeddings` intact on Solo return (already retained for the full request):
                             # KV-cached images are already `meta:` from prepare(), while newly encoded or sliced
                             # images remain safely available if the slot is evicted before Solo GENI resumes.
-                            if bin_ok:
-                                prompt_bytes = self._encode_bin_tokens(prompt)
+                            prompt_bytes = self._encode_bin_tokens(prompt) if bin_ok else None
+                            try:
                                 cancel._strata_prompt_bytes = prompt_bytes
+                            except AttributeError:
+                                pass
                             if going_solo:
                                 solo_again += 1
                                 btrace("back to the solo path")
@@ -12250,6 +12139,10 @@ class Service:
         self._shared_prefix_tok_hits: int = 0
         self._shared_prefix_tok_gen: int = 0
         self._shared_prefix_inflight: dict[tuple, threading.Event] = {}
+        self._sp_preindex_lock = threading.Lock()
+        self._sp_preindex_cv = threading.Condition(self._sp_preindex_lock)
+        self._sp_preindex_q: collections.deque = collections.deque(maxlen=4)
+        self._sp_preindex_thread: threading.Thread | None = None
         self._render_inc_cache: collections.OrderedDict = collections.OrderedDict()
         self._tpl_const_cache: dict = {}
         self._read_tokenizer(tokenizer)
@@ -12273,6 +12166,12 @@ class Service:
             self._tpl_const_cache.clear()
         for ev in stale_inflight:
             ev.set()
+        pre_cv = self.__dict__.get("_sp_preindex_cv")
+        if pre_cv is not None:
+            with pre_cv:
+                pre_q = self.__dict__.get("_sp_preindex_q")
+                if pre_q is not None:
+                    pre_q.clear()
         self.parser_cls = parser_for_template(getattr(self.template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))
         im_end = tokenizer.encode(IM_END, parse_special=True)
@@ -15776,6 +15675,63 @@ class Service:
             return self.tok.encode(text, parse_special=True, prepend_space=False)
         return self.tok.encode(text, parse_special=True)
 
+    _SP_PREINDEX_IDLE_S = 30.0
+
+    def _enqueue_shared_prefix_preindex(self, tok, entry: _SharedPrefixTokEntry) -> None:
+        cv = self.__dict__.get("_sp_preindex_cv")
+        if cv is None:
+            with self._prompt_cache_lock:
+                cv = self.__dict__.get("_sp_preindex_cv")
+                if cv is None:
+                    lock = threading.Lock()
+                    cv = threading.Condition(lock)
+                    self._sp_preindex_lock = lock
+                    self._sp_preindex_q = collections.deque(maxlen=4)
+                    self._sp_preindex_thread = None
+                    self._sp_preindex_cv = cv
+        q = self._sp_preindex_q
+        with cv:
+            if not any(e is entry for _, e in q):
+                q.append((tok, entry))
+            t = self._sp_preindex_thread
+            if t is None or not t.is_alive():
+                t = threading.Thread(
+                    target=self._shared_prefix_preindex_loop,
+                    name="sp-prefix-preindex",
+                    daemon=True,
+                )
+                self._sp_preindex_thread = t
+                try:
+                    t.start()
+                except Exception:
+                    self._sp_preindex_thread = None
+                    return
+            cv.notify()
+
+    def _shared_prefix_preindex_loop(self) -> None:
+        cv = self._sp_preindex_cv
+        q = self._sp_preindex_q
+        idle_s = float(getattr(self, "_SP_PREINDEX_IDLE_S", Service._SP_PREINDEX_IDLE_S))
+        while True:
+            with cv:
+                if not q:
+                    deadline = time.monotonic() + idle_s
+                    while not q:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            if self._sp_preindex_thread is threading.current_thread():
+                                self._sp_preindex_thread = None
+                            return
+                        cv.wait(timeout=rem)
+                tok, entry = q.popleft()
+            try:
+                if not entry.offset_checked:
+                    _ensure_entry_byte_index(tok, entry)
+            except Exception:
+                pass
+            finally:
+                tok = entry = None
+
     def _shared_prefix_tok_cache_put(self, prompt: str, plain, ids: list[int], head_hash: int | None = None,
                                      hit_meta: tuple[int, int, bool] | None = None) -> None:
         cache = getattr(self, "_shared_prefix_tok_cache", None)
@@ -15787,6 +15743,7 @@ class Service:
         text_bytes = sys.getsizeof(prompt)
         if text_bytes > max_bytes:
             return
+        tok = getattr(self, "tok", None)
         scope = self._prompt_cache_scope()
         if head_hash is None:
             head_hash = hash(prompt[:_PREFIX_TOK_CACHE_MIN_CHARS])
@@ -15800,6 +15757,7 @@ class Service:
         plain_t = tuple(sorted(plain)) if plain else ()
         key = (scope, head_hash, prompt_len, hash(prompt), plain_t)
         entry = _SharedPrefixTokEntry(scope, head_hash, prompt, plain_t, list(ids), text_bytes)
+        kept = False
         with self._prompt_cache_lock:
             if hit_meta is not None and key not in cache:
                 same_head = sum(1 for e in cache.values() if e.scope == scope and e.head_hash == head_hash)
@@ -15821,6 +15779,15 @@ class Service:
                 self._shared_prefix_tok_bytes -= evicted.text_bytes
             if self._shared_prefix_tok_bytes < 0:
                 self._shared_prefix_tok_bytes = sum(e.text_bytes for e in cache.values())
+            kept = cache.get(key) is entry
+        if (kept
+                and _shared_prefix_preindex_enabled()
+                and not entry.offset_checked
+                and len(ids) >= 2048
+                and tok is not None
+                and (len(scope) < 3 or id(tok) == scope[2])
+                and callable(getattr(tok, "token_bytes", None))):
+            self._enqueue_shared_prefix_preindex(tok, entry)
 
     def _try_shared_prefix_encode(
         self, prompt: str, plain, head_hash: int | None = None, cancel=None
@@ -15846,6 +15813,17 @@ class Service:
         best_entry: _SharedPrefixTokEntry | None = None
         best_lcp = 0
         best_indexed = False
+        lcp_memo: dict[int, tuple[str, int]] = {}
+
+        def _cached_lcp(other: str) -> int:
+            key_id = id(other)
+            cached = lcp_memo.get(key_id)
+            if cached is not None and cached[0] is other:
+                return cached[1]
+            val = _lcp_chars(other, prompt)
+            lcp_memo[key_id] = (other, val)
+            return val
+
         for key, entry in candidates:
             if (len(entry.text) == len(prompt)
                     and entry.plain == plain_t
@@ -15865,7 +15843,7 @@ class Service:
                 return list(entry.ids), (len(prompt), len(entry.text), entry.cum_bytes is not None)
             if best_entry is not None and best_indexed and (len(prompt) - best_lcp) <= _PREFIX_TOK_CACHE_GOOD_TAIL_CHARS:
                 continue
-            lcp = _lcp_chars(entry.text, prompt)
+            lcp = _cached_lcp(entry.text)
             safe_lcp = _plain_spans_agree_until(entry.plain, plain_t, lcp)
             if safe_lcp < _PREFIX_TOK_CACHE_MIN_CHARS:
                 continue
@@ -15886,14 +15864,19 @@ class Service:
                 with self.prompts.lock:
                     pe_entries = self.prompts.entries
                 pe_margin = max(int(getattr(tok, "max_special_len", 1) or 1) - 1, 0)
-                pe_best_c = 0
-                for pe_e in pe_entries:
-                    pe_same = _plain_spans_agree_until(pe_e[1], plain_t, _lcp_chars(pe_e[0], prompt))
-                    pe_k = bisect.bisect_right(pe_e[3], pe_same - pe_margin) - 1
-                    if pe_k >= 0 and pe_e[3][pe_k] > pe_best_c:
-                        pe_best_c = pe_e[3][pe_k]
-                if pe_best_c >= best_lcp - _PREFIX_TOK_CACHE_PE_GAP_CHARS:
+                pe_min_need = best_lcp - _PREFIX_TOK_CACHE_PE_GAP_CHARS
+                if pe_min_need <= 0:
                     return None, None
+                for pe_e in pe_entries:
+                    pe_text, pe_plain, pe_bounds = pe_e[0], pe_e[1], pe_e[3]
+                    if (not pe_bounds
+                            or pe_bounds[-1] < pe_min_need
+                            or (len(pe_text) - pe_margin) < pe_min_need):
+                        continue
+                    pe_same = _plain_spans_agree_until(pe_plain, plain_t, _cached_lcp(pe_text))
+                    pe_k = bisect.bisect_right(pe_bounds, pe_same - pe_margin) - 1
+                    if pe_k >= 0 and pe_bounds[pe_k] >= pe_min_need:
+                        return None, None
             except Exception:
                 pass
 
@@ -16846,7 +16829,11 @@ class Service:
         fetched = (
             self._note_unreadable_tool_images(messages, cancel, release_after=False, telemetry=vision_telemetry)
             if has_uncached_non_tool_images
-            else self._note_unreadable_tool_images(messages, cancel, defer_grow=True)
+            else (
+                self._note_unreadable_tool_images(messages, cancel, defer_grow=True)
+                if has_tool_images
+                else self._note_unreadable_tool_images(messages, cancel)
+            )
         )
         if prefetched_images:
             fetched.update(prefetched_images)
@@ -18290,7 +18277,7 @@ class Service:
 
     @staticmethod
     def _ids_digest(ids) -> bytes:
-        return hashlib.sha256(array.array("q", ids).tobytes()).digest()
+        return hashlib.sha256(array.array("q", ids)).digest()
 
     def _record_prompt_digest(self, ids, conv_digest: bytes) -> None:
         if not conv_digest or not hasattr(self, "_reasoning_lock"):

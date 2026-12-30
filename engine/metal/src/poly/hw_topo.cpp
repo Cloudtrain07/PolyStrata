@@ -552,6 +552,7 @@ void apply_exact_apple10_pro_64g(MetalTierDefaults& d, uint64_t host_ram_bytes) 
     d.grow_fast_load = true;
     d.bco_no_split_mark = true;
     d.gr_a10_down_inj_simt_k8_cap8 = true;
+    d.planar_moe_n16 = true;
     apply_metal3_compute_opt(d);
 }
 
@@ -583,6 +584,9 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.df2_topk_vec4 = true;
     d.a10_serial_fuse_auto_mask = 3;
     d.a10_serial_fuse_auto_min_rows = 64;
+    d.a10_1pass_fuse = true;
+    d.qsa_nvfp4_pfx_f16 = true;
+    d.gpu_topk = true;
 }
 
 }  // namespace

@@ -377,6 +377,7 @@ struct MetalTierDefaults {
     bool df2_attn_batch = false;
     bool batch_overlap = false;
     bool batch_mini_tree = false;
+    bool batch_tree16_residual = false;
     int batch_mini_tree_m = 5;           // pre-Phase-4 default 5; apple10-64g+ = 4
     bool batch_idx_seqs = false;
 
@@ -439,6 +440,7 @@ struct MetalTierDefaults {
     bool bco_no_split_mark = false;       // STRATA_POLY_BCO_NO_SPLIT_MARK
     bool gr_a10_down_inj_simt_k8_cap8 = false; // cap gr_a10_down_inj_simt_k8 to rows <= 8 on apple10-64g+
     bool serve_warmup_spec = false;       // extended serve warmup (draft + window 4/8) on apple10-64g+
+    bool planar_moe_n16 = false;          // STRATA_METAL_PLANAR_MOE_N16 (apple10-64g+ only)
 
     // Apple10 Phase 4B Ultra-only High-RAM Suite (apple10-ultra-96g+ only: >= 48c, >= 96 GiB)
     bool dense_a10_widem = false;         // STRATA_METAL_DENSE_A10_WIDEM
@@ -467,15 +469,16 @@ struct MetalTierDefaults {
     bool df2_topk_vec4 = false;           // STRATA_METAL_DF2_TOPK_VEC4
     int a10_serial_fuse_auto_mask = 0;    // STRATA_METAL_A10_SERIAL_FUSE (bit 0=qsa, bit 1=gdn; never gr)
     int a10_serial_fuse_auto_min_rows = 0;// row threshold for auto serial fuse (64 on Ultra; 0 = none)
-    bool a10_1pass_fuse = false;          // STRATA_METAL_A10_1PASS_FUSE (default OFF on all tiers)
+    bool a10_1pass_fuse = false;          // STRATA_METAL_A10_1PASS_FUSE
+    bool qsa_nvfp4_pfx_f16 = false;       // STRATA_METAL_QSA_NVFP4_PFX_F16
+    bool gpu_topk = false;                // STRATA_POLY_GPU_TOPK
 
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     bool m3_bf16_f16 = false;             // STRATA_METAL_M3_BF16_F16 (pure MSL 3.1 simdgroup_half8x8 F16_BF16 GEMM)
     bool gdn_wy_m3 = false;               // STRATA_METAL_GDN_WY_M3 (pure MSL 3.1 simdgroup_half8x8 chunkwise WY GDN prefill)
     bool qsa_score_m3_u16 = false;        // STRATA_METAL_QSA_SCORE_M3_U16 (pure MSL 3.1 32x32 uint16 QSA score; apple9-m4-16g only)
-
     // Opt-in Apple10 candidates (strictly false on all tiers until hardware-verified)
-    bool qsa_nvfp4_pfx_f16 = false;       // STRATA_METAL_QSA_NVFP4_PFX_F16
+    bool batch_lev_causal_wf = false;     // STRATA_POLY_BATCH_BUDGET_WATERFILL=2|causal (opt-in causal pre-sampling waterfill)
 };
 
 /// Resolve tier defaults for a given hardware topology, autotune state, and broad Metal 3 opt-in.

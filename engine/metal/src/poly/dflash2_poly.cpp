@@ -7,6 +7,8 @@
 //   - Full single-stream Metal ICB graph capture for n_new = 0..8.
 #include "dflash2_poly.hpp"
 #include "batch_leviathan_ctx.hpp"
+#include "batch_tree16_a10.hpp"
+#include "causal_waterfill.hpp"
 #include "dflash2_ctx_mpp_test.hpp"
 #include "dense_a10.hpp"
 #include "dense_a10_b64.hpp"
@@ -19,6 +21,7 @@
 #include "qwen4_ple_mtp.hpp"
 #include "repack.hpp"
 #include "temp_mmap_buf.hpp"
+#include "tree_leviathan.hpp"
 
 #include "hw_topo.hpp"
 #include "a10_16g_policy.hpp"
@@ -661,7 +664,7 @@ inline int active_max_batch_reqs() noexcept {
 
 inline int active_batch_landing_rows() noexcept {
     if (poly::metal_step_r256_enabled()) return DFlash2Drafter::kBatchLandingRows;
-    return poly::metal_step_r64_enabled() ? 64 : 32;
+    return (poly::metal_step_r64_enabled() || poly::metal_batch_mini_tree_mode() == 2) ? 64 : 32;
 }
 
 inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
@@ -2967,6 +2970,7 @@ struct DFlash2Drafter::Impl {
     bool ctx_pending = false;
     bool early_inflight = false;
     bool launched = false;
+    bool solo_selector_fresh = false;
     Clock::time_point launch_t0{};
 
     cudaGraphExec_t exec[kMaxRows + 1] = {};
@@ -3302,6 +3306,8 @@ struct DFlash2Drafter::Impl {
         float *logits = nullptr, *topval = nullptr, *hsel = nullptr;
         int32_t* toptok = nullptr;
         uint32_t* topscratch = nullptr;
+        int last_n_reqs = 0;
+        int last_nd = 0;
     };
 
     float* landing = nullptr;
@@ -4116,6 +4122,7 @@ struct DFlash2Drafter::Impl {
         if (cs) cudaStreamSynchronize(cs);
         ctx_pending = false;
         launched = false;
+        solo_selector_fresh = false;
         drop_graphs();
         graph_ctx_mpp = 0;
         free_df2_large_m_cache();
@@ -7687,6 +7694,11 @@ void DFlash2Drafter::reset() {
         impl_->launched = false;
         impl_->last_draw_active = false;
     }
+    if (impl_->batch_work) {
+        impl_->batch_work->last_n_reqs = 0;
+        impl_->batch_work->last_nd = 0;
+    }
+    impl_->solo_selector_fresh = false;
     impl_->detach_slot_cow(0);
     impl_->cow_state[0].high_pos = 0;
     if (impl_->max_epoch >= INT32_MAX - 2) {
@@ -7814,6 +7826,7 @@ bool DFlash2Drafter::draft_fused_after_window(const float* taps_dev, int t, cons
             return false;
         }
     }
+    impl_->solo_selector_fresh = false;
     impl_->sync_runtime_mode();
     if (impl_->cow_state[0].pfx && !impl_->materialize_cow_slot(0, err)) return false;
     impl_->fused_pos0 = pos0;
@@ -8050,6 +8063,7 @@ bool DFlash2Drafter::draft_launch(const float* taps_dev, int n_new, int64_t pos0
     }
     if (!context_wait(err)) return false;
     impl_->sync_runtime_mode();
+    impl_->solo_selector_fresh = false;
     if (impl_->cow_state[0].pfx && !impl_->materialize_cow_slot(0, err)) return false;
     if (n_new > 0) impl_->on_slot_write(0, pos0, n_new);
     wait_early_commit(impl_->cs);
@@ -8137,9 +8151,11 @@ bool DFlash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     const cudaError_t se = cudaStreamSynchronize(impl_->cs);
     if (se != cudaSuccess) {
         impl_->last_draw_active = false;
+        impl_->solo_selector_fresh = false;
         err = std::string("dflash2_poly: draft sync: ") + cudaGetErrorString(se);
         return false;
     }
+    impl_->solo_selector_fresh = true;
     impl_->early_inflight = false;
     const float* hp = reinterpret_cast<const float*>(impl_->h_out) + 16;
     if (impl_->tree16_on && impl_->h_tree16) {
@@ -8224,6 +8240,7 @@ bool DFlash2Drafter::draft_chain(int64_t pos_blk2, int32_t anchor_blk2, int32_t*
         return false;
     }
     impl_->sync_runtime_mode();
+    impl_->solo_selector_fresh = false;
     if (impl_->cow_state[0].pfx && !impl_->materialize_cow_slot(0, err)) return false;
     const Clock::time_point t0 = Clock::now();
     for (int i = 0; i < kMaxRows; ++i) impl_->h_meta[8 + i] = (int32_t) (pos_blk2 + i);
@@ -8287,6 +8304,7 @@ void DFlash2Drafter::set_max_drafts(int n) {
         if (impl_->cs) cudaStreamSynchronize(impl_->cs);
         impl_->drop_graphs();
     }
+    impl_->solo_selector_fresh = false;
     impl_->ndraft = n;
 }
 
@@ -8390,6 +8408,31 @@ int DFlash2Drafter::device() const { return impl_->device; }
 uint64_t DFlash2Drafter::vram_bytes() const { return impl_->vram; }
 float* DFlash2Drafter::landing() const { return impl_->landing; }
 void* DFlash2Drafter::stream() const { return impl_->cs; }
+
+DFlash2Drafter::SoloDf2SelectorView DFlash2Drafter::solo_selector_view() const noexcept {
+    if (!impl_ || !impl_->loaded || impl_->launched || !impl_->solo_selector_fresh) return {};
+    if (impl_->ndraft < 2 || impl_->cfg.selector_rank != 256 || impl_->cfg.vocab_size <= 0) return {};
+    if (!impl_->hsel || !impl_->topval || !impl_->toptok || !impl_->pred_cb || !impl_->succ_cb) return {};
+    const auto* hsel_h = static_cast<const float*>(gpu::host_view(impl_->hsel));
+    const auto* topval_h = static_cast<const float*>(gpu::host_view(impl_->topval));
+    const auto* toptok_h = static_cast<const int32_t*>(gpu::host_view(impl_->toptok));
+    const void* pred_h = gpu::host_view(impl_->pred_cb);
+    const void* succ_h = gpu::host_view(impl_->succ_cb);
+    if (!hsel_h || !topval_h || !toptok_h || !pred_h || !succ_h) return {};
+    SoloDf2SelectorView v{};
+    v.hsel = hsel_h;
+    v.topval = topval_h;
+    v.toptok = toptok_h;
+    v.pred_cb = pred_h;
+    v.succ_cb = succ_h;
+    v.vocab_size = impl_->cfg.vocab_size;
+    v.rank = impl_->cfg.selector_rank;
+    v.ndraft = impl_->ndraft;
+    v.out_mult = impl_->cfg.output_multiplier;
+    v.softcap = impl_->cfg.logit_softcap;
+    v.cb_q4 = impl_->cb_q4;
+    return v;
+}
 
 bool DFlash2Drafter::debug_final_hidden(std::vector<float>& out, std::string& err) {
     if (!impl_->loaded) { err = "dflash2_poly: not loaded"; return false; }
@@ -8517,6 +8560,7 @@ int DFlash2Drafter::n_slot_rings() const { return impl_ ? impl_->n_rings : 0; }
 
 void DFlash2Drafter::reset_slot(int slot) {
     if (!impl_->loaded || slot < 0) return;
+    impl_->solo_selector_fresh = false;
     if (slot == 0) {
         reset();
         return;
@@ -9443,6 +9487,7 @@ bool DFlash2Drafter::draft_slot(int slot, const float* taps_dev, int n_new, int6
     impl_->sync_runtime_mode();
     if (n_new > 0) impl_->on_slot_write(slot, pos0, n_new);
 
+    impl_->solo_selector_fresh = false;
     impl_->launch_t0 = Clock::now();
     for (int i = 0; i < kMaxRows; ++i) impl_->h_meta[i] = (int32_t) (i < n_new ? (pos0 + i) : pos0);
     for (int i = 0; i < kMaxRows; ++i) impl_->h_meta[8 + i] = (int32_t) (s + i);
@@ -9901,6 +9946,8 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
 
     const Clock::time_point t0 = Clock::now();
     auto* bw = batch_work;
+    bw->last_n_reqs = 0;
+    bw->last_nd = 0;
     const Config& C = cfg;
     const int full_B = C.block_size;
     const bool trim_blk = !mini_tree && (C.is_causal != 0) &&
@@ -10841,9 +10888,85 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
         bctx.stride_d = stride_drafts;
         bctx.top_k = kTopK;
         bctx.valid = true;
+        if (bctx.capture_unary) {
+            const bool bounds_ok =
+                bctx.chunk_off >= 0 && n_reqs >= 0 &&
+                (bctx.chunk_off + n_reqs) <= BatchDFlash2DrawContext::kMaxReqs &&
+                stride_drafts > 0 && stride_drafts <= BatchDFlash2DrawContext::kMaxDrafts &&
+                nd > 0;
+            const size_t n_topval = bounds_ok ? (size_t(D) * size_t(kTopK)) : 0u;
+            const float* h_topval = (bounds_ok && bw->topval)
+                                        ? static_cast<const float*>(gpu::host_view(bw->topval))
+                                        : nullptr;
+            std::vector<float> topval_host_copy;
+            bool topval_ok = (h_topval != nullptr);
+            if (bounds_ok && !topval_ok && bw->topval && n_topval > 0) {
+                topval_host_copy.resize(n_topval);
+                if (cudaMemcpy(topval_host_copy.data(), bw->topval, n_topval * sizeof(float),
+                               cudaMemcpyDeviceToHost) == cudaSuccess) {
+                    h_topval = topval_host_copy.data();
+                    topval_ok = true;
+                }
+            }
+            if (bounds_ok && topval_ok && h_topval != nullptr) {
+                const int n_fill = std::min(nd, stride_drafts);
+                for (int i = 0; i < n_reqs; ++i) {
+                    const int dst_req = bctx.chunk_off + i;
+                    float* dst_u = bctx.unary_max + size_t(dst_req) * size_t(stride_drafts);
+                    const float dt = bctx.draw_temp[dst_req];
+                    if (std::isfinite(dt) && dt > 0.0f) {
+                        for (int s = 0; s < n_fill; ++s) {
+                            const float* tv = h_topval + (size_t(i) * size_t(nd) + size_t(s)) * size_t(kTopK);
+                            dst_u[s] = compute_f0_unary_max_prob(
+                                tv, kTopK, dt, C.output_multiplier, C.logit_softcap);
+                        }
+                        for (int s = n_fill; s < stride_drafts; ++s) dst_u[s] = 0.0f;
+                    } else {
+                        for (int s = 0; s < stride_drafts; ++s) dst_u[s] = 0.0f;
+                    }
+                }
+                if (!bctx.unary_failed) bctx.unary_valid = true;
+            } else {
+                bctx.unary_failed = true;
+                bctx.unary_valid = false;
+            }
+        }
+    }
+    if (!mini_tree) {
+        bw->last_n_reqs = n_reqs;
+        bw->last_nd = nd;
     }
     self.ms_draft += ms_since(t0);
     self.rounds += n_reqs;
+    return true;
+}
+
+bool DFlash2Drafter::last_batch_selector_view(Df2BatchSelectorView& out) const {
+    out = Df2BatchSelectorView{};
+    if (!impl_ || !impl_->loaded || !impl_->bound_embed || !impl_->bound_head) return false;
+    const auto* bw = impl_->batch_work;
+    if (!bw || bw->last_n_reqs <= 0 || bw->last_nd <= 0) return false;
+    const auto* hsel_h = static_cast<const float*>(gpu::host_view(bw->hsel));
+    const auto* topval_h = static_cast<const float*>(gpu::host_view(bw->topval));
+    const auto* toptok_h = static_cast<const int32_t*>(gpu::host_view(bw->toptok));
+    const void* pred_h = gpu::host_view(impl_->pred_cb);
+    const void* succ_h = gpu::host_view(impl_->succ_cb);
+    if (!hsel_h || !topval_h || !toptok_h || !pred_h || !succ_h) return false;
+    if (impl_->cfg.selector_rank <= 0 || impl_->cfg.vocab_size <= 0 ||
+        impl_->cfg.vocab_size > INT32_MAX) return false;
+    out.hsel = hsel_h;
+    out.topval = topval_h;
+    out.toptok = toptok_h;
+    out.pred_cb = pred_h;
+    out.succ_cb = succ_h;
+    out.cb_q4 = impl_->cb_q4;
+    out.n_reqs = bw->last_n_reqs;
+    out.stride_d = bw->last_nd;
+    out.rank = impl_->cfg.selector_rank;
+    out.top_k = kTopK;
+    out.vocab_size = static_cast<int>(impl_->cfg.vocab_size);
+    out.out_mult = impl_->cfg.output_multiplier;
+    out.softcap = impl_->cfg.logit_softcap;
     return true;
 }
 
@@ -10854,6 +10977,7 @@ bool DFlash2Drafter::draft_batch(const float* batch_taps_dev, const BatchSlotReq
         err = "dflash2_poly: must load() and bind embed+head before draft_batch()";
         return false;
     }
+    impl_->solo_selector_fresh = false;
     return impl_->draft_batch_impl(*this, batch_taps_dev, reqs, n_reqs,
                                    false, 0, 0, 0.0f, 0.0f,
                                    drafts_out, probs_out, stride_drafts,
@@ -10869,6 +10993,7 @@ bool DFlash2Drafter::draft_batch_mini_tree(const float* batch_taps_dev, const Ba
         err = "dflash2_poly: must load() and bind embed+head before draft_batch_mini_tree()";
         return false;
     }
+    impl_->solo_selector_fresh = false;
     return impl_->draft_batch_impl(*this, batch_taps_dev, reqs, n_reqs,
                                    true, tree_m, max_width, tree_temp, depth_decay,
                                    drafts_out, probs_out, stride_drafts,
@@ -10890,6 +11015,7 @@ bool DFlash2Drafter::draft_slots(const SlotDraftItem* items, int n_items, int nd
     if (impl_->graphs_on) impl_->sync_graph_ctx_mpp();
     if (!impl_->ensure_ms_scratch(err)) return false;
     impl_->sync_runtime_mode();
+    impl_->solo_selector_fresh = false;
 
     const Clock::time_point t0 = Clock::now();
     const int N = impl_->cfg.hidden_size;

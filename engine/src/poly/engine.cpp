@@ -3321,7 +3321,7 @@ size_t Engine::metal_flat_prefill_reclaimable_headroom_bytes() {
     const size_t ext = metal_external_reserve_bytes();
     bool has_planar_q6_n8 = false;
     for (const Layer& L : layers_) {
-        if (L.planar_q6_n8 || (aimd_on && L.planar_moe_n16)) {
+        if (L.planar_q6_n8 || L.planar_moe_n16) {
             has_planar_q6_n8 = true;
             break;
         }
@@ -16942,7 +16942,9 @@ void Engine::alloc() {
     const int min_logit_rows = opt_.all_logits ? std::min(rows_, 32) : 0;
 #if defined(STRATA_GPU_METAL)
     const int metal_multi_cap =
-        poly::metal_step_r256_enabled() ? 256 : (poly::metal_step_r64_enabled() ? 64 : (kStageRows - 1));
+        poly::metal_step_r256_enabled()
+            ? 256
+            : ((poly::metal_step_r64_enabled() || batch_mini_tree_mode() == 2) ? 64 : (kStageRows - 1));
     const int metal_multi_rows = std::max(
         (opt_.batch > 0 && !opt_.draft_model.empty() && !split_ && !next_) ? std::min(rows_, metal_multi_cap) : 0,
         metal_chain_mtp_rows);
@@ -17645,9 +17647,12 @@ void Engine::reset() {
         win_tree16_verify_ = false;
         tree16_request_allowed_ = true;
         ro_step_verify_tree_ = false;
+        ro_step_verify_tree16_ = false;
         if (step_seqs_.empty()) {
             step_win_ro_verify_tree_ = false;
+            step_win_ro_verify_tree16_ = false;
             step_trees_.clear();
+            step_trees16_.clear();
         }
         burst_n_ = 0;
         burst_ro_verify_ = false;
@@ -19091,7 +19096,7 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
     if (output_planar_q6_n16_ && w.p == output_.p && w.type == 14u &&
         (n < kStageRows ||
          (in_step_ && ((poly::metal_step_r256_enabled() && n <= 256) ||
-                        (poly::metal_step_r64_enabled() && n <= 64)))) &&
+                        ((poly::metal_step_r64_enabled() || batch_mini_tree_mode() == 2) && n <= 64)))) &&
         (rows_per_x == 0 || rows_per_x == w.n_out) && w.p != nullptr) {
         const bool fm = poly::metal_fast_math_enabled();
         for (int r0 = 0; r0 < n; r0 += 32) {
@@ -19110,11 +19115,13 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
     if (output_planar_q6_n8_ && w.p == output_.p && w.type == 14u &&
         (n < kStageRows ||
          (in_step_ && ((poly::metal_step_r256_enabled() && n <= 256) ||
-                        (poly::metal_step_r64_enabled() && n <= 64)))) &&
+                        ((poly::metal_step_r64_enabled() || batch_mini_tree_mode() == 2) && n <= 64)))) &&
         (rows_per_x == 0 || rows_per_x == w.n_out) && w.p != nullptr) {
         const bool fm = poly::metal_fast_math_enabled();
         const int max_chunk =
-            poly::metal_step_r256_enabled() ? 256 : (poly::metal_step_r64_enabled() ? 64 : 32);
+            poly::metal_step_r256_enabled()
+                ? 256
+                : (poly::metal_step_r64_enabled() ? 64 : 32);
         for (int r0 = 0; r0 < n; r0 += max_chunk) {
             const int chunk = std::min(max_chunk, n - r0);
             float* const yr = y + (size_t) r0 * (size_t) w.n_out;
@@ -25900,10 +25907,11 @@ bool Engine::steps_windows() const {
 int Engine::step_windows_max_rows() const {
 #if defined(STRATA_GPU_METAL)
     const bool r256 = poly::metal_step_r256_enabled();
-    const bool r64 = !r256 && poly::metal_step_r64_enabled();
+    const bool r64 = !r256 && (poly::metal_step_r64_enabled() || supports_batch_tree16());
     const int stage_lim = r256 ? 256 : (r64 ? 64 : (kStageRows - 1));
     const int hard_lim = r256 ? 256 : (r64 ? 64 : 31);
-    int lim = std::min({step_rows_alone(), wlogits_rows_, rows_, buf_rows_, stage_lim, hard_lim});
+    const int alone_lim = r64 ? std::min(rows_, 64) : step_rows_alone();
+    int lim = std::min({alone_lim, wlogits_rows_, rows_, buf_rows_, stage_lim, hard_lim});
     // At R >= 32, step_windows() takes the non-card moe_rows() path, so card_rows() / n_used_ only bounds R < 32.
     if (!r256 && !r64 && n_used_ > 0 && card_rows() > 0) lim = std::min(lim, std::max(1, card_rows() / n_used_));
 #elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
@@ -25935,7 +25943,7 @@ int Engine::step_windows_max_rows() const {
 }
 
 void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* counts, int n,
-                          const PolyTreeSpec* trees) {
+                          const PolyTreeSpec* trees, const PolyTreeSpec16* trees16) {
     ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
     full_graph_synced_ = false;
@@ -25957,7 +25965,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
         bool& on;
         ~BoolGuard() { on = false; }
     } in_step{in_step_ = true}, in_step_guesses{in_step_guesses_ = false}, ro_guard{ro_step_verify_ = true},
-      ro_tree_guard{ro_step_verify_tree_ = false};
+      ro_tree_guard{ro_step_verify_tree_ = false}, ro_tree16_guard{ro_step_verify_tree16_ = false};
     struct StepLaunchGuard {
         const int*& s;
         int& n;
@@ -25972,6 +25980,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     step_launch_n_ = n;
 
     if (!steps_windows()) throw std::logic_error("step_windows: not supported in this configuration");
+    if (trees && trees16) throw std::logic_error("step_windows: cannot pass both trees and trees16");
     if (!seqs || !tokens || !counts || n < 1 || n > sequences())
         throw std::logic_error("step_windows: invalid sequence count");
     ActiveProtectScope active_protect(pipeline_root(), seqs, n);
@@ -25982,11 +25991,15 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     int R = 0;
     bool any_spec = false;
     bool any_nonlinear = false;
+    bool any_nonlinear16 = false;
+    const int max_m = trees16 ? PolyTreeSpec16::kMaxN : 8;
     for (int i = 0; i < n; ++i) {
         if (seqs[i] < 0 || seqs[i] >= sequences() || std::count(seqs, seqs + i, seqs[i]))
             throw std::logic_error("step_windows: no such sequence, or one twice");
         const int m = counts[i];
-        if (m < 1 || m > 8) throw std::logic_error("step_windows: per-sequence count must be 1..8");
+        if (m < 1 || m > max_m)
+            throw std::logic_error(trees16 ? "step_windows: per-sequence tree16 count must be 1..16"
+                                           : "step_windows: per-sequence count must be 1..8");
         if (m > 1) any_spec = true;
         if (trees) {
             const PolyTreeSpec& ts = trees[i];
@@ -26034,6 +26047,53 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
             if (used_slots != uint8_t((1u << uint32_t(n_branch)) - 1u))
                 throw std::logic_error("step_windows: non-canonical branch_slot numbering");
             if (ts.is_linear == 0) any_nonlinear = true;
+        } else if (trees16) {
+            const PolyTreeSpec16& ts = trees16[i];
+            if (ts.n != m || ts.n < 1 || ts.n > PolyTreeSpec16::kMaxN)
+                throw std::logic_error("step_windows: invalid tree16 node count");
+            if (ts.parent[0] != -1 || ts.depth[0] != 0 || ts.anc[0][0] != 0)
+                throw std::logic_error("step_windows: invalid tree16 root");
+            int ch_cnt[PolyTreeSpec16::kMaxN] = {};
+            bool actual_lin = true;
+            for (int u = 1; u < m; ++u) {
+                const int p = (int) ts.parent[u];
+                if (p < 0 || p >= u)
+                    throw std::logic_error("step_windows: invalid tree16 parent link");
+                if (p != u - 1) actual_lin = false;
+                ++ch_cnt[p];
+                const int d = (int) ts.depth[u];
+                if (d != (int) ts.depth[p] + 1 || d >= 8)
+                    throw std::logic_error("step_windows: invalid tree16 depth");
+                int cur = u;
+                for (int k = d; k >= 0; --k) {
+                    if (cur < 0 || (int) ts.anc[u][k] != cur)
+                        throw std::logic_error("step_windows: tree16 anc mismatch");
+                    cur = (k > 0) ? (int) ts.parent[cur] : -1;
+                }
+            }
+            if ((ts.is_linear != 0) != actual_lin)
+                throw std::logic_error("step_windows: tree16 is_linear mismatch");
+            constexpr int kMaxTree16Branch = 7;
+            uint8_t used_slots = 0;
+            int n_branch = 0;
+            for (int u = 0; u < m; ++u) {
+                const int bs = (int) ts.branch_slot[u];
+                if (ch_cnt[u] >= 2) {
+                    if (bs < 0 || bs >= kMaxTree16Branch)
+                        throw std::logic_error("step_windows: invalid tree16 branch_slot for branch node");
+                    if (used_slots & (uint8_t(1u) << bs))
+                        throw std::logic_error("step_windows: duplicate tree16 branch_slot");
+                    used_slots |= (uint8_t(1u) << bs);
+                    ++n_branch;
+                } else if (bs != -1) {
+                    throw std::logic_error("step_windows: non-branch tree16 node must have branch_slot == -1");
+                }
+            }
+            if (n_branch > kMaxTree16Branch || (int) ts.max_branch_slot != n_branch)
+                throw std::logic_error("step_windows: tree16 branch count mismatch");
+            if (used_slots != uint8_t((1u << uint32_t(n_branch)) - 1u))
+                throw std::logic_error("step_windows: non-canonical tree16 branch_slot numbering");
+            if (ts.is_linear == 0) any_nonlinear16 = true;
         }
         const int64_t s_pos = (seqs[i] == bound_) ? pos_ : seqs_[(size_t) seqs[i]].pos;
         if (s_pos + m > opt_.max_context)
@@ -26046,8 +26106,15 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
         throw std::logic_error("step_windows: non-linear mini-tree requires total rows >= 4");
     if (trees && any_nonlinear && R > 32)
         throw std::logic_error("step_windows: non-linear mini-tree supports at most 32 total rows");
+    if (trees16 && any_nonlinear16 && !supports_batch_tree16())
+        throw std::logic_error("step_windows: non-linear tree16 requested but unsupported");
+    if (trees16 && any_nonlinear16 && R < 4)
+        throw std::logic_error("step_windows: non-linear tree16 requires total rows >= 4");
+    if (trees16 && any_nonlinear16 && R > 64)
+        throw std::logic_error("step_windows: non-linear tree16 supports at most 64 total rows");
     prof_scope.set_tokens(R);
     ro_step_verify_tree_ = (trees != nullptr && any_nonlinear && supports_batch_mini_tree());
+    ro_step_verify_tree16_ = (trees16 != nullptr && any_nonlinear16 && supports_batch_tree16());
     if (R < 1 || R > step_windows_max_rows())
         throw std::logic_error("step_windows: total rows exceed step_windows_max_rows()");
 
@@ -26065,6 +26132,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     mind_card_vram(/*allow_grow=*/false, /*mid_gen=*/true);
     ensure_ro_step_verify();
     if (ro_step_verify_tree_) ensure_ro_step_mini_tree();
+    if (ro_step_verify_tree16_) ensure_ro_step_batch_tree16();
     on_before_step_windows(seqs, n);
     if (opt_.basinkv_pool_mib != 0) reserve_cold_all_with_reclaim(seqs, counts, n, /*protect_seq=*/-1);
     in_step_guesses_ = any_spec;
@@ -26128,7 +26196,8 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     rseq.reserve((size_t) R);
     rtok.reserve((size_t) R);
     at.reserve((size_t) R);
-    if (ro_step_verify_tree_) kv_at_host.reserve((size_t) R);
+    const bool ro_any_tree = ro_step_verify_tree_ || ro_step_verify_tree16_;
+    if (ro_any_tree) kv_at_host.reserve((size_t) R);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     // Per-sequence KV CoW presence mask for canonical wkeys; CoW slab binding/prefix-length transitions
     // are invalidated via drop_all_recordings().
@@ -26160,11 +26229,12 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
         tok_off[(size_t) i] = cur_off;
         pos0[(size_t) i] = pos_;
         for (int j = 0; j < m; ++j) {
-            const int dep = ro_step_verify_tree_ ? (int) trees[i].depth[j] : j;
+            const int dep = ro_step_verify_tree16_ ? (int) trees16[i].depth[j]
+                                                   : (ro_step_verify_tree_ ? (int) trees[i].depth[j] : j);
             rseq.push_back(seqs[i]);
             rtok.push_back(tokens[cur_off + j]);
             at.push_back(pos_ + dep);
-            if (ro_step_verify_tree_) kv_at_host.push_back(pos_ + j);
+            if (ro_any_tree) kv_at_host.push_back(pos_ + j);
         }
         cur_off += m;
     }
@@ -26267,7 +26337,10 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     if (!at_hv)
 #endif
         copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
-    if (ro_step_verify_tree_) {
+    if (ro_step_verify_tree16_) {
+        prepare_batch_tree16(seqs, trees16, n);
+        fill_batch_kv_at(kv_at_host.data(), R);
+    } else if (ro_step_verify_tree_) {
         prepare_batch_mini_trees(seqs, trees, n);
         fill_batch_kv_at(kv_at_host.data(), R);
     }
@@ -26352,8 +26425,19 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
 
     if (whole) {
         const int64_t keep_pos = pos_;
+        bool any_tree16_wide_branch = false;
+        if (ro_step_verify_tree16_) {
+            for (int i = 0; i < n; ++i) {
+                if (trees16[i].max_branch_slot > 2) {
+                    any_tree16_wide_branch = true;
+                    break;
+                }
+            }
+        }
         // Negative first entry guarantees disjoint namespace from Engine::step() wkeys (which start with R > 0).
-        std::vector<int> wkey{-R, picks ? (keep_logits ? 2 : 1) : (use_topk ? 3 : 0), ro_step_verify_tree_ ? 3 : 1};
+        std::vector<int> wkey{-R, picks ? (keep_logits ? 2 : 1) : (use_topk ? 3 : 0),
+                              ro_step_verify_tree16_ ? (any_tree16_wide_branch ? 5 : 4)
+                                                     : (ro_step_verify_tree_ ? 3 : 1)};
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         if (use_canon_wkey && (int) scow.size() == n && step_wkey_uses_max_room(R)) {
             int max_rk = 0;
@@ -26532,6 +26616,9 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     step_win_ro_verify_tree_ = ro_step_verify_tree_;
     if (ro_step_verify_tree_) step_trees_.assign(trees, trees + n);
     else step_trees_.clear();
+    step_win_ro_verify_tree16_ = ro_step_verify_tree16_;
+    if (ro_step_verify_tree16_) step_trees16_.assign(trees16, trees16 + n);
+    else step_trees16_.clear();
     use(home);
 #if defined(STRATA_GPU_METAL)
     if (metal_batch_overlap_enabled() && !next_ && !draft_ && !prompt_scratch_ && !is_dmtp_active()) {
@@ -28154,22 +28241,27 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
     } restore_bound{*this, home};
     if (step_win_ro_verify_) {
         const int n_seq = (int) step_seqs_.size();
-        const bool use_tree_paths = step_win_ro_verify_tree_;
-        if (use_tree_paths && (!paths || step_trees_.size() != (size_t) n_seq))
+        const bool use_tree_paths = step_win_ro_verify_tree_ || step_win_ro_verify_tree16_;
+        if (step_win_ro_verify_tree_ && (!paths || step_trees_.size() != (size_t) n_seq))
             throw std::logic_error("keep_step: mini-tree step requires commit paths");
+        if (step_win_ro_verify_tree16_ && (!paths || step_trees16_.size() != (size_t) n_seq))
+            throw std::logic_error("keep_step: tree16 step requires commit paths");
         for (int i = 0; i < n_seq; ++i) {
             const int k = kept[i], m = step_rows_[i];
-            if (k < 1 || k > m) throw std::logic_error("keep_step keeps 1 to the sequence's rows");
+            const int max_k = step_win_ro_verify_tree16_ ? std::min(m, 8) : m;
+            if (k < 1 || k > max_k) throw std::logic_error("keep_step keeps 1 to the sequence's rows");
             if (use_tree_paths) {
                 if (paths[i].idx[0] != 0)
-                    throw std::logic_error("keep_step: mini-tree commit path must start at root 0");
+                    throw std::logic_error("keep_step: tree commit path must start at root 0");
                 for (int j = 1; j < k; ++j) {
                     const int cur = (int) paths[i].idx[j];
                     const int prev = (int) paths[i].idx[j - 1];
                     if (cur <= prev || cur < j || cur >= m)
-                        throw std::logic_error("keep_step: invalid mini-tree commit path index");
-                    if ((int) step_trees_[(size_t) i].parent[cur] != prev)
-                        throw std::logic_error("keep_step: mini-tree commit path breaks parent link");
+                        throw std::logic_error("keep_step: invalid tree commit path index");
+                    const int par = step_win_ro_verify_tree16_ ? (int) step_trees16_[(size_t) i].parent[cur]
+                                                               : (int) step_trees_[(size_t) i].parent[cur];
+                    if (par != prev)
+                        throw std::logic_error("keep_step: tree commit path breaks parent link");
                 }
             }
         }
@@ -28195,7 +28287,9 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
         step_win_pos0_.clear();
         step_win_ro_verify_ = false;
         step_win_ro_verify_tree_ = false;
+        step_win_ro_verify_tree16_ = false;
         step_trees_.clear();
+        step_trees16_.clear();
         hold(home);
 #if defined(STRATA_GPU_METAL)
         if (metal_batch_overlap_enabled() && prev_host_idle && !draft_ && !next_ && !is_dmtp_active() &&
@@ -29937,7 +30031,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     const bool t16_adapt = Guesses::tree16_adapt_enabled();
     const bool t16_bucket_ok =
         t16_adapt ? (t <= t16_cap && (t == t16_cap || t == 4 || t == 8 || t == 12)) : (t == t16_cap);
-    const bool t16_shape_ok = (tree16 != nullptr) && (t16_adapt || !tree16->is_linear);
+    const bool t16_shape_ok = (tree16 != nullptr) && (t16_adapt || tree16_residual_enabled() || !tree16->is_linear);
     const bool use_tree16 =
         t16_cap >= 2 && t16_bucket_ok && t16_shape_ok && t >= 2 && t <= 16 && tree16_verify_active(t);
     if (!use_tree16 && tree16 != nullptr && !tree16->is_linear && t >= 2 && t <= 16 && tree16_verify_active(t)) {
@@ -30441,7 +30535,24 @@ void Engine::layer_pack(int il, const Pack& p, float* rows) {
             pos_ = call.pos - by;
             shift_rows(by);
             tok_ = call.tok;
-            layer_head(L, il, call.m);
+            {
+                const bool do_mark =
+                    call.in_pass_mark >= 0 && call.in_pass_row > 0 && call.in_pass_row < call.m &&
+                    bco_in_pass_mark_dst_ != nullptr;
+                struct InPassGuard {
+                    int& row;
+                    uint8_t*& dst;
+                    int prev_row;
+                    uint8_t* prev_dst;
+                    ~InPassGuard() {
+                        row = prev_row;
+                        dst = prev_dst;
+                    }
+                } in_pass_guard{in_pass_mark_row_, in_pass_mark_dst_, in_pass_mark_row_, in_pass_mark_dst_};
+                in_pass_mark_row_ = do_mark ? call.in_pass_row : 0;
+                in_pass_mark_dst_ = do_mark ? bco_in_pass_mark_dst_ : nullptr;
+                layer_head(L, il, call.m);
+            }
             tok_ = nullptr;
             shift_rows(-by);
         }
@@ -30699,33 +30810,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #else
     const int call_max_rows = rows_;
 #endif
-    calls_.clear();
-    for (int at = 0, k = 0; at < n;) {
-        const int m = std::min(call_max_rows, (k < n_marks ? marks[k].at : n) - at);
-        const bool ends = k < n_marks && at + m == marks[k].at;
-        if (ends && allow_in_pass_merge && k + 1 == n_marks && (n - at) <= call_max_rows &&
-            supports_in_pass_mark(n - at, m)) {
-            calls_.push_back({at, n - at, -1, lead, pos_ + at, tokens + at, k, m});
-            at = n;
-            ++k;
-        } else {
-            calls_.push_back({at, m, ends ? k : -1, lead, pos_ + at, tokens + at, -1, 0});
-            at += m;
-            k += ends;
-        }
-    }
-    for (int j = 0, row = n; j < n_co; row += co[j].n, ++j) {
-        for (int at = 0; at < co[j].n;) {
-            const int m = std::min(call_max_rows, co[j].n - at);
-            calls_.push_back({row + at, m, -1, co[j].seq, co[j].start_pos + at, co[j].tokens + at});
-            at += m;
-        }
-    }
-    const int n_calls = (int) calls_.size();
-    // Without co-reads a pack is a call, so the read's sums are split as before.  A call with a mark ends its pack:
-    // the layer's state is copied after the pack.  Under opt-in STRATA_POLY_CUDA_AGG_BCO=1 or
-    // STRATA_POLY_METAL_AGG_BCO=1, keep co-read calls as single-call packs (pk.n == 1) when eligible for
-    // token-aggregated MoE prefill so Phase A/C bind each call's sequence cleanly.
+    // Compute agg-BCO and read_groups guards before building calls_ so opt-in BCO in-pass mark merging
+    // stays mutually exclusive with token-aggregated MoE prefill and carried-row read_groups().
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     const bool cuda_agg_bco_eligible =
         n_co > 0 && cuda_agg_bco_enabled() &&
@@ -30758,6 +30844,54 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #else
     constexpr bool metal_agg_bco_eligible = false;
 #endif
+    // An architecture whose calls keep rows of their own between layer runs takes them through the runs a group at a
+    // time (read_groups()), where the staging buffer can grow for the read.
+    const bool groups = carry_rows() > 0 && n_co == 0 && !next_ && !draft_ && stage_wide_ > stage_narrow_;
+    const bool allow_bco_in_pass_merge = bco_in_pass_mark_eligible(BcoInPassMarkInputs{
+        /*enabled=*/bco_in_pass_mark_enabled(),
+        /*n_co=*/n_co,
+        /*n_marks=*/n_marks,
+        /*all_rows=*/all,
+        /*call_max_rows=*/call_max_rows,
+        /*has_next=*/next_ != nullptr,
+        /*all_cached=*/all_cached(),
+        /*suppress_in_pass_for_agg=*/suppress_in_pass_for_agg,
+        /*cuda_agg_bco=*/cuda_agg_bco_eligible,
+        /*metal_agg_bco=*/metal_agg_bco_eligible,
+        /*dump=*/opt_.dump,
+        /*split=*/split_,
+        /*pass=*/pass_ != nullptr,
+        /*block_pass=*/block_pass_,
+        /*read_groups=*/groups,
+    });
+    // Keep calls_/packs_ BCO in-pass merging below in sync with plan_bco_read_packs() in bco_in_pass_mark.hpp.
+    calls_.clear();
+    for (int at = 0, k = 0; at < n;) {
+        const int m = std::min(call_max_rows, (k < n_marks ? marks[k].at : n) - at);
+        const bool ends = k < n_marks && at + m == marks[k].at;
+        if (ends && (allow_in_pass_merge || allow_bco_in_pass_merge) && k + 1 == n_marks &&
+            (n - at) <= call_max_rows && supports_in_pass_mark(n - at, m)) {
+            calls_.push_back({at, n - at, -1, lead, pos_ + at, tokens + at, k, m});
+            at = n;
+            ++k;
+        } else {
+            calls_.push_back({at, m, ends ? k : -1, lead, pos_ + at, tokens + at, -1, 0});
+            at += m;
+            k += ends;
+        }
+    }
+    for (int j = 0, row = n; j < n_co; row += co[j].n, ++j) {
+        for (int at = 0; at < co[j].n;) {
+            const int m = std::min(call_max_rows, co[j].n - at);
+            calls_.push_back({row + at, m, -1, co[j].seq, co[j].start_pos + at, co[j].tokens + at});
+            at += m;
+        }
+    }
+    const int n_calls = (int) calls_.size();
+    // Without co-reads a pack is a call, so the read's sums are split as before.  A call with a mark ends its pack:
+    // the layer's state is copied after the pack.  Under opt-in STRATA_POLY_CUDA_AGG_BCO=1 or
+    // STRATA_POLY_METAL_AGG_BCO=1, keep co-read calls as single-call packs (pk.n == 1) when eligible for
+    // token-aggregated MoE prefill so Phase A/C bind each call's sequence cleanly.
     packs_.clear();
     pack_tok_.clear();
     for (const Call& call : calls_) {
@@ -30782,9 +30916,6 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         share = [&, to](int done, int of) { return (*asked)(lo_ * of + done * (to - lo_), n_layer_ * of); };
         return (const std::function<bool(int, int)>*) &share;
     };
-    // An architecture whose calls keep rows of their own between layer runs takes them through the runs a group at a
-    // time (read_groups()), where the staging buffer can grow for the read.
-    const bool groups = carry_rows() > 0 && n_co == 0 && !next_ && !draft_ && stage_wide_ > stage_narrow_;
     // a call's carried rows reach a later card through eval(), which the card before takes such calls through below
     if (pass_ && carry_rows() > 0) throw std::logic_error("read: a later card's carried rows come through eval()");
     const bool no_in_pass_marks =
@@ -33049,10 +33180,29 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 continue;
             }
 #endif
+            const auto mark_dst_for = [&](const Call& call) -> uint8_t* {
+                if (call.in_pass_mark < 0 || call.in_pass_mark >= n_marks) return nullptr;
+                uint8_t* const state = marks[call.in_pass_mark].state;
+                if (!state) return nullptr;
+                return staged[(size_t) call.in_pass_mark] ? staged[(size_t) call.in_pass_mark] : state;
+            };
             for (int p = 0; p < n_packs; ++p) {
                 const Pack& pk = packs_[(size_t) p];
                 if (host && !uma_res) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_in_[p % 2], 0), "read");
                 if (il < n_layer_ && pk.n > 1) {
+                    uint8_t* pack_mark_dst = nullptr;
+                    for (int c = pk.first; c < pk.first + pk.n; ++c) {
+                        if (uint8_t* dst = mark_dst_for(calls_[(size_t) c])) {
+                            pack_mark_dst = dst;
+                            break;
+                        }
+                    }
+                    struct BcoInPassGuard {
+                        uint8_t*& dst;
+                        uint8_t* prev;
+                        ~BcoInPassGuard() { dst = prev; }
+                    } bco_mark_guard{bco_in_pass_mark_dst_, bco_in_pass_mark_dst_};
+                    bco_in_pass_mark_dst_ = pack_mark_dst;
                     ring_last_call_ = p == n_packs - 1;   // (STRATA_POLY_STAGE_NEXT: the layer's last call)
                     prefill_more_packs_ = (n_co == 0 && !ring_last_call_);
                     layer_pack(il, pk, half(p));
@@ -33065,7 +33215,22 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         r_ = half(p) + (size_t) (call.at - pk.at) * r_row;
                         pos_ = call.pos;
                         tok_ = call.tok;
+                        uint8_t* const mark_dst = mark_dst_for(call);
+                        const bool do_mark =
+                            mark_dst != nullptr && call.in_pass_row > 0 && call.in_pass_row < call.m;
+                        struct InPassGuard {
+                            int& row;
+                            uint8_t*& dst;
+                            int prev_row;
+                            uint8_t* prev_dst;
+                            ~InPassGuard() {
+                                row = prev_row;
+                                dst = prev_dst;
+                            }
+                        } in_pass_guard{in_pass_mark_row_, in_pass_mark_dst_, in_pass_mark_row_, in_pass_mark_dst_};
                         if (il < n_layer_) {
+                            in_pass_mark_row_ = do_mark ? call.in_pass_row : 0;
+                            in_pass_mark_dst_ = do_mark ? mark_dst : nullptr;
                             ring_last_call_ = p == n_packs - 1 && c == pk.first + pk.n - 1;
 #if defined(STRATA_GPU_METAL)
                             read_next_moe_il_ = ring_last_call_ ? layer_next_moe : -1;
@@ -33081,15 +33246,30 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             float* const hn_tail = hn_write_tail(call.m);
                             if (draft_h_from_residual()) {
                                 const size_t dh = (size_t) draft_h_floats();
+                                if (do_mark) {
+                                    ck(cudaMemcpyAsync(mark_dst + rec_n_ * sizeof(float),
+                                                       r_ + (size_t) (call.in_pass_row - 1) * dh, dh * sizeof(float),
+                                                       cudaMemcpyDeviceToHost, cs(st_)),
+                                       "bco in-pass save last");
+                                }
                                 ck(cudaMemcpyAsync(hn_tail, r_, (size_t) call.m * dh * sizeof(float),
                                                    cudaMemcpyDeviceToDevice, cs(st_)),
                                    "draft");
                             } else {
                                 output_rows(0, call.m, hn_tail);
+                                if (do_mark) {
+                                    const size_t dh = (size_t) draft_h_floats();
+                                    ck(cudaMemcpyAsync(mark_dst + rec_n_ * sizeof(float),
+                                                       hn_tail + (size_t) (call.in_pass_row - 1) * dh,
+                                                       dh * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+                                       "bco in-pass save last");
+                                }
                             }
                             prefill_more_packs_ =
                                 (n_co == 0 && !(p == n_packs - 1 && c == pk.first + pk.n - 1));
                             if (uma_res) r_ = r0;
+                            in_pass_mark_row_ = do_mark ? call.in_pass_row : 0;
+                            in_pass_mark_dst_ = do_mark ? mark_dst : nullptr;
                             draft_rows(call.tok, ahead_pos_ == pos_ && call.tok[0] == ahead_tok_ ? 1 : 0, call.m);
                             prefill_more_packs_ = false;
                             ++read_draft_calls_;
@@ -33111,6 +33291,18 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         for (int j = n_layer_; j < (int) layers_.size(); ++j) save_layer(j, pos, to);
                         save_last(to);
                     }
+                }
+                if (k == turns - 1 && !draft_ && layers_.size() > (size_t) n_layer_) {
+                    const int saved_seq = bound_;
+                    for (int c = pk.first; c < pk.first + pk.n; ++c) {
+                        const Call& mc = calls_[(size_t) c];
+                        uint8_t* const dst = mark_dst_for(mc);
+                        if (!dst || mc.in_pass_row <= 0 || mc.in_pass_row >= mc.m) continue;
+                        if (mc.seq != bound_) hold(mc.seq);
+                        for (int j = n_layer_; j < (int) layers_.size(); ++j)
+                            save_layer(j, mc.pos + mc.in_pass_row, dst);
+                    }
+                    if (bound_ != saved_seq) hold(saved_seq);
                 }
                 // The card's work on the next pack starts now.  This pack's rows leave beside it, unless this was
                 // the last turn, and the half is the next pack's that uses it: the one two on, or the one with
@@ -33357,144 +33549,6 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
     return true;
 }
 
-// read_groups()'s rows: `bytes` of VRAM at carry_map_ (addresses for `most`), out of the expert cache where the card
-// has not that much free, until end_read() gives it back (carry_give()).  Null where it cannot be mapped.
-float* Engine::carry_take(size_t bytes, size_t most) {
-    if (!carry_map_.base) vmm_reserve(carry_map_, most);
-    if (bytes > carry_map_.reserved) return nullptr;
-    if (carry_map_.mapped >= bytes) return (float*) carry_map_.base;
-    finish_async_loan_return(true);
-    if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
-    sync_st("a read's rows");
-    const size_t want = up_to(bytes, pool_on_ ? pg_ : grain_) - carry_map_.mapped;
-    size_t free_b = 0, total_b = 0;
-    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-    free_b = wddm_clamp_free_bytes(free_b);
-    if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
-    free_b = cuda_uma_clamp_free(free_b, total_b);
-    free_b = linux_hip_uma_clamp_free(free_b, false);
-    if (pool_on_) free_b = vpool_bytes();
-    const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
-    if (exp_ && free_b < want + quarter) {
-        const size_t had = expert_cache_bytes();
-        shrink_cache(want + quarter - free_b);
-        held_is_budget();
-        const size_t now = expert_cache_bytes();
-        carry_cut_ += had > now ? had - now : 0;
-    }
-    const size_t prev_carry = carry_map_.mapped;
-    carry_lent_ = true;   // carry_give() gives back what was cut even if the map below fails
-    try {
-        vmm_map(carry_map_, bytes, SIZE_MAX, "a read's rows");
-    } catch (const std::runtime_error&) {
-        carry_give();
-        return nullptr;
-    }
-    if ((!pool_on_ || !pool_claimed_) && carry_map_.mapped > prev_carry)
-        dxgi_reclaim_.note_alloc(carry_map_.mapped - prev_carry);
-    return (float*) carry_map_.base;
-}
-
-bool Engine::lend_map(Mapped& m, size_t bytes, size_t most, const char* what) {
-#if defined(STRATA_GPU_METAL)
-    (void) m, (void) bytes, (void) most, (void) what;
-    return false;
-#else
-    if (!vmm_ || split_ || bytes == 0) return false;
-    if (!m.base) vmm_reserve(m, std::max(bytes, most));
-    if (bytes > m.reserved) return false;
-    if (m.mapped >= bytes) return true;
-    finish_async_loan_return(true);
-    if (up_) ck(cudaStreamSynchronize(cs(up_)), what);
-    sync_st(what);
-    const size_t want = up_to(bytes, pool_on_ ? pg_ : grain_) - m.mapped;
-    size_t free_b = 0, total_b = 0;
-    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-    free_b = wddm_clamp_free_bytes(free_b);
-    free_b = cuda_uma_clamp_free(free_b, total_b);
-    free_b = linux_hip_uma_clamp_free(free_b, false);
-    if (pool_on_) free_b = vpool_bytes();
-    const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
-    if (exp_ && free_b < want + quarter) {
-        const size_t had = expert_cache_bytes();
-        shrink_cache(want + quarter - free_b);
-        held_is_budget();
-        const size_t now = expert_cache_bytes();
-        lend_cut_ += had > now ? had - now : 0;
-    }
-    if (std::find(lent_maps_.begin(), lent_maps_.end(), &m) == lent_maps_.end()) lent_maps_.push_back(&m);
-    try {
-        vmm_map(m, bytes, SIZE_MAX, what);
-    } catch (const std::runtime_error&) {
-        return false;   // what was cut goes back at end_read()
-    }
-    return true;
-#endif
-}
-
-void Engine::lend_give() {
-#if !defined(STRATA_GPU_METAL)
-    on_lend_give();
-    if (lent_maps_.empty() && lend_cut_ == 0) return;
-    if (!lent_maps_.empty()) {
-        finish_async_loan_return(true);
-        if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's lent buffers");
-        if (rs_) ck(cudaStreamSynchronize(cs(rs_)), "a read's lent buffers");
-        if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "a read's lent buffers");
-        sync_st("a read's lent buffers");
-        for (Mapped* m : lent_maps_) vmm_unmap(*m, 0);
-        lent_maps_.clear();
-    }
-    if ((exp_ || slab_experts_enabled()) && lend_cut_ > 0) {
-        const size_t grow = std::min(lend_cut_, reclaimable_cache_headroom());
-        if (grow > 0) {
-            const size_t before_grow = expert_cache_bytes();
-            grow_cache(grow, true);
-            const size_t after_grow = expert_cache_bytes();
-            if (after_grow > before_grow) {
-                if (!pool_on_ || !pool_claimed_) dxgi_reclaim_.note_alloc(after_grow - before_grow);
-                invalidate_midgen_vram_poll_cache();
-            }
-        } else {
-            held_is_budget();
-        }
-        lend_cut_ -= grow;
-        if (lend_cut_ > 0) reset_vram_poll_state();
-    } else {
-        lend_cut_ = 0;
-    }
-#endif
-}
-
-void Engine::carry_give() {
-    finish_async_loan_return(true);
-    if (!carry_lent_ && carry_cut_ == 0) return;
-    if (carry_lent_) {
-        if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
-        if (rs_) ck(cudaStreamSynchronize(cs(rs_)), "a read's rows");
-        if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "a read's rows");
-        sync_st("a read's rows");
-        vmm_unmap(carry_map_, 0);
-        carry_lent_ = false;
-    }
-    if ((exp_ || slab_experts_enabled()) && carry_cut_ > 0) {
-        const size_t grow = std::min(carry_cut_, reclaimable_cache_headroom());
-        if (grow > 0) {
-            const size_t before_grow = expert_cache_bytes();
-            grow_cache(grow, true);
-            const size_t after_grow = expert_cache_bytes();
-            if (after_grow > before_grow) {
-                if (!pool_on_ || !pool_claimed_) dxgi_reclaim_.note_alloc(after_grow - before_grow);
-                invalidate_midgen_vram_poll_cache();
-            }
-        } else held_is_budget();
-        carry_cut_ -= grow;
-        if (carry_cut_ > 0) reset_vram_poll_state();
-    } else {
-        carry_cut_ = 0;
-    }
-}
-
 // The tokens of a window of t that leave the recurrent state as it is after them: each but the last when there
 // is a place for each, else as many as there are places, the first token among them and the others spread over
 // the window.
@@ -33575,8 +33629,9 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
     end_read();
     const int t16_cap = tree16_window_cap();
     const bool t16_adapt_linear_ok =
-        Guesses::tree16_adapt_enabled() && t16_cap >= 2 && t <= t16_cap &&
-        (t == t16_cap || t == 4 || t == 8 || t == 12);
+        (Guesses::tree16_adapt_enabled() && t16_cap >= 2 && t <= t16_cap &&
+         (t == t16_cap || t == 4 || t == 8 || t == 12)) ||
+        (tree16_residual_enabled() && t16_cap >= 2 && t == t16_cap);
     const bool want_tree16 = !next_ && !pass_ && tree16 != nullptr &&
                              (!tree16->is_linear || t16_adapt_linear_ok) &&
                              t >= 2 && t <= 16 && tree16_verify_active(t);

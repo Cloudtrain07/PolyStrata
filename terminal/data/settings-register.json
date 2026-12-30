@@ -30002,7 +30002,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/moe_a10.cpp",
-     "line": 413,
+     "line": 39,
      "backend": "metal",
      "fn": "env_tri"
     }
@@ -30864,9 +30864,9 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/repack.cpp",
-     "line": 870,
+     "line": 908,
      "backend": "metal",
-     "fn": "parse_optional_bool_env"
+     "fn": "env_nonempty_str"
     }
    ],
    "parse": "flag",
@@ -30883,9 +30883,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Graduation-candidate opt-in (=1, strictly OFF by default on all tiers): load-time 0-VRAM in-place TileQ4K_N16 / TileQ5K_N16 / TileQ6K_N16 routed MoE repack plus Apple10 Metal 4 M_CAP=32 adaptive zero-weight-TGSM register-direct NAX routed MoE kernels, prefill dq_i8_row decoders, solo ICB moe_a10 N16 kernels, and pure-MSL planar_n16_ids_q8_1 fallback. Requires Apple10 Metal4Mpp, all-cached experts, and no dense-requant/split/SME. Set =0 or leave unset for byte-identical default path.",
+   "note": "Load-time 0-VRAM in-place TileQ4K_N16 / TileQ5K_N16 / TileQ6K_N16 routed MoE repack plus Apple10 Metal 4 M_CAP=32 adaptive zero-weight-TGSM register-direct NAX routed MoE kernels, prefill dq_i8_row decoders, solo ICB moe_a10 N16 kernels, and pure-MSL planar_n16_ids_q8_1 fallback. Default ON (=1) strictly on verified Layer 2 Apple10 Pro >= 64 GiB (gpu_gen == 17, 16..24 GPU cores, >= 64 GiB RAM, apple10-64g+) under STRATA_METAL_AUTOTUNE with Metal 4 MPP (!STRATA_METAL_FORCE_M3) and all-cached experts (no dense-requant/split/SME); yields to explicit STRATA_METAL_PLANAR_Q6K=moe unless STRATA_METAL_PLANAR_MOE_N16=1 is set explicitly; opt-in (=1) on other Apple10 tiers. =2 / =midbatch additionally enables the opt-in Apple10 Ultra (>=48c, >=96 GiB; apple10-ultra-96g+) mid-batch bandwidth path (whole-step Metal ICB DN upgrade for R in [12, 31], batched R=32..64 Hybrid m==1 SIMT+NAX moe_mpp_a10_n16, and native TM=48 Dense D1_1x48 for R in [33, 48]), gated by STRATA_METAL_AUTOTUNE=1 and !STRATA_METAL_FORCE_M3. Roll back with STRATA_METAL_AUTOTUNE=0, STRATA_METAL_FORCE_M3=1, =1 (planar N16 only), or =0.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47196,7 +47196,7 @@
    "last_date": "2026-12-22",
    "status": "rollback",
    "owner": "poly-engine",
-   "note": "Default OFF (0); set =1 with STRATA_POLY_BATCH_ADAPT_BUDGET=1 to use water-filling marginal gain allocation across active batch lanes. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Default OFF (0); set =1 with STRATA_POLY_BATCH_ADAPT_BUDGET=1 to use water-filling marginal gain allocation across active batch lanes, or =2/causal (aliases: leviathan, lev) to also enable opt-in lossless batched Leviathan budget deadlock fixes and F0-causal pre-sampling unary waterfilling (strictly OFF by default on all tiers and backends). Standard waterfilling (=1) is default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47651,10 +47651,10 @@
    ],
    "reads": [
     {
-     "file": "engine/src/poly/qwen4.cpp",
-     "line": 13816,
+     "file": "engine/metal/src/poly/batch_tree16_a10.cpp",
+     "line": 299,
      "backend": "metal",
-     "fn": "parse_optional_bool_env"
+     "fn": "env_str"
     }
    ],
    "parse": "flag",
@@ -47673,7 +47673,7 @@
    "last_date": "2026-12-24",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Default OFF (0); set =1 with STRATA_POLY_BATCH_DF2=1 to enable generic Metal multi-slot mini-tree DFlash2 verification. Default ON on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; OFF on other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Quad-state Metal batch speculative tree mode (with STRATA_POLY_BATCH_DF2=1): 0/off disables; 1/on enables B<=8 greedy mini-tree verification (default ON on verified apple10-64g+ under STRATA_METAL_AUTOTUNE); 2/residual16/tree16/leviathan enables opt-in lossless without-replacement residual PolyTreeSpec16 Tree-Leviathan verification (default auto C=4 -> M=4, R=16; override STRATA_POLY_BATCH_MINI_TREE_M=4..16; NVFP4/Q8_0/FP16 KV, default OFF on all tiers). Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47684,10 +47684,16 @@
    ],
    "reads": [
     {
-     "file": "engine/src/poly/qwen4.cpp",
-     "line": 13823,
+     "file": "engine/src/poly/qwen4_batch_tree16.cpp",
+     "line": 31,
      "backend": "metal",
-     "fn": "getenv"
+     "fn": "env_str"
+    },
+    {
+     "file": "engine/src/poly/qwen4_batch_tree16.cpp",
+     "line": 42,
+     "backend": "metal",
+     "fn": "env_str"
     }
    ],
    "parse": "int",
@@ -47706,7 +47712,7 @@
    "last_date": "2026-12-22",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Default 5 (clamped to [4, 6]); tree node budget per slot when STRATA_POLY_BATCH_MINI_TREE=1 is enabled. Default 4 on Metal verified Apple10 >= 64 GiB (apple10-64g+) under STRATA_METAL_AUTOTUNE; 5 on other tiers/backends. Set explicitly or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Default 5 (clamped to [4, 6]); tree node budget per slot when STRATA_POLY_BATCH_MINI_TREE=1 is enabled (4 on apple10-64g+ under STRATA_METAL_AUTOTUNE). When STRATA_POLY_BATCH_MINI_TREE=2|residual16 is enabled, default auto chooses clamp(16 / n_act, 4, 8) (C=4 -> M=4, R=16; C=3 -> M=5; C=2 -> M=8) for whole-step ICB replay and GDN Adjoint; an explicit positive integer is clamped to [4, 16] to override per-slot target (4..8 runs fixed-slot unified marginal-gain spine-vs-branch allocation; 9..16 runs cross-lane waterfill up to R<=64).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47717,10 +47723,10 @@
    ],
    "reads": [
     {
-     "file": "engine/src/poly/qwen4.cpp",
-     "line": 13834,
+     "file": "engine/src/poly/qwen4_batch_tree16.cpp",
+     "line": 49,
      "backend": "metal",
-     "fn": "getenv"
+     "fn": "env_str"
     }
    ],
    "parse": "int",
