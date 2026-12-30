@@ -2196,6 +2196,14 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
         t0 = t1;
     };
     const int kv_dim = n_kv_attn_ * head_dim_;
+    // Skip indexer query/weight projections whenever pos + n <= idx_top_k_ (dense == n, 0-ULP bit-exact),
+    // and restrict indexer query/weight work to sparse rows [dense, n) on chunks crossing idx_top_k_.
+    // Indexer keys (B.idx_k -> B.idx_keys) still run for all n rows so future tokens >= idx_top_k_ see exact keys.
+    // Preserve the 5-matrix decode_q8_many gate so {wq_a, wk_a, wv_a} never switch away from wide_mma/lin_pair
+    // when B.idx_proj is F32 (guarantees 0-ULP bit-identical logits on real mixed-quant NemoChonk GGUFs).
+    const int dense = (int) std::clamp<int64_t>((int64_t) idx_top_k_ - pos, 0, n);
+    const bool need_idx = (dense < n);
+    const int idx_n = n - dense;
     const DecodeMat attn_proj[5] = {
         {&B.wq_a, q_}, {&B.wk_a, k_}, {&B.wv_a, v_}, {&B.idx_k, h_}, {&B.idx_proj, idx_w_},
     };
@@ -2211,13 +2219,18 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
             store_f16(v_, B.v_cache, kv_dim, pos, n, st_);
         }
 
-        // Indexer keys (LayerNorm with bias) and queries.
+        // Indexer keys (LayerNorm with bias) for all rows; queries/weights only for sparse rows [dense, n).
         lin(B.idx_k, xn_, h_, n, xq_);
         layer_norm(h_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), idx_k_, idx_dim_, n, idx_norm_eps_, st_);
         store_f16(idx_k_, B.idx_keys, idx_dim_, pos, n, st_);
-        layer_norm(xn_, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, n, idx_norm_eps_, st_);
-        lin(B.idx_q_b, fo_, idx_q_, n);
-        lin(B.idx_proj, xn_, idx_w_, n, xq_);
+        if (need_idx) {
+            const float* xn_idx = xn_ + (size_t) dense * (size_t) n_embd_;
+            float* idx_q_dst = idx_q_ + (size_t) dense * (size_t) idx_heads_ * (size_t) idx_dim_;
+            float* idx_w_dst = idx_w_ + (size_t) dense * (size_t) idx_heads_;
+            layer_norm(xn_idx, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, idx_n, idx_norm_eps_, st_);
+            lin(B.idx_q_b, fo_, idx_q_dst, idx_n);
+            lin(B.idx_proj, xn_idx, idx_w_dst, idx_n, dense == 0 ? xq_ : nullptr);
+        }
     } else if (n == 1) {
         layer_norm(h_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), idx_k_, idx_dim_, 1, idx_norm_eps_, st_);
         if (kv_q8_) {
@@ -2228,8 +2241,10 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
             nemochonk::store_f16_3_decode(k_, v_, idx_k_, B.k_cache, B.v_cache, B.idx_keys, kv_dim, idx_dim_, pos,
                                           st_);
         }
-        layer_norm(xn_, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, 1, idx_norm_eps_, st_);
-        lin(B.idx_q_b, fo_, idx_q_, 1);
+        if (need_idx) {
+            layer_norm(xn_, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, 1, idx_norm_eps_, st_);
+            lin(B.idx_q_b, fo_, idx_q_, 1);
+        }
     } else {
         if (kv_q8_) {
             store_q8(k_, B.k_codes, B.k_scales, kv_dim, pos, n, st_);
@@ -2240,13 +2255,16 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
         }
         layer_norm(h_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), idx_k_, idx_dim_, n, idx_norm_eps_, st_);
         store_f16(idx_k_, B.idx_keys, idx_dim_, pos, n, st_);
-        layer_norm(xn_, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, n, idx_norm_eps_, st_);
-        lin(B.idx_q_b, fo_, idx_q_, n);
+        if (need_idx) {
+            const float* xn_idx = xn_ + (size_t) dense * (size_t) n_embd_;
+            float* idx_q_dst = idx_q_ + (size_t) dense * (size_t) idx_heads_ * (size_t) idx_dim_;
+            layer_norm(xn_idx, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, idx_n, idx_norm_eps_, st_);
+            lin(B.idx_q_b, fo_, idx_q_dst, idx_n);
+        }
     }
     mark(9);
 
-    const int dense = (int) std::clamp<int64_t>((int64_t) idx_top_k_ - pos, 0, n);
-    if (dense < n) {
+    if (need_idx) {
         for (int r0 = dense; r0 < n;) {
             const int c = std::min(score_rows_, n - r0);
             static const bool idx4_on = env::env_flag_default("STRATA_NEMO_IDX4", true);

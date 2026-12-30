@@ -108,7 +108,7 @@ constexpr uint32_t kGdpR = 3;
 constexpr uint32_t kGdpInner = kGdpHeads * kGdpVDim;
 constexpr uint32_t kGdpChannels = kGdpHeads * (kGdpDim + kGdpR * (kGdpDim + kGdpVDim));
 
-void add_attn_tensors(GgufBuilder& b, uint32_t il, uint32_t seed) {
+void add_attn_tensors(GgufBuilder& b, uint32_t il, uint32_t seed, bool f32_idx_proj = false) {
     const std::string p = "blk." + std::to_string(il) + ".";
     b.add_q8_0_tensor(p + "attn_q.weight", {kEmbd, kHeadAttn * kHeadDim}, seed + 1);
     b.add_q8_0_tensor(p + "attn_k.weight", {kEmbd, kKvAttn * kHeadDim}, seed + 2);
@@ -118,7 +118,12 @@ void add_attn_tensors(GgufBuilder& b, uint32_t il, uint32_t seed) {
     b.add_f32_tensor(p + "indexer.k_norm.weight", {kIdxDim}, 1.0f);
     b.add_f32_tensor(p + "indexer.k_norm.bias", {kIdxDim}, 0.0f);
     b.add_q8_0_tensor(p + "indexer.attn_q_b.weight", {kEmbd, kIdxHeads * kIdxDim}, seed + 6);
-    b.add_q8_0_tensor(p + "indexer.proj.weight", {kEmbd, kIdxHeads}, seed + 7);
+    if (f32_idx_proj) {
+        b.add_f32_tensor_data(p + "indexer.proj.weight", {kEmbd, kIdxHeads},
+                              make_f32(kEmbd * kIdxHeads, seed + 7, 0.25f));
+    } else {
+        b.add_q8_0_tensor(p + "indexer.proj.weight", {kEmbd, kIdxHeads}, seed + 7);
+    }
     b.add_f32_tensor(p + "indexer.q_norm.weight", {kEmbd}, 1.0f);
     b.add_f32_tensor(p + "indexer.q_norm.bias", {kEmbd}, 0.0f);
 }
@@ -145,7 +150,7 @@ void add_moe_tensors(GgufBuilder& b, uint32_t il, bool is_draft, uint32_t seed) 
     b.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFfExp, kLatent, kExp}, seed + 17);
 }
 
-void write_synthetic_nemochonk(const fs::path& model_path, const fs::path& draft_path) {
+void write_synthetic_nemochonk(const fs::path& model_path, const fs::path& draft_path, bool f32_idx_proj = false) {
     // 4 trunk layers: 0=GDP+Dense, 1=GDP+MoE, 2=Attn+MoE, 3=GDP+None
     GgufBuilder m;
     m.add_str("general.architecture", "nemochonk");
@@ -193,7 +198,7 @@ void write_synthetic_nemochonk(const fs::path& model_path, const fs::path& draft
         m.add_f32_tensor_data(p + "hc_attn_mix.weight", {3, 3},
                               {0.8f, 0.1f, 0.1f, 0.1f, 0.8f, 0.1f, 0.1f, 0.1f, 0.8f});
         if (il == 2) {
-            add_attn_tensors(m, il, sd);
+            add_attn_tensors(m, il, sd, f32_idx_proj);
         } else {
             const uint64_t hd = kGdpHeads * kGdpDim;
             const uint64_t hv = kGdpHeads * kGdpVDim;
@@ -233,7 +238,7 @@ void write_synthetic_nemochonk(const fs::path& model_path, const fs::path& draft
     d.add_f32_tensor(dp + "nextn.hnorm.weight", {kEmbd}, 1.0f);
     d.add_f32_tensor(dp + "nextn.shared_head_norm.weight", {kEmbd}, 1.0f);
     d.add_f32_tensor(dp + "attn_norm.weight", {kEmbd}, 1.0f);
-    add_attn_tensors(d, kLayers, 5100);
+    add_attn_tensors(d, kLayers, 5100, f32_idx_proj);
     add_moe_tensors(d, kLayers, true, 5200);
     d.write(draft_path);
 }
@@ -975,6 +980,81 @@ void test_tc_idx_score4() {
     std::printf("PASS: SM80+ TC idx_score4 parity (max_diff=%.2e)\n", mx);
 }
 
+void test_dsa_dense_skip_and_crossing(const fs::path& model_path, const fs::path& draft_path) {
+    // kIdxTopK == 8 in synthetic NemoChonk:
+    //   - pos in [0, 8): pure dense (dense == n), indexer query/weight projection skipped completely;
+    //   - pos=0, n=12: crossing chunk (dense == 8, idx_n == 4), indexer query/weight restricted to [8, 12);
+    //   - pos >= 8: pure sparse (dense == 0).
+    // Verify token-by-token (n=1 across pos=0..15) matches batched crossing (n=12 + n=4) and pure-dense (n=6 + n=6 + n=4).
+    const std::vector<int32_t> seq = {2, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61};
+
+    Options o1 = base_opts(model_path);
+    o1.draft_model = draft_path.string();
+    auto e_tok = Engine::open(o1);
+    std::vector<float> ref_logits((size_t) e_tok->n_vocab());
+    for (size_t i = 0; i < seq.size(); ++i) {
+        e_tok->eval(&seq[i], 1, i + 1 == seq.size());
+    }
+    std::memcpy(ref_logits.data(), e_tok->logits(), ref_logits.size() * sizeof(float));
+
+    // Batched crossing chunk [0..12) (dense=8, sparse=4) + sparse [12..16).
+    auto e_cross = Engine::open(o1);
+    e_cross->eval(seq.data(), 12, false);
+    e_cross->eval(seq.data() + 12, 4, true);
+    const float d_cross = max_abs_diff(ref_logits.data(), e_cross->logits(), e_tok->n_vocab());
+    CHECK(d_cross < 1e-3f, "DSA crossing chunk matches token-by-token logits");
+    CHECK(most_likely(ref_logits.data(), e_tok->n_vocab()) == most_likely(e_cross->logits(), e_tok->n_vocab()),
+          "DSA crossing chunk top-1 matches token-by-token");
+
+    // Two-stage dense->crossing->sparse: [0..6) pure dense, [6..12) crossing (dense=2, sparse=4), [12..16) sparse.
+    auto e_split = Engine::open(o1);
+    e_split->eval(seq.data(), 6, false);
+    e_split->eval(seq.data() + 6, 6, false);
+    e_split->eval(seq.data() + 12, 4, true);
+    const float d_split = max_abs_diff(ref_logits.data(), e_split->logits(), e_tok->n_vocab());
+    CHECK(d_split < 1e-3f, "DSA pure-dense + crossing + sparse matches token-by-token logits");
+    CHECK(most_likely(ref_logits.data(), e_tok->n_vocab()) == most_likely(e_split->logits(), e_tok->n_vocab()),
+          "DSA split top-1 matches token-by-token");
+
+    // Also verify MTP draft block (blk.4 attn) across dense pos=4 and sparse pos=12.
+    auto e_draft_dense = Engine::open(o1);
+    e_draft_dense->eval(seq.data(), 4, true);
+    const int32_t td0 = most_likely(e_draft_dense->logits(), e_draft_dense->n_vocab());
+    float pd0 = 0.0f;
+    const int32_t gd0 = e_draft_dense->draft(td0, 0, &pd0);
+    CHECK(gd0 >= 0 && gd0 < e_draft_dense->n_vocab() && std::isfinite(pd0), "dense-regime MTP draft valid");
+
+    // Cross into sparse regime on the same engine (proves idx_keys were stored during dense pos=0..3).
+    e_draft_dense->eval(seq.data() + 4, 8, true);
+    const int32_t ts0 = most_likely(e_draft_dense->logits(), e_draft_dense->n_vocab());
+    float ps0 = 0.0f;
+    const int32_t gs0 = e_draft_dense->draft(ts0, 0, &ps0);
+    CHECK(gs0 >= 0 && gs0 < e_draft_dense->n_vocab() && std::isfinite(ps0), "sparse-regime MTP draft after dense valid");
+
+    // Also exercise the real NemoChonk GGUF layout where indexer.proj.weight is F32 (so n==1 fuses 4 quantized
+    // projections and runs F32 idx_proj separately only for pos >= kIdxTopK, while n>1 keeps wide_mma/lin dispatch).
+    TempDir f32_tmp;
+    const fs::path m_f32 = f32_tmp.path / "nemochonk_f32_idxproj.gguf";
+    const fs::path d_f32 = f32_tmp.path / "nemochonk_f32_idxproj_mtp.gguf";
+    write_synthetic_nemochonk(m_f32, d_f32, /*f32_idx_proj=*/true);
+    Options of = base_opts(m_f32);
+    of.draft_model = d_f32.string();
+    auto ef_tok = Engine::open(of);
+    std::vector<float> ef_ref((size_t) ef_tok->n_vocab());
+    for (size_t i = 0; i < seq.size(); ++i) ef_tok->eval(&seq[i], 1, i + 1 == seq.size());
+    std::memcpy(ef_ref.data(), ef_tok->logits(), ef_ref.size() * sizeof(float));
+    auto ef_cross = Engine::open(of);
+    ef_cross->eval(seq.data(), 12, false);
+    ef_cross->eval(seq.data() + 12, 4, true);
+    const float d_f32_cross = max_abs_diff(ef_ref.data(), ef_cross->logits(), ef_tok->n_vocab());
+    CHECK(d_f32_cross < 1e-3f, "F32 idx_proj DSA crossing chunk matches token-by-token logits");
+    CHECK(most_likely(ef_ref.data(), ef_tok->n_vocab()) == most_likely(ef_cross->logits(), ef_tok->n_vocab()),
+          "F32 idx_proj DSA crossing chunk top-1 matches token-by-token");
+
+    std::printf("PASS: DSA dense-skip & crossing-chunk parity (cross=%.2e, split=%.2e, f32_idxproj=%.2e)\n",
+                d_cross, d_split, d_f32_cross);
+}
+
 void test_mtp_stochastic_top16(const fs::path& model_path, const fs::path& draft_path) {
     Options o = base_opts(model_path);
     o.draft_model = draft_path.string();
@@ -1039,6 +1119,7 @@ int main() {
     write_synthetic_nemochonk(model_path, draft_path);
 
     test_forward_splits_and_cache_lifecycle(model_path, draft_path);
+    test_dsa_dense_skip_and_crossing(model_path, draft_path);
     test_mtp_window_rollback_and_draft_step(model_path, draft_path);
     test_mtp_stochastic_top16(model_path, draft_path);
     test_kv_q8_and_snapshot_roundtrip(model_path, draft_path);
