@@ -1340,14 +1340,23 @@ them. Setup uses one rule for the reader:
 | 24 GB or more | The card's reader, started by the first picture and stopped after 120 s without one (NVIDIA, one GPU) | 0.1-0.5 s per picture (up to 1,024 image tokens) once it runs, 1.2-1.4 s more for the first picture after a stop. It holds about 1.3 GB of VRAM only while pictures are being read; a start with no room is read on the CPU. On AMD, Intel and a Mac the reader stays on the card as before. |
 | Mac | The GPU (Metal) | Whatever its memory. |
 
+**Image token budget.** `vision.max_tokens` limits how many input tokens the reader uses to encode each picture.
+The request's `max_tokens` limits the reply separately. If `max_tokens` is missing from the [`"vision"` section](RUN_CONFIG_KEYS.md#images),
+the server uses **300 tokens per picture for the CPU reader** or **1,024 for the GPU reader**. A saved value takes
+precedence even if the GPU reader falls back to the CPU. In the file, `0` leaves the limit to the reader.
+
+The reader may shrink large pictures to fit the budget. Raising it can make small text in screenshots and handwriting
+on whiteboards easier to read. More image tokens leave less room in the context and can take longer to encode,
+especially on the CPU. The GPU reader may need more VRAM than the card has free.
+
 **A largest picture size (opt-in):** `"max_size": [W, H]` (or `"WxH"`) in the `"vision"` section scales a picture
 larger than that box down to fit it before the encoder reads it. The box fits either way round: a picture's long side
 must fit the box's long side and its short side the short one, so `[2560, 1440]` takes a 3840x2160 screenshot to
 2560x1440, a 1440x3200 phone screenshot to 1152x2560 and a 3440x1440 ultrawide one to 2560x1072. The aspect ratio is
 kept, the scaling is Pillow's Lanczos, and the result goes to the encoder as a PNG. A picture that fits, and every
-picture when the key is not set, goes through as before. mtmd's `max_tokens` is a pixel budget instead (32x32 pixels
-a token for Qwen-VL), so a box of W x H wants `"max_tokens"` of at least W x H / 1024 (3,600 for 2560x1440), or the
-encoder scales the picture down again. Without Pillow the key does nothing. Measured with Tiel Coder 35B-A3B's BF16
+picture when the key is not set, goes through as before. The encoder can still shrink the picture to fit `vision.max_tokens`.
+For Qwen-VL at 32x32 pixels per token, a W x H picture takes about W x H / 1024 tokens (300 for 640x480, 3,600 for
+2560x1440). The `max_size` step needs Pillow. Measured with Tiel Coder 35B-A3B's BF16
 encoder on an i9-9980HK, 8 threads: 2560x1440 (3,600 tokens) encodes in about 138 s, 1920x1080 (2,040) in about
 52 s and 800x450 in about 5 s. The same picture sent again, as an agent does with its history, takes about 1 s,
 because the encoder's cache and the conversation cache both hold it.
@@ -1357,14 +1366,13 @@ Switch pictures off with `--vision no` (or "no" to setup's question), or pick th
 the engine. Where no reader exists, pictures stay off and the screen says so (the Intel Arc engine has none yet). On AMD the
 card's reader is `strata-vision-hip`; if it cannot start, the server starts the CPU reader and prints one line ([AMD_HIP.md](AMD_HIP.md)).
 
-A picture becomes up to 1,024 tokens of the context (a 640x480 photo: 300). The same picture sent again, as chat apps do on
-every turn, is encoded once.
+The same picture sent again, as chat apps do on every turn, is encoded once.
 
 ### Vision settings (the `"vision"` section of `strata-<model>.json`)
 
 | Setting | Effect |
 | --- | --- |
-| `--vision-tokens N` at setup, or `"max_tokens"` | The most tokens a picture becomes. More keep more detail (small text, charts) and take longer, on the CPU most of all. A setup run again keeps the value. |
+| `--vision-tokens N` at setup, or `"max_tokens": N` | Pass a positive whole number at setup (for example `--setup --vision-tokens 2048`), or set `"max_tokens": 2048` in the existing `"vision"` section and restart the server. On Windows and Linux, setup keeps a positive value for the same model and reader unless you pass a new one. |
 | `"min_tokens": N` | Scales a small picture up to at least N tokens (passed to the encoder as `--min-tokens`). Qwen-VL grounding tasks want at least 1,024. A larger minimum changes image answers and costs encode time. |
 | `"mmproj"` | Points to another mmproj file of this model, for example a Q8_0 one (`llama-quantize mmproj-Qwen3.8-Flash-Next-BF16.gguf mmproj-Qwen3.8-Flash-Next-Q8_0.gguf Q8_0`): 590 MiB against 865 MiB, about 280 MiB less encoder RAM, and it can encode faster on the CPU. **Recommended for `--vision cpu`.** Embedding cosine against BF16 is 0.997-0.999. Setup downloads the BF16 file and keeps a file of your own that still exists. |
 | `"cuda_device": N` | Runs the encoder on a spare card (numbered like `nvidia-smi`). Lower `--vram-reserve-mib` in `"args"` to 700 as well. The card needs code in the ready-made encoder (RTX 20/30/40/50). |
